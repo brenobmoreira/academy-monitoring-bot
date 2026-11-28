@@ -1257,4 +1257,40 @@ test('diary.upsert waterDeltaL: atomic sum on empty/existing day, requestId idem
   assert.deepEqual(events, ['wait', 'flush_err', 'release']);
   ctx.SpreadsheetApp.flush = origFlush;
   ctx.LockService.getScriptLock = origLock;
+
+  // 5. Deduplicated response returns persisted snapshot verbatim without mixing later Diário mutations
+  ok(ctx.api('diary.upsert', { date: '2026-10-14', fields: { weightKg: 82.0 } }));
+  const snap1 = ok(ctx.api('diary.upsert', { date: '2026-10-14', fields: { waterDeltaL: 0.5, weightKg: 82.0 } }, 'req-snap-1'));
+  assert.deepEqual(snap1.fields, { waterL: 0.5, weightKg: 82.0 });
+  const origDayState = snap1.dayState;
+
+  // Later mutation changes weightKg, waterL and dayState on the same date
+  ok(ctx.api('diary.upsert', { date: '2026-10-14', fields: { weightKg: 80.5, waterL: 3.0, sleepH: 8, steps: 10000, foodLog: 'Completo' } }, 'req-snap-2'));
+  assert.equal(ctx.Days.get('2026-10-14').weightKg, 80.5);
+  assert.notEqual(ctx.Diary.dayState('2026-10-14'), origDayState);
+
+  const snap1Retry = ok(ctx.api('diary.upsert', { date: '2026-10-14', fields: { waterDeltaL: 0.5, weightKg: 82.0 } }, 'req-snap-1'));
+  assert.equal(snap1Retry.deduplicated, true);
+  assert.equal(snap1Retry.writeId, snap1.writeId);
+  assert.deepEqual(snap1Retry.fields, { waterL: 0.5, weightKg: 82.0 }, 'persisted snapshot is never polluted by later weightKg/waterL writes');
+  assert.equal(snap1Retry.dayState, origDayState, 'persisted snapshot preserves original dayState');
+  const recentEntry = ok(ctx.api('catalog', {})).recent.find((r) => r.writeId === snap1.writeId);
+  assert.ok(recentEntry && !('snapshot' in recentEntry), 'catalog.recent never leaks internal snapshot metadata');
+
+  // Legacy Log entry without meta.snapshot also never leaks live Diário mutations
+  const logLayout = ctx.Tabs.layout('log');
+  const logLast = logLayout.sheet.getLastRow();
+  for (let r = ctx.Tabs.get('log').firstDataRow; r <= logLast; r++) {
+    const aid = String(logLayout.sheet.getRange(r, logLayout.map.actionId).getValue() || '');
+    if (aid !== snap1.writeId) continue;
+    const rawAction = String(logLayout.sheet.getRange(r, logLayout.map.action).getValue() || '');
+    const parsed = ctx.SheetApi.parseLabel_(rawAction);
+    delete parsed.meta.snapshot;
+    logLayout.sheet.getRange(r, logLayout.map.action).setValue(`${parsed.text} ${JSON.stringify(parsed.meta)}`);
+  }
+  const snap1LegacyRetry = ok(ctx.api('diary.upsert', { date: '2026-10-14', fields: { waterDeltaL: 0.5, weightKg: 82.0 } }, 'req-snap-1'));
+  assert.equal(snap1LegacyRetry.deduplicated, true);
+  assert.equal(snap1LegacyRetry.writeId, snap1.writeId);
+  assert.deepEqual(snap1LegacyRetry.fields, { waterL: 0.5, weightKg: 82.0 }, 'legacy fallback never pulls later weightKg from live Diário');
+  assert.equal(snap1LegacyRetry.dayState, null, 'legacy fallback omits mutated live dayState when not in Log');
 });

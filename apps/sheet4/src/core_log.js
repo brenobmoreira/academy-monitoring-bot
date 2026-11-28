@@ -115,6 +115,15 @@ const ChangeLog = {
     return ChangeLog.current_ ? ChangeLog.pending_.length : 0;
   },
 
+  /** Updates the running action's label in memory and on its already-written Log rows. */
+  setLabel(label) {
+    if (!ChangeLog.current_) return;
+    ChangeLog.current_.label = label;
+    ChangeLog.pending_.forEach((p) => {
+      if (p.logRow) Tabs.update('log', p.logRow, { action: label });
+    });
+  },
+
   /** Attaches a non-duplicate warning code to an action result object. */
   warn_(result, code) {
     if (!result || typeof result !== 'object') return;

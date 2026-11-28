@@ -1918,10 +1918,11 @@
     var isRestored = !!((opts && opts.restored) || s.restored);
     checkDate(errors, s.date, opts && opts.today);
     var add = parseDecimal(s.addWaterL);
-    var delta = add !== null && Number.isFinite(add) ? round(add, 3) : null;
-    if (delta === null || delta <= 0) {
+    var validNum = add !== null && Number.isFinite(add);
+    var delta = validNum ? round(add, 3) : null;
+    if (!validNum || add <= 0) {
       errors.push({ path: 'waterDeltaL', message: 'Adicione alguma quantidade de água' });
-    } else if (delta < WATER_LIMITS.MIN || delta > WATER_LIMITS.MAX) {
+    } else if (add < WATER_LIMITS.MIN || add > WATER_LIMITS.MAX) {
       errors.push({ path: 'waterDeltaL', message: 'Água deve ficar entre ' + formatBR(WATER_LIMITS.MIN) + ' e ' + formatBR(WATER_LIMITS.MAX) + ' L' });
     } else if (!isRestored && s.baseWaterL !== null && s.baseWaterL !== undefined && s.baseWaterL !== '') {
       var rawBase = parseDecimal(s.baseWaterL);

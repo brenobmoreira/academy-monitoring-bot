@@ -188,6 +188,54 @@ test('"Restaurar último envio" allows idempotent resend near the 20 L cap even 
   assert.deepEqual(JSON.parse(reopened.tg.sent[0]), sent);
 });
 
+test('"Restaurar último envio" of a meal on Hoje clears pending legacy water restored from Ontem', async () => {
+  const storage = storageWith();
+  const yesterday = C.addDays(today(), -1);
+  const legacyWaterId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const mealId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const store = C.draftStore(storage, SAMPLE.client);
+  store.recordSent({
+    t: 'water',
+    label: `Água 2 L, ${C.shortDate(yesterday)}`,
+    json: JSON.stringify({ v: 1, t: 'water', id: legacyWaterId, args: { date: yesterday, waterL: 2 } }),
+    form: { id: legacyWaterId, date: yesterday, waterL: 2 },
+  });
+  store.recordSent({
+    t: 'food',
+    label: 'Almoço, hoje',
+    json: JSON.stringify({
+      v: 1,
+      t: 'food',
+      id: mealId,
+      args: { date: today(), meal: 'Almoço', items: [{ kind: 'food', food: own.name, qty: 2, unit: 'un' }] },
+    }),
+    form: { id: mealId, date: today(), meal: 'Almoço', items: [{ kind: 'food', food: own.name, qty: '2', unit: 'un' }] },
+  });
+
+  const p = await boot({ view: 'food', catalog: catalog(), storage });
+  // 1. Restore legacy 2 L water from Ontem
+  restore(p, /^Água 2 L/);
+  assert.equal(p.tg.MainButton.params.text, 'Revisar água (2 L)');
+
+  // 2. Restore meal from Hoje (changes shared S.food.date from Ontem -> Hoje)
+  restore(p, /^Almoço, hoje/);
+  assert.equal(p.tg.MainButton.params.text, 'Revisar refeição (1)');
+
+  // 3. Remove the meal item so MainButton would fall back to pending water if it had leaked
+  p.doc.querySelector('.plate-item .btn-x').click();
+  assert.equal(p.tg.MainButton.params.text, 'Revisar refeição');
+
+  // 4. Tapping +250 ml starts a fresh Hoje delta with a new id (never legacyWaterId or waterL: 2)
+  button(p.doc.getElementById('daily-balance'), '+250 ml').click();
+  assert.equal(p.tg.MainButton.params.text, 'Revisar água (+250 ml)');
+  p.press();
+  p.timers.run(400);
+  p.press();
+  const sent = JSON.parse(p.tg.sent[0]);
+  assert.notEqual(sent.id, legacyWaterId);
+  assert.deepEqual(sent.args, { date: today(), waterDeltaL: 0.25 });
+});
+
 test('the chat draft id becomes the submission id, and foods take the catalog spelling', async () => {
   const id = '0123456789abcdef0123456789abcdef';
   const df = { id, d: today(), m: 'Almoço', i: [{ f: `  ${own.name.toUpperCase()}  `, q: 2, u: 'un' }] };

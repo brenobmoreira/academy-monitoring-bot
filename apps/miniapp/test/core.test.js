@@ -801,7 +801,13 @@ test('dailyBalance, formatLiters, formatWaterDelta and buildWater compute target
     args: { date: TODAY, waterDeltaL: 0.05 },
     errors: [],
   });
+  assert.deepEqual(C.buildWater({ date: TODAY, baseWaterL: 0, addWaterL: 20 }, { today: TODAY }), {
+    args: { date: TODAY, waterDeltaL: 20 },
+    errors: [],
+  });
   assert.ok(C.buildWater({ date: TODAY, baseWaterL: 0, addWaterL: 0.04 }, { today: TODAY }).errors.length);
+  assert.ok(C.buildWater({ date: TODAY, baseWaterL: 0, addWaterL: 0.0496 }, { today: TODAY }).errors.length);
+  assert.ok(C.buildWater({ date: TODAY, baseWaterL: 0, addWaterL: 20.0004 }, { today: TODAY }).errors.length);
   assert.ok(C.buildWater({ date: TODAY, baseWaterL: 1.5, addWaterL: 0 }, { today: TODAY }).errors.length);
   assert.ok(C.buildWater({ date: TODAY, baseWaterL: 19.75, addWaterL: 0.5 }, { today: TODAY }).errors.length);
   assert.deepEqual(C.buildWater({ date: TODAY, baseWaterL: 19.75, addWaterL: 0.5 }, { today: TODAY, restored: true }), {

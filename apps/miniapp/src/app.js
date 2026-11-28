@@ -2271,6 +2271,12 @@
         }
       } else {
         S.view = 'food';
+        if (S.food.date !== date) {
+          S.food.waterAdd = 0;
+          S.food.waterId = '';
+          S.food.waterLegacyL = null;
+          S.food.waterRestored = false;
+        }
         S.food.id = targetId; // same id only when the original date is preserved
         S.food.date = date;
         S.food.meal = src.meal || '';

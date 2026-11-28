@@ -56,7 +56,12 @@ const SheetApi = {
     'diary.upsert': {
       write: true,
       validate: (a) => ApiValidator.diaryUpsert(a),
-      meta: (v) => ({ op: 'diary.upsert', date: v.date, fields: Object.keys(v.fields) }),
+      meta: (v) => {
+        const fields = Object.keys(v.fields).map((k) => (k === 'waterDeltaL' ? 'waterL' : k));
+        const out = { op: 'diary.upsert', date: v.date, fields };
+        if (v.fields.waterDeltaL !== undefined) out.waterDeltaL = Math.round(v.fields.waterDeltaL * 1000) / 1000;
+        return out;
+      },
       run: (v) => SheetApi.diaryUpsert_(v),
     },
     'workout.upsert': {
@@ -203,7 +208,20 @@ const SheetApi = {
       phase = 'action';
       const result = ChangeLog.run(SheetApi.label_(meta), () => {
         const r = spec.run(value);
-        if (ChangeLog.changeCount() > 0) writeId = ChangeLog.active().id;
+        if (ChangeLog.changeCount() > 0) {
+          writeId = ChangeLog.active().id;
+          if (reqId && op === 'diary.upsert') {
+            meta.snapshot = {
+              row: r.row,
+              fields: r.fields,
+              changed: r.changed,
+              dayState: r.dayState,
+              ids: r.ids,
+            };
+            if (r.waterDeltaL !== undefined) meta.snapshot.waterDeltaL = r.waterDeltaL;
+            ChangeLog.setLabel(SheetApi.label_(meta));
+          }
+        }
         return r;
       });
       phase = 'committed';
@@ -340,35 +358,68 @@ const SheetApi = {
     const out = Object.assign({}, meta);
     delete out.requestId;
     delete out.sig;
+    delete out.snapshot;
     return out;
   },
 
   deduplicatedResult_(op, value, existing) {
     if (op === 'diary.upsert') {
-      const day = !existing.undone && SheetApi.has_('diary') ? Days.get(value.date) : null;
+      const snap = existing.meta && existing.meta.snapshot;
+      if (snap && typeof snap === 'object') {
+        const out = {
+          date: value.date,
+          row: snap.row !== undefined ? snap.row : null,
+          fields: Object.assign({}, snap.fields || {}),
+          changed: Array.isArray(snap.changed) ? snap.changed.slice() : [],
+          dayState: snap.dayState !== undefined ? snap.dayState : null,
+          ids: snap.ids ? Object.assign({}, snap.ids) : null,
+          writeId: existing.id,
+          deduplicated: true,
+        };
+        if (snap.waterDeltaL !== undefined) out.waterDeltaL = snap.waterDeltaL;
+        else if (value.fields.waterDeltaL !== undefined) out.waterDeltaL = Math.round(value.fields.waterDeltaL * 1000) / 1000;
+        if (existing.undone) out.undone = true;
+        return out;
+      }
+      // Legacy Log entry without persisted snapshot: reconstruct strictly from Log history (never live Diário)
       const diaryName = Tabs.get('diary').name;
       const headers = {};
-      const fromLog = {};
+      const mergedAfter = {};
+      let logRow = null;
       existing.changes.filter((c) => c.tab === diaryName && c.after).forEach((c) => {
-        Object.keys(c.after).forEach((h) => { headers[h] = true; });
-        Object.assign(fromLog, SheetApi.rowFromAfter_('diary', c.after));
+        if (logRow === null && c.row !== null && c.row !== undefined) logRow = c.row;
+        Object.keys(c.after).forEach((h) => {
+          headers[h] = true;
+          mergedAfter[h] = c.after[h];
+        });
       });
-      const source = day || fromLog;
-      const fields = SheetApi.pick_(source, Object.keys(value.fields));
-      const ids = day ? SheetApi.pick_(day, ['objective', 'goal', 'plan']) : Days.idsOn(Dates.fromKey(value.date));
+      const fromLog = SheetApi.rowFromAfter_('diary', mergedAfter);
       const colByKey = {};
       Tabs.columns('diary').forEach((c) => { colByKey[c.key] = c.header; });
-      const changed = Object.keys(value.fields).filter((k) => headers[colByKey[k]]);
+      const fieldKeys = Object.keys(value.fields).map((k) => (k === 'waterDeltaL' ? 'waterL' : k));
+      const fields = {};
+      fieldKeys.forEach((k) => {
+        if (headers[colByKey[k]]) fields[k] = fromLog[k];
+        else if (k !== 'waterL' && value.fields[k] !== undefined) fields[k] = value.fields[k];
+        else if (k === 'waterL' && value.fields.waterL !== undefined) fields[k] = value.fields.waterL;
+        else fields[k] = null;
+      });
+      const ids = {};
+      ['objective', 'goal', 'plan'].forEach((k) => {
+        ids[k] = headers[colByKey[k]] ? fromLog[k] : null;
+      });
+      const changed = fieldKeys.filter((k) => headers[colByKey[k]]);
       const out = {
         date: value.date,
-        row: day ? day._row : null,
+        row: logRow,
         fields,
-        changed: changed.length ? changed : Object.keys(value.fields),
-        dayState: Diary.dayState(day || value.date),
+        changed: changed.length ? changed : fieldKeys,
+        dayState: headers[colByKey.dayState] && fromLog.dayState ? fromLog.dayState : null,
         ids,
         writeId: existing.id,
         deduplicated: true,
       };
+      if (value.fields.waterDeltaL !== undefined) out.waterDeltaL = Math.round(value.fields.waterDeltaL * 1000) / 1000;
       if (existing.undone) out.undone = true;
       return out;
     }
@@ -824,9 +875,12 @@ const SheetApi = {
   diaryUpsert_(v) {
     const r = Diary.save(v.date, v.fields);
     const day = Days.get(v.date);
-    const fields = SheetApi.pick_(day, Object.keys(v.fields));
+    const fieldKeys = Object.keys(v.fields).map((k) => (k === 'waterDeltaL' ? 'waterL' : k));
+    const fields = SheetApi.pick_(day, fieldKeys);
     const ids = day ? SheetApi.pick_(day, ['objective', 'goal', 'plan']) : Days.idsOn(Dates.fromKey(v.date));
-    return { date: v.date, row: r.row, fields, changed: r.changed, dayState: r.dayState, ids };
+    const out = { date: v.date, row: r.row, fields, changed: r.changed, dayState: r.dayState, ids };
+    if (v.fields.waterDeltaL !== undefined) out.waterDeltaL = Math.round(v.fields.waterDeltaL * 1000) / 1000;
+    return out;
   },
 
   /** A Diário row: date, ids, the typed fields present, food totals and state. */

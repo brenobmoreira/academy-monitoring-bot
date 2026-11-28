@@ -1288,9 +1288,13 @@ test('diary.upsert waterDeltaL: atomic sum on empty/existing day, requestId idem
     delete parsed.meta.snapshot;
     logLayout.sheet.getRange(r, logLayout.map.action).setValue(`${parsed.text} ${JSON.stringify(parsed.meta)}`);
   }
+  const origIdsOn = ctx.Days.idsOn;
+  ctx.Days.idsOn = () => ({ objective: 'MUTATED-OBJ', goal: 'MUTATED-GOAL', plan: 'MUTATED-PLAN' });
   const snap1LegacyRetry = ok(ctx.api('diary.upsert', { date: '2026-10-14', fields: { waterDeltaL: 0.5, weightKg: 82.0 } }, 'req-snap-1'));
+  ctx.Days.idsOn = origIdsOn;
   assert.equal(snap1LegacyRetry.deduplicated, true);
   assert.equal(snap1LegacyRetry.writeId, snap1.writeId);
   assert.deepEqual(snap1LegacyRetry.fields, { waterL: 0.5, weightKg: 82.0 }, 'legacy fallback never pulls later weightKg from live Diário');
   assert.equal(snap1LegacyRetry.dayState, null, 'legacy fallback omits mutated live dayState when not in Log');
+  assert.deepEqual(snap1LegacyRetry.ids, { objective: null, goal: null, plan: null }, 'legacy fallback returns null for missing Log ids without calling Days.idsOn');
 });

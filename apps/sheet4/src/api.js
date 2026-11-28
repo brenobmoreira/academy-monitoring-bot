@@ -404,10 +404,10 @@ const SheetApi = {
         else if (k === 'waterL' && value.fields.waterL !== undefined) fields[k] = value.fields.waterL;
         else fields[k] = null;
       });
-      const logIds = ['objective', 'goal', 'plan'].every((k) => headers[colByKey[k]])
-        ? SheetApi.pick_(fromLog, ['objective', 'goal', 'plan'])
-        : null;
-      const ids = logIds || Days.idsOn(Dates.fromKey(value.date));
+      const ids = {};
+      ['objective', 'goal', 'plan'].forEach((k) => {
+        ids[k] = headers[colByKey[k]] ? fromLog[k] : null;
+      });
       const changed = fieldKeys.filter((k) => headers[colByKey[k]]);
       const out = {
         date: value.date,

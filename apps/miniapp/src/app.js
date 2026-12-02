@@ -814,7 +814,11 @@
     // A review being prepared would show what the form no longer holds; back to the form's mood.
     if (cancelReview()) structural = true;
     // Remember which workout form was edited last, so the app reopens there.
-    if (S.view === 'workout' && S.workout.session && S.screen === 'form') form().touchedAt = Date.now();
+    if (S.view === 'workout' && S.workout.session && S.screen === 'form') {
+      var edited = form();
+      if (standalone && edited.id && readEntry(queuePrefix() + edited.id)) edited.id = C.newSubmissionId();
+      edited.touchedAt = Date.now();
+    }
     scheduleSave();
     updateMainForForm();
     if (S.showErrors) refreshErrors();
@@ -3064,6 +3068,8 @@
   var sessionKey = 'shape-standalone:session:v1';
   var account = '';
   var pending = null;
+  var queueRetryTimer = null;
+  var queueRetryDelay = 5000;
   var standaloneBusy = false;
   var sessionControls;
 
@@ -3083,14 +3089,50 @@
 
   function pendingKey() { return 'shape-standalone:pending:v1:' + encodeURIComponent(account); }
 
-  function readPending() {
-    var saved = localRead(pendingKey());
+  function queuePrefix() { return 'shape-standalone:queue:v1:' + encodeURIComponent(account) + ':'; }
+
+  function pendingStorageKey(entry) { return entry.queued ? queuePrefix() + entry.id : pendingKey(); }
+
+  function readEntry(key) {
+    var saved = localRead(key);
     if (!saved || !C.isSubmissionId(saved.id) || typeof saved.json !== 'string') return null;
+    saved.queued = key !== pendingKey();
+    if (saved.queued && key !== pendingStorageKey(saved)) return null;
     try {
       var payload = JSON.parse(saved.json);
       return payload && payload.id === saved.id && payload.args &&
         typeof payload.args.date === 'string' && typeof payload.args.session === 'string' ? saved : null;
     } catch (e) { return null; }
+  }
+
+  function readPending() {
+    var legacy = readEntry(pendingKey());
+    if (legacy) return legacy;
+    var entries = [];
+    try {
+      for (var i = 0; storage && i < storage.length; i++) {
+        var key = storage.key(i);
+        if (key && key.indexOf(queuePrefix()) === 0) {
+          var entry = readEntry(key);
+          if (entry) entries.push(entry);
+        }
+      }
+    } catch (e) { /* Storage unavailable. */ }
+    return entries.sort(function (a, b) {
+      return Number(!!a.conflict) - Number(!!b.conflict) || a.created - b.created;
+    })[0] || null;
+  }
+
+  function resumeQueue(offline) {
+    if (!account || standaloneBusy) return;
+    pending = readPending();
+    if (!pending) return;
+    if (pending.conflict) showPending('conflict');
+    else if (!pending.queued) {
+      showPending('uncertain');
+      if (!offline) checkPending();
+    } else if (offline || navigator.onLine === false) showPending('waiting');
+    else savePending();
   }
 
   function standaloneRequest(path, method, body, owner) {
@@ -3151,6 +3193,8 @@
   }
 
   function lockStandalone(message, writeLock) {
+    clearTimeout(queueRetryTimer);
+    queueRetryDelay = 5000;
     if (writeLock) localWrite(sessionKey, { locked: true });
     cancelReview();
     stopRest(true);
@@ -3249,8 +3293,7 @@
     els.dock.hidden = false;
     activateCatalog(catalog);
     if (pending) {
-      showPending('uncertain');
-      if (!offline) checkPending();
+      resumeQueue(offline);
     } else restoreRest();
   }
 
@@ -3296,15 +3339,19 @@
     els.view.parentNode.insertBefore(sessionControls, els.view);
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
+      window.addEventListener('online', function () { resumeQueue(false); });
       window.addEventListener('storage', function (event) {
         if (!account) return;
         if (event.key === sessionKey || event.key === null) {
           var snapshot = localRead(sessionKey);
           if (!snapshot || snapshot.account !== account) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
-        } else if (event.key === pendingKey() && !standaloneBusy) {
-          pending = readPending();
-          if (pending) showPending('uncertain');
-          else if (S.screen === 'pending') showForm();
+        } else if ((event.key === pendingKey() || event.key.indexOf(queuePrefix()) === 0) && !standaloneBusy) {
+          if (!event.newValue && pending && event.key === pendingStorageKey(pending)) {
+            els.dock.hidden = false;
+            S.screen = 'form';
+            activateCatalog(S.catalog);
+          }
+          resumeQueue(false);
         }
       });
     }
@@ -3323,10 +3370,14 @@
         }
       } catch (e) { /* ignore */ }
     }
-    localWrite(pendingKey(), null);
+    if (!localWrite(pendingStorageKey(pending), null)) {
+      say('alert', 'Não consegui atualizar a fila neste dispositivo. Verifique o armazenamento do navegador.');
+      return;
+    }
     pending = null;
     els.dock.hidden = false;
     showForm();
+    resumeQueue(false);
   }
 
   function showPending(status) {
@@ -3339,7 +3390,21 @@
         ? 'Este código de envio já foi usado com outro treino. Volte ao rascunho para revisar e enviar novamente.'
         : 'Seu treino ficou neste dispositivo. Confira na planilha pelo app quando houver conexão.';
     var controls;
-    if (status === 'missing') {
+    if (status === 'waiting') {
+      clearTimeout(queueRetryTimer);
+      if (navigator.onLine !== false) {
+        queueRetryTimer = setTimeout(function () { resumeQueue(false); }, queueRetryDelay);
+        queueRetryDelay = Math.min(queueRetryDelay * 2, 60000);
+      }
+      title = 'Aguardando conexão';
+      message = 'Treino guardado neste dispositivo. O envio será retomado quando a conexão voltar.';
+      controls = h('div', { class: 'standalone-actions' },
+        h('button', { type: 'button', class: 'btn-primary', text: 'Tentar sincronizar', onclick: function () { resumeQueue(false); } }),
+        h('button', { type: 'button', class: 'btn-soft', text: 'Voltar à ficha', onclick: function () {
+          els.dock.hidden = false;
+          showForm();
+        } }));
+    } else if (status === 'missing') {
       controls = h('div', { class: 'standalone-actions' },
         h('button', { type: 'button', class: 'btn-primary', text: 'Tentar salvar novamente', onclick: savePending }),
         h('button', { type: 'button', class: 'btn-soft', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(false); } }));
@@ -3355,46 +3420,59 @@
   }
 
   function finishPending(status) {
+    queueRetryDelay = 5000;
     var owner = account;
     var payload = JSON.parse(pending.json);
     var key = formKey(payload.args.date, payload.args.session);
     var draft = S.workout.forms[key];
     var editable = draft && draft.id === pending.id;
     if (status === 'saved' && editable) {
-      store.clearWorkout(draft.date, draft.session);
+      var persisted = localRead(store.workoutKey(draft.date, draft.session));
+      if (persisted && persisted.id === pending.id) store.clearWorkout(draft.date, draft.session);
       delete S.workout.forms[key];
     } else if (status === 'rejected' && editable) {
       draft.id = C.newSubmissionId();
       saveDraft();
     }
-    localWrite(pendingKey(), null);
+    var removed = localWrite(pendingStorageKey(pending), null);
     pending = null;
     S.screen = 'result';
     standalonePanel(status === 'saved' ? 'Treino salvo' : 'Treino recusado',
-      status === 'saved' ? 'O servidor confirmou o registro na planilha.' :
+      status === 'saved' ? 'Sincronizado. O servidor confirmou o registro na planilha.' :
         'O servidor recusou este registro. Revise o rascunho antes de tentar novamente.',
       h('button', { type: 'button', class: 'btn-primary', text: status === 'saved' ? 'Voltar à ficha' : 'Voltar ao rascunho', onclick: function () {
         els.dock.hidden = false;
         showForm();
+        if (removed) resumeQueue(false);
       } }));
-    if (status === 'saved') refreshStandaloneCatalog(owner);
+    if (status === 'saved') {
+      refreshStandaloneCatalog(owner);
+      if (removed) resumeQueue(false);
+    }
   }
 
   function submitStandalone(json) {
     if (standaloneBusy || !account) return;
-    pending = readPending();
-    if (pending) { showPending('uncertain'); return; }
     var result = build();
     var payload = result.args ? C.serializePayload('workout', result.args, currentId()) : null;
     if (!payload || !payload.ok || payload.json !== json) { showForm(); goReview(); return; }
-    var entry = { id: currentId(), json: json };
+    var entry = { id: currentId(), json: json, queued: true, created: Date.now() };
+    var existing = readEntry(pendingKey()) || readEntry(pendingStorageKey(entry));
+    if (existing) {
+      pending = existing;
+      if (existing.conflict) showPending('conflict');
+      else if (existing.queued && navigator.onLine !== false) savePending();
+      else showPending(existing.queued ? 'waiting' : 'uncertain');
+      return;
+    }
     saveDraft();
-    if (!localWrite(pendingKey(), entry)) {
+    if (!localWrite(pendingStorageKey(entry), entry)) {
       say('alert', 'Não consegui guardar o rascunho neste dispositivo. Libere o armazenamento do navegador antes de enviar.');
       return;
     }
     pending = entry;
-    savePending();
+    if (navigator.onLine === false) showPending('waiting');
+    else savePending();
   }
 
   function checkPending() { resolvePending(false); }
@@ -3402,23 +3480,35 @@
 
   function resolvePending(write) {
     if (!pending || !account || standaloneBusy) return;
+    clearTimeout(queueRetryTimer);
     stopRest(true);
     var owner = account;
     var id = pending.id;
     standaloneBusy = true;
+    function ownsRequest() {
+      if (owner !== account || !pending || pending.id !== id) return false;
+      standaloneBusy = false;
+      if (readEntry(pendingStorageKey(pending))) return true;
+      // A sibling already resolved this item while our request was in flight.
+      pending = null;
+      S.screen = 'form';
+      els.dock.hidden = false;
+      activateCatalog(S.catalog);
+      resumeQueue(false);
+      return false;
+    }
     S.screen = 'pending';
     standalonePanel(write ? 'Salvando treino' : 'Verificando treino', 'Aguarde a resposta do servidor…');
     standaloneRequest(write ? 'workouts' : 'workouts/' + encodeURIComponent(id), write ? 'POST' : 'GET',
       write ? pending.json : undefined, owner).then(function (result) {
-      if (owner !== account || !pending || pending.id !== id) return;
-      standaloneBusy = false;
+      if (!ownsRequest()) return;
       var status = result && result.status;
       if (status === 'saved' || (!write && status === 'rejected')) finishPending(status);
       else if (write) checkPending();
-      else showPending(status === 'missing' ? 'missing' : 'uncertain');
+      else if (status === 'missing') showPending(pending.queued ? 'waiting' : 'missing');
+      else showPending('uncertain');
     }).catch(function (err) {
-      if (owner !== account || !pending || pending.id !== id) return;
-      standaloneBusy = false;
+      if (!ownsRequest()) return;
       if (standAuthFailure(err)) {
         // A different tab may already have put its new account in the shared cache.
         var snapshot = localRead(sessionKey);
@@ -3426,10 +3516,14 @@
       } else if (err && err.status === 409 && err.code === 'account') {
         lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
       } else if (write && err && err.status === 409 && err.code === 'submission_conflict') {
+        pending.conflict = true;
+        localWrite(pendingStorageKey(pending), pending);
         showPending('conflict');
       } else if (write && err && standRejectStatus(err.status)) {
         finishPending('rejected');
-      } else if (write) checkPending();
+      } else if (write && err && err.status === 503) checkPending();
+      else if (pending.queued) showPending('waiting');
+      else if (write) checkPending();
       else showPending('uncertain');
     });
   }
@@ -3534,7 +3628,7 @@
       if (standalone) window.addEventListener('pageshow', function () {
         if (!restPageSuspended) return;
         restPageSuspended = false;
-        if (!account || !rest.active) return;
+        if (!account) return;
         var cached = localRead(sessionKey);
         if (cached ? (cached.locked || cached.account !== account) : restCachedAccount) {
           lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
@@ -3543,10 +3637,11 @@
         var savedPending = !standaloneBusy && readPending();
         if (savedPending) {
           pending = savedPending;
-          showPending('uncertain');
+          if (savedPending.queued) resumeQueue(false);
+          else showPending('uncertain');
           return;
         }
-        restoreRest();
+        if (rest.active) restoreRest();
       });
     }
     if (tg) {

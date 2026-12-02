@@ -254,7 +254,7 @@ async function bootStandalone(opts = {}) {
     location: { hash: '', search: opts.search !== undefined ? opts.search : (opts.meta ? '' : '?mode=standalone') },
     localStorage: storage,
     sessionStorage,
-    navigator: {},
+    navigator: { onLine: opts.online },
     fetch: fetchImpl,
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     setTimeout: timers.setTimeout,
@@ -280,6 +280,9 @@ async function bootStandalone(opts = {}) {
     storage,
     sessionStorage,
     calls,
+    storageEvent(key) {
+      for (const listener of windowListeners.storage || []) listener({ key, newValue: storage.getItem(key) });
+    },
     pageEvent(type, persisted = false) {
       for (const listener of windowListeners[type] || []) listener({ type, persisted });
     },
@@ -664,6 +667,105 @@ test('POST /api/workouts 409 account locks current tab without overwriting other
   await flush();
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'other', 'other account sessionKey preserved');
+});
+
+const queuePrefix = 'shape-standalone:queue:v1:luan:';
+const queuedKeys = (storage) => [...storage.map.keys()].filter(key => key.startsWith(queuePrefix));
+
+function submitWorkout(page) {
+  page.press();
+  page.timers.run(1000);
+  page.press();
+}
+
+test('offline submission survives an offline reload and repeated online events drain it once', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  let reachable = true;
+  const fetch = async (url) => {
+    if (!reachable) throw new Error('offline');
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    assert.equal(url, '/api/workouts');
+    return jsonRes(200, { status: 'saved' });
+  };
+  const first = await bootStandalone({ storage, fetch, online: false });
+  submitWorkout(first);
+  assert.equal(first.doc.getElementById('standalone-title').textContent, 'Aguardando conexão');
+  assert.equal(first.calls.length, 1);
+  const [key] = queuedKeys(storage);
+  const entry = JSON.parse(storage.getItem(key));
+  reachable = false;
+  const second = await bootStandalone({ storage, fetch, online: false });
+  assert.match(second.view.textContent, /Aguardando conexão/);
+  reachable = true;
+  second.ctx.navigator.onLine = true;
+  second.pageEvent('online');
+  second.pageEvent('online');
+  await flush();
+  assert.deepEqual(second.calls.filter(c => c.method === 'POST').map(c => c.body), [entry.json]);
+  assert.equal(JSON.parse(entry.json).id, entry.id);
+  assert.match(second.view.textContent, /Sincronizado/);
+  first.storageEvent(key);
+  assert.doesNotMatch(first.view.textContent, /Aguardando conexão/);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('lost response and expired session replay the original payload after login', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  const committed = new Set();
+  let attempts = 0;
+  const p = await bootStandalone({ storage, fetch: async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/session') return jsonRes(200, {});
+    assert.equal(url, '/api/workouts');
+    attempts++;
+    if (attempts === 2) return jsonRes(401, {});
+    committed.add(JSON.parse(init.body).id);
+    if (attempts === 1) throw new Error('lost response');
+    return jsonRes(200, { status: 'saved' });
+  } });
+  submitWorkout(p);
+  await flush();
+  assert.match(p.view.textContent, /Aguardando conexão/);
+  p.pageEvent('online');
+  await flush();
+  assert.match(p.view.textContent, /Entrar no Shape/);
+  assert.equal(queuedKeys(storage).length, 1);
+  p.doc.getElementById('standalone-code').value = 'individual-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  assert.equal(attempts, 3);
+  assert.equal(committed.size, 1);
+  assert.equal(new Set(p.calls.filter(c => c.url === '/api/workouts').map(c => c.body)).size, 1);
+  assert.match(p.view.textContent, /Sincronizado/);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('two tabs observe queued items by storage event and drain only their account', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  const posts = [];
+  const fetch = async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    posts.push(JSON.parse(init.body).id);
+    return jsonRes(200, { status: 'saved' });
+  };
+  const writer = await bootStandalone({ storage, fetch, online: false });
+  const reader = await bootStandalone({ storage, fetch, online: false });
+  submitWorkout(writer);
+  const [key] = queuedKeys(storage);
+  reader.storageEvent(key);
+  assert.match(reader.view.textContent, /Aguardando conexão/);
+  const first = JSON.parse(storage.getItem(key));
+  const id = 'dddddddddddddddddddddddddddddddd';
+  const second = C.serializePayload('workout', { date: today(), session: SAMPLE.sessions[1], complete: true, exercises: [] }, id);
+  storage.setItem(queuePrefix + id, JSON.stringify({ id, json: second.json, created: first.created + 1 }));
+  const foreign = key.replace(':luan:', ':other:');
+  storage.setItem(foreign, JSON.stringify(first));
+  reader.ctx.navigator.onLine = true;
+  reader.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts, [first.id, id]);
+  assert.deepEqual(queuedKeys(storage), []);
+  assert.ok(storage.getItem(foreign));
 });
 
 test('saving from review replaces a corrupt pending record and sends the workout once', async () => {

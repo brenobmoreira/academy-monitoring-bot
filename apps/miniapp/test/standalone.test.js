@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const { storageWith, today, SAMPLE, C } = require('./app_harness');
+const { boot, storageWith, today, SAMPLE, C } = require('./app_harness');
 
 const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const SESSION_KEY = 'shape-standalone:session:v1';
@@ -41,27 +41,28 @@ function standaloneDraft(account, date, session, extra = {}) {
  * Boots src/app.js in standalone mode using a minimal fake DOM with meta-tag & form-submit support.
  */
 async function bootStandalone(opts = {}) {
-  const { boot } = require('./app_harness');
   // Reuse app_harness fake DOM by intercepting via a lightweight wrapper that boots with search/meta.
   // Since app_harness.boot() hardcodes search='' and waits for MainButton/dock-primary,
   // we build a minimal vm context reusing app_harness internals? No — let's build a clean standalone runner.
   const calls = [];
   const storage = opts.storage || storageWith();
+  const sessionStorage = opts.sessionStorage || storageWith();
   const timers = (() => {
-    let now = 0;
+    let now = opts.now ?? 0;
     let next = 1;
     const queue = new Map();
     return {
       now: () => now,
       setTimeout(fn, ms) { const id = next++; queue.set(id, { at: now + (ms || 0), fn }); return id; },
       clearTimeout(id) { queue.delete(id); },
+      elapse(ms) { now += ms; },
       run(ms) {
         const until = now + ms;
         for (;;) {
           const due = [...queue.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
           if (!due) break;
           queue.delete(due[0]);
-          now = due[1].at;
+          now = Math.max(now, due[1].at);
           due[1].fn();
         }
         now = until;
@@ -252,6 +253,7 @@ async function bootStandalone(opts = {}) {
     AbortController,
     location: { hash: '', search: opts.search !== undefined ? opts.search : (opts.meta ? '' : '?mode=standalone') },
     localStorage: storage,
+    sessionStorage,
     navigator: {},
     fetch: fetchImpl,
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
@@ -276,7 +278,11 @@ async function bootStandalone(opts = {}) {
     ctx,
     timers,
     storage,
+    sessionStorage,
     calls,
+    pageEvent(type, persisted = false) {
+      for (const listener of windowListeners[type] || []) listener({ type, persisted });
+    },
     view: doc.getElementById('view'),
     review: doc.getElementById('review'),
     say: () => doc.getElementById('say').textContent,
@@ -298,6 +304,243 @@ test('standalone mode activates via <meta name="shape-mode" content="standalone"
   assert.equal(p.doc.getElementById('preview-banner').hidden, true);
   assert.ok(p.doc.querySelector('.standalone-controls'));
   assert.equal(p.doc.querySelector('.standalone-connection').textContent, 'Treino');
+});
+
+const restPilot = (opts = {}) => bootStandalone({
+  ...opts,
+  fetch: async (url) => {
+    assert.equal(url, '/api/catalog');
+    return jsonRes(200, { account: opts.account || 'luan', catalog: workoutCatalog({ next: opts.session || SAMPLE.next }) });
+  },
+});
+
+const restBar = (page) => page.doc.getElementById('rest-bar');
+
+function startMinuteRest(page) {
+  const chip = button(page.doc, '60s');
+  assert.ok(chip, 'the open exercise offers a 60s rest');
+  chip.click();
+  assert.equal(restBar(page).hidden, false);
+  assert.equal(restBar(page).querySelector('.rest-time').textContent, '1:00');
+}
+
+for (const adjustment of [0, 15, -15]) {
+  test(`standalone reload preserves the rest deadline with a ${adjustment}s adjustment`, async () => {
+    const page = await restPilot();
+    const persistedBeforeRest = [...page.storage.map];
+    startMinuteRest(page);
+    page.timers.run(10000);
+    if (adjustment) restBar(page).querySelector(adjustment > 0 ? '.rest-plus' : '.rest-minus').click();
+    assert.deepEqual([...page.storage.map], persistedBeforeRest, 'starting and adjusting rest does not write localStorage');
+    page.pageEvent('pagehide');
+
+    const reloaded = await restPilot({
+      storage: page.storage,
+      sessionStorage: page.sessionStorage,
+      now: page.timers.now() + 20000,
+    });
+    assert.equal(restBar(reloaded).hidden, false);
+    assert.equal(restBar(reloaded).querySelector('.rest-time').textContent, C.formatRestClock(30 + adjustment));
+    assert.equal(restBar(reloaded).querySelector('.rest-label').textContent, SAMPLE.plan[0].e);
+    reloaded.timers.run((29 + adjustment) * 1000);
+    assert.equal(restBar(reloaded).querySelector('.rest-time').textContent, '0:01');
+    reloaded.timers.run(1000);
+    assert.equal(restBar(reloaded).hidden, true);
+    assert.match(reloaded.say(), /Descanso acabou/);
+  });
+}
+
+test('standalone bfcache restores the remaining rest and discards expired rest silently', async () => {
+  const page = await restPilot();
+  startMinuteRest(page);
+  page.pageEvent('pagehide', true);
+  page.timers.elapse(25000);
+  page.pageEvent('pageshow', true);
+  assert.equal(restBar(page).hidden, false);
+  assert.equal(restBar(page).querySelector('.rest-time').textContent, '0:35');
+  page.timers.run(1000);
+  assert.equal(restBar(page).querySelector('.rest-time').textContent, '0:34');
+
+  page.pageEvent('pagehide', true);
+  page.timers.elapse(35000);
+  page.pageEvent('pageshow', true);
+  page.timers.run(1000);
+  assert.equal(restBar(page).hidden, true);
+  assert.doesNotMatch(page.say(), /Descanso acabou/);
+});
+
+test('standalone reload discards expired rest silently', async () => {
+  const page = await restPilot();
+  startMinuteRest(page);
+  page.pageEvent('pagehide');
+  assert.equal(page.sessionStorage.length, 1, 'rest is available on reload');
+  const reloaded = await restPilot({ storage: page.storage, sessionStorage: page.sessionStorage, now: 61000 });
+  reloaded.timers.run(1000);
+  assert.equal(restBar(reloaded).hidden, true);
+  assert.doesNotMatch(reloaded.say(), /Descanso acabou/);
+  assert.equal(page.sessionStorage.length, 0, 'the expired rest snapshot is discarded');
+});
+
+test('back navigation leaves the newer workout or account countdown available on forward', async () => {
+  for (const overrides of [{ account: 'other' }, { session: SAMPLE.sessions[1] }]) {
+    const old = await restPilot();
+    startMinuteRest(old);
+    old.pageEvent('pagehide', true);
+    const next = await restPilot({ storage: old.storage, sessionStorage: old.sessionStorage, ...overrides });
+    startMinuteRest(next);
+    next.pageEvent('pagehide', true);
+    const snapshot = [...old.sessionStorage.map];
+    old.pageEvent('pageshow', true);
+    assert.equal(restBar(old).hidden, true);
+    assert.deepEqual([...old.sessionStorage.map], snapshot);
+    next.pageEvent('pageshow', true);
+    assert.equal(restBar(next).hidden, false);
+  }
+});
+
+test('back navigation accepts only an intact pending workout record', async () => {
+  const id = 'a'.repeat(32);
+  const valid = { id, json: C.serializePayload('workout', { date: today(), session: SAMPLE.next, complete: true, exercises: [] }, id).json };
+  for (const entry of [{}, { id, json: '{' }, valid]) {
+    const page = await restPilot();
+    startMinuteRest(page);
+    page.pageEvent('pagehide', true);
+    page.storage.setItem('shape-standalone:pending:v1:luan', JSON.stringify(entry));
+    page.pageEvent('pageshow', true);
+    assert.equal(restBar(page).hidden, entry === valid);
+    assert.equal(!!button(page.doc, 'Verificar registro'), entry === valid);
+  }
+});
+
+test('bfcache can use the in-memory deadline when session storage is full', async () => {
+  const storage = storageWith();
+  storage.setItem = () => { throw new Error('quota'); };
+  const page = await restPilot({ sessionStorage: storage });
+  startMinuteRest(page);
+  page.pageEvent('pagehide', true);
+  page.timers.elapse(12000);
+  page.pageEvent('pageshow', true);
+  assert.equal(restBar(page).hidden, false);
+  assert.equal(restBar(page).querySelector('.rest-time').textContent, '0:48');
+});
+
+test('a small backward clock correction preserves rest without exceeding its duration', async () => {
+  const page = await restPilot({ now: 1000 });
+  startMinuteRest(page);
+  const restored = await restPilot({ sessionStorage: page.sessionStorage, storage: page.storage, now: 990 });
+  assert.equal(restBar(restored).hidden, false);
+  assert.equal(restBar(restored).querySelector('.rest-time').textContent, '1:00');
+});
+
+test('visibility before pageshow never announces the expired rest', async () => {
+  const page = await restPilot();
+  startMinuteRest(page);
+  page.pageEvent('pagehide', true);
+  page.timers.elapse(61000);
+  page.doc.hidden = false;
+  page.doc.dispatchEvent({ type: 'visibilitychange' });
+  page.pageEvent('pageshow', true);
+  assert.doesNotMatch(page.say(), /Descanso acabou/);
+  assert.equal(restBar(page).hidden, true);
+  assert.equal(page.sessionStorage.length, 0);
+});
+
+test('a removed or locked account cannot resume its suspended rest', async () => {
+  const key = 'shape-standalone:session:v1';
+  for (const locked of [false, true]) {
+    const page = await restPilot();
+    startMinuteRest(page);
+    page.pageEvent('pagehide', true);
+    if (locked) page.storage.setItem(key, JSON.stringify({ locked: true }));
+    else page.storage.removeItem(key);
+    page.pageEvent('pageshow', true);
+    assert.ok(page.doc.getElementById('standalone-code'));
+    assert.equal(restBar(page).hidden, true);
+  }
+});
+
+test('reload discards corrupt rest data and ignores another workout date', async () => {
+  const cases = [
+    [() => '{', false],
+    [s => JSON.stringify({ ...s, totalMs: -1 }), false],
+    [s => JSON.stringify({ ...s, date: 123 }), false],
+    [s => JSON.stringify({ ...s, account: '', session: '' }), false],
+    [s => JSON.stringify({ ...s, date: '2000-01-01' }), true],
+  ];
+  for (const [modify, preserve] of cases) {
+    const page = await restPilot();
+    startMinuteRest(page);
+    const [key, raw] = [...page.sessionStorage.map][0];
+    const value = modify(JSON.parse(raw));
+    page.sessionStorage.setItem(key, value);
+    const next = await restPilot({ sessionStorage: page.sessionStorage, storage: page.storage });
+    assert.equal(restBar(next).hidden, true);
+    assert.equal(page.sessionStorage.getItem(key), preserve ? value : null);
+  }
+});
+
+test('going back does not revive a rest skipped on another page of the same tab', async () => {
+  const original = await restPilot();
+  startMinuteRest(original);
+  original.pageEvent('pagehide', true);
+  const next = await restPilot({ storage: original.storage, sessionStorage: original.sessionStorage, now: 5000 });
+  restBar(next).querySelector('.rest-skip').click();
+  original.timers.elapse(6000);
+  original.pageEvent('pageshow', true);
+  assert.equal(restBar(original).hidden, true);
+  original.timers.run(60000);
+  assert.doesNotMatch(original.say(), /Descanso acabou/);
+});
+
+test('standalone Pular cancels rest across reloads', async () => {
+  const page = await restPilot();
+  startMinuteRest(page);
+  assert.equal(page.sessionStorage.length, 1, 'rest is available before Pular');
+  restBar(page).querySelector('.rest-skip').click();
+  assert.equal(restBar(page).hidden, true);
+  page.pageEvent('pagehide');
+  const reloaded = await restPilot({ storage: page.storage, sessionStorage: page.sessionStorage, now: 1000 });
+  assert.equal(restBar(reloaded).hidden, true);
+  assert.equal(page.sessionStorage.length, 0, 'the canceled rest snapshot is discarded');
+});
+
+test('standalone rest stays in the current tab and matching account and workout session', async () => {
+  for (const overrides of [{ sessionStorage: storageWith() }, { account: 'other' }, { session: SAMPLE.sessions[1] }]) {
+    const page = await restPilot();
+    startMinuteRest(page);
+    page.pageEvent('pagehide');
+    assert.equal(page.sessionStorage.length, 1, 'rest is available in its original context');
+    const reloaded = await restPilot({
+      storage: page.storage,
+      sessionStorage: page.sessionStorage,
+      now: 1000,
+      ...overrides,
+    });
+    assert.equal(reloaded.view.querySelector('.view-title').textContent, overrides.session || SAMPLE.next);
+    assert.equal(restBar(reloaded).hidden, true, `must not resume with ${Object.keys(overrides)[0]} changed`);
+  }
+});
+
+test('standalone changing workout date or session cancels the rest', async () => {
+  for (const selector of ['.date-chip[aria-checked="false"]', '.chip[aria-checked="false"]']) {
+    const page = await restPilot();
+    startMinuteRest(page);
+    page.doc.querySelector(selector).click();
+    assert.equal(restBar(page).hidden, true);
+    assert.equal(page.sessionStorage.length, 0);
+  }
+});
+
+test('Telegram neither restores a standalone rest nor persists its own rest', async () => {
+  const page = await restPilot();
+  startMinuteRest(page);
+  page.pageEvent('pagehide');
+  assert.equal(page.sessionStorage.length, 1);
+  const before = [...page.sessionStorage.map];
+  const telegram = await boot({ globals: { sessionStorage: page.sessionStorage, __shapeNow: () => 1000 } });
+  assert.equal(restBar(telegram).hidden, true);
+  startMinuteRest(telegram);
+  assert.deepEqual([...page.sessionStorage.map], before);
 });
 
 test('uncertain pending state offers explicit exit button that clears pendingKey without resending', async () => {
@@ -421,6 +664,23 @@ test('POST /api/workouts 409 account locks current tab without overwriting other
   await flush();
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'other', 'other account sessionKey preserved');
+});
+
+test('saving from review replaces a corrupt pending record and sends the workout once', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  const p = await bootStandalone({ storage, fetch: async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+    throw new Error('unexpected ' + url);
+  } });
+  p.press();
+  p.timers.run(1000);
+  storage.setItem('shape-standalone:pending:v1:luan', '{}');
+  p.press();
+  await flush();
+  assert.deepEqual(p.calls.filter(c => c.url.startsWith('/api/workouts')).map(c => [c.method, c.url]),
+    [['POST', '/api/workouts']]);
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
 });
 
 test('finishPending(saved) triggers best-effort GET /api/catalog refresh updating sessionKey', async () => {

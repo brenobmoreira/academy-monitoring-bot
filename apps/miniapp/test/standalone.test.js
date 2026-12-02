@@ -1,0 +1,521 @@
+'use strict';
+/** Standalone pilot frontend tests (apps/miniapp/src/app.js in standalone mode). */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const { storageWith, today, SAMPLE, C } = require('./app_harness');
+
+const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
+const SESSION_KEY = 'shape-standalone:session:v1';
+
+const button = (root, text) => root.querySelectorAll('button').find((b) => b.textContent === text);
+
+function jsonRes(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  };
+}
+
+function flush(turns = 4) {
+  return (async () => {
+    for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+  })();
+}
+
+function workoutCatalog(overrides = {}) {
+  return Object.assign({}, SAMPLE, { view: 'workout' }, overrides);
+}
+
+function standaloneDraft(account, date, session, extra = {}) {
+  const key = `shape-miniapp:v2:w:${encodeURIComponent('standalone:' + account)}:${date}:${encodeURIComponent(session)}`;
+  return {
+    [key]: Object.assign({ v: 1, savedAt: 1, date, session, complete: true, cards: [] }, extra),
+  };
+}
+
+/**
+ * Boots src/app.js in standalone mode using a minimal fake DOM with meta-tag & form-submit support.
+ */
+async function bootStandalone(opts = {}) {
+  const { boot } = require('./app_harness');
+  // Reuse app_harness fake DOM by intercepting via a lightweight wrapper that boots with search/meta.
+  // Since app_harness.boot() hardcodes search='' and waits for MainButton/dock-primary,
+  // we build a minimal vm context reusing app_harness internals? No — let's build a clean standalone runner.
+  const calls = [];
+  const storage = opts.storage || storageWith();
+  const timers = (() => {
+    let now = 0;
+    let next = 1;
+    const queue = new Map();
+    return {
+      now: () => now,
+      setTimeout(fn, ms) { const id = next++; queue.set(id, { at: now + (ms || 0), fn }); return id; },
+      clearTimeout(id) { queue.delete(id); },
+      run(ms) {
+        const until = now + ms;
+        for (;;) {
+          const due = [...queue.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+          if (!due) break;
+          queue.delete(due[0]);
+          now = due[1].at;
+          due[1].fn();
+        }
+        now = until;
+      },
+    };
+  })();
+
+  class FakeNode {
+    constructor(doc) { this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    insertBefore(next, ref) {
+      if (!ref) return this.appendChild(next);
+      if (next === ref) return next;
+      if (next.parentNode) next.parentNode.removeChild(next);
+      const i = this.childNodes.indexOf(ref);
+      if (i < 0) return this.appendChild(next);
+      next.parentNode = this;
+      this.childNodes.splice(i, 0, next);
+      return next;
+    }
+    removeChild(c) {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    }
+    get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) {
+      this.childNodes.forEach((c) => { c.parentNode = null; });
+      this.childNodes = [];
+      if (v !== '' && v !== null && v !== undefined) this.appendChild(new FakeText(this.ownerDocument, String(v)));
+    }
+  }
+  class FakeText extends FakeNode {
+    constructor(doc, text) { super(doc); this.data = text; }
+    get textContent() { return this.data; }
+    set textContent(v) { this.data = String(v); }
+  }
+  function matchesSimple(el, part) {
+    const attrRe = /\[([a-z0-9_-]+)="([^"]*)"\]/gi;
+    const attrs = [];
+    const stripped = part.replace(attrRe, (_, k, v) => { attrs.push([k, v]); return ''; });
+    const m = /^([a-z0-9-]*)((?:\.[\w-]+)*)(?:#([\w-]+))?$/i.exec(stripped);
+    if (!m) return false;
+    if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+    const classes = (el.getAttribute('class') || '').split(/\s+/);
+    if (m[2] && !m[2].split('.').filter(Boolean).every((c) => classes.includes(c))) return false;
+    if (m[3] && el.getAttribute('id') !== m[3]) return false;
+    for (const [k, v] of attrs) {
+      if (el.getAttribute(k) !== v) return false;
+    }
+    return true;
+  }
+  function matches(el, selector) {
+    if (selector.includes(',')) return selector.split(',').some((s) => matches(el, s.trim()));
+    const parts = selector.trim().split(/\s+/);
+    if (!matchesSimple(el, parts[parts.length - 1])) return false;
+    let i = parts.length - 2;
+    for (let p = el.parentNode; p && i >= 0; p = p.parentNode) {
+      if (p instanceof FakeElement && matchesSimple(p, parts[i])) i--;
+    }
+    return i < 0;
+  }
+  class FakeElement extends FakeNode {
+    constructor(doc, tag) {
+      super(doc);
+      this.tagName = tag.toUpperCase();
+      this.attrs = {};
+      this.listeners = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.hidden = false;
+      this.value = '';
+      this.disabled = false;
+      this.checked = false;
+      const cls = () => (this.attrs.class || '').split(/\s+/).filter(Boolean);
+      const set = (list) => { this.attrs.class = list.join(' '); };
+      this.classList = {
+        add: (...c) => set([...new Set([...cls(), ...c])]),
+        remove: (...c) => set(cls().filter((x) => !c.includes(x))),
+        toggle: (c, force) => {
+          const on = force === undefined ? !cls().includes(c) : !!force;
+          if (on) set([...new Set([...cls(), c])]); else set(cls().filter((x) => x !== c));
+          return on;
+        },
+        contains: (c) => cls().includes(c),
+      };
+    }
+    get className() { return this.attrs.class || ''; }
+    set className(v) { this.attrs.class = String(v); }
+    get id() { return this.attrs.id || ''; }
+    set id(v) { this.attrs.id = String(v); }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'hidden') this.hidden = true; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+    set innerHTML(v) {
+      this.textContent = '';
+      if (typeof v === 'string' && v.trim().startsWith('<svg')) {
+        this.appendChild(new FakeElement(this.ownerDocument, 'svg'));
+      }
+    }
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
+    dispatchEvent(ev) {
+      ev.currentTarget = this;
+      if (ev.type === 'click' && typeof this.onclick === 'function') this.onclick.call(this, ev);
+      (this.listeners[ev.type] || []).slice().forEach((fn) => fn.call(this, ev));
+      if (ev.bubbles && this.parentNode) this.parentNode.dispatchEvent(ev);
+      return true;
+    }
+    click() { this.dispatchEvent({ type: 'click', bubbles: true, target: this, preventDefault() {}, stopPropagation() { this.bubbles = false; } }); }
+    submit() { this.dispatchEvent({ type: 'submit', bubbles: true, target: this, preventDefault() {} }); }
+    focus() { this.ownerDocument.activeElement = this; }
+    blur() {}
+    scrollIntoView() {}
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (n) => n.children.forEach((c) => { if (matches(c, selector)) out.push(c); walk(c); });
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    replaceChildren(...nodes) {
+      this.textContent = '';
+      nodes.forEach((n) => this.appendChild(typeof n === 'string' ? new FakeText(this.ownerDocument, n) : n));
+    }
+  }
+  class FakeDocument extends FakeElement {
+    constructor() {
+      super(null, '#document');
+      this.ownerDocument = this;
+      this.activeElement = null;
+      this.documentElement = this.appendChild(new FakeElement(this, 'html'));
+      this.head = this.documentElement.appendChild(new FakeElement(this, 'head'));
+      this.body = this.documentElement.appendChild(new FakeElement(this, 'body'));
+    }
+    createElement(tag) { return new FakeElement(this, tag); }
+    createTextNode(text) { return new FakeText(this, String(text)); }
+    getElementById(id) { return this.querySelectorAll(`#${id}`)[0] || null; }
+  }
+
+  const doc = new FakeDocument();
+  const el = (tag, attrs, parent) => {
+    const e = doc.createElement(tag);
+    Object.keys(attrs).forEach((k) => e.setAttribute(k, attrs[k]));
+    (parent || doc.body).appendChild(e);
+    return e;
+  };
+  if (opts.meta) {
+    el('meta', { name: 'shape-mode', content: 'standalone' }, doc.head);
+  }
+  el('p', { id: 'preview-banner' }).hidden = true;
+  const coach = el('header', { class: 'coach' });
+  el('button', { id: 'shape', class: 'shape', type: 'button' }, coach);
+  const bubble = el('div', { class: 'bubble' }, coach);
+  el('span', { class: 'bubble-name' }, bubble).textContent = 'Shaping';
+  el('p', { class: 'bubble-text', id: 'say' }, bubble);
+  const nav = el('nav', { class: 'tabs' });
+  el('button', { class: 'tab', id: 'tab-workout', 'data-view': 'workout' }, nav);
+  el('button', { class: 'tab', id: 'tab-food', 'data-view': 'food' }, nav);
+  el('div', { id: 'dates' });
+  el('main', { id: 'view' });
+  el('section', { id: 'review' }).hidden = true;
+  const dock = el('div', { id: 'dock' });
+  dock.hidden = true;
+  el('button', { id: 'dock-secondary' }, dock).hidden = true;
+  el('button', { id: 'dock-primary' }, dock);
+  el('div', { id: 'sheet-backdrop' }).hidden = true;
+  el('div', { id: 'sheet' }).hidden = true;
+
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, method: init && init.method, body: init && init.body, headers: (init && init.headers) || {} });
+    return opts.fetch(url, init);
+  };
+
+  const windowListeners = {};
+  const ctx = {
+    document: doc,
+    Element: FakeElement,
+    URLSearchParams,
+    AbortController,
+    location: { hash: '', search: opts.search !== undefined ? opts.search : (opts.meta ? '' : '?mode=standalone') },
+    localStorage: storage,
+    navigator: {},
+    fetch: fetchImpl,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    scrollTo() {},
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    confirm: () => true,
+    console,
+    ShapeCore: C,
+    __shapeNow: () => timers.now(),
+    addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
+  };
+  doc.defaultView = ctx;
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(APP, ctx, { filename: 'app.js' });
+  await flush(opts.noFlush ? 2 : 16);
+
+  return {
+    doc,
+    ctx,
+    timers,
+    storage,
+    calls,
+    view: doc.getElementById('view'),
+    review: doc.getElementById('review'),
+    say: () => doc.getElementById('say').textContent,
+    press: () => doc.getElementById('dock-primary').click(),
+  };
+}
+
+test('standalone mode activates via <meta name="shape-mode" content="standalone"> without query string', async () => {
+  const p = await bootStandalone({
+    meta: true,
+    search: '',
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.equal(p.calls.length, 1, `say=${p.say()} view=${p.view.textContent}`);
+  assert.equal(p.calls[0].url, '/api/catalog');
+  assert.equal(p.doc.getElementById('preview-banner').hidden, true);
+  assert.ok(p.doc.querySelector('.standalone-controls'));
+  assert.equal(p.doc.querySelector('.standalone-connection').textContent, 'Treino');
+});
+
+test('uncertain pending state offers explicit exit button that clears pendingKey without resending', async () => {
+  const acct = 'luan';
+  const oldId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const payload = C.serializePayload('workout', { date: today(), session: SAMPLE.next, complete: true, exercises: [] }, oldId);
+  const storage = storageWith({
+    ...standaloneDraft(acct, today(), SAMPLE.next, { id: oldId }),
+    [`shape-standalone:pending:v1:${acct}`]: { id: oldId, json: payload.json },
+  });
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/workouts/')) return jsonRes(500, { error: 'boom' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Confirmação pendente');
+  const exitBtn = button(p.view, 'Já conferi na planilha — voltar à ficha');
+  assert.ok(exitBtn, 'explicit exit button rendered in uncertain state');
+  exitBtn.click();
+  assert.equal(storage.getItem(`shape-standalone:pending:v1:${acct}`), null, 'pendingKey cleared');
+  assert.equal(p.doc.getElementById('dock').hidden, false);
+  // Draft id was rotated so the old id will not be resent
+  const draftKey = Object.keys(standaloneDraft(acct, today(), SAMPLE.next))[0];
+  const savedDraft = JSON.parse(storage.getItem(draftKey));
+  assert.notEqual(savedDraft.id, oldId);
+});
+
+test('POST /api/workouts 422 finishes as rejected directly without calling checkPending, and missing offers Voltar ao rascunho', async () => {
+  const acct = 'luan';
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next));
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(422, { code: 'invalid_payload' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.press(); // Revisar treino
+  p.timers.run(1000);
+  assert.equal(p.review.hidden, false);
+  assert.doesNotMatch(p.say(), /o bot confirma/i);
+  p.press(); // Enviar
+  await flush();
+  assert.equal(p.calls.filter((c) => c.url.startsWith('/api/workouts/')).length, 0, 'no GET checkPending on 422');
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino recusado');
+  assert.equal(storage.getItem(`shape-standalone:pending:v1:${acct}`), null);
+
+  // Also verify missing state has "Voltar ao rascunho" preserving draft
+  const missId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const payload = C.serializePayload('workout', { date: today(), session: SAMPLE.next, complete: true, exercises: [] }, missId);
+  const storage2 = storageWith({
+    ...standaloneDraft(acct, today(), SAMPLE.next, { id: missId }),
+    [`shape-standalone:pending:v1:${acct}`]: { id: missId, json: payload.json },
+  });
+  const p2 = await bootStandalone({
+    storage: storage2,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/workouts/')) return jsonRes(200, { status: 'missing' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const backBtn = button(p2.view, 'Voltar ao rascunho');
+  assert.ok(backBtn);
+  backBtn.click();
+  assert.equal(storage2.getItem(`shape-standalone:pending:v1:${acct}`), null);
+  const draftKey = Object.keys(standaloneDraft(acct, today(), SAMPLE.next))[0];
+  assert.ok(storage2.getItem(draftKey), 'draft preserved');
+});
+
+test('POST /api/workouts 409 submission_conflict preserves draft, skips checkPending, and rotates id on return', async () => {
+  const acct = 'luan';
+  const origId = 'cccccccccccccccccccccccccccccccc';
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: origId }));
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(409, { code: 'submission_conflict' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.press();
+  p.timers.run(1000);
+  p.press();
+  await flush();
+  assert.equal(p.calls.filter((c) => c.url.startsWith('/api/workouts/')).length, 0, 'no checkPending on submission_conflict');
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Conflito no envio');
+  const backBtn = button(p.view, 'Voltar ao rascunho');
+  assert.ok(backBtn);
+  backBtn.click();
+  assert.equal(storage.getItem(`shape-standalone:pending:v1:${acct}`), null);
+  const draftKey = Object.keys(standaloneDraft(acct, today(), SAMPLE.next))[0];
+  const savedDraft = JSON.parse(storage.getItem(draftKey));
+  assert.ok(savedDraft, 'draft preserved');
+  assert.notEqual(savedDraft.id, origId, 'draft id rotated for resend');
+});
+
+test('POST /api/workouts 409 account locks current tab without overwriting other account sessionKey', async () => {
+  const acct = 'luan';
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next));
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') {
+        // Another tab switched to account B before this request returned
+        storage.setItem(SESSION_KEY, JSON.stringify({ account: 'other', catalog: workoutCatalog() }));
+        return jsonRes(409, { code: 'account' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.press();
+  p.timers.run(1000);
+  p.press();
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'other', 'other account sessionKey preserved');
+});
+
+test('finishPending(saved) triggers best-effort GET /api/catalog refresh updating sessionKey', async () => {
+  const acct = 'luan';
+  let catalogCalls = 0;
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next));
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') {
+        catalogCalls++;
+        return jsonRes(200, { account: acct, catalog: workoutCatalog({ next: catalogCalls === 1 ? SAMPLE.next : SAMPLE.sessions[1] }) });
+      }
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.press();
+  p.timers.run(1000);
+  p.press();
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
+  assert.equal(catalogCalls, 2, 'refreshed catalog after save');
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).catalog.next, SAMPLE.sessions[1]);
+});
+
+test('in-flight loadStandalone(false) does not reopen session if another tab locked sessionKey, and logout waits for DELETE', async () => {
+  let resolveCatalog;
+  const storage = storageWith();
+  const p = await bootStandalone({
+    storage,
+    noFlush: true,
+    fetch: (url) => {
+      if (url === '/api/catalog') {
+        return new Promise((r) => { resolveCatalog = () => r(jsonRes(200, { account: 'luan', catalog: workoutCatalog() })); });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  // Another tab logs out while GET /api/catalog is in flight
+  storage.setItem(SESSION_KEY, JSON.stringify({ locked: true }));
+  resolveCatalog();
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.deepEqual(JSON.parse(storage.getItem(SESSION_KEY)), { locked: true });
+
+  // Verify logoutStandalone holds standaloneBusy until DELETE /api/session settles
+  let resolveDelete;
+  const p2 = await bootStandalone({
+    fetch: (url, init) => {
+      if (url === '/api/catalog') return Promise.resolve(jsonRes(200, { account: 'luan', catalog: workoutCatalog() }));
+      if (url === '/api/session' && init.method === 'DELETE') {
+        return new Promise((r) => { resolveDelete = () => r(jsonRes(204, null)); });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  button(p2.doc.querySelector('.standalone-controls'), 'Sair').click();
+  await flush(1);
+  const submitBtn = p2.view.querySelector('.standalone-login button');
+  assert.equal(submitBtn.disabled, true, 'login button disabled while DELETE /api/session is in flight');
+  resolveDelete();
+  await flush();
+  assert.equal(submitBtn.disabled, false, 'login button re-enabled after DELETE /api/session settles');
+});
+
+test('login 502 preserves offline snapshot, 429 shows rate-limit message, and #standalone-code trims with maxlength 256', async () => {
+  const snapshot = { account: 'luan', catalog: workoutCatalog() };
+  const storage = storageWith({ [SESSION_KEY]: snapshot });
+  let postStatus = 502;
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(401, { code: 'unauthorized' });
+      if (url === '/api/session' && init.method === 'POST') return jsonRes(postStatus, { code: postStatus === 429 ? 'rate_limited' : 'bad_gateway' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  // Restore valid offline snapshot in storage to simulate transient 502 on login
+  storage.setItem(SESSION_KEY, JSON.stringify(snapshot));
+  const input = p.doc.getElementById('standalone-code');
+  assert.equal(input.getAttribute('maxlength'), '256');
+  input.value = '   my-secret-code-12345678901234567890   ';
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  const postCall = p.calls.find((c) => c.url === '/api/session' && c.method === 'POST');
+  assert.equal(JSON.parse(postCall.body).code, 'my-secret-code-12345678901234567890', 'trimmed code sent');
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'luan', '502 does not overwrite offline snapshot with locked');
+
+  // Now test 429 rate-limit message
+  postStatus = 429;
+  const input2 = p.doc.getElementById('standalone-code');
+  input2.value = 'another-code-12345678901234567890';
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  assert.match(p.say(), /Muitas tentativas/i);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'luan', '429 does not overwrite offline snapshot with locked');
+});

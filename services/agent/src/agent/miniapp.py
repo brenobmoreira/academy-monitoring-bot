@@ -930,6 +930,13 @@ def catalog_v1(result: dict[str, Any]) -> dict[str, Any]:
         ("sessions", _names(result.get("sessions"))),
     )
     out.update({k: v for k, v in pairs if v})
+    weekly_sessions = result.get("weeklySessions")
+    if (
+        isinstance(weekly_sessions, list)
+        and len(weekly_sessions) == 4
+        and all(type(count) is int and 0 <= count < 2**53 for count in weekly_sessions)
+    ):
+        out["ws"] = weekly_sessions
     plan = []
     for row in result.get("plan") or []:
         if not isinstance(row, dict) or not row.get("exercise"):
@@ -1015,8 +1022,8 @@ def keyboard_markup(
 ) -> tuple[dict[str, Any], list[str]]:
     """Separate view catalogs in two buttons. Trim only an oversized view, in this order:
     own values, week map, daily balance/goal, last works, prescriptions, own names, voice. Raise if
-    either still cannot fit. The old page ignores the new keys and still has everything its launched
-    view needs.
+    either still cannot fit. Add weekly session counts to the resulting workout URL if there is room.
+    The old page ignores the new keys and still has everything its launched view needs.
     """
     catalog = catalog_v1(catalog_result)
     common = {k: v for k, v in catalog.items() if k in ("v", "today", "tz", "client")}
@@ -1034,10 +1041,11 @@ def keyboard_markup(
         **{k: v for k, v in catalog.items() if k in food_keys},
     }
     dropped: list[str] = []
+    workout_prefix = f"{miniapp_url}#v=workout&c="
 
     def urls() -> tuple[str, str]:
         return (
-            f"{miniapp_url}#v=workout&c={encode_catalog(workout)}",
+            workout_prefix + encode_catalog(workout),
             f"{miniapp_url}#v=food&c={encode_catalog(food)}",
         )
 
@@ -1054,6 +1062,10 @@ def keyboard_markup(
     longest = max(len(workout_url), len(food_url))
     if longest > max_len:
         raise CatalogTooLarge(longest, max_len)
+    if "ws" in catalog:
+        with_weekly_sessions = workout_prefix + encode_catalog({**workout, "ws": catalog["ws"]})
+        if len(with_weekly_sessions) <= max_len:
+            workout_url = with_weekly_sessions
     markup = {
         "keyboard": [
             [

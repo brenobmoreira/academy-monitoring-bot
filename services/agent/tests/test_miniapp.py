@@ -504,6 +504,48 @@ def url_len(cat, **kw):
     return max(len(b["web_app"]["url"]) for b in markup["keyboard"][0]), dropped, markup
 
 
+@pytest.mark.parametrize(
+    "weekly",
+    [
+        None,
+        "1234",
+        (1, 2, 3, 4),
+        [1, 2, 3],
+        [1, 2, 3, 4, 5],
+        [1, 2, 3, True],
+        [1, 2, 3, -1],
+        [1, 2, 3, 4.0],
+        [1, 2, 3, 2**53],
+    ],
+)
+def test_keyboard_ignores_invalid_weekly_sessions(weekly):
+    assert keyboard_markup(URL, {**CATALOG, "weeklySessions": weekly}) == keyboard_markup(URL, CATALOG)
+
+
+def test_workout_drops_weekly_sessions_before_existing_fields_at_the_url_limit():
+    catalog = {**CATALOG, "weeklySessions": [0, 2, 4, 2**53 - 1]}
+    legacy_len, _, legacy_markup = url_len(CATALOG)
+    full_len, _, full_markup = url_len(catalog)
+    assert full_len > legacy_len
+    assert decode(full_markup["keyboard"][0][0]["web_app"]["url"])["ws"] == catalog["weeklySessions"]
+    assert url_len(catalog, max_len=full_len) == (full_len, [], full_markup)
+    assert url_len(catalog, max_len=full_len - 1) == (legacy_len, [], legacy_markup)
+    assert url_len(catalog, max_len=legacy_len) == (legacy_len, [], legacy_markup)
+
+
+def test_workout_preserves_weekly_sessions_when_legacy_trimming_leaves_room():
+    legacy = {**big_catalog(), "foods": CATALOG["foods"]}
+    weekly = [1, 2, 0, 4]
+    budget = url_len(legacy, max_len=10**6)[0] - 1
+    _, legacy_dropped, baseline = url_len(legacy, max_len=budget)
+    _, dropped, markup = url_len({**legacy, "weeklySessions": weekly}, max_len=budget)
+    assert dropped == legacy_dropped == ["l"]
+    workout, food = (b["web_app"]["url"] for b in markup["keyboard"][0])
+    baseline_workout, baseline_food = (b["web_app"]["url"] for b in baseline["keyboard"][0])
+    assert decode(workout) == {**decode(baseline_workout), "ws": weekly}
+    assert food == baseline_food
+
+
 def test_trimming_drops_last_work_first_then_prescriptions_then_foods():
     cat = big_catalog()
     cat["foods"] = CATALOG["foods"]  # workout budget is now independent from meal names
@@ -629,10 +671,32 @@ async def test_app_without_miniapp_url_says_it_is_not_configured():
     assert reply.reply_markup is None and sheet.calls == []
 
 
-async def test_app_sends_the_reply_keyboard():
-    sheet = FakeSheet(catalog=[{"ok": True, "result": CATALOG}])
+@pytest.mark.parametrize("weekly", [[0, 0, 0, 0], [1, 3, 0, 2]])
+async def test_app_sends_the_reply_keyboard(weekly):
+    sheet = FakeSheet(catalog=[{"ok": True, "result": {**CATALOG, "weeklySessions": weekly}}])
     reply = await COMMANDS["app"].run(Context(sheet=sheet, today=TODAY, miniapp_url=URL), "")
     assert markup(reply)["is_persistent"] is True
+    workout, food = (decode(b["web_app"]["url"]) for b in markup(reply)["keyboard"][0])
+    assert workout["ws"] == weekly
+    assert "ws" not in food
+    assert "deixei de fora" not in reply.text
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_app_weekly_sessions_at_telegram_url_limit(extra):
+    weekly = [3, 0, 5, 1]
+    catalog = {**CATALOG, "weeklySessions": weekly}
+    full_len, _, _ = url_len(catalog)
+    app_url = URL + "x" * (miniapp.MINIAPP_URL_MAX - full_len + extra)
+    sheet = FakeSheet(catalog=[{"ok": True, "result": catalog}])
+    reply = await COMMANDS["app"].run(Context(sheet=sheet, today=TODAY, miniapp_url=app_url), "")
+    legacy_markup, _ = keyboard_markup(app_url, CATALOG)
+    if extra:
+        assert markup(reply) == legacy_markup
+    else:
+        workout = markup(reply)["keyboard"][0][0]["web_app"]["url"]
+        assert len(workout) == miniapp.MINIAPP_URL_MAX
+        assert decode(workout) == {**decode(legacy_markup["keyboard"][0][0]["web_app"]["url"]), "ws": weekly}
     assert "deixei de fora" not in reply.text
 
 

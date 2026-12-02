@@ -184,3 +184,25 @@ async def test_retries_without_request_id_when_older_sheet_rejects_envelope_fiel
     assert len(seen) == 2
     assert seen[0]["requestId"] == "req-legacy"
     assert "requestId" not in seen[1]
+
+
+async def test_prevent_write_redirect_replay_follows_chained_get_redirects():
+    methods = []
+
+    def handler(request):
+        methods.append((request.method, str(request.url)))
+        if request.url.host == "script.google.com":
+            return httpx.Response(302, headers={"Location": "https://script.googleusercontent.com/hop1"})
+        if request.url.path == "/hop1":
+            return httpx.Response(302, headers={"Location": "https://script.googleusercontent.com/hop2"})
+        return httpx.Response(200, json={"ok": True, "result": {"row": 7}})
+
+    c = SheetClient(
+        URL,
+        "k",
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        prevent_write_redirect_replay=True,
+    )
+    res = await c.upsert_workout("2026-09-21", "Upper", [{"name": "Leg press"}])
+    assert res == {"ok": True, "result": {"row": 7}}
+    assert [m for m, _ in methods] == ["POST", "GET", "GET"]

@@ -217,13 +217,17 @@ const Tabs = {
    * {key: column} for the columns found on the header row, matched by header text or alias
    * (case- and spacing-insensitive). Also returns `byCol` ({column: header text}) and `lastCol`.
    */
-  layout(id) {
+  layout(id, grid) {
     const spec = Tabs.get(id);
     const sheet = Tabs.sheet(id);
     const cached = Tabs.cache_[spec.name];
     if (cached) return cached;
-    const lastCol = sheet.getLastColumn();
-    const texts = lastCol ? sheet.getRange(spec.headerRow, 1, 1, lastCol).getValues()[0] : [];
+    // A snapshot read already has the used range, including its header. A blank
+    // sheet and a formula returning "" in A1 both yield [[""]], so ask its width then.
+    const ambiguousWidth = grid && grid.length === 1 && grid[0].length === 1 && grid[0][0] === '';
+    const lastCol = grid && !ambiguousWidth ? grid[0].length : sheet.getLastColumn();
+    const texts = grid ? (grid[spec.headerRow - 1] || Array(lastCol).fill('')).slice(0, lastCol)
+      : (lastCol ? sheet.getRange(spec.headerRow, 1, 1, lastCol).getValues()[0] : []);
     const index = {};
     texts.forEach((h, i) => {
       const n = Tabs.normalize_(h);
@@ -319,12 +323,17 @@ const Tabs = {
    */
   read(id) {
     const spec = Tabs.get(id);
-    const layout = Tabs.layout(id);
-    const { sheet, lastCol } = layout;
     const first = spec.firstDataRow;
     const snap = Tabs.snapshot_;
+    // Combine headers and rows into one Sheets call on a cold, read-only catalog.
+    const grid = snap && !Tabs.cache_[spec.name] ? Tabs.sheet(id).getDataRange().getValues() : null;
+    const layout = Tabs.layout(id, grid);
+    const { sheet, lastCol } = layout;
     let values = snap ? snap.values[id] : undefined;
-    if (!values) {
+    if (grid) {
+      values = grid.slice(first - 1);
+      snap.values[id] = values;
+    } else if (!values) {
       const last = sheet.getLastRow();
       values = last < first || !lastCol ? [] : sheet.getRange(first, 1, last - first + 1, lastCol).getValues();
       if (Tabs.snapshot_) Tabs.snapshot_.values[id] = values;

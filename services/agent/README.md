@@ -41,6 +41,7 @@ Telegram ─webhook─▶ main.telegram_webhook (Functions Framework)  ┐
 | `voice_limits.py` | Sliding-window `RateLimiter`, `ExchangeLimiter`, `ConcurrencyGate` and digest-first `IdempotencyCache` |
 | `voice_settings.py` | `AuthSettings` mixin and `VoiceSettings` (standalone voice service loader, independent of sheet and bot settings) |
 | `voice_api.py` / `voice_asgi.py` | Standalone ASGI voice service (`uvicorn agent.voice_asgi:app`, `build_voice_service`): `POST /v1/auth/sessions`, `POST /v1/voice/transcriptions`, `GET /healthz` |
+| `workout_asgi.py` | Standalone single-account Shape workout pilot (`uvicorn agent.workout_asgi:app`): `/api/healthz`, `/api/session`, `/api/catalog`, `/api/workouts`, `/api/workouts/{submission}` |
 
 ## Context between messages
 
@@ -450,6 +451,27 @@ counter life (`exposure(day) ≤ 500 k × Σ over instances (1 + cold starts tha
 spend-cap window that crosses midnight covers two days and can spend up to `2 × 500 k` per warm
 instance (`2 × 120 k` per principal), plus `500 k` for any cold start or extra instance inside that
 window.
+
+## Shape workout pilot (`agent.workout_asgi:app`)
+
+A standalone single-account ASGI service for the Shape workout pilot, separate from `agent.asgi:app`
+and `agent.voice_asgi:app`. It persists sessions, login rate limits and idempotent workout receipts
+in a local SQLite WAL journal bound to `SHEET_API_URL`.
+
+Routes:
+- `GET /api/healthz` — liveness (`{"ok": true}`)
+- `POST /api/session` / `DELETE /api/session` — sign in with `SHAPE_PILOT_ACCESS_CODE` (sets `__Secure-shape_pilot_session`) and sign out
+- `GET /api/catalog` — workout-only catalog fields (`v`, `today`, `tz`, `next`, `sessions`, `plan`, `ex`, `wk`, `ws`) and account id
+- `POST /api/workouts` / `GET /api/workouts/{submission}` — submit a workout with durable idempotency and query its receipt status
+
+| Variable | Required | Notes |
+|----------|----------|-------|
+| `SHAPE_PILOT_ORIGIN` | yes | Exact `https://host[:port]` origin allowed for mutating requests (no path, no `:443`) |
+| `SHAPE_PILOT_ACCESS_CODE` | yes | Secret (32–256 bytes, no leading/trailing whitespace); registered for log masking |
+| `SHAPE_PILOT_DB` | yes | Path to the SQLite WAL journal file (`0600` when supported by the OS) |
+| `SHAPE_PILOT_TIMEZONE` | no | IANA timezone for date validation; default `America/Sao_Paulo` |
+| `SHEET_API_URL` | yes | HTTPS Apps Script Web App URL (`/exec`); bound to the journal's account row |
+| `SHEET_API_KEY` | yes | Secret; registered for log masking |
 
 ## Smoke test
 

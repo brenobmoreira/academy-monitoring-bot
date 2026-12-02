@@ -7,6 +7,36 @@ const { boot, storageWith, doneWorkoutDraft, foodDraft, today, SAMPLE, C } = req
 const ID = /^[0-9a-f]{32}$/;
 const button = (root, text) => root.querySelectorAll('button').find((b) => b.textContent === text);
 
+test('weekly workout progress shows four chronological counts and identifies the partial week', async () => {
+  const p = await boot({ catalog: { ...SAMPLE, ws: [0, 4, 2, 1] } });
+  const panel = p.doc.querySelector('.workout-evolution');
+  assert.ok(panel);
+  assert.equal(panel.getAttribute('aria-labelledby'), 'workout-evolution-title');
+  assert.equal(panel.querySelector('h2').textContent, 'Evolução');
+  const rows = panel.querySelectorAll('li');
+  assert.deepEqual(rows.map((row) => row.querySelector('.evolution-week').textContent), [
+    'Há 3 semanas', 'Há 2 semanas', 'Semana passada', 'Semana atual (parcial)',
+  ]);
+  assert.deepEqual(rows.map((row) => row.querySelector('.evolution-count').textContent), ['0', '4', '2', '1']);
+  assert.deepEqual(rows.map((row) => row.querySelector('.evolution-bar').getAttribute('style')), [
+    'width: 0%', 'width: 100%', 'width: 50%', 'width: 25%',
+  ]);
+  p.tab('food');
+  assert.equal(p.doc.querySelector('.workout-evolution'), null);
+});
+
+test('weekly workout progress shows a zero snapshot and omits absent or malformed snapshots', async () => {
+  const p = await boot({ catalog: { ...SAMPLE, ws: [0, 0, 0, 0] } });
+  assert.deepEqual(p.doc.querySelectorAll('.evolution-count').map((count) => count.textContent), ['0', '0', '0', '0']);
+  assert.ok(p.doc.querySelectorAll('.evolution-bar').every((bar) => bar.getAttribute('style') === 'width: 0%'));
+
+  for (const ws of [undefined, null, {}, [], [1, 2, 3], [1, 2, 3, 4, 5], [1, 2, 3, '4'],
+    [1, 2, 3, null], [1, 2, 3, -1], [1, 2, 3, 0.5], [1, 2, 3, Number.MAX_SAFE_INTEGER + 1]]) {
+    const legacy = await boot({ catalog: { ...SAMPLE, ws } });
+    assert.equal(legacy.doc.querySelector('.workout-evolution'), null, `unexpected panel for ${JSON.stringify(ws)}`);
+  }
+});
+
 function pulsoProbe(ctx) {
   let mood = 'idle', asleep = false, text = null;
   return {
@@ -141,6 +171,20 @@ test('Pulso validation points its eyes at the exact invalid work field and shake
   assert.equal(p.avatar.pulses.at(-1), 'no');
   assert.equal(p.avatar.glances.at(-1).getAttribute('data-error-path'), 'work[0].kg');
   assert.equal(p.doc.activeElement, null, 'eyes do not steal focus');
+});
+
+test('reviewing an invalid workout validates the whole form once for all cards', async () => {
+  const cards = C.planCards(C.normalizeCatalog(SAMPLE), SAMPLE.next);
+  cards[0].sets[0].reps = '8';
+  cards[1].sets[0].kg = '40';
+  let builds = 0;
+  const core = { ...C, buildWorkout(...args) { builds++; return C.buildWorkout(...args); } };
+  const p = await boot({ storage: pulsoWorkout(cards), globals: { ShapeCore: core } });
+  builds = 0;
+  p.press();
+  assert.equal(builds, 1);
+  const bad = p.doc.querySelectorAll('.card').filter(card => card.getAttribute('data-status') === 'error');
+  assert.equal(bad.length, 2);
 });
 
 test('Pulso keeps the error gaze when a delayed blur belongs to the removed input', async () => {
@@ -342,6 +386,21 @@ function workoutDraftWith(date, session, name, group) {
   const key = `shape-miniapp:v2:w:${encodeURIComponent(SAMPLE.client)}:${date}:${encodeURIComponent(session)}`;
   return { [key]: { v: 1, savedAt: 1, date, session, complete: false, cards: [card] } };
 }
+
+test('body map repaints only when editing a set changes the displayed levels', async () => {
+  const log = [];
+  const p = await boot({ storage: pulsoWorkout(), globals: fakeBody(log) });
+  const inputs = p.doc.querySelectorAll('.step-input');
+  const updates = () => log.filter(entry => entry[0] === 'update').length;
+  p.input(inputs[0], '60');
+  assert.equal(updates(), 0);
+  p.input(inputs[1], '8');
+  assert.equal(updates(), 1);
+  p.input(inputs[0], '65');
+  assert.equal(updates(), 1);
+  p.input(inputs[1], '');
+  assert.equal(updates(), 2);
+});
 
 test('body map: the form shows the last 7 days plus the valid sets typed; the review shows this workout only', async () => {
   const log = [];

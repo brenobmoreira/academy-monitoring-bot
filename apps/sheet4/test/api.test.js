@@ -76,6 +76,39 @@ test('doPost without the Script Property answers internal, never an HTML page', 
 
 /* catalog ---------------------------------------------------------------------------------------- */
 
+test('catalog.weeklySessions: four Monday-based counts across New Year, through today', () => {
+  const done = 'Concluído';
+  const partial = 'Parcial';
+  const row = (date, session, sessionState = done, exercise = 'Supino inclinado') => ({
+    date, session, sessionState, exercise,
+  });
+  const ctx = setup({ now: '2027-01-06T15:00:00-03:00', tabs: { workouts: [
+    row('2027-01-06', 'Upper'),
+    row('2026-12-13', 'Upper'),
+    row('2026-12-14', 'Upper'),
+    row('2026-12-20', 'Upper'),
+    row('2026-12-21', 'Upper', partial),
+    row('2027-01-03', 'Upper', partial),
+    row('2027-01-03', 'Upper'),
+    row('2027-01-03', ' úPPER ', done, 'Puxada aberta'),
+    row('2027-01-04', 'Upper'),
+    row('2027-01-06', 'Lower', done, 'Leg press'),
+    row('2027-01-07', 'Lower', done, 'Leg press'),
+  ] } });
+  const concluded = ctx.Workouts.concluded;
+  let historyCalls = 0;
+  ctx.Workouts.concluded = (rows, today) => {
+    historyCalls += 1;
+    return concluded(rows, today);
+  };
+  const catalog = ok(ctx.api('catalog', {}));
+  assert.deepEqual(catalog.weeklySessions, [2, 0, 1, 3]);
+  assert.equal(catalog.nextSession, 'Upper');
+  assert.equal(historyCalls, 1);
+  const empty = setup();
+  assert.deepEqual(ok(empty.api('catalog', {})).weeklySessions, [0, 0, 0, 0]);
+});
+
 test('catalog foodTable: one food read, valid rows only, exact stored values and nullable household', () => {
   const ctx = setup();
   const read = ctx.Foods.all;

@@ -89,6 +89,10 @@ def test_exercise_history_is_authenticated_bounded_and_scoped(setup, monkeypatch
         ] * 5
         result["name"] = "Outro"
         assert client.get(path, params={"name": "Supino"}).status_code == 502
+        result["name"] = "Extensão lateral"
+        assert client.get(path, params={"name": "EXTENSAO  LATERAL"}).status_code == 200
+        entry["work"] = [{"reps": {"unexpected": "data"}}]
+        assert client.get(path, params={"name": "Extensão lateral"}).status_code == 502
 
 
 def test_startup_requires_explicit_config(setup, monkeypatch):

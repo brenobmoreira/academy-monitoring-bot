@@ -699,8 +699,9 @@ const SheetApi = {
     const trainingPhase = lap('trainingPhase', () => Sessions.phaseOn(today, plan));
     const all = lap('workouts', () => Workouts.rows());
     const idx = lap('index', () => Progression.index(all));
+    const concluded = lap('concludedSessions', () => Workouts.concluded(all, today));
     let next = null;
-    try { next = lap('nextSession', () => Sessions.nextSession(today, all)); } catch (err) { next = null; }
+    try { next = lap('nextSession', () => Sessions.nextSession(today, all, concluded)); } catch (err) { next = null; }
     let lastWorkout = null;
     if (all.length) {
       const last = all.slice().sort((a, b) => Dates.compare(a.date, b.date) || a._row - b._row)[all.length - 1];
@@ -730,6 +731,7 @@ const SheetApi = {
       lastWorkout,
       todayDiary,
       todayTotals,
+      weeklySessions: lap('weeklySessions', () => SheetApi.weeklySessions_(concluded, today)),
       progressionSuggestions: lap('suggestions', () => (SheetApi.has_('plans') ? Progression.suggestions(today) : [])),
       recentGroups: lap('recentGroups', () => SheetApi.recentGroups_(all, today)),
       exercises: lap('exercises', () => Exercises.known(today).map((e) => ({ name: e.name, group: e.group }))),
@@ -762,6 +764,17 @@ const SheetApi = {
     timings.total = Date.now() - started;
     result.timings = timings;
     return result;
+  },
+
+  /** Concluded sessions per Monday-based week, oldest first, with the current week through today. */
+  weeklySessions_(concluded, today) {
+    const counts = [0, 0, 0, 0];
+    const start = Dates.addDays(Dates.weekStart(today), -7 * (counts.length - 1));
+    concluded.forEach(({ date }) => {
+      const week = Math.floor(Dates.diffDays(start, date) / 7);
+      if (week >= 0) counts[week] += 1;
+    });
+    return counts;
   },
 
   /** How many days, ending today, catalog.recentGroups covers. */

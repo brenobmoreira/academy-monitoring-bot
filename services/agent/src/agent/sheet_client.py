@@ -148,10 +148,13 @@ def _rejected_request_id(body: Response) -> bool:
 
 
 class SheetClient:
-    def __init__(self, url: str, key: str, http: httpx.AsyncClient) -> None:
+    def __init__(
+        self, url: str, key: str, http: httpx.AsyncClient, *, prevent_write_redirect_replay: bool = False
+    ) -> None:
         self._url = url
         self._key = key
         self._http = http
+        self._prevent_write_redirect_replay = prevent_write_redirect_replay
 
     async def call(self, op: str, args: dict[str, Any], *, request_id: str | None = None) -> Response:
         # Apps Script answers a POST with a 302 to script.googleusercontent.com, whose GET holds
@@ -192,7 +195,13 @@ class SheetClient:
         # URL repeats the POST after the script already ran.
         original = self._http.build_request("POST", self._url, json=payload, timeout=30.0)
         try:
-            response = await self._http.send(original, follow_redirects=True)
+            if mutating and self._prevent_write_redirect_replay:
+                response = await self._http.send(original, follow_redirects=False)
+                redirect = response.next_request
+                if redirect is not None and redirect.method == "GET":
+                    response = await self._http.send(redirect, follow_redirects=True)
+            else:
+                response = await self._http.send(original, follow_redirects=True)
         except httpx.HTTPError as err:
             log.warning("sheet call %s got no answer: %s", op, describe(err))
             if mutating and not (isinstance(err, _NOT_SENT) and _request_of(err) is original):

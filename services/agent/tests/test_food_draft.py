@@ -189,7 +189,7 @@ async def test_photo_handler_draft_confirm_adjust_and_cancel_flows():
     sheet = FakeSheet(
         catalog=[
             {"ok": True, "result": CATALOG},  # Bot get_catalog
-            {"ok": True, "result": CATALOG},  # Handler dfix sheet.catalog()
+            {"ok": True, "result": {**CATALOG, "weeklySessions": [0, 2, 1, 3]}},  # Handler dfix
         ],
         food_add=[
             {
@@ -250,6 +250,7 @@ async def test_photo_handler_draft_confirm_adjust_and_cancel_flows():
     assert reply_kb["one_time_keyboard"] is True
     assert reply_kb["keyboard"][0][0]["text"] == miniapp.DRAFT_ADJUST_BUTTON
     decoded = decode_food_fragment(reply_kb["keyboard"][0][0]["web_app"]["url"])
+    assert "ws" not in decoded
     did = dok_data.partition(":")[2]
     assert decoded["df"]["id"] == did and len(dfix_data.encode()) == 37
     assert decoded["df"]["d"] == "2026-09-21"

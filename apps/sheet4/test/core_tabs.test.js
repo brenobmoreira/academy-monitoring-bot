@@ -6,6 +6,30 @@ const { boot, day, NOW, sheet, plain } = require('./core_helpers');
 
 const eq = (a, b, m) => assert.deepEqual(plain(a), b, m);
 
+test('cold catalog reads the header and data together, preserving gaps and incomplete tabs', () => {
+  for (const rows of [[], [['title']], [[], [], [], [], ['Grupo', 'Exercício'],
+    ['Peito', 'Supino'], [], ['Costas', 'Remada']]]) {
+    const ctx = load({ now: NOW, sheets: [{ name: 'Exercícios', rows }] });
+    const T = ctx.Tabs;
+    const baseline = plain(T.read('exercises'));
+    const width = T.layout('exercises').lastCol;
+    const map = plain(T.layout('exercises').map);
+    T.invalidate();
+    const s = T.sheet('exercises');
+    const getDataRange = s.getDataRange.bind(s);
+    let gridReads = 0;
+    s.getDataRange = () => { gridReads++; return getDataRange(); };
+    s.getRange = () => { throw new Error('unexpected second range read'); };
+    T.reading(() => {
+      eq(T.read('exercises'), baseline);
+      eq(T.read('exercises'), baseline);
+      eq(T.layout('exercises').map, map);
+      assert.equal(T.layout('exercises').lastCol, width);
+    });
+    assert.equal(gridReads, 1);
+  }
+});
+
 const TAB_NAMES = {
   1: ['Hoje', 'Painel', 'Progressão', 'Dieta base', 'Ficha de treino', 'Medidas e fotos'],
   2: ['Semanas', 'Evolução', 'Alimentação', 'Registro de treino', 'Diário', 'Revisões', 'Objetivos', 'Metas', 'Fichas'],

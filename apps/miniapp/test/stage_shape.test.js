@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { stageShape } from '../../../scripts/stage-shape.mjs';
+
+async function exists(path) {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'shape-stage-test-'));
+  const dest = join(baseDir, 'release');
+
+  try {
+    const release = await stageShape(dest);
+    assert.match(release, /^[0-9a-f]{64}$/);
+
+    const html = await readFile(join(dest, 'index.html'), 'utf8');
+    assert.match(html, /<meta name="shape-mode" content="standalone">/);
+    assert.doesNotMatch(html, /dev\/voice-stub\.js/);
+    assert.doesNotMatch(html, /src\/voice\.js/);
+    assert.doesNotMatch(html, /telegram-web-app\.js/);
+
+    assert.equal(await exists(join(dest, 'dev/voice-stub.js')), false);
+    assert.equal(await exists(join(dest, 'data/foods.taco.json')), false);
+    assert.equal(await exists(join(dest, 'src/voice.js')), false);
+
+    for (const required of [
+      'manifest.webmanifest',
+      'sw.js',
+      'register.js',
+      'assets/icon-192.png',
+      'assets/icon-512.png',
+    ]) {
+      assert.equal(await exists(join(dest, required)), true, `arquivo esperado ausente: ${required}`);
+    }
+
+    const sw = await readFile(join(dest, 'sw.js'), 'utf8');
+    assert.doesNotMatch(sw, /foods\.taco\.json/);
+    assert.doesNotMatch(sw, /src\/voice\.js/);
+    assert.doesNotMatch(sw, /voice-stub\.js/);
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});

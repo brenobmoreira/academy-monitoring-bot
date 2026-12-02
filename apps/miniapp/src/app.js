@@ -1,7 +1,6 @@
 /**
  * Shape mini app: DOM, Telegram glue and the mascot. Classic script; pure logic lives in core.js
- * (global ShapeCore). Nothing here writes anywhere: the page builds payload v1, shows it for review
- * and hands it to Telegram.WebApp.sendData. The bot's reply is the only confirmation.
+ * (global ShapeCore). Both launch modes review the same workout payload before submitting it.
  */
 (function () {
   'use strict';
@@ -20,11 +19,25 @@
   var C = window.ShapeCore;
   var V = window.ShapeVoice || null;
   var VS = window.ShapeVoiceStub || null;
-  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  function isStandaloneMode() {
+    var bySearch = typeof URLSearchParams === 'function'
+      ? new URLSearchParams(location.search).get('mode') === 'standalone'
+      : /(?:^|[?&])mode=standalone(?:&|$)/.test(location.search);
+    if (bySearch) return true;
+    try {
+      return !!document.querySelector('meta[name="shape-mode"][content="standalone"]');
+    } catch (e) {
+      return Array.prototype.some.call(document.querySelectorAll('meta'), function (m) {
+        return m.getAttribute('name') === 'shape-mode' && m.getAttribute('content') === 'standalone';
+      });
+    }
+  }
+  var standalone = isStandaloneMode();
+  var tg = !standalone && window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
   var launch = C.parseHash(location.hash, location.search);
   // KeyboardButton launches (the ones sendData needs) get an EMPTY initData, so "inside Telegram"
   // comes from the platform the SDK detected or from Telegram's tgWebApp* launch params.
-  var inTelegram = !!((tg && tg.platform && tg.platform !== 'unknown') || launch.telegram);
+  var inTelegram = !standalone && !!((tg && tg.platform && tg.platform !== 'unknown') || launch.telegram);
   var LEGACY_DRAFT_KEY = 'shape-miniapp:draft:v1';
   var storage = null;
   try { storage = window.localStorage; } catch (e) { storage = null; }
@@ -474,7 +487,9 @@
     syncForm();
     syncProgress();
     if (S.screen === 'review') {
-      say('happy', 'Revise e envie. A planilha confere, e o bot confirma o que gravou.');
+      say('happy', standalone
+        ? 'Revise e envie. O servidor confere e salva direto na planilha.'
+        : 'Revise e envie. A planilha confere, e o bot confirma o que gravou.');
       return;
     }
     if (S.focus) { say('focused', S.focus); return; }
@@ -539,6 +554,7 @@
   var saveTimer = null;
   function scheduleSave() {
     clearTimeout(saveTimer);
+    if (standalone) { saveDraft(); return; }
     saveTimer = setTimeout(saveDraft, 350);
   }
   /** Every workout form (one per date+session) and the meal are saved separately. */
@@ -547,9 +563,9 @@
     clearTimeout(saveTimer);
     Object.keys(S.workout.forms).forEach(function (k) {
       var f = S.workout.forms[k];
-      store.saveWorkout({ id: f.id, date: f.date, session: f.session, complete: f.complete, cards: f.cards, savedAt: f.touchedAt });
+      store.saveWorkout({ id: standalone ? draftId(f) : f.id, date: f.date, session: f.session, complete: f.complete, cards: f.cards, savedAt: f.touchedAt });
     });
-    store.saveFood({ id: S.food.id, date: S.food.date, meal: S.food.meal, items: S.food.items });
+    if (!standalone) store.saveFood({ id: S.food.id, date: S.food.date, meal: S.food.meal, items: S.food.items });
   }
 
   /** Before clearing what was sent, keep it in the "last sent" history (5 entries). */
@@ -792,6 +808,7 @@
   /* body map ----------------------------------------------------------------------------------- */
 
   var bodyEl = null;   // the map on the workout form
+  var displayedLevels = null;
   var bodyNote = null; // its sentence ("Músculos trabalhados: …")
 
   /** Map levels for `items` ([{name, sets}]), on top of the last 7 days when `withWeek`. */
@@ -805,14 +822,19 @@
   function syncBody() {
     if (!bodyEl || S.view !== 'workout') return;
     var levels = bodyLevels(draftSets(), true);
+    var keys = Object.keys(levels);
+    if (keys.length === Object.keys(displayedLevels).length &&
+        keys.every(function (key) { return levels[key] === displayedLevels[key]; })) return;
     Body.update(bodyEl, levels);
     bodyNote.textContent = Body.describe(levels);
+    displayedLevels = levels;
   }
   function bodyPanel() {
     bodyEl = bodyNote = null;
     if (!Body) return null;
     var levels = bodyLevels(draftSets(), true);
     bodyEl = Body.create(levels, { title: 'Músculos nos últimos 7 dias' });
+    displayedLevels = levels;
     bodyNote = h('p', { class: 'body-note', text: Body.describe(levels) });
     var box = h('details', { class: 'body-panel', ontoggle: function () { S.bodyOpen = !!box.open; } },
       h('summary', { text: 'Músculos nos últimos 7 dias' }), bodyEl, bodyNote);
@@ -820,9 +842,27 @@
     return box;
   }
 
-  function renderWorkout() {
+  function workoutEvolution() {
+    var counts = S.catalog.weeklyWorkouts;
+    if (!counts) return null;
+    var scale = Math.max.apply(null, counts) || 1;
+    var weeks = ['Há 3 semanas', 'Há 2 semanas', 'Semana passada', 'Semana atual (parcial)'];
+    return h('section', { class: 'panel workout-evolution', 'aria-labelledby': 'workout-evolution-title' },
+      h('h2', { id: 'workout-evolution-title', text: 'Evolução' }),
+      h('p', { text: 'Treinos concluídos por semana' }),
+      h('ol', { class: 'evolution-weeks', role: 'list' }, counts.map(function (count, i) {
+        return h('li', {},
+          h('span', { class: 'evolution-week', text: weeks[i] }),
+          h('span', { class: 'evolution-track', 'aria-hidden': 'true' },
+            h('span', { class: 'evolution-bar', style: 'width: ' + (count / scale * 100) + '%' })),
+          h('strong', { class: 'evolution-count', text: String(count) }));
+      })));
+  }
+
+  function renderWorkout(validationErrors) {
     var w = S.workout;
     var list = cards();
+    var errors = S.showErrors ? (validationErrors || build().errors) : [];
     var isNext = w.session && w.session === S.catalog.next;
     var head = h('div', { class: 'view-head' },
       h('h1', { class: 'view-title', text: w.session || 'Treino' }),
@@ -854,7 +894,7 @@
         w.session ? 'Adicione exercícios do catálogo logo abaixo.' : 'Cadastre a ficha na planilha e mande /app de novo.', 'base')));
     }
     list.forEach(function (card, i) {
-      var el = renderCard(card, i);
+      var el = renderCard(card, i, errors);
       cardEls.push(el);
       cardsBox.appendChild(el);
     });
@@ -877,15 +917,10 @@
 
     var reset = h('div', { class: 'foot-actions' }, restoreButton('workout'), h('button', { type: 'button', class: 'btn-text', onclick: resetWorkout, text: 'Limpar este treino' }));
 
-    els.view.replaceChildren.apply(els.view, [head, chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset] : [cardsBox])
+    els.view.replaceChildren.apply(els.view, [head, chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset] : [cardsBox], workoutEvolution())
       .filter(function (el) { return !!el; }));
     if (!w.session) bodyEl = bodyNote = null;
     if (isVoiceActive()) setFormLocked(true);
-  }
-
-  function cardErrors(i) {
-    if (!S.showErrors) return [];
-    return build().errors.filter(function (e) { return e.card === i; });
   }
 
   function cardSummary(card) {
@@ -897,8 +932,8 @@
     }).join('  ');
   }
 
-  function renderCard(card, i) {
-    var errs = cardErrors(i);
+  function renderCard(card, i, errors) {
+    var errs = errors.filter(function (e) { return e.card === i; });
     var status = errs.length ? 'error' : C.cardIsEmpty(card) ? 'empty' : 'filled';
     var bodyId = 'card-body-' + i;
     var summary = h('span', { class: 'card-summary', text: cardSummary(card) });
@@ -1053,7 +1088,7 @@
   /** `leaving`: the block of the old card this re-render drops (it fades out instead of vanishing). */
   function replaceCard(i, leaving) {
     var old = cardEls[i];
-    var fresh = renderCard(cards()[i], i);
+    var fresh = renderCard(cards()[i], i, S.showErrors ? build().errors : []);
     cardEls[i] = fresh;
     if (!old || !old.parentNode) return;
     var after = motion('snapshot', old, leaving);
@@ -1981,7 +2016,7 @@
       if (S.view === 'workout') {
         var firstCard = r.errors.filter(function (e) { return e.card !== undefined; })[0];
         if (firstCard) cards()[firstCard.card].open = true;
-        renderWorkout();
+        renderWorkout(r.errors);
         var el = firstCard ? cardEls[firstCard.card] : null;
         scrollInto(el, 'start');
         nudge(el);
@@ -2001,7 +2036,7 @@
     if (!p.ok) {
       haptic('error');
       nudge(null);
-      say('alert', 'Passou do limite do Telegram (' + p.bytes + ' de ' + C.LIMITS.PAYLOAD_BYTES + ' bytes). Encurte as notas ou envie em duas partes.');
+      say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + ' (' + p.bytes + ' de ' + C.LIMITS.PAYLOAD_BYTES + ' bytes). Encurte as notas ou envie em duas partes.');
       return;
     }
     S.showErrors = false;
@@ -2093,14 +2128,14 @@
       }
     }
 
-    var showMeter = !inTelegram || !p.ok || p.bytes > C.LIMITS.PAYLOAD_BYTES * 0.75;
+    var showMeter = !standalone && (!inTelegram || !p.ok || p.bytes > C.LIMITS.PAYLOAD_BYTES * 0.75);
     var pct = Math.min(100, Math.round(p.bytes / C.LIMITS.PAYLOAD_BYTES * 100));
     var meter = showMeter ? h('div', { class: 'meter' + (p.ok ? '' : ' over') },
       h('div', { class: 'meter-bar' }, h('i', { style: 'width:' + pct + '%' })),
       h('p', { text: p.bytes + ' de ' + C.LIMITS.PAYLOAD_BYTES + ' bytes do limite do Telegram' })) : null;
 
     var pretty = JSON.stringify(JSON.parse(p.json), null, 2);
-    var raw = inTelegram
+    var raw = standalone ? null : inTelegram
       ? (!p.ok ? h('details', { class: 'raw' }, h('summary', { text: 'Ver o JSON' }), h('pre', { class: 'json', text: pretty })) : null)
       : h('div', {}, h('h2', { class: 'section-title', text: 'JSON que iria para o bot' }), h('pre', { class: 'json', id: 'json-out', text: pretty }));
 
@@ -2115,7 +2150,10 @@
     var reviewOrb = els.review.querySelector ? els.review.querySelector('.mascot-scene .shape') : null;
     if (reviewOrb) perch(reviewOrb, { mode: 'stage' });
 
-    if (inTelegram) {
+    if (standalone) {
+      setMain('Salvar treino', function () { submitStandalone(p.json); });
+      setSecondary('Editar', showForm);
+    } else if (inTelegram) {
       setMain('Enviar ao bot', function () { send(p.json); });
     } else {
       setMain('Copiar JSON', function () { copyJson(p.json); });
@@ -2191,7 +2229,7 @@
 
   /** "Restaurar último envio": reopen something sent before (e.g. the bot answered "não gravei"). */
   function restoreButton(t) {
-    if (!store || !store.sent(t).length) return null;
+    if (standalone || !store || !store.sent(t).length) return null;
     return h('button', { type: 'button', class: 'btn-text', text: 'Restaurar último envio', onclick: function () { openRestore(t); } });
   }
 
@@ -2924,6 +2962,369 @@
     });
   }
 
+  /* standalone pilot ------------------------------------------------------------------------ */
+
+  var sessionKey = 'shape-standalone:session:v1';
+  var account = '';
+  var pending = null;
+  var standaloneBusy = false;
+  var sessionControls;
+
+  function localRead(key) {
+    try { return storage ? JSON.parse(storage.getItem(key)) : null; }
+    catch (e) { return null; }
+  }
+
+  function localWrite(key, value) {
+    try {
+      if (!storage) return false;
+      if (value === null) storage.removeItem(key);
+      else storage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function pendingKey() { return 'shape-standalone:pending:v1:' + encodeURIComponent(account); }
+
+  function standaloneRequest(path, method, body, owner) {
+    var headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (owner) headers['X-Shape-Account'] = owner;
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer;
+    var timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        if (abort) abort.abort();
+        reject(new Error('timeout'));
+      }, 35000);
+    });
+    var request = Promise.resolve().then(function () {
+      return fetch('/api/' + path, {
+        method: method, credentials: 'same-origin', cache: 'no-store',
+        headers: headers, body: body, signal: abort ? abort.signal : undefined,
+      });
+    }).then(function (res) {
+      if (!res.ok) {
+        var parseErr = typeof res.json === 'function'
+          ? Promise.resolve().then(function () { return res.json(); }).catch(function () { return null; })
+          : Promise.resolve(null);
+        return parseErr.then(function (data) {
+          var error = new Error('HTTP ' + res.status);
+          error.status = res.status;
+          if (data && typeof data.code === 'string') error.code = data.code;
+          else if (data && typeof data.error === 'string') error.code = data.error;
+          throw error;
+        });
+      }
+      return method === 'DELETE' ? null : res.json();
+    });
+    return Promise.race([request, timeout]).then(function (result) {
+      clearTimeout(timer);
+      return result;
+    }, function (error) {
+      clearTimeout(timer);
+      throw error;
+    });
+  }
+
+  function standAuthFailure(error) { return error && (error.status === 401 || error.status === 403); }
+  function standRejectStatus(status) { return status === 400 || status === 413 || status === 415 || status === 422; }
+
+  function standalonePanel(title, message, control) {
+    els.tabBar.hidden = true;
+    els.dates.hidden = true;
+    els.dock.hidden = true;
+    els.review.hidden = true;
+    els.review.replaceChildren();
+    els.view.hidden = false;
+    els.view.replaceChildren(h('section', { class: 'standalone-panel', 'aria-labelledby': 'standalone-title' },
+      h('h1', { id: 'standalone-title', class: 'view-title', text: title }),
+      h('p', { class: 'view-sub', role: 'status', text: message }), control));
+    say('idle', message);
+  }
+
+  function lockStandalone(message, writeLock) {
+    if (writeLock) localWrite(sessionKey, { locked: true });
+    cancelReview();
+    stopRest(true);
+    // Discard all DOM and in-memory UI belonging to the old account.
+    els.sheet.replaceChildren();
+    els.sheet.hidden = true;
+    els.backdrop.hidden = true;
+    S.sheetOpen = false;
+    S.catalog = null;
+    S.workout = { date: '', session: '', forms: {} };
+    S.bodyOpen = false;
+    S.screen = 'form';
+    S.reviewView = '';
+    S.showErrors = false;
+    store = null;
+    account = '';
+    pending = null;
+    standaloneBusy = false;
+    sessionControls.replaceChildren();
+    var input = h('input', {
+      id: 'standalone-code', type: 'password', autocomplete: 'off', required: true,
+      maxlength: '256', class: 'standalone-code',
+    });
+    var button = h('button', { type: 'submit', class: 'btn-primary', text: 'Entrar' });
+    var login = h('form', { class: 'standalone-login', onsubmit: function (e) {
+      e.preventDefault();
+      var code = input.value.trim();
+      if (!code || standaloneBusy) return;
+      standaloneBusy = true;
+      button.disabled = true;
+      input.value = '';
+      say('thinking', 'Conectando à sua ficha…');
+      standaloneRequest('session', 'POST', JSON.stringify({ code: code })).then(function () {
+        return loadStandalone(true);
+      }).catch(function (err) {
+        var isAuth = standAuthFailure(err);
+        var msg = isAuth
+          ? 'Código inválido ou sessão expirada. Confira seu código.'
+          : (err && err.status === 429)
+            ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
+            : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
+        lockStandalone(msg, isAuth);
+      });
+    } }, h('label', { for: 'standalone-code', text: 'Código de acesso' }), input, button);
+    standalonePanel('Entrar no Shape', message, login);
+  }
+
+  function logoutStandalone() {
+    if (standaloneBusy) return;
+    saveDraft();
+    lockStandalone('Sessão encerrada neste dispositivo.', true);
+    standaloneBusy = true;
+    var submitBtn = els.view.querySelector('.standalone-login button');
+    if (submitBtn) submitBtn.disabled = true;
+    standaloneRequest('session', 'DELETE').catch(function () {
+      if (!account) say('idle', 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.');
+    }).then(function () {
+      standaloneBusy = false;
+      if (submitBtn) submitBtn.disabled = false;
+    });
+  }
+
+  function standCatalog(raw) {
+    // Only retain fields the workout UI reads. Food data and launch/voice credentials stay out.
+    var compact = { view: 'workout' };
+    ['v', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws'].forEach(function (key) { compact[key] = raw[key]; });
+    return compact;
+  }
+
+  function refreshStandaloneCatalog(owner) {
+    if (!owner) return;
+    standaloneRequest('catalog', 'GET', undefined, owner).then(function (response) {
+      if (owner !== account) return;
+      var cached = localRead(sessionKey);
+      if (cached && cached.locked) return;
+      if (!response || response.account !== owner || !response.catalog) return;
+      var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
+      var normalized = C.normalizeCatalog(snapshot.catalog);
+      if (normalized.view !== 'workout') return;
+      localWrite(sessionKey, snapshot);
+      S.catalog = normalized;
+    }).catch(function () { /* best-effort */ });
+  }
+
+  function openStandalone(snapshot, offline) {
+    var catalog = C.normalizeCatalog(snapshot.catalog);
+    if (catalog.view !== 'workout') throw new Error('invalid workout catalog');
+    account = snapshot.account;
+    pending = localRead(pendingKey());
+    if (pending && (!C.isSubmissionId(pending.id) || typeof pending.json !== 'string')) pending = null;
+    standaloneBusy = false;
+    sessionControls.replaceChildren(
+      h('span', { class: 'standalone-connection', role: 'status', text: offline ? 'Ficha offline · rascunho neste dispositivo' : 'Treino' }),
+      h('button', { type: 'button', class: 'btn-text', text: 'Sair', onclick: logoutStandalone }));
+    els.view.hidden = false;
+    els.dock.hidden = false;
+    activateCatalog(catalog);
+    if (pending) {
+      showPending('uncertain');
+      if (!offline) checkPending();
+    }
+  }
+
+  function loadStandalone(signingIn) {
+    var cached = localRead(sessionKey);
+    if (!signingIn && cached && cached.locked) {
+      lockStandalone('Use seu código individual para abrir a ficha.', false);
+      return Promise.resolve();
+    }
+    return standaloneRequest('catalog', 'GET').then(function (response) {
+      if (!signingIn) {
+        var latest = localRead(sessionKey);
+        if (latest && latest.locked) {
+          lockStandalone('Use seu código individual para abrir a ficha.', false);
+          return;
+        }
+      }
+      if (!response || typeof response.account !== 'string' || !response.account || !response.catalog) {
+        throw new Error('invalid catalog response');
+      }
+      var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
+      C.normalizeCatalog(snapshot.catalog);
+      localWrite(sessionKey, snapshot);
+      openStandalone(snapshot, false);
+    }).catch(function (err) {
+      if (signingIn) throw err;
+      if (standAuthFailure(err)) {
+        lockStandalone(cached && cached.account ? 'A sessão expirou. Entre para recuperar seus rascunhos.' :
+          'Use seu código individual para abrir a ficha.', true);
+        return;
+      }
+      var latest = localRead(sessionKey);
+      if (cached && cached.account && cached.catalog && latest && latest.account === cached.account) {
+        try { openStandalone(cached, true); return; }
+        catch (e) { localWrite(sessionKey, { locked: true }); }
+      }
+      lockStandalone('A ficha está indisponível. Conecte-se à internet para acessar.', false);
+    });
+  }
+
+  function initStandalone() {
+    sessionControls = h('div', { class: 'standalone-controls' });
+    els.view.parentNode.insertBefore(sessionControls, els.view);
+    standalonePanel('Shape', 'Abrindo a ficha…');
+    if (window.addEventListener) {
+      window.addEventListener('storage', function (event) {
+        if (!account) return;
+        if (event.key === sessionKey || event.key === null) {
+          var snapshot = localRead(sessionKey);
+          if (!snapshot || snapshot.account !== account) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+        } else if (event.key === pendingKey() && !standaloneBusy) {
+          pending = localRead(pendingKey());
+          if (pending) showPending('uncertain');
+          else if (S.screen === 'pending') showForm();
+        }
+      });
+    }
+    return loadStandalone(false);
+  }
+
+  function clearPendingAndReturn(rotateId) {
+    if (pending && rotateId) {
+      try {
+        var payload = JSON.parse(pending.json);
+        var key = formKey(payload.args.date, payload.args.session);
+        var draft = S.workout.forms[key];
+        if (draft && draft.id === pending.id) {
+          draft.id = C.newSubmissionId();
+          saveDraft();
+        }
+      } catch (e) { /* ignore */ }
+    }
+    localWrite(pendingKey(), null);
+    pending = null;
+    els.dock.hidden = false;
+    showForm();
+  }
+
+  function showPending(status) {
+    S.screen = 'pending';
+    var title = status === 'conflict' ? 'Conflito no envio' : 'Confirmação pendente';
+    var message = status === 'missing'
+      ? 'O servidor ainda não encontrou o treino. Você pode tentar salvar o mesmo registro novamente.'
+      : status === 'conflict'
+        ? 'Este código de envio já foi usado com outro treino. Volte ao rascunho para revisar e enviar novamente.'
+        : 'Seu treino ficou neste dispositivo. Confira na planilha pelo app quando houver conexão.';
+    var controls;
+    if (status === 'missing') {
+      controls = h('div', { class: 'standalone-actions' },
+        h('button', { type: 'button', class: 'btn-primary', text: 'Tentar salvar novamente', onclick: savePending }),
+        h('button', { type: 'button', class: 'btn-soft', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(false); } }));
+    } else if (status === 'conflict') {
+      controls = h('div', { class: 'standalone-actions' },
+        h('button', { type: 'button', class: 'btn-primary', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(true); } }));
+    } else {
+      controls = h('div', { class: 'standalone-actions' },
+        h('button', { type: 'button', class: 'btn-primary', text: 'Verificar registro', onclick: checkPending }),
+        h('button', { type: 'button', class: 'btn-soft', text: 'Já conferi na planilha — voltar à ficha', onclick: function () { clearPendingAndReturn(true); } }));
+    }
+    standalonePanel(title, message, controls);
+  }
+
+  function finishPending(status) {
+    var owner = account;
+    var payload = JSON.parse(pending.json);
+    var key = formKey(payload.args.date, payload.args.session);
+    var draft = S.workout.forms[key];
+    var editable = draft && draft.id === pending.id;
+    if (status === 'saved' && editable) {
+      store.clearWorkout(draft.date, draft.session);
+      delete S.workout.forms[key];
+    } else if (status === 'rejected' && editable) {
+      draft.id = C.newSubmissionId();
+      saveDraft();
+    }
+    localWrite(pendingKey(), null);
+    pending = null;
+    S.screen = 'result';
+    standalonePanel(status === 'saved' ? 'Treino salvo' : 'Treino recusado',
+      status === 'saved' ? 'O servidor confirmou o registro na planilha.' :
+        'O servidor recusou este registro. Revise o rascunho antes de tentar novamente.',
+      h('button', { type: 'button', class: 'btn-primary', text: status === 'saved' ? 'Voltar à ficha' : 'Voltar ao rascunho', onclick: function () {
+        els.dock.hidden = false;
+        showForm();
+      } }));
+    if (status === 'saved') refreshStandaloneCatalog(owner);
+  }
+
+  function submitStandalone(json) {
+    if (standaloneBusy || !account) return;
+    pending = localRead(pendingKey());
+    if (pending) { showPending('uncertain'); return; }
+    var result = build();
+    var payload = result.args ? C.serializePayload('workout', result.args, currentId()) : null;
+    if (!payload || !payload.ok || payload.json !== json) { showForm(); goReview(); return; }
+    var entry = { id: currentId(), json: json };
+    saveDraft();
+    if (!localWrite(pendingKey(), entry)) {
+      say('alert', 'Não consegui guardar o rascunho neste dispositivo. Libere o armazenamento do navegador antes de enviar.');
+      return;
+    }
+    pending = entry;
+    savePending();
+  }
+
+  function checkPending() { resolvePending(false); }
+  function savePending() { resolvePending(true); }
+
+  function resolvePending(write) {
+    if (!pending || !account || standaloneBusy) return;
+    var owner = account;
+    var id = pending.id;
+    standaloneBusy = true;
+    S.screen = 'pending';
+    standalonePanel(write ? 'Salvando treino' : 'Verificando treino', 'Aguarde a resposta do servidor…');
+    standaloneRequest(write ? 'workouts' : 'workouts/' + encodeURIComponent(id), write ? 'POST' : 'GET',
+      write ? pending.json : undefined, owner).then(function (result) {
+      if (owner !== account || !pending || pending.id !== id) return;
+      standaloneBusy = false;
+      var status = result && result.status;
+      if (status === 'saved' || (!write && status === 'rejected')) finishPending(status);
+      else if (write) checkPending();
+      else showPending(status === 'missing' ? 'missing' : 'uncertain');
+    }).catch(function (err) {
+      if (owner !== account || !pending || pending.id !== id) return;
+      standaloneBusy = false;
+      if (standAuthFailure(err)) {
+        // A different tab may already have put its new account in the shared cache.
+        var snapshot = localRead(sessionKey);
+        lockStandalone('Entre novamente para verificar seu treino.', !snapshot || snapshot.account === owner);
+      } else if (err && err.status === 409 && err.code === 'account') {
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+      } else if (write && err && err.status === 409 && err.code === 'submission_conflict') {
+        showPending('conflict');
+      } else if (write && err && standRejectStatus(err.status)) {
+        finishPending('rejected');
+      } else if (write) checkPending();
+      else showPending('uncertain');
+    });
+  }
+
   /* render / init ---------------------------------------------------------------------------- */
 
   function render() {
@@ -3033,7 +3434,7 @@
       }
     }
     if (!inTelegram) {
-      els.banner.hidden = false;
+      els.banner.hidden = standalone;
       els.dock.hidden = false;
       document.documentElement.style.setProperty('--dock-h', '72px');
       els.dockPrimary.addEventListener('click', onMain);
@@ -3044,9 +3445,20 @@
       }
     }
 
+    if (standalone) { initStandalone(); return; }
     var hash = launch;
     S.view = hash.view;
-    loadCatalog(hash).then(function (catalog) {
+    loadCatalog(hash).then(activateCatalog).catch(function (err) {
+      if (!inTelegram && !hash.blob) {
+        fatal('O catálogo de exemplo não carregou.', 'Não consegui carregar dev/sample-catalog.json (' + err.message + '). Sirva a pasta apps/miniapp por HTTP.');
+        return;
+      }
+      var why = catalogProblem(err);
+      fatal(why[0], why[1]);
+    });
+  }
+
+  function activateCatalog(catalog) {
       S.catalog = catalog;
       if (catalog.view) S.view = catalog.view;
       S.dates = C.dateOptions(catalog.tz);
@@ -3054,8 +3466,10 @@
       S.workout = { date: S.today, session: catalog.next, forms: {} };
       S.food = { date: S.today, meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
 
-      store = C.draftStore(storage, catalog.client);
-      try { if (storage) storage.removeItem(LEGACY_DRAFT_KEY); } catch (e) { /* ignore */ }
+      store = C.draftStore(storage, standalone ? 'standalone:' + account : catalog.client);
+      if (!standalone) {
+        try { if (storage) storage.removeItem(LEGACY_DRAFT_KEY); } catch (e) { /* ignore */ }
+      }
       var drafts = store.loadWorkouts(S.today).filter(function (d) { return catalog.sessions.indexOf(d.session) >= 0; });
       drafts.forEach(function (d) {
         d.cards.forEach(function (card) {
@@ -3067,7 +3481,7 @@
       // Reopen where the user was: the most recently edited workout draft.
       var latest = drafts.slice().sort(function (a, b) { return (b.savedAt || 0) - (a.savedAt || 0); })[0];
       if (latest) { S.workout.date = latest.date; S.workout.session = latest.session; }
-      var foodDraft = !catalog.prefillFood ? store.loadFood(S.today) : null;
+      var foodDraft = !standalone && !catalog.prefillFood ? store.loadFood(S.today) : null;
       if (catalog.prefillFood) {
         var pre = catalog.prefillFood;
         var validDate = S.dates.some(function (d) { return d.key === pre.date; });
@@ -3099,7 +3513,7 @@
         say('idle', 'Rascunho carregado! Ajuste as gramas ou troque itens antes de enviar.');
         choreograph('notice');
       } else if (draft) say('idle', 'Rascunho recuperado. Continue de onde parou.');
-      initVoice();
+      if (!standalone) initVoice();
       if (catalog.ft) {
         var timeout = new Promise(function (resolve) {
           setTimeout(function () { resolve(Object.assign({}, catalog, { tableStatus: 'unavailable', freeFoods: true })); }, 8000);
@@ -3124,14 +3538,6 @@
           }
         });
       }
-    }).catch(function (err) {
-      if (!inTelegram && !hash.blob) {
-        fatal('O catálogo de exemplo não carregou.', 'Não consegui carregar dev/sample-catalog.json (' + err.message + '). Sirva a pasta apps/miniapp por HTTP.');
-        return;
-      }
-      var why = catalogProblem(err);
-      fatal(why[0], why[1]);
-    });
   }
 
   try {

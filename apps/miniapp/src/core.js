@@ -386,6 +386,15 @@
     }).map(function (x) { return { group: str(x[0]), sets: x[1] }; });
   }
 
+  /** `ws`: four completed-workout counts, oldest to current (partial) week. */
+  function weeklyWorkouts(raw) {
+    if (!Array.isArray(raw) || raw.length !== 4) return null;
+    for (var i = 0; i < raw.length; i++) {
+      if (!Number.isSafeInteger(raw[i]) || raw[i] < 0) return null;
+    }
+    return raw.slice();
+  }
+
   /**
    * catalog_v1 (short keys) → the shape the page uses. Unknown keys are ignored; missing lists
    * become []. `foods` stays null when absent: the bot dropped it to fit the URL, so the page
@@ -442,6 +451,7 @@
       plan: plan,
       ex: ex,
       week: weekList(raw.wk),
+      weeklyWorkouts: weeklyWorkouts(raw.ws),
       foods: Array.isArray(raw.foods) ? strList(raw.foods) : null,
       fav: strList(raw.fav),
       meals: meals.length ? meals : DEFAULT_MEALS.slice(),

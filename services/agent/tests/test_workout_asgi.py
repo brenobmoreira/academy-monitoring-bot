@@ -1,0 +1,258 @@
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from agent import workout_asgi
+from agent.sheet_client import SheetClient
+
+ORIGIN = "https://shape.example.test"
+ACCESS_CODE = "a-long-fixture-code-never-used-in-production"
+SUBMISSION = "0123456789abcdef" * 2
+WORKOUT: dict[str, Any] = {
+    "v": 1,
+    "t": "workout",
+    "id": SUBMISSION,
+    "args": {
+        "date": "2026-01-02",
+        "session": "A",
+        "exercises": [{"name": "Agachamento", "work": [{"kg": 10, "reps": 8, "rir": None}]}],
+    },
+}
+
+
+@pytest.fixture
+def setup(monkeypatch, tmp_path):
+    for name, value in {
+        "SHAPE_PILOT_ORIGIN": ORIGIN,
+        "SHAPE_PILOT_ACCESS_CODE": ACCESS_CODE,
+        "SHAPE_PILOT_DB": str(tmp_path / "pilot.sqlite3"),
+        "SHEET_API_URL": "https://sheet.example.test/exec",
+        "SHEET_API_KEY": "sheet-fixture-secret",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
+def sign_in(client, code=ACCESS_CODE, origin=ORIGIN):
+    return client.post("/api/session", json={"code": code}, headers={"Origin": origin})
+
+
+class Sheet:
+    def __init__(self):
+        self.writes = []
+        self.outcome: dict[str, Any] = {"ok": True, "result": {}}
+
+    async def catalog(self):
+        return {"ok": True, "result": {"weeklySessions": [0, 1, 2, 3], "sessions": ["A"]}}
+
+    async def upsert_workout(self, *args, request_id):
+        self.writes.append((args, request_id))
+        return self.outcome
+
+
+def authenticated(client, sheet):
+    client.app.state.sheet = sheet
+    assert sign_in(client).status_code == 200
+    catalog = client.get("/api/catalog").json()
+    assert catalog["catalog"]["ws"] == [0, 1, 2, 3]
+    return {"Origin": ORIGIN, "X-Shape-Account": catalog["account"]}
+
+
+def test_startup_requires_explicit_config(setup, monkeypatch):
+    monkeypatch.delenv("SHAPE_PILOT_ACCESS_CODE")
+    with (
+        pytest.raises(RuntimeError, match="requires explicit"),
+        TestClient(workout_asgi.app, base_url=ORIGIN),
+    ):
+        pass
+
+
+def test_sessions_expire_and_logout_revokes_cookie(setup, monkeypatch):
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        client.app.state.sheet = Sheet()
+        assert client.get("/api/catalog").status_code == 401
+        assert sign_in(client, origin="https://other.example.test").status_code == 403
+        assert (
+            client.post("/api/session", data={"code": ACCESS_CODE}, headers={"Origin": ORIGIN}).status_code
+            == 415
+        )
+        response = sign_in(client)
+        for flag in ("httponly", "secure", "samesite=strict", "path=/api"):
+            assert flag in response.headers["Set-Cookie"].lower()
+        assert response.headers["Cache-Control"] == "no-store"
+        token = client.cookies[workout_asgi.COOKIE_NAME]
+        assert client.delete("/api/session", headers={"Origin": ORIGIN}).status_code == 200
+        assert (
+            client.get("/api/catalog", headers={"Cookie": f"{workout_asgi.COOKIE_NAME}={token}"}).status_code
+            == 401
+        )
+        sign_in(client)
+        now = workout_asgi.time.time()
+        monkeypatch.setattr(workout_asgi.time, "time", lambda: now + workout_asgi.SESSION_SECONDS)
+        assert client.get("/api/catalog").status_code == 401
+
+
+def test_bad_logins_are_limited_across_restarts(setup):
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as first:
+        for _ in range(workout_asgi.LOGIN_LIMIT):
+            assert sign_in(first, "bad code").status_code == 401
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as second:
+        response = sign_in(second)
+        assert response.status_code == 429
+        assert "Retry-After" in response.headers
+
+
+def test_submission_requires_account_and_replays_saved_receipt_after_restart(setup):
+    sheet = Sheet()
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as first:
+        headers = authenticated(first, sheet)
+        status_path = f"/api/workouts/{SUBMISSION}"
+        assert first.get(status_path, headers=headers).json() == {"status": "missing"}
+        assert first.post("/api/workouts", json=WORKOUT, headers={"Origin": ORIGIN}).status_code == 409
+        assert first.post("/api/workouts", json=WORKOUT, headers=headers).json() == {"status": "saved"}
+        assert first.get(status_path, headers=headers).json() == {"status": "saved"}
+        token = first.cookies[workout_asgi.COOKIE_NAME]
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as second:
+        second.app.state.sheet = sheet
+        second.cookies.set(workout_asgi.COOKIE_NAME, token)
+        assert second.get("/api/catalog").json()["account"] == headers["X-Shape-Account"]
+        same = {**WORKOUT, "args": {**WORKOUT["args"], "complete": False}}
+        assert second.post("/api/workouts", json=same, headers=headers).json() == {"status": "saved"}
+        changed = {**WORKOUT, "args": {**WORKOUT["args"], "complete": True}}
+        conflict = second.post("/api/workouts", json=changed, headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json()["status"] == "uncertain"
+        assert len(sheet.writes) == 1
+
+
+def test_rejection_and_unconfirmed_write_are_durable(setup):
+    sheet = Sheet()
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = authenticated(client, sheet)
+        invalid = {**WORKOUT, "args": {**WORKOUT["args"], "exercises": []}}
+        assert client.post("/api/workouts", json=invalid, headers=headers).status_code == 422
+        assert not sheet.writes
+        sheet.outcome = {"ok": False, "writeState": "none", "errors": []}
+        assert client.post("/api/workouts", json=WORKOUT, headers=headers).status_code == 422
+        sheet.outcome = {"ok": False, "writeState": "unknown"}
+        another = {**WORKOUT, "id": "a" * 32}
+        assert client.post("/api/workouts", json=another, headers=headers).status_code == 503
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as restarted:
+        headers = authenticated(restarted, sheet)
+        assert restarted.get(f"/api/workouts/{SUBMISSION}", headers=headers).json() == {"status": "rejected"}
+        assert restarted.get("/api/workouts/" + "a" * 32, headers=headers).json() == {"status": "uncertain"}
+        assert restarted.post("/api/workouts", json=another, headers=headers).status_code == 503
+        assert len(sheet.writes) == 2
+
+
+def test_claim_is_atomic_across_journal_instances(tmp_path):
+    path = tmp_path / "pilot.sqlite3"
+    url = "https://sheet.example.test/exec"
+    journals = [workout_asgi.Journal(path, url), workout_asgi.Journal(path, url)]
+    barrier = threading.Barrier(2)
+
+    def claim(journal):
+        barrier.wait(timeout=5)
+        return journal.claim(SUBMISSION, "digest")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, journals))
+    assert results.count(None) == 1
+    assert results.count(("uncertain", True)) == 1
+
+
+def test_access_code_bounds_whitespace_and_secret_masking(setup, monkeypatch):
+    from agent.logs import MASK, mask
+
+    for bad in ("a" * 31, "a" * 257, f" {ACCESS_CODE}", f"{ACCESS_CODE}\n"):
+        monkeypatch.setenv("SHAPE_PILOT_ACCESS_CODE", bad)
+        with pytest.raises(RuntimeError, match="requires explicit"):
+            workout_asgi.PilotConfig.from_env()
+    monkeypatch.setenv("SHAPE_PILOT_ACCESS_CODE", ACCESS_CODE)
+    workout_asgi.PilotConfig.from_env()
+    assert mask(f"code={ACCESS_CODE} key=sheet-fixture-secret") == f"code={MASK} key={MASK}"
+
+
+def test_catalog_filters_non_workout_fields_and_hardening(setup, monkeypatch):
+    class FullSheet(Sheet):
+        async def catalog(self):
+            return {
+                "ok": True,
+                "result": {
+                    "today": "2026-01-02",
+                    "timezone": "America/Sao_Paulo",
+                    "client": {"name": "Sensitive Name"},
+                    "nextSession": "A",
+                    "sessions": ["A"],
+                    "weeklySessions": [0, 1, 2, 3],
+                    "foods": [{"name": "Arroz"}],
+                    "day": {"kcal": 2000},
+                    "goal": {"kcal": 2200},
+                },
+            }
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        health = client.get("/api/healthz")
+        assert health.status_code == 200
+        assert health.json() == {"ok": True}
+        assert health.headers["X-Content-Type-Options"] == "nosniff"
+        assert health.headers["X-Frame-Options"] == "DENY"
+        assert health.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+
+        client.app.state.sheet = FullSheet()
+        resp = sign_in(client)
+        assert resp.status_code == 200
+        assert "__Secure-shape_pilot_session=" in resp.headers["Set-Cookie"]
+
+        cat = client.get("/api/catalog").json()["catalog"]
+        assert cat["today"] == "2026-01-02"
+        assert cat["ws"] == [0, 1, 2, 3]
+        for forbidden in ("client", "foods", "day", "goal"):
+            assert forbidden not in cat
+
+    monkeypatch.setenv("SHEET_API_URL", "https://other-sheet.example.test/exec")
+    with (
+        pytest.raises(RuntimeError, match="different SHEET_API_URL"),
+        TestClient(workout_asgi.app, base_url=ORIGIN),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_no_repeat_when_sheet_lacks_dedupe_or_requests_post_redirect(setup, legacy):
+    writes = []
+
+    async def respond(request):
+        if request.method == "GET":
+            raise AssertionError("No GETs expected")
+        data = json.loads(request.content)
+        if data["op"] == "catalog":
+            return httpx.Response(200, json={"ok": True, "result": {"weeklySessions": [0, 1, 2, 3]}})
+        writes.append(data)
+        if not legacy:
+            return httpx.Response(307, headers={"Location": "/exec"})
+        if "requestId" in data:
+            return httpx.Response(
+                200, json={"ok": False, "errors": [{"path": "requestId", "code": "unknown_field"}]}
+            )
+        raise httpx.ReadTimeout("No receipt received after the legacy write", request=request)
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        sheet = SheetClient(
+            "https://sheet.example.test/exec", "key", http, prevent_write_redirect_replay=True
+        )
+        headers = authenticated(client, sheet)
+        for _ in range(2):
+            response = client.post("/api/workouts", json=WORKOUT, headers=headers)
+            assert response.json() == {"status": "uncertain"}
+        assert len(writes) == (2 if legacy else 1)
+        assert "requestId" in writes[0]
+        if legacy:
+            assert "requestId" not in writes[1]
+        assert client.portal is not None
+        client.portal.call(http.aclose)

@@ -610,6 +610,14 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 
 /* Body map ------------------------------------------------------------------------------ */
 .body-panel { margin: 12px 0 4px; border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+.workout-evolution { margin-top: 12px; }
+.workout-evolution h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.workout-evolution p { margin: 2px 0 10px; color: var(--hint); font-size: 13px; }
+.evolution-weeks { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.evolution-weeks li { display: grid; grid-template-columns: minmax(0, 8rem) minmax(1rem, 1fr) auto; align-items: center; gap: 8px; font-size: 13px; }
+.evolution-track { height: 6px; border-radius: 999px; background: var(--accent-soft); overflow: hidden; }
+.evolution-bar { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.evolution-count { text-align: right; font-variant-numeric: tabular-nums; }
 .body-panel summary { min-height: 48px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; font-size: 15px; font-weight: 650; cursor: pointer; list-style: none; }
 .body-panel summary::-webkit-details-marker { display: none; }
 .body-panel summary::after { content: ""; width: 8px; height: 8px; border-right: 2px solid var(--hint); border-bottom: 2px solid var(--hint); transform: rotate(45deg); transition: transform 0.18s ease; }
@@ -1033,4 +1041,71 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   .plate-item.k-food .plate-bar { grid-row: 1 / 3; }
   .plate-item.k-food .plate-right { grid-column: 2; justify-self: end; }
 }
+
+/* Standalone pilot --------------------------------------------------------------------- */
+
+.standalone-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  margin: 4px 0 6px;
+}
+.standalone-controls:empty { display: none; }
+.standalone-connection {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hint);
+}
+.standalone-panel {
+  margin-top: 14px;
+  padding: 20px 16px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.standalone-panel .view-sub {
+  margin-top: 8px;
+}
+.standalone-login {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+}
+.standalone-login label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--hint);
+}
+#standalone-code {
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 14px;
+  border: 1.5px solid var(--line);
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--text);
+  font-size: 16px;
+}
+#standalone-code:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+#standalone-code:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.standalone-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+}
+.standalone-actions .btn-primary {
+  margin-top: 0;
+}
+
 

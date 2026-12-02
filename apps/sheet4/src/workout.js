@@ -346,13 +346,14 @@ const Sessions = {
    * weekly: the first of the rotation on Monday, then the one after the last concluded this week.
    * Partial sessions never advance the rotation. A concluded session that is not in the rotation
    * (e.g. an older plan's name) is skipped when looking back.
+   * `concluded` may supply the result of Workouts.concluded for the same rows and date.
    * @returns {string|null} null when there is no rotation and no plan
    */
-  nextSession(date, rows) {
+  nextSession(date, rows, concluded) {
     const d = Dates.require(date, 'Data do treino');
     const rotation = Sessions.rotation(d);
     if (!rotation.length) return null;
-    let done = Workouts.concluded(rows || Workouts.rows(), d);
+    let done = concluded || Workouts.concluded(rows || Workouts.rows(), d);
     if (Sessions.mode() === Sessions.MODES.WEEKLY) {
       const monday = Dates.weekStart(d);
       done = done.filter((s) => Dates.compare(s.date, monday) >= 0);

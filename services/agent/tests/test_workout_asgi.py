@@ -62,6 +62,35 @@ def authenticated(client, sheet):
     return {"Origin": ORIGIN, "X-Shape-Account": catalog["account"]}
 
 
+def test_exercise_history_is_authenticated_bounded_and_scoped(setup, monkeypatch):
+    path = "/api/exercises/history"
+    sheet = Sheet()
+    calls = []
+    entry = {"date": "2026-12-01", "work": [{"kg": 20, "reps": 8}], "note": "private"}
+    result = {"name": "Supino", "sessions": [entry] * 6}
+
+    async def history(name, limit):
+        calls.append((name, limit))
+        return {"ok": True, "result": result}
+
+    monkeypatch.setattr(sheet, "exercise_history", history, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert client.get(path, params={"name": "Supino"}).status_code == 401
+        authenticated(client, sheet)
+        for query in ("", "name=", "name=A&name=B", "name=A&limit=11", "name=A&limit=-2"):
+            assert client.get(path + "?" + query).status_code == 400
+        assert calls == []
+        response = client.get(path, params={"name": "Supino"})
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert calls == [("Supino", 5)]
+        assert response.json()["sessions"] == [
+            {"date": "2026-12-01", "work": [{"kg": 20, "reps": 8, "rir": None}]}
+        ] * 5
+        result["name"] = "Outro"
+        assert client.get(path, params={"name": "Supino"}).status_code == 502
+
+
 def test_startup_requires_explicit_config(setup, monkeypatch):
     monkeypatch.delenv("SHAPE_PILOT_ACCESS_CODE")
     with (

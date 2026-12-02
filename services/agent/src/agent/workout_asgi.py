@@ -305,6 +305,46 @@ async def catalog(request: Request) -> JSONResponse:
     return _json({"catalog": filtered, "account": journal.account})
 
 
+async def exercise_history(request: Request) -> JSONResponse:
+    await _authorize(request)
+    query = request.query_params
+    name = query.get("name", "").strip()
+    limit = query.get("limit", "5")
+    if (
+        set(query) - {"name", "limit"}
+        or len(query.getlist("name")) != 1
+        or len(query.getlist("limit")) > 1
+        or not 1 <= len(name) <= 120
+        or not name.isprintable()
+        or not re.fullmatch(r"[1-9]|10", limit)
+    ):
+        return _reject(400, "invalid_query")
+
+    sheet: SheetClient = request.app.state.sheet
+    response = await sheet.exercise_history(name, int(limit))
+    result = response.get("result")
+    if (
+        response.get("ok") is not True
+        or not isinstance(result, dict)
+        or not isinstance(result.get("name"), str)
+        or result["name"].casefold() != name.casefold()
+        or not isinstance(result.get("sessions"), list)
+    ):
+        return _reject(502, "history_unavailable")
+
+    sessions = []
+    for entry in result["sessions"][: int(limit)]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("work"), list):
+            return _reject(502, "history_unavailable")
+        work = []
+        for row in entry["work"]:
+            if not isinstance(row, dict):
+                return _reject(502, "history_unavailable")
+            work.append({key: row.get(key) for key in ("kg", "reps", "rir")})
+        sessions.append({"date": entry.get("date"), "work": work})
+    return _json({"name": result["name"], "sessions": sessions})
+
+
 def _outcome(status: str) -> JSONResponse:
     if status == "rejected":
         return _reject(422, "sheet_rejected")
@@ -400,6 +440,7 @@ app = Starlette(
         Route("/api/session", sign_in, methods=["POST"]),
         Route("/api/session", sign_out, methods=["DELETE"]),
         Route("/api/catalog", catalog, methods=["GET"]),
+        Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
     ],

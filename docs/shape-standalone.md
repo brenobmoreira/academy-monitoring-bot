@@ -73,6 +73,24 @@ python3 -c "import secrets; print(secrets.token_urlsafe(36))"
 
 Para rotacionar: atualize `SHAPE_PILOT_ACCESS_CODE` em `/etc/shape/pilot.env`, execute `systemctl reload-or-restart shape-pilot.service` e distribua o novo código aos participantes.
 
+### Backup diário do piloto
+
+O script `scripts/backup-shape-pilot.py` usa a API de backup online do SQLite e verifica a integridade da cópia antes de publicar o arquivo. Ele conserva os sete snapshots mais recentes no mesmo servidor. Para recuperação após perda do servidor, é necessária uma cópia externa.
+
+Antes de instalar, confira o usuário de `shape-pilot.service` e o caminho de `SHAPE_PILOT_DB`. Ajuste `User=` e o primeiro argumento de `ExecStart=` da unidade de backup aos valores da instalação. A unidade precisa ler o banco e seus arquivos WAL e SHM. O diretório privado de destino é criado pelo systemd.
+
+Após aprovação da instalação, a partir da raiz da versão revisada:
+
+```sh
+sudo install -D -m 0644 scripts/backup-shape-pilot.py /usr/local/lib/shape/backup-shape-pilot.py
+sudo install -m 0644 scripts/systemd/shape-pilot-backup.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start shape-pilot-backup.service
+sudo journalctl -u shape-pilot-backup.service -n 10
+sudo systemctl enable --now shape-pilot-backup.timer
+sudo systemctl list-timers shape-pilot-backup.timer
+```
+
 ### Banco SQLite (`SHAPE_PILOT_DB`): permissões e backup
 
 Mantenha o diretório do banco acessível apenas ao usuário do serviço (`chmod 700 /var/lib/shape`, arquivo `0600` pertencente a `shape:shape`). Faça backup consistente sem parar o processo usando `.backup` do SQLite:

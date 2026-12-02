@@ -1,0 +1,9 @@
+[Unit]
+Description=Backup diário do journal Shape
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

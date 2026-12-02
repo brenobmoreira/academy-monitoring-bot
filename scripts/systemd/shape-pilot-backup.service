@@ -1,0 +1,13 @@
+[Unit]
+Description=Backup consistente do journal Shape
+
+[Service]
+Type=oneshot
+User=shape
+StateDirectory=shape-pilot-backup
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py /var/lib/shape-pilot/journal.sqlite3 /var/lib/shape-pilot-backup
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes

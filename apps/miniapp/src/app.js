@@ -148,11 +148,15 @@
     return typeof window.__shapeNow === 'function' ? window.__shapeNow() : Date.now();
   }
 
-  // Ephemeral rest timer state (never serialized into drafts or sendData payloads).
+  // Rest state stays separate from drafts and sendData payloads.
   var rest = {
     active: false, totalMs: 0, endAt: 0, label: '', warned10: false,
     timer: null, lastShownSec: -1, timeEl: null, labelEl: null,
   };
+  var restStorageKey = 'shape-standalone:rest:v1';
+  var restPageSuspended = false;
+  var restCachedAccount = false;
+  var restWriteFailed = false;
 
   function syncForm(extra) {
     if (!Avatar || !Avatar.setForm) return;
@@ -347,6 +351,90 @@
     }
   }
 
+  // The standalone pilot keeps at most one countdown per tab.
+  function writeRestSnapshot(snapshot) {
+    if (!standalone) return;
+    try {
+      if (snapshot) {
+        window.sessionStorage.setItem(restStorageKey, JSON.stringify(snapshot));
+      } else {
+        var saved;
+        try { saved = JSON.parse(window.sessionStorage.getItem(restStorageKey)); } catch (e) { /* discard malformed entry */ }
+        // Another document in this tab may now own the stored countdown.
+        if (saved && [saved.account, saved.session, saved.date].every(function (part) {
+          return typeof part === 'string' && part.trim().length > 0;
+        }) &&
+            (saved.account !== account || saved.date !== S.workout.date || saved.session !== S.workout.session)) return;
+        window.sessionStorage.removeItem(restStorageKey);
+      }
+      restWriteFailed = false;
+    } catch (e) { restWriteFailed = !!snapshot; }
+  }
+
+  function persistRest() {
+    if (!standalone || !account) return;
+    writeRestSnapshot({
+      account: account, date: S.workout.date, session: S.workout.session, today: S.today,
+      endAt: rest.endAt, totalMs: rest.totalMs, label: rest.label,
+    });
+  }
+
+  function canResumeRest() {
+    return account && S.catalog && !pending && !standaloneBusy &&
+      S.view === 'workout' && S.screen === 'form' &&
+      S.catalog.sessions.indexOf(S.workout.session) >= 0 &&
+      C.dateOptions(S.catalog.tz)[0].key === S.today;
+  }
+
+  function restoreRest() {
+    if (restWriteFailed && rest.active) { resumeRest(); return; }
+    var raw;
+    try {
+      raw = window.sessionStorage.getItem(restStorageKey);
+    } catch (e) { resumeRest(); return; } // A suspended page can still use its in-memory clock.
+    if (raw === null) { stopRest(true); return; }
+    var saved;
+    try { saved = JSON.parse(raw); } catch (e) { stopRest(true); return; }
+    if (!saved || !canResumeRest() || saved.account !== account || saved.date !== S.workout.date ||
+        saved.session !== S.workout.session || saved.today !== S.today ||
+        !Number.isFinite(saved.endAt) || !Number.isFinite(saved.totalMs) ||
+        saved.totalMs <= 0 || saved.totalMs > C.REST_LIMITS.MAX * 1000 ||
+        saved.endAt - nowMs() > C.REST_LIMITS.MAX * 1000 + 1000 ||
+        typeof saved.label !== 'string') {
+      stopRest(true);
+      return;
+    }
+    rest.active = true;
+    rest.endAt = Math.min(saved.endAt, nowMs() + saved.totalMs);
+    rest.totalMs = saved.totalMs;
+    rest.label = saved.label;
+    resumeRest();
+  }
+
+  function resumeRest() {
+    if (!rest.active) return;
+    clearRestTimer();
+    var remMs = rest.endAt - nowMs();
+    if (!canResumeRest() || remMs <= 0) {
+      stopRest(true);
+      return;
+    }
+    rest.warned10 = remMs <= 10000;
+    rest.lastShownSec = Math.ceil(remMs / 1000);
+    renderRestBar();
+    syncForm();
+    syncProgress();
+    rest.timer = setTimeout(tickRest, 250);
+  }
+
+  function suspendRest() {
+    restPageSuspended = true;
+    var cached = localRead(sessionKey);
+    restCachedAccount = !!(cached && cached.account === account);
+    clearRestTimer();
+    if (els.restBar) els.restBar.hidden = true;
+  }
+
   function renderRestBar() {
     var bar = ensureRestBar();
     if (!bar) return;
@@ -374,6 +462,7 @@
 
   function finishRest() {
     var label = rest.label;
+    writeRestSnapshot(null);
     clearRestTimer();
     rest.active = false;
     rest.lastShownSec = -1;
@@ -386,6 +475,7 @@
   }
 
   function stopRest(silent) {
+    writeRestSnapshot(null);
     if (!rest.active && rest.timer === null) return;
     clearRestTimer();
     rest.active = false;
@@ -420,6 +510,7 @@
   }
 
   function startRest(seconds, label) {
+    restPageSuspended = false;
     var parsed = Math.round(Number(seconds));
     var sec = Number.isFinite(parsed)
       ? Math.min(C.REST_LIMITS.MAX, Math.max(C.REST_LIMITS.MIN, parsed))
@@ -431,6 +522,7 @@
     rest.label = label || '';
     rest.warned10 = sec <= 10;
     rest.lastShownSec = sec;
+    persistRest();
     wake();
     perch(null);
     haptic('light');
@@ -453,6 +545,7 @@
     }
     rest.endAt = now + nextRem;
     rest.totalMs = Math.max(rest.totalMs, nextRem);
+    persistRest();
     if (nextRem > 10000) rest.warned10 = false;
     rest.lastShownSec = Math.ceil(nextRem / 1000);
     if (rest.timeEl) rest.timeEl.textContent = C.formatRestClock(rest.lastShownSec);
@@ -745,7 +838,10 @@
         type: 'button', role: 'radio', class: 'date-chip', 'aria-checked': String(d.key === current),
         onclick: function () {
           if (isVoiceActive()) return;
-          if (S.view === 'workout') S.workout.date = d.key;
+          if (S.view === 'workout') {
+            if (standalone && d.key !== current) stopRest(true);
+            S.workout.date = d.key;
+          }
           else { S.food.date = d.key; S.food.waterAdd = 0; S.food.waterId = ''; S.food.waterLegacyL = null; S.food.waterRestored = false; }
           haptic('select');
           render();
@@ -875,6 +971,7 @@
         type: 'button', role: 'radio', class: 'chip', 'aria-checked': String(s === w.session),
         onclick: function () {
           if (s === w.session) return;
+          if (standalone) stopRest(true);
           w.session = s;
           focusedCard = null;
           S.focus = null;
@@ -2986,6 +3083,16 @@
 
   function pendingKey() { return 'shape-standalone:pending:v1:' + encodeURIComponent(account); }
 
+  function readPending() {
+    var saved = localRead(pendingKey());
+    if (!saved || !C.isSubmissionId(saved.id) || typeof saved.json !== 'string') return null;
+    try {
+      var payload = JSON.parse(saved.json);
+      return payload && payload.id === saved.id && payload.args &&
+        typeof payload.args.date === 'string' && typeof payload.args.session === 'string' ? saved : null;
+    } catch (e) { return null; }
+  }
+
   function standaloneRequest(path, method, body, owner) {
     var headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -3129,11 +3236,11 @@
   }
 
   function openStandalone(snapshot, offline) {
+    if (!document.hidden) restPageSuspended = false;
     var catalog = C.normalizeCatalog(snapshot.catalog);
     if (catalog.view !== 'workout') throw new Error('invalid workout catalog');
     account = snapshot.account;
-    pending = localRead(pendingKey());
-    if (pending && (!C.isSubmissionId(pending.id) || typeof pending.json !== 'string')) pending = null;
+    pending = readPending();
     standaloneBusy = false;
     sessionControls.replaceChildren(
       h('span', { class: 'standalone-connection', role: 'status', text: offline ? 'Ficha offline · rascunho neste dispositivo' : 'Treino' }),
@@ -3144,7 +3251,7 @@
     if (pending) {
       showPending('uncertain');
       if (!offline) checkPending();
-    }
+    } else restoreRest();
   }
 
   function loadStandalone(signingIn) {
@@ -3195,7 +3302,7 @@
           var snapshot = localRead(sessionKey);
           if (!snapshot || snapshot.account !== account) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
         } else if (event.key === pendingKey() && !standaloneBusy) {
-          pending = localRead(pendingKey());
+          pending = readPending();
           if (pending) showPending('uncertain');
           else if (S.screen === 'pending') showForm();
         }
@@ -3223,6 +3330,7 @@
   }
 
   function showPending(status) {
+    stopRest(true);
     S.screen = 'pending';
     var title = status === 'conflict' ? 'Conflito no envio' : 'Confirmação pendente';
     var message = status === 'missing'
@@ -3274,7 +3382,7 @@
 
   function submitStandalone(json) {
     if (standaloneBusy || !account) return;
-    pending = localRead(pendingKey());
+    pending = readPending();
     if (pending) { showPending('uncertain'); return; }
     var result = build();
     var payload = result.args ? C.serializePayload('workout', result.args, currentId()) : null;
@@ -3294,6 +3402,7 @@
 
   function resolvePending(write) {
     if (!pending || !account || standaloneBusy) return;
+    stopRest(true);
     var owner = account;
     var id = pending.id;
     standaloneBusy = true;
@@ -3410,16 +3519,34 @@
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
         if (voiceCtrl) voiceCtrl.hide();
-      } else if (rest.active) {
+      } else if (rest.active && !restPageSuspended) {
         clearRestTimer();
         tickRest();
       }
     });
     if (window.addEventListener) {
       window.addEventListener('pagehide', function () {
-        stopRest(true);
+        if (standalone) suspendRest();
+        else stopRest(true);
         if (voiceCtrl) voiceCtrl.hide();
         mmOnStream(null); // deterministic meter cleanup
+      });
+      if (standalone) window.addEventListener('pageshow', function () {
+        if (!restPageSuspended) return;
+        restPageSuspended = false;
+        if (!account || !rest.active) return;
+        var cached = localRead(sessionKey);
+        if (cached ? (cached.locked || cached.account !== account) : restCachedAccount) {
+          lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+          return;
+        }
+        var savedPending = !standaloneBusy && readPending();
+        if (savedPending) {
+          pending = savedPending;
+          showPending('uncertain');
+          return;
+        }
+        restoreRest();
       });
     }
     if (tg) {

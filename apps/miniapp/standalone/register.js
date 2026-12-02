@@ -8,7 +8,7 @@
   var banner = document.createElement('p');
   banner.className = 'preview-banner';
   banner.setAttribute('role', 'status');
-  document.getElementById('app').prepend(banner);
+  document.getElementById('coach').before(banner);
   var registration;
 
   function render() {

@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const script = await readFile(new URL('../standalone/register.js', import.meta.url), 'utf8');
 
-async function load(registration, online = true) {
+async function load(registration, online = true, search = '?mode=standalone') {
   const window = new EventTarget();
   window.isSecureContext = true;
   const navigator = { onLine: online };
@@ -13,10 +13,11 @@ async function load(registration, online = true) {
   const banner = { setAttribute() {} };
   const document = {
     createElement: () => banner,
-    getElementById: () => ({ prepend() {} })
+    querySelector: selector => selector === 'meta[name="shape-mode"][content="standalone"]',
+    getElementById: id => id === 'coach' && { before() {} }
   };
   runInNewContext(script, {
-    window, navigator, document, location: { pathname: '/shape/', search: '?mode=standalone' }
+    window, navigator, document, location: { pathname: '/shape/', search }
   });
   await new Promise(resolve => setImmediate(resolve));
   return { window, navigator, banner };
@@ -46,7 +47,7 @@ test('distingue instalação inicial de atualização instalada durante a sessã
 });
 
 test('indica perda de conexão mesmo sem suporte a service worker', async () => {
-  const { banner, window, navigator } = await load(null);
+  const { banner, window, navigator } = await load(null, true, '');
   assert.equal(banner.hidden, true);
   navigator.onLine = false;
   window.dispatchEvent(new Event('offline'));

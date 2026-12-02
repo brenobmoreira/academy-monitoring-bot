@@ -1,5 +1,6 @@
 import json
 import logging
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -190,6 +191,74 @@ def test_rejection_and_unconfirmed_write_are_durable(setup):
         assert restarted.get("/api/workouts/" + "a" * 32, headers=headers).json() == {"status": "uncertain"}
         assert restarted.post("/api/workouts", json=another, headers=headers).status_code == 503
         assert len(sheet.writes) == 2
+
+
+def test_undo_migrates_old_receipts_without_assigning_write_ids(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE workouts(id TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL)")
+    db.execute("INSERT INTO workouts VALUES ('old', 'hash', 'saved')")
+    db.commit()
+    db.close()
+    journal = workout_asgi.Journal(path, "https://example.test/sheet")
+    assert journal.status("old") == "saved"
+    assert journal.claim_undo("old") == ("unavailable", None)
+
+
+@pytest.mark.parametrize("uncertain", [True, False])
+def test_undo_is_scoped_and_repeat_safe(setup, monkeypatch, uncertain):
+    sheet = Sheet()
+    sheet.outcome = {"ok": True, "result": {"writeId": "sheet-action-11"}}
+    calls = []
+
+    async def undo(write_id):
+        calls.append(write_id)
+        return {"ok": False, "writeState": "unknown"} if uncertain else {"ok": True}
+
+    monkeypatch.setattr(sheet, "undo", undo, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        path = f"/api/workouts/{SUBMISSION}/undo"
+        headers = authenticated(client, sheet)
+        assert client.post("/api/workouts", json=WORKOUT, headers=headers).status_code == 200
+        assert (
+            client.post(path, json={}, headers={**headers, "Origin": "https://wrong.test"}).status_code == 403
+        )
+        assert client.post(path, json={}, headers={**headers, "X-Shape-Account": "other"}).status_code == 409
+        other = "/api/workouts/" + "b" * 32 + "/undo"
+        assert client.post(other, json={}, headers=headers).status_code == 409
+        for _ in range(2):
+            result = client.post(path, json={}, headers=headers)
+            assert result.status_code == (503 if uncertain else 200)
+            assert result.json()["status"] == ("uncertain" if uncertain else "undone")
+        assert calls == ["sheet-action-11"]
+
+
+def test_undo_targets_latest_write_and_handles_external_undo(setup, monkeypatch):
+    sheet = Sheet()
+    calls = []
+    code = "not_latest"
+
+    async def undo(write_id):
+        calls.append(write_id)
+        return {"ok": False, "writeState": "none", "errors": [{"code": code}]}
+
+    monkeypatch.setattr(sheet, "undo", undo, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = authenticated(client, sheet)
+        latest = "d" * 32
+        for submission in (SUBMISSION, latest):
+            sheet.outcome = {"ok": True, "result": {"writeId": submission + "-sheet"}}
+            assert client.post(
+                "/api/workouts", json={**WORKOUT, "id": submission}, headers=headers
+            ).is_success
+        older = client.post(f"/api/workouts/{SUBMISSION}/undo", json={}, headers=headers)
+        assert older.status_code == 409 and not calls
+        path = f"/api/workouts/{latest}/undo"
+        assert client.post(path, json={}, headers=headers).status_code == 409
+        code = "already_undone"
+        assert client.post(path, json={}, headers=headers).json() == {"status": "undone"}
+        assert client.post(path, json={}, headers=headers).json() == {"status": "undone"}
+        assert calls == [latest + "-sheet"] * 2
 
 
 def test_claim_is_atomic_across_journal_instances(tmp_path):

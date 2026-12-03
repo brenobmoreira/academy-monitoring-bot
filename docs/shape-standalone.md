@@ -77,7 +77,7 @@ Para rotacionar: atualize `SHAPE_PILOT_ACCESS_CODE` em `/etc/shape/pilot.env`, e
 
 O script `scripts/backup-shape-pilot.py` usa a API de backup online do SQLite e verifica a integridade da cópia antes de publicar o arquivo. Ele conserva os sete snapshots mais recentes no mesmo servidor. Para recuperação após perda do servidor, é necessária uma cópia externa.
 
-Antes de instalar, confira o usuário de `shape-pilot.service` e o caminho de `SHAPE_PILOT_DB`. Ajuste `User=` e o primeiro argumento de `ExecStart=` da unidade de backup aos valores da instalação. A unidade precisa ler o banco e seus arquivos WAL e SHM. O diretório privado de destino é criado pelo systemd.
+Antes de instalar, confira o usuário de `shape-pilot.service` e o caminho de `SHAPE_PILOT_DB`. Ajuste `User=`, o caminho da origem em `ExecStart=` e o diretório correspondente em `ReadWritePaths=`. A conexão de backup abre o banco para leitura. O SQLite precisa conseguir recriar os arquivos auxiliares WAL e SHM no diretório de origem após o fechamento da última conexão. O systemd cria o diretório privado de destino.
 
 Após aprovação da instalação, a partir da raiz da versão revisada:
 
@@ -93,10 +93,10 @@ sudo systemctl list-timers shape-pilot-backup.timer
 
 ### Banco SQLite (`SHAPE_PILOT_DB`): permissões e backup
 
-Mantenha o diretório do banco acessível apenas ao usuário do serviço (`chmod 700 /var/lib/shape`, arquivo `0600` pertencente a `shape:shape`). Faça backup consistente sem parar o processo usando `.backup` do SQLite:
+Mantenha o diretório do banco acessível apenas ao usuário do serviço (diretório `0700`, banco `0600`). Para copiar manualmente o journal do piloto, confira a origem em `SHAPE_PILOT_DB` e use um destino privado:
 
 ```sh
-sqlite3 /var/lib/shape/pilot.db ".backup '/var/backups/shape/pilot-$(date +%F-%H%M).db'"
+sqlite3 /var/lib/shape-pilot/journal.sqlite3 ".backup '/var/backups/shape/pilot-$(date +%F-%H%M).db'"
 ```
 
 ### Rollback atômico de `/srv/shape/current`

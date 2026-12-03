@@ -45,6 +45,19 @@ class BackupTest(unittest.TestCase):
                 backup(source, dest)
             self.assertEqual(list(dest.iterdir()), [existing])
 
+    def test_idle_wal_journal_after_last_connection_closes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "journal.sqlite3"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE account(singleton INTEGER)")
+                db.execute("INSERT INTO account VALUES (1)")
+                db.commit()
+            self.assertFalse(Path(str(source) + "-shm").exists())
+            snapshot = backup(source, Path(tmp) / "backups")
+            with closing(sqlite3.connect(snapshot)) as db:
+                self.assertEqual(db.execute("SELECT singleton FROM account").fetchall(), [(1,)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -305,6 +306,71 @@ async def catalog(request: Request) -> JSONResponse:
     return _json({"catalog": filtered, "account": journal.account})
 
 
+def _exercise_key(name: str) -> str:
+    # Match the exact combining-mark range in sheet4 Exercises.normalize.
+    plain = re.sub(r"[\u0300-\u036f]", "", unicodedata.normalize("NFD", name))
+    return " ".join(plain.lower().split())
+
+
+async def exercise_history(request: Request) -> JSONResponse:
+    await _authorize(request)
+    query = request.query_params
+    raw_name = query.get("name", "")
+    name = "".join(" " if unicodedata.category(c) == "Zs" else c for c in raw_name).strip(" ")
+    limit = query.get("limit", "5")
+    if (
+        set(query) - {"name", "limit"}
+        or len(query.getlist("name")) != 1
+        or len(query.getlist("limit")) > 1
+        or not 1 <= len(name) <= 120
+        or not name.isprintable()
+        or not re.fullmatch(r"[1-9]|10", limit)
+    ):
+        return _reject(400, "invalid_query")
+
+    sheet: SheetClient = request.app.state.sheet
+    response = await sheet.exercise_history(name, int(limit))
+    errors = response.get("errors")
+    if response.get("ok") is False and isinstance(errors, list) and len(errors) == 1:
+        error = errors[0]
+        if (
+            isinstance(error, dict)
+            and error.get("code") == "not_in_catalog"
+            and error.get("path") == "args.name"
+        ):
+            return _reject(404, "unknown_exercise")
+    result = response.get("result")
+    if (
+        response.get("ok") is not True
+        or not isinstance(result, dict)
+        or not isinstance(result.get("name"), str)
+        or _exercise_key(result["name"]) != _exercise_key(name)
+        or not isinstance(result.get("sessions"), list)
+    ):
+        return _reject(502, "history_unavailable")
+
+    sessions = []
+    for entry in result["sessions"][: int(limit)]:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("date"), str)
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", entry["date"])
+            or not isinstance(entry.get("work"), list)
+        ):
+            return _reject(502, "history_unavailable")
+        work = []
+        for row in entry["work"]:
+            if (
+                not isinstance(row, dict)
+                or "reps" not in row
+                or any(type(row.get(k)) not in (int, float, type(None)) for k in ("kg", "reps", "rir"))
+            ):
+                return _reject(502, "history_unavailable")
+            work.append({key: row.get(key) for key in ("kg", "reps", "rir")})
+        sessions.append({"date": entry.get("date"), "work": work})
+    return _json({"name": result["name"], "sessions": sessions})
+
+
 def _outcome(status: str) -> JSONResponse:
     if status == "rejected":
         return _reject(422, "sheet_rejected")
@@ -381,6 +447,8 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
 
 @asynccontextmanager
 async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
+    # The pilot uses exercise names in query strings, including unauthorized requests.
+    logging.getLogger("uvicorn.access").disabled = True
     install()
     logging.getLogger("httpx").setLevel(logging.WARNING)
     config = PilotConfig.from_env()
@@ -400,6 +468,7 @@ app = Starlette(
         Route("/api/session", sign_in, methods=["POST"]),
         Route("/api/session", sign_out, methods=["DELETE"]),
         Route("/api/catalog", catalog, methods=["GET"]),
+        Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
     ],

@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -60,6 +61,48 @@ def authenticated(client, sheet):
     catalog = client.get("/api/catalog").json()
     assert catalog["catalog"]["ws"] == [0, 1, 2, 3]
     return {"Origin": ORIGIN, "X-Shape-Account": catalog["account"]}
+
+
+def test_exercise_history_is_authenticated_bounded_and_scoped(setup, monkeypatch):
+    path = "/api/exercises/history"
+    sheet = Sheet()
+    calls = []
+    entry = {"date": "2026-12-01", "work": [{"kg": 20, "reps": 8}], "note": "private"}
+    result = {"name": "Supino", "sessions": [entry] * 6}
+
+    async def history(name, limit):
+        calls.append((name, limit))
+        return {"ok": True, "result": result}
+
+    monkeypatch.setattr(sheet, "exercise_history", history, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert client.get(path, params={"name": "Supino"}).status_code == 401
+        assert logging.getLogger("uvicorn.access").disabled
+        authenticated(client, sheet)
+        for query in ("", "name=", "name=A&name=B", "name=A&limit=11", "name=A&limit=-2"):
+            assert client.get(path + "?" + query).status_code == 400
+        assert calls == []
+        response = client.get(path, params={"name": "Supino"})
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert calls == [("Supino", 5)]
+        assert (
+            response.json()["sessions"]
+            == [{"date": "2026-12-01", "work": [{"kg": 20, "reps": 8, "rir": None}]}] * 5
+        )
+        result["name"] = "Outro"
+        assert client.get(path, params={"name": "Supino"}).status_code == 502
+        result["name"] = "Extensão lateral"
+        assert client.get(path, params={"name": "EXTENSAO  LATERAL"}).status_code == 200
+        assert client.get(path, params={"name": "Extensão\u00a0lateral"}).status_code == 200
+        entry["work"] = [{"reps": {"unexpected": "data"}}]
+        assert client.get(path, params={"name": "Extensão lateral"}).status_code == 502
+
+        async def missing(name, limit):
+            return {"ok": False, "errors": [{"path": "args.name", "code": "not_in_catalog"}]}
+
+        monkeypatch.setattr(sheet, "exercise_history", missing)
+        assert client.get(path, params={"name": "Outro"}).status_code == 404
 
 
 def test_startup_requires_explicit_config(setup, monkeypatch):

@@ -31,7 +31,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from agent.logs import describe, install, register_secrets
-from agent.miniapp import MAX_PAYLOAD_BYTES, WorkoutPayload, catalog_v1
+from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
 
 log = logging.getLogger(__name__)
@@ -120,6 +120,11 @@ class Journal:
                     write_id TEXT NOT NULL,
                     state TEXT NOT NULL CHECK (state IN ('available','uncertain','undone'))
                 );
+                CREATE TABLE IF NOT EXISTS nutrition (
+                    id TEXT PRIMARY KEY,
+                    digest TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('saved', 'uncertain', 'rejected'))
+                );
             """)
             db.execute(
                 "INSERT OR IGNORE INTO account (singleton, id, sheet_url_hash) VALUES (1, ?, ?)",
@@ -168,15 +173,22 @@ class Journal:
         with self.connect() as db:
             db.execute("DELETE FROM sessions WHERE token = ?", (token,))
 
-    def claim(self, submission: str, digest: str) -> tuple[str, bool] | None:
+    def claim(self, submission: str, digest: str, *, nutrition: bool = False) -> tuple[str, bool] | None:
+        table = "nutrition" if nutrition else "workouts"
         with self.connect() as db:
             # Commit a reservation before any network call. A worker that stops at any later point
             # leaves an uncertain receipt. Retrying cannot replay the write, even on a legacy Sheet.
             if db.execute(
-                "INSERT OR IGNORE INTO workouts VALUES (?, ?, 'uncertain')", (submission, digest)
+                f"INSERT OR IGNORE INTO {table}(id, digest, status) VALUES (?, ?, 'uncertain')",
+                (submission, digest),
             ).rowcount:
                 return None
-            return self._receipt(db, submission, digest)
+            if not nutrition:
+                return self._receipt(db, submission, digest)
+            recorded, status = db.execute(
+                "SELECT digest, status FROM nutrition WHERE id = ?", (submission,)
+            ).fetchone()
+            return status, recorded == digest
 
     @staticmethod
     def _receipt(db: sqlite3.Connection, submission: str, digest: str) -> tuple[str, bool]:
@@ -190,6 +202,10 @@ class Journal:
             (submission,),
         ).fetchone()
         return status, recorded == digest
+
+    def finish_nutrition(self, submission: str, status: str) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE nutrition SET status = ? WHERE id = ?", (status, submission))
 
     def finish(self, submission: str, status: str, write_id: str | None = None) -> None:
         with self.connect() as db:
@@ -340,7 +356,11 @@ async def catalog(request: Request) -> JSONResponse:
     result = response.get("result")
     if response.get("ok") is not True or not isinstance(result, dict):
         return _reject(502, "catalog_unavailable")
-    filtered = {k: v for k, v in catalog_v1(result).items() if k in WORKOUT_CATALOG_KEYS}
+    keys = WORKOUT_CATALOG_KEYS
+    nutrition = request.query_params.getlist("include") == ["nutrition"]
+    if nutrition:
+        keys = keys | {"foods", "ft", "fh", "fu", "fv", "fav", "meals", "units", "goal", "day"}
+    filtered = {k: v for k, v in catalog_v1(result, inline_foods=nutrition).items() if k in keys}
     return _json({"catalog": filtered, "account": journal.account})
 
 
@@ -493,6 +513,43 @@ async def undo_workout(request: Request) -> JSONResponse:
     return _outcome("uncertain")
 
 
+async def submit_nutrition(request: Request) -> JSONResponse:
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    journal = await _authorize(request, check_account=True)
+    body = await _body(request)
+    model = FoodPayload if request.url.path == "/api/meals" else WaterPayload
+    try:
+        payload = model.model_validate(body, context={"today": datetime.now(config.timezone).date()})
+    except ValidationError:
+        return _reject(422, "nutrition")
+    args = payload.args.model_dump(mode="json", exclude_none=True, warnings=False)
+    canonical = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    key = f"{payload.t}:{payload.id}"
+    receipt = await run_in_threadpool(journal.claim, key, digest, nutrition=True)
+    if receipt is not None:
+        status, matches = receipt
+        return (
+            _outcome(status)
+            if matches
+            else _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+        )
+    sheet: SheetClient = request.app.state.sheet
+    request_id = f"shape:{journal.account}:{key}"
+    if isinstance(payload, FoodPayload):
+        response = await sheet.add_food(args["date"], args["meal"], args["items"], request_id=request_id)
+    else:
+        day = args.pop("date")
+        response = await sheet.upsert_diary(day, args, request_id=request_id)
+    outcome = write_outcome(response)
+    if outcome == "uncertain":
+        return _outcome("uncertain")
+    status = "saved" if outcome == "committed" else "rejected"
+    await run_in_threadpool(journal.finish_nutrition, key, status)
+    return _outcome(status)
+
+
 async def workout_status(request: Request) -> JSONResponse:
     journal = await _authorize(request, check_account=True)
     submission = request.path_params["submission"]
@@ -544,6 +601,8 @@ app = Starlette(
         Route("/api/catalog", catalog, methods=["GET"]),
         Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
+        Route("/api/meals", submit_nutrition, methods=["POST"]),
+        Route("/api/water", submit_nutrition, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
         Route("/api/workouts/{submission}/undo", undo_workout, methods=["POST"]),
     ],

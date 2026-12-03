@@ -805,15 +805,15 @@ def _food_key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).lower().split())
 
 
-def _food_values(result: dict[str, Any], out: dict[str, Any]) -> None:
+def _food_values(result: dict[str, Any], out: dict[str, Any], *, inline_foods: bool = False) -> None:
     names = _names(result.get("foods"))
     keys = [_food_key(n) for n in names]
     shared_keys = [_food_key(n) for n in TACO_NAMES]
     shared = set(shared_keys)
     has_table = shared.issubset(keys)
-    own = [n for n in names if not has_table or _food_key(n) not in shared]
+    own = [n for n in names if inline_foods or not has_table or _food_key(n) not in shared]
     # Keep an explicit empty names list: on the old page this safely offers zero own foods.
-    if has_table:
+    if has_table and not inline_foods:
         out["ft"] = "taco4"
         out["foods"] = own
     rows: dict[str, list[Any]] = {}
@@ -918,7 +918,7 @@ def _daily_intake(result: dict[str, Any]) -> dict[str, int | float]:
     return out
 
 
-def catalog_v1(result: dict[str, Any]) -> dict[str, Any]:
+def catalog_v1(result: dict[str, Any], *, inline_foods: bool = False) -> dict[str, Any]:
     """The catalog the page receives (short keys, empty fields omitted) from `catalog` result."""
     out: dict[str, Any] = {"v": 1}
     client = result.get("client")
@@ -967,7 +967,7 @@ def catalog_v1(result: dict[str, Any]) -> dict[str, Any]:
     ):
         if value:
             out[key] = value
-    _food_values(result, out)
+    _food_values(result, out, inline_foods=inline_foods)
     goal = _daily_goal(result)
     if goal:
         out["goal"] = goal

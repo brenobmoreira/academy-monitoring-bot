@@ -359,6 +359,67 @@ def test_confirmed_undo_updates_status_and_blocks_workout_replay(setup, monkeypa
         assert len(sheet.writes) == 1
 
 
+def test_nutrition_receipts_are_authenticated_and_scoped_by_operation(setup, monkeypatch):
+    sheet = Sheet()
+    calls = []
+
+    async def write(*args, request_id):
+        calls.append((args, request_id))
+        return {"ok": True}
+
+    monkeypatch.setattr(sheet, "add_food", write, raising=False)
+    monkeypatch.setattr(sheet, "upsert_diary", write, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        water = {"v": 1, "t": "water", "id": SUBMISSION, "args": {"date": "2026-01-02", "waterDeltaL": 0.25}}
+        food = {
+            "v": 1,
+            "t": "food",
+            "id": SUBMISSION,
+            "args": {"date": "2026-01-02", "meal": "Almoço", "items": [{"description": "Sanduíche"}]},
+        }
+        assert client.post("/api/water", headers={"Origin": ORIGIN}, json=water).status_code == 401
+        headers = authenticated(client, sheet)
+        assert (
+            client.post(
+                "/api/water", headers={**headers, "Origin": "https://wrong.test"}, json=water
+            ).status_code
+            == 403
+        )
+        assert client.post("/api/water", headers={"Origin": ORIGIN}, json=water).status_code == 409
+        assert client.post("/api/meals", headers=headers, json=water).status_code == 422
+        for path, payload in (("/api/water", water), ("/api/meals", food)):
+            for _ in range(2):
+                assert client.post(path, headers=headers, json=payload).json() == {"status": "saved"}
+        changed = {**water, "args": {**water["args"], "waterDeltaL": 0.5}}
+        assert client.post("/api/water", headers=headers, json=changed).status_code == 409
+        assert len(calls) == 2 and calls[0][1] != calls[1][1]
+        assert calls[0][0] == ("2026-01-02", {"waterDeltaL": 0.25})
+
+
+def test_nutrition_catalog_requires_explicit_request(setup, monkeypatch):
+    sheet = Sheet()
+
+    async def catalog():
+        return {
+            "ok": True,
+            "result": {
+                "foods": ["Aveia"],
+                "foodTable": [["Aveia", "g", 100, 400, 15, 60, 8, None, None]],
+            },
+        }
+
+    monkeypatch.setattr(sheet, "catalog", catalog)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        client.app.state.sheet = sheet
+        assert client.get("/api/catalog?include=nutrition").status_code == 401
+        assert sign_in(client).is_success
+        assert "foods" not in client.get("/api/catalog").json()["catalog"]
+        response = client.get("/api/catalog?include=nutrition")
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json()["catalog"]["foods"] == ["Aveia"]
+        assert response.json()["catalog"]["fv"][0][2:7] == [100, 400, 15, 60, 8]
+
+
 def test_claim_is_atomic_across_journal_instances(tmp_path):
     path = tmp_path / "pilot.sqlite3"
     url = "https://sheet.example.test/exec"

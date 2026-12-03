@@ -396,6 +396,36 @@ def test_nutrition_receipts_are_authenticated_and_scoped_by_operation(setup, mon
         assert calls[0][0] == ("2026-01-02", {"waterDeltaL": 0.25})
 
 
+def test_nutrition_replay_normalizes_equivalent_numbers(setup, monkeypatch):
+    sheet = Sheet()
+    calls = []
+
+    async def write(*args, request_id):
+        calls.append((args, request_id))
+        return {"ok": True}
+
+    monkeypatch.setattr(sheet, "upsert_diary", write, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = authenticated(client, sheet)
+        initial = {"v": 1, "t": "water", "id": SUBMISSION, "args": {"date": "2026-01-02", "waterDeltaL": 1}}
+        replay = {**initial, "args": {**initial["args"], "waterDeltaL": 1.0}}
+        conflict = {**initial, "args": {**initial["args"], "waterDeltaL": 1.5}}
+
+        first = client.post("/api/water", headers=headers, json=initial)
+        assert first.status_code == 200
+        assert first.json() == {"status": "saved"}
+
+        second = client.post("/api/water", headers=headers, json=replay)
+        assert second.status_code == 200
+        assert second.json() == {"status": "saved"}
+        assert len(calls) == 1
+
+        third = client.post("/api/water", headers=headers, json=conflict)
+        assert third.status_code == 409
+        assert third.json() == {"status": "uncertain", "code": "submission_conflict"}
+        assert len(calls) == 1
+
+
 def test_nutrition_catalog_requires_explicit_request(setup, monkeypatch):
     sheet = Sheet()
 

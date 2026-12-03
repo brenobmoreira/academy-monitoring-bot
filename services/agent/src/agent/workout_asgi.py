@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -17,6 +18,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -435,6 +437,31 @@ def _outcome(status: str) -> JSONResponse:
     return _json({"status": status}, 503 if status == "uncertain" else 200)
 
 
+def _normalize_numbers(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return value
+    if isinstance(value, dict):
+        return {k: _normalize_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_numbers(v) for v in value]
+    return value
+
+
+def _canonical_digest(args: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        _normalize_numbers(args),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 async def workouts(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
@@ -443,10 +470,7 @@ async def workouts(request: Request) -> JSONResponse:
     try:
         payload = WorkoutPayload.model_validate(data, context={"today": datetime.now(config.timezone).date()})
         args = payload.args.model_dump(mode="json", exclude_none=True)
-        canonical = json.dumps(
-            args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
-        digest = hashlib.sha256(canonical.encode()).hexdigest()
+        digest = _canonical_digest(args)
     except (ValidationError, ValueError):
         return _reject(422, "workout")
 
@@ -524,8 +548,7 @@ async def submit_nutrition(request: Request) -> JSONResponse:
     except ValidationError:
         return _reject(422, "nutrition")
     args = payload.args.model_dump(mode="json", exclude_none=True, warnings=False)
-    canonical = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    digest = _canonical_digest(args)
     key = f"{payload.t}:{payload.id}"
     receipt = await run_in_threadpool(journal.claim, key, digest, nutrition=True)
     if receipt is not None:

@@ -835,7 +835,7 @@ test('two tabs queueing different versions under one id keep both until the user
   await flush();
   assert.deepEqual(posts.map(noteOf), ['versão A']);
   assert.match(b.view.textContent, /Duas versões deste treino/);
-  button(b.view, 'Enviar as duas versões').click();
+  button(b.view, 'Enviar esta versão também').click();
   await flush();
   assert.deepEqual(posts.map(noteOf), ['versão A', 'versão B']);
   assert.deepEqual(queuedKeys(storage), []);
@@ -847,7 +847,7 @@ test('choosing only the queued version sends it and keeps the other tab edits as
   submitWorkout(a);
   submitWorkout(b);
   b.ctx.navigator.onLine = true;
-  button(b.view, 'Enviar só a versão da fila').click();
+  button(b.view, 'Manter só a versão da fila').click();
   await flush();
   assert.deepEqual(posts.map(noteOf), ['versão A']);
   assert.deepEqual(queuedKeys(storage), []);
@@ -893,6 +893,56 @@ test('a sent draft that still matches the saved payload is cleared', async () =>
   assert.deepEqual(posts.map(noteOf), ['única']);
   assert.equal(storage.getItem(DRAFT_KEY), null);
   assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('draining a queued version never writes a stale tab copy over a newer edit in the draft slot', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  // Tab A queues version A offline, goes back to the form and keeps editing (version C, same id).
+  submitWorkout(a);
+  storage.setItem(DRAFT_KEY, JSON.stringify({ v: 1, savedAt: 5, id, date: today(), session: SAMPLE.next, complete: true, cards: notedCards('versão C') }));
+  // Tab B still holds its older version B in memory and drains the queue.
+  b.ctx.navigator.onLine = true;
+  b.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  const slot = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(slot.cards[0].note, 'versão C', 'the newest unsent edit survives the cleanup');
+  assert.notEqual(slot.id, id, 'kept draft gets a new id so it is not a replay');
+
+  // Both tabs closed; a new tab reopens from storage with the connection up.
+  const reopened = await bootStandalone({ storage, fetch: savingFetch(posts), online: true });
+  reopened.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A'], 'nothing is sent again on reopen');
+  assert.deepEqual(queuedKeys(storage), []);
+  const draft = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(draft.cards[0].note, 'versão C');
+  assert.equal(draft.id, slot.id);
+});
+
+test('two divergent versions survive closing both tabs: queued one sent once, held one waits for a choice', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  submitWorkout(a);
+  submitWorkout(b);
+  const heldKey = queuedKeys(storage).find(k => k !== queuePrefix + id);
+  // Both tabs closed before reconnecting; a new tab reopens online.
+  const reopened = await bootStandalone({ storage, fetch: savingFetch(posts), online: true });
+  reopened.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A'], 'only the queued version is sent, once');
+  assert.deepEqual(queuedKeys(storage), [heldKey], 'held version still on the device');
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].note, 'versão B', 'tab B draft kept');
+  assert.equal(reopened.doc.getElementById('standalone-title').textContent, 'Duas versões deste treino');
+  // The sheet keeps one record per date and session: the choice must not promise two records.
+  assert.match(reopened.view.textContent, /substitui/);
+  assert.doesNotMatch(reopened.view.textContent, /Enviar as duas versões/);
+  button(reopened.view, 'Manter só a versão da fila').click();
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  assert.deepEqual(queuedKeys(storage), []);
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].note, 'versão B', 'unsent version kept as a draft');
 });
 
 test('a submission conflict on one queued item does not block the next ready item', async () => {

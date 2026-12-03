@@ -3374,15 +3374,7 @@
 
   function clearPendingAndReturn(rotateId) {
     if (pending && rotateId) {
-      try {
-        var payload = JSON.parse(pending.json);
-        var key = formKey(payload.args.date, payload.args.session);
-        var draft = S.workout.forms[key];
-        if (draft && draft.id === pending.id) {
-          draft.id = C.newSubmissionId();
-          saveDraft();
-        }
-      } catch (e) { /* ignore */ }
+      try { settleDraft(pending, false); } catch (e) { /* ignore */ }
     }
     if (!localWrite(pendingStorageKey(pending), null)) {
       say('alert', 'Não consegui atualizar a fila neste dispositivo. Verifique o armazenamento do navegador.');
@@ -3424,10 +3416,14 @@
         h('button', { type: 'button', class: 'btn-soft', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(false); } }));
     } else if (status === 'divergent') {
       title = 'Duas versões deste treino';
-      message = 'Outra aba já colocou na fila uma versão diferente deste treino. As duas estão guardadas neste dispositivo. Escolha o que enviar.';
+      // The sheet keeps one record per date and session (workout.upsert): a second send does not
+      // add a record, it replaces the exercises both versions share.
+      message = 'Outra aba já colocou na fila uma versão diferente deste mesmo treino (mesma data e sessão). ' +
+        'A planilha guarda um registro por treino: a versão enviada por último substitui os exercícios em comum, ' +
+        'e exercícios que só existem na outra versão continuam lá. Se mantiver só a versão da fila, esta fica como rascunho neste dispositivo.';
       controls = h('div', { class: 'standalone-actions' },
-        h('button', { type: 'button', class: 'btn-primary', text: 'Enviar as duas versões', onclick: releaseHeld }),
-        h('button', { type: 'button', class: 'btn-soft', text: 'Enviar só a versão da fila', onclick: function () { clearPendingAndReturn(false); } }));
+        h('button', { type: 'button', class: 'btn-primary', text: 'Enviar esta versão também', onclick: releaseHeld }),
+        h('button', { type: 'button', class: 'btn-soft', text: 'Manter só a versão da fila', onclick: function () { clearPendingAndReturn(false); } }));
     } else if (status === 'conflict') {
       controls = h('div', { class: 'standalone-actions' },
         h('button', { type: 'button', class: 'btn-primary', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(true); } }));
@@ -3439,32 +3435,51 @@
     standalonePanel(title, message, controls);
   }
 
+  /**
+   * After a queued entry is resolved, its draft stops reusing the entry's id. The draft slot
+   * (one per date+session, shared by every tab) holds the newest edit, so it wins over this
+   * tab's in-memory copy, which may be stale: the slot is only re-keyed, never overwritten.
+   * The in-memory form is written back only when the slot holds nothing unsent.
+   * @param {boolean} saved the entry's payload is on the server (a draft equal to it is done)
+   */
+  function settleDraft(entry, saved) {
+    var args = JSON.parse(entry.json).args;
+    var key = formKey(args.date, args.session);
+    var draftKey = store.workoutKey(args.date, args.session);
+    var draft = S.workout.forms[key];
+    var editable = !!draft && draft.id === entry.id;
+    var persisted = localRead(draftKey);
+    if (persisted && !Array.isArray(persisted.cards)) persisted = null;
+    if (persisted && saved && draftSends(persisted, entry)) {
+      store.clearWorkout(args.date, args.session);
+      persisted = null;
+    }
+    if (persisted) {
+      if (persisted.id === entry.id) {
+        persisted.id = C.newSubmissionId();
+        if (!localWrite(draftKey, persisted)) return;
+      }
+      // This tab adopts the slot's version so later edits start from it.
+      if (editable) {
+        persisted.cards.forEach(function (card) {
+          var row = planRowFor(card.name);
+          if (row) { card.p = row.p; card.l = row.l; }
+        });
+        S.workout.forms[key] = { id: persisted.id, date: persisted.date, session: persisted.session,
+          complete: !!persisted.complete, cards: persisted.cards, touchedAt: persisted.savedAt };
+      }
+      return;
+    }
+    if (!editable) return;
+    if (saved && draftSends(draft, entry)) { delete S.workout.forms[key]; return; }
+    draft.id = C.newSubmissionId();
+    store.saveWorkout({ id: draft.id, date: draft.date, session: draft.session, complete: draft.complete, cards: draft.cards, savedAt: draft.touchedAt });
+  }
+
   function finishPending(status) {
     queueRetryDelay = 5000;
     var owner = account;
-    var payload = JSON.parse(pending.json);
-    var key = formKey(payload.args.date, payload.args.session);
-    var draft = S.workout.forms[key];
-    var editable = draft && draft.id === pending.id;
-    if (status === 'saved') {
-      // Only a draft that still holds exactly the saved payload is done. Another tab may have
-      // edited the same draft (same id) before its edits reached us: keep that version as a new draft.
-      var draftKey = store.workoutKey(payload.args.date, payload.args.session);
-      var persisted = localRead(draftKey);
-      if (draftSends(persisted, pending)) store.clearWorkout(payload.args.date, payload.args.session);
-      else if (persisted && persisted.id === pending.id) {
-        persisted.id = C.newSubmissionId();
-        localWrite(draftKey, persisted);
-      }
-      if (editable && draftSends(draft, pending)) delete S.workout.forms[key];
-      else if (editable) {
-        draft.id = C.newSubmissionId();
-        saveDraft();
-      }
-    } else if (status === 'rejected' && editable) {
-      draft.id = C.newSubmissionId();
-      saveDraft();
-    }
+    settleDraft(pending, status === 'saved');
     var removed = localWrite(pendingStorageKey(pending), null);
     pending = null;
     S.screen = 'result';

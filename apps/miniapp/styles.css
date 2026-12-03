@@ -1107,5 +1107,63 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 .standalone-actions .btn-primary {
   margin-top: 0;
 }
+.standalone-undo-btn {
+  width: 100%;
+  background: var(--alert-soft);
+  color: var(--alert);
+}
+.standalone-undo-confirm {
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--fill);
+  border: 1.5px solid var(--line);
+}
+.standalone-undo-confirm-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+}
+.standalone-undo-confirm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--alert);
+  color: var(--alert-ink);
+  font-size: 16px;
+  font-weight: 700;
+  transition: transform 0.12s ease-out;
+}
+.btn-danger:active {
+  transform: scale(0.96);
+}
+.btn-danger:disabled,
+.standalone-actions button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.btn-danger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.standalone-undo-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--alert-soft);
+  color: var(--alert);
+  font-size: 14px;
+  font-weight: 600;
+}
 
 

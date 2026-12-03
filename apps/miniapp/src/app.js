@@ -3068,6 +3068,7 @@
   var sessionKey = 'shape-standalone:session:v1';
   var account = '';
   var pending = null;
+  var lastSaved = null;
   var queueRetryTimer = null;
   var queueRetryDelay = 5000;
   var standaloneBusy = false;
@@ -3226,6 +3227,7 @@
     store = null;
     account = '';
     pending = null;
+    lastSaved = null;
     standaloneBusy = false;
     sessionControls.replaceChildren();
     var input = h('input', {
@@ -3476,29 +3478,193 @@
     store.saveWorkout({ id: draft.id, date: draft.date, session: draft.session, complete: draft.complete, cards: draft.cards, savedAt: draft.touchedAt });
   }
 
+  function isQueuedLocally(id) {
+    if (!id) return false;
+    if (pending && pending.id === id) return true;
+    var legacy = readEntry(pendingKey());
+    if (legacy && legacy.id === id) return true;
+    return !!readEntry(queuePrefix() + id);
+  }
+
+  function executeUndoWorkout() {
+    if (!lastSaved || lastSaved.owner !== account || lastSaved.status !== 'confirming' || standaloneBusy) return;
+    var id = lastSaved.id;
+    var owner = account;
+    if (!C.isSubmissionId(id) || !lastSaved.removed || isQueuedLocally(id)) {
+      lastSaved.status = 'unavailable';
+      lastSaved.error = 'Este treino ainda não foi sincronizado e não pode ser desfeito no servidor.';
+      renderStandaloneSavedResult();
+      return;
+    }
+    if (navigator.onLine === false) {
+      lastSaved.status = 'saved';
+      lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
+      renderStandaloneSavedResult();
+      return;
+    }
+    standaloneBusy = true;
+    lastSaved.status = 'undoing';
+    lastSaved.error = '';
+    renderStandaloneSavedResult();
+    standaloneRequest('workouts/' + encodeURIComponent(id) + '/undo', 'POST', '{}', owner).then(function (result) {
+      if (owner !== account || !lastSaved || lastSaved.id !== id) return;
+      standaloneBusy = false;
+      if (result && result.status === 'undone') {
+        lastSaved.status = 'undone';
+        lastSaved.error = '';
+        renderStandaloneSavedResult();
+        refreshStandaloneCatalog(owner);
+        return;
+      }
+      lastSaved.status = 'saved';
+      lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
+      renderStandaloneSavedResult();
+    }).catch(function (err) {
+      if (owner !== account || !lastSaved || lastSaved.id !== id) return;
+      standaloneBusy = false;
+      if (standAuthFailure(err)) {
+        var snapshot = localRead(sessionKey);
+        lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+        return;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return;
+      }
+      if (err && (err.status === 404 || err.status === 409)) {
+        lastSaved.status = 'unavailable';
+        if (err.code === 'not_latest') {
+          lastSaved.error = 'Não é possível desfazer: já existe um registro mais recente na planilha.';
+        } else if (err.status === 404 || err.code === 'unavailable') {
+          lastSaved.error = 'Este treino não está mais disponível para desfazer.';
+        } else {
+          lastSaved.error = 'Não foi possível desfazer este treino na planilha.';
+        }
+        renderStandaloneSavedResult();
+        return;
+      }
+      lastSaved.status = 'saved';
+      if (err && err.status === 503) {
+        lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
+      } else if (err && err.status >= 500) {
+        lastSaved.error = 'Erro no servidor ao desfazer o treino. Tente novamente em instantes.';
+      } else {
+        lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
+      }
+      renderStandaloneSavedResult();
+    });
+  }
+
+  function renderStandaloneSavedResult() {
+    if (!lastSaved || lastSaved.owner !== account) return;
+    var isUndone = lastSaved.status === 'undone';
+    var isConfirming = lastSaved.status === 'confirming';
+    var isUndoing = lastSaved.status === 'undoing';
+    var canUndo = lastSaved.status === 'saved' && C.isSubmissionId(lastSaved.id) &&
+      lastSaved.removed && !isQueuedLocally(lastSaved.id);
+
+    var backBtn = h('button', { type: 'button', class: 'btn-primary', text: 'Voltar à ficha', onclick: function () {
+      if (standaloneBusy) return;
+      var shouldResume = lastSaved && lastSaved.removed;
+      lastSaved = null;
+      els.dock.hidden = false;
+      showForm();
+      if (shouldResume) resumeQueue(false);
+    } });
+    if (isUndoing) backBtn.disabled = true;
+
+    var controls = h('div', { class: 'standalone-actions' });
+    if (lastSaved.error) {
+      controls.appendChild(h('p', { class: 'standalone-undo-error', role: 'alert', text: lastSaved.error }));
+    }
+    if (isConfirming || isUndoing) {
+      var confirmBtn = h('button', {
+        type: 'button',
+        class: 'btn-danger standalone-undo-confirm-btn',
+        'aria-busy': isUndoing ? 'true' : null,
+        text: isUndoing ? 'Desfazendo treino…' : 'Confirmar desfazimento',
+        onclick: executeUndoWorkout,
+      });
+      var cancelBtn = h('button', {
+        type: 'button',
+        class: 'btn-soft',
+        text: 'Cancelar',
+        onclick: function () {
+          if (standaloneBusy || !lastSaved) return;
+          lastSaved.status = 'saved';
+          lastSaved.error = '';
+          renderStandaloneSavedResult();
+        },
+      });
+      if (isUndoing) {
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+      }
+      controls.appendChild(h('div', {
+        class: 'standalone-undo-confirm',
+        role: 'region',
+        'aria-label': 'Confirmar desfazimento',
+      },
+        h('p', {
+          class: 'standalone-undo-confirm-text',
+          text: 'Remover este treino da planilha? Essa ação desfaz o último registro enviado.',
+        }),
+        h('div', { class: 'standalone-undo-confirm-actions' }, confirmBtn, cancelBtn)));
+    }
+    controls.appendChild(backBtn);
+    if (canUndo) {
+      var undoBtn = h('button', {
+        type: 'button',
+        class: 'btn-soft standalone-undo-btn',
+        text: 'Desfazer treino',
+        onclick: function () {
+          if (standaloneBusy || !lastSaved) return;
+          lastSaved.status = 'confirming';
+          lastSaved.error = '';
+          renderStandaloneSavedResult();
+        },
+      });
+      controls.appendChild(undoBtn);
+    }
+
+    if (isUndone) {
+      standalonePanel('Treino desfeito', 'O registro foi removido da planilha.', controls);
+      say('happy', 'Treino desfeito na planilha.');
+    } else {
+      standalonePanel('Treino salvo', 'Sincronizado. O servidor confirmou o registro na planilha.', controls);
+      if (isUndoing) say('thinking', 'Desfazendo treino na planilha…');
+      else if (lastSaved.error) say('alert', lastSaved.error);
+    }
+  }
+
   function finishPending(status) {
     queueRetryDelay = 5000;
     var owner = account;
-    settleDraft(pending, status === 'saved');
-    var removed = localWrite(pendingStorageKey(pending), null);
+    var entry = pending;
+    settleDraft(entry, status === 'saved');
+    var removed = localWrite(pendingStorageKey(entry), null);
     pending = null;
     S.screen = 'result';
-    standalonePanel(status === 'saved' ? 'Treino salvo' : 'Treino recusado',
-      status === 'saved' ? 'Sincronizado. O servidor confirmou o registro na planilha.' :
-        'O servidor recusou este registro. Revise o rascunho antes de tentar novamente.',
-      h('button', { type: 'button', class: 'btn-primary', text: status === 'saved' ? 'Voltar à ficha' : 'Voltar ao rascunho', onclick: function () {
+    if (status === 'saved' || status === 'undone') {
+      lastSaved = { id: entry.id, owner: owner, status: status, error: '', removed: removed };
+      renderStandaloneSavedResult();
+      refreshStandaloneCatalog(owner);
+      if (removed) resumeQueue(false);
+      return;
+    }
+    lastSaved = null;
+    standalonePanel('Treino recusado',
+      'O servidor recusou este registro. Revise o rascunho antes de tentar novamente.',
+      h('button', { type: 'button', class: 'btn-primary', text: 'Voltar ao rascunho', onclick: function () {
         els.dock.hidden = false;
         showForm();
         if (removed) resumeQueue(false);
       } }));
-    if (status === 'saved') {
-      refreshStandaloneCatalog(owner);
-      if (removed) resumeQueue(false);
-    }
   }
 
   function submitStandalone(json) {
     if (standaloneBusy || !account) return;
+    lastSaved = null;
     var result = build();
     var payload = result.args ? C.serializePayload('workout', result.args, currentId()) : null;
     if (!payload || !payload.ok || payload.json !== json) { showForm(); goReview(); return; }
@@ -3572,7 +3738,7 @@
       write ? pending.json : undefined, owner).then(function (result) {
       if (!ownsRequest()) return;
       var status = result && result.status;
-      if (status === 'saved' || (!write && status === 'rejected')) finishPending(status);
+      if (status === 'saved' || status === 'undone' || (!write && status === 'rejected')) finishPending(status);
       else if (write) checkPending();
       else if (status === 'missing') showPending(pending.queued ? 'waiting' : 'missing');
       else showPending('uncertain');

@@ -1087,3 +1087,275 @@ test('login 502 preserves offline snapshot, 429 shows rate-limit message, and #s
   assert.match(p.say(), /Muitas tentativas/i);
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'luan', '429 does not overwrite offline snapshot with locked');
 });
+
+test('standalone workout undo: requires inline confirmation (no window.confirm), sends POST /undo and locks into undone state', async () => {
+  const acct = 'luan';
+  const subId = '11111111111111111111111111111111';
+  let catalogCalls = 0;
+  let nativeConfirmCalled = false;
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId }));
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') {
+        catalogCalls++;
+        return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      }
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId}/undo` && init.method === 'POST') return jsonRes(200, { status: 'undone' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.ctx.confirm = () => { nativeConfirmCalled = true; return true; };
+
+  submitWorkout(p);
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
+  const undoBtn = button(p.view, 'Desfazer treino');
+  assert.ok(undoBtn, 'Desfazer treino button shown after confirmed save');
+
+  // First click opens inline confirmation without calling /undo or window.confirm
+  undoBtn.click();
+  assert.equal(nativeConfirmCalled, false, 'must not call native window.confirm');
+  assert.equal(p.calls.filter((c) => c.url.endsWith('/undo')).length, 0, 'no undo call before confirmation');
+  assert.ok(button(p.view, 'Confirmar desfazimento'));
+  assert.ok(button(p.view, 'Cancelar'));
+
+  // Canceling returns to saved state without calling /undo
+  button(p.view, 'Cancelar').click();
+  assert.equal(p.calls.filter((c) => c.url.endsWith('/undo')).length, 0);
+  assert.ok(button(p.view, 'Desfazer treino'));
+
+  // Confirming sends POST /api/workouts/{id}/undo with {} and X-Shape-Account
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  await flush();
+
+  const undoCalls = p.calls.filter((c) => c.url === `/api/workouts/${subId}/undo`);
+  assert.equal(undoCalls.length, 1);
+  assert.equal(undoCalls[0].method, 'POST');
+  assert.equal(undoCalls[0].body, '{}');
+  assert.equal(undoCalls[0].headers['Content-Type'], 'application/json');
+  assert.equal(undoCalls[0].headers['X-Shape-Account'], acct);
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino desfeito');
+  assert.match(p.view.textContent, /removido da planilha/i);
+  assert.equal(button(p.view, 'Desfazer treino'), undefined, 'cannot undo the same workout twice');
+  assert.equal(button(p.view, 'Confirmar desfazimento'), undefined);
+  assert.ok(catalogCalls >= 3, 'refreshes catalog after undo');
+});
+
+test('standalone workout undo: disables buttons during request, prevents double submit, and handles server undone status on GET', async () => {
+  const acct = 'luan';
+  const subId = '22222222222222222222222222222222';
+  let resolveUndo;
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId }));
+  const p = await bootStandalone({
+    storage,
+    fetch: (url, init) => {
+      if (url === '/api/catalog') return Promise.resolve(jsonRes(200, { account: acct, catalog: workoutCatalog() }));
+      if (url === '/api/workouts' && init.method === 'POST') return Promise.resolve(jsonRes(200, { status: 'saved' }));
+      if (url === `/api/workouts/${subId}/undo` && init.method === 'POST') {
+        return new Promise((r) => { resolveUndo = () => r(jsonRes(200, { status: 'undone' })); });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  submitWorkout(p);
+  await flush();
+  button(p.view, 'Desfazer treino').click();
+  const confirmBtn = button(p.view, 'Confirmar desfazimento');
+  confirmBtn.click();
+
+  const loadingBtn = button(p.view, 'Desfazendo treino…');
+  assert.ok(loadingBtn, 'shows loading label while undo is in flight');
+  assert.equal(loadingBtn.disabled, true);
+  assert.equal(loadingBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(button(p.view, 'Cancelar').disabled, true);
+  assert.equal(button(p.view, 'Voltar à ficha').disabled, true);
+
+  // Second click while loading must not fire a duplicate POST
+  loadingBtn.click();
+  await flush(1);
+  assert.equal(p.calls.filter((c) => c.url.endsWith('/undo')).length, 1);
+
+  resolveUndo();
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino desfeito');
+  assert.equal(button(p.view, 'Desfazer treino'), undefined);
+
+  // GET /api/workouts/{id} returning status=undone finishes cleanly as undone without undo button
+  const undoneId = '33333333333333333333333333333333';
+  const payload = C.serializePayload('workout', { date: today(), session: SAMPLE.next, complete: true, exercises: [] }, undoneId);
+  const storage2 = storageWith({
+    ...standaloneDraft(acct, today(), SAMPLE.next, { id: undoneId }),
+    [`shape-standalone:pending:v1:${acct}`]: { id: undoneId, json: payload.json },
+  });
+  const p2 = await bootStandalone({
+    storage: storage2,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === `/api/workouts/${undoneId}`) return jsonRes(200, { status: 'undone' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.equal(p2.doc.getElementById('standalone-title').textContent, 'Treino desfeito');
+  assert.equal(button(p2.view, 'Desfazer treino'), undefined);
+});
+
+test('standalone workout undo: handles offline, network error, 5xx, 409/404 and 401 without corrupting other drafts', async () => {
+  const acct = 'luan';
+  const otherSession = SAMPLE.sessions[1];
+  const otherDraftKey = Object.keys(standaloneDraft(acct, today(), otherSession))[0];
+
+  // 1) Offline before click, then network rejection, then 500, then 409 not_latest
+  const subId = '44444444444444444444444444444444';
+  let mode = 'network';
+  const storage = storageWith({
+    ...standaloneDraft(acct, today(), SAMPLE.next, { id: subId }),
+    ...standaloneDraft(acct, today(), otherSession, { cards: notedCards('outro rascunho') }),
+  });
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId}/undo`) {
+        if (mode === 'network') throw new Error('network down');
+        if (mode === '500') return jsonRes(500, { error: 'boom' });
+        if (mode === '503') return jsonRes(503, { status: 'uncertain' });
+        if (mode === '409') return jsonRes(409, { status: 'rejected', code: 'not_latest' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  submitWorkout(p);
+  await flush();
+  const otherBefore = storage.getItem(otherDraftKey);
+  assert.equal(JSON.parse(otherBefore).cards[0].note, 'outro rascunho');
+
+  // Offline check: does not call fetch
+  p.ctx.navigator.onLine = false;
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  assert.equal(p.calls.filter((c) => c.url.endsWith('/undo')).length, 0, 'offline blocks undo request');
+  assert.match(p.view.querySelector('[role="alert"]').textContent, /Sem conexão/i);
+  assert.ok(button(p.view, 'Desfazer treino'), 'undo remains available once back online');
+
+  // Network error
+  p.ctx.navigator.onLine = true;
+  mode = 'network';
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.match(p.view.querySelector('[role="alert"]').textContent, /Sem conexão/i);
+  assert.ok(button(p.view, 'Desfazer treino'));
+
+  // 500 error
+  mode = '500';
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.match(p.view.querySelector('[role="alert"]').textContent, /Erro no servidor/i);
+  assert.ok(button(p.view, 'Desfazer treino'));
+
+  // 503 uncertain
+  mode = '503';
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.match(p.view.querySelector('[role="alert"]').textContent, /Não foi possível confirmar/i);
+  assert.ok(button(p.view, 'Desfazer treino'));
+
+  // 409 not_latest -> marks unavailable and hides undo button
+  mode = '409';
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.match(p.view.querySelector('[role="alert"]').textContent, /registro mais recente/i);
+  assert.equal(button(p.view, 'Desfazer treino'), undefined);
+  assert.equal(storage.getItem(otherDraftKey), otherBefore, 'other draft untouched across undo errors');
+
+  // 2) 404 not found -> unavailable
+  const subId404 = '55555555555555555555555555555555';
+  const p404 = await bootStandalone({
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId404 })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId404}/undo`) return jsonRes(404, { status: 'rejected', code: 'unavailable' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  submitWorkout(p404);
+  await flush();
+  button(p404.view, 'Desfazer treino').click();
+  button(p404.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.match(p404.view.querySelector('[role="alert"]').textContent, /não está mais disponível/i);
+  assert.equal(button(p404.view, 'Desfazer treino'), undefined);
+
+  // 3) 401 unauthorized -> locks standalone session without losing drafts
+  const subId401 = '66666666666666666666666666666666';
+  const storage401 = storageWith({
+    ...standaloneDraft(acct, today(), SAMPLE.next, { id: subId401 }),
+    ...standaloneDraft(acct, today(), otherSession, { cards: notedCards('rascunho seguro') }),
+  });
+  const p401 = await bootStandalone({
+    storage: storage401,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId401}/undo`) return jsonRes(401, { status: 'rejected', code: 'session' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  submitWorkout(p401);
+  await flush();
+  const other401Before = storage401.getItem(otherDraftKey);
+  assert.equal(JSON.parse(other401Before).cards[0].note, 'rascunho seguro');
+  button(p401.view, 'Desfazer treino').click();
+  button(p401.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.equal(p401.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.match(p401.view.textContent, /sessão expirou/i);
+  assert.equal(storage401.getItem(otherDraftKey), other401Before, 'drafts preserved after 401 on undo');
+});
+
+test('standalone offline queue never exposes or invokes undo for unsynced workouts', async () => {
+  const acct = 'luan';
+  const subId = '77777777777777777777777777777777';
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId }));
+  const p = await bootStandalone({
+    storage,
+    online: false,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  submitWorkout(p);
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Aguardando conexão');
+  assert.equal(button(p.view, 'Desfazer treino'), undefined, 'unsynced queued workout never offers undo');
+  assert.equal(p.calls.filter((c) => c.url.includes('/undo')).length, 0);
+});
+
+test('Telegram mode is unaffected and never renders standalone undo controls or calls /undo', async () => {
+  const fetchCalls = [];
+  const app = await boot({
+    globals: {
+      fetch: async (url) => { fetchCalls.push(url); return jsonRes(200, {}); },
+    },
+  });
+  const repeatBtn = app.doc.querySelector('.repeat');
+  assert.ok(repeatBtn, 'repeat button available in Telegram workout form');
+  repeatBtn.click();
+  app.press();
+  app.timers.run(1000);
+  app.press();
+  await flush();
+  assert.equal(app.tg.sent.length, 1, 'Telegram mode still sends via sendData');
+  assert.equal(button(app.doc, 'Desfazer treino'), undefined);
+  assert.equal(fetchCalls.filter((u) => String(u).includes('/undo')).length, 0);
+});

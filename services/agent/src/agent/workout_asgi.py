@@ -115,6 +115,11 @@ class Journal:
                     digest TEXT NOT NULL,
                     status TEXT NOT NULL CHECK (status IN ('saved', 'uncertain', 'rejected'))
                 );
+                CREATE TABLE IF NOT EXISTS workout_undo (
+                    submission TEXT PRIMARY KEY REFERENCES workouts(id),
+                    write_id TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('available','uncertain','undone'))
+                );
             """)
             db.execute(
                 "INSERT OR IGNORE INTO account (singleton, id, sheet_url_hash) VALUES (1, ?, ?)",
@@ -176,17 +181,50 @@ class Journal:
     @staticmethod
     def _receipt(db: sqlite3.Connection, submission: str, digest: str) -> tuple[str, bool]:
         recorded, status = db.execute(
-            "SELECT digest, status FROM workouts WHERE id = ?", (submission,)
+            """
+            SELECT w.digest, CASE WHEN u.state = 'undone' THEN 'undone' ELSE w.status END
+            FROM workouts w
+            LEFT JOIN workout_undo u ON u.submission = w.id
+            WHERE w.id = ?
+            """,
+            (submission,),
         ).fetchone()
         return status, recorded == digest
 
-    def finish(self, submission: str, status: str) -> None:
+    def finish(self, submission: str, status: str, write_id: str | None = None) -> None:
         with self.connect() as db:
             db.execute("UPDATE workouts SET status = ? WHERE id = ?", (status, submission))
+            if status == "saved" and write_id:
+                db.execute("INSERT INTO workout_undo VALUES (?, ?, 'available')", (submission, write_id))
+
+    def claim_undo(self, submission: str) -> tuple[str, str | None]:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT state, write_id FROM workout_undo WHERE submission = ?", (submission,)
+            ).fetchone()
+            if row is None:
+                return "unavailable", None
+            if row[0] != "available":
+                return row[0], None
+            db.execute("UPDATE workout_undo SET state = 'uncertain' WHERE submission = ?", (submission,))
+            return "claimed", row[1]
+
+    def finish_undo(self, submission: str, state: str) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE workout_undo SET state = ? WHERE submission = ?", (state, submission))
 
     def status(self, submission: str) -> str:
         with self.connect() as db:
-            row = db.execute("SELECT status FROM workouts WHERE id = ?", (submission,)).fetchone()
+            row = db.execute(
+                """
+                SELECT CASE WHEN u.state = 'undone' THEN 'undone' ELSE w.status END
+                FROM workouts w
+                LEFT JOIN workout_undo u ON u.submission = w.id
+                WHERE w.id = ?
+                """,
+                (submission,),
+            ).fetchone()
             return row[0] if row else "missing"
 
 
@@ -412,11 +450,47 @@ async def workouts(request: Request) -> JSONResponse:
         if outcome == "uncertain":
             return _outcome("uncertain")
         status = "saved" if outcome == "committed" else "rejected"
-        await run_in_threadpool(journal.finish, payload.id, status)
+        result = response.get("result")
+        write_id = result.get("writeId") if isinstance(result, dict) else None
+        await run_in_threadpool(
+            journal.finish, payload.id, status, write_id if isinstance(write_id, str) else None
+        )
     except Exception as exc:
         log.warning("Shape pilot workout outcome unavailable: %s", describe(exc))
         return _outcome("uncertain")
     return _outcome(status)
+
+
+async def undo_workout(request: Request) -> JSONResponse:
+    _mutation(request, request.app.state.config)
+    journal = await _authorize(request, check_account=True)
+    submission = request.path_params["submission"]
+    if not SUBMISSION_ID.fullmatch(submission):
+        return _reject(400, "submission_id")
+    if await _body(request):
+        return _reject(422, "undo_payload")
+    state, write_id = await run_in_threadpool(journal.claim_undo, submission)
+    if state == "undone":
+        return _json({"status": "undone"})
+    if state == "uncertain":
+        return _outcome("uncertain")
+    if write_id is None:
+        return _reject(409, state)
+    sheet: SheetClient = request.app.state.sheet
+    response = await sheet.undo(write_id)
+    outcome = write_outcome(response)
+    codes = {
+        error["code"]
+        for error in (response.get("errors") or [])
+        if isinstance(error, dict) and isinstance(error.get("code"), str)
+    }
+    if outcome == "committed" or (outcome == "not_committed" and codes == {"already_undone"}):
+        await run_in_threadpool(journal.finish_undo, submission, "undone")
+        return _json({"status": "undone"})
+    if outcome == "not_committed":
+        await run_in_threadpool(journal.finish_undo, submission, "available")
+        return _reject(409, "not_latest" if codes == {"not_latest"} else "undo_rejected")
+    return _outcome("uncertain")
 
 
 async def workout_status(request: Request) -> JSONResponse:
@@ -471,6 +545,7 @@ app = Starlette(
         Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
+        Route("/api/workouts/{submission}/undo", undo_workout, methods=["POST"]),
     ],
     exception_handlers={RequestError: request_error},
     middleware=[Middleware(BaseHTTPMiddleware, dispatch=server_error)],

@@ -1,5 +1,7 @@
+import asyncio
 import json
 import logging
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -190,6 +192,171 @@ def test_rejection_and_unconfirmed_write_are_durable(setup):
         assert restarted.get("/api/workouts/" + "a" * 32, headers=headers).json() == {"status": "uncertain"}
         assert restarted.post("/api/workouts", json=another, headers=headers).status_code == 503
         assert len(sheet.writes) == 2
+
+
+def test_undo_migrates_old_receipts_without_assigning_write_ids(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE workouts(id TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL)")
+    db.execute("INSERT INTO workouts VALUES ('old', 'hash', 'saved')")
+    db.commit()
+    db.close()
+    journal = workout_asgi.Journal(path, "https://example.test/sheet")
+    assert journal.status("old") == "saved"
+    assert journal.claim_undo("old") == ("unavailable", None)
+
+
+@pytest.mark.parametrize("uncertain", [True, False])
+def test_undo_is_scoped_and_repeat_safe(setup, monkeypatch, uncertain):
+    sheet = Sheet()
+    sheet.outcome = {"ok": True, "result": {"writeId": "sheet-action-11"}}
+    calls = []
+
+    async def undo(write_id):
+        calls.append(write_id)
+        return {"ok": False, "writeState": "unknown"} if uncertain else {"ok": True}
+
+    monkeypatch.setattr(sheet, "undo", undo, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        path = f"/api/workouts/{SUBMISSION}/undo"
+        headers = authenticated(client, sheet)
+        assert client.post("/api/workouts", json=WORKOUT, headers=headers).status_code == 200
+        assert (
+            client.post(path, json={}, headers={**headers, "Origin": "https://wrong.test"}).status_code == 403
+        )
+        assert client.post(path, json={}, headers={**headers, "X-Shape-Account": "other"}).status_code == 409
+        other = "/api/workouts/" + "b" * 32 + "/undo"
+        assert client.post(other, json={}, headers=headers).status_code == 409
+        for _ in range(2):
+            result = client.post(path, json={}, headers=headers)
+            assert result.status_code == (503 if uncertain else 200)
+            assert result.json()["status"] == ("uncertain" if uncertain else "undone")
+        assert calls == ["sheet-action-11"]
+
+
+def test_undo_targets_latest_write_and_handles_external_undo(setup, monkeypatch):
+    sheet = Sheet()
+    calls = []
+    code = "not_latest"
+
+    async def undo(write_id):
+        calls.append(write_id)
+        return {"ok": False, "writeState": "none", "errors": [{"code": code}]}
+
+    monkeypatch.setattr(sheet, "undo", undo, raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = authenticated(client, sheet)
+        latest = "d" * 32
+        for submission in (SUBMISSION, latest):
+            sheet.outcome = {"ok": True, "result": {"writeId": submission + "-sheet"}}
+            assert client.post(
+                "/api/workouts", json={**WORKOUT, "id": submission}, headers=headers
+            ).is_success
+        older = client.post(f"/api/workouts/{SUBMISSION}/undo", json={}, headers=headers)
+        assert older.status_code == 409
+        assert older.json() == {"status": "rejected", "code": "not_latest"}
+        path = f"/api/workouts/{latest}/undo"
+        assert client.post(path, json={}, headers=headers).status_code == 409
+        code = "already_undone"
+        assert client.post(path, json={}, headers=headers).json() == {"status": "undone"}
+        assert client.post(path, json={}, headers=headers).json() == {"status": "undone"}
+        assert calls == [SUBMISSION + "-sheet", latest + "-sheet", latest + "-sheet"]
+
+
+def test_undo_validates_latest_against_sheet_when_confirmations_invert_journal_order(setup):
+    sub_a = "1" * 32
+    sub_b = "2" * 32
+    a_reserved = threading.Event()
+    b_confirmed_gate = asyncio.Event()
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+
+    class InvertedSheet(Sheet):
+        def __init__(self):
+            super().__init__()
+            self.pending: list[str] = []
+
+        async def upsert_workout(self, *args, request_id):
+            self.writes.append((args, request_id))
+            if request_id.endswith(f":{sub_a}"):
+                loop_holder.append(asyncio.get_running_loop())
+                a_reserved.set()
+                await asyncio.wait_for(b_confirmed_gate.wait(), timeout=5)
+                write_id = "write-a"
+            else:
+                write_id = "write-b"
+            self.pending.append(write_id)
+            return {"ok": True, "result": {"writeId": write_id}}
+
+        async def undo(self, write_id):
+            if not self.pending or self.pending[-1] != write_id:
+                return {"ok": False, "writeState": "none", "errors": [{"code": "not_latest"}]}
+            self.pending.pop()
+            return {"ok": True}
+
+    sheet = InvertedSheet()
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = authenticated(client, sheet)
+
+        def post_a():
+            return client.post("/api/workouts", json={**WORKOUT, "id": sub_a}, headers=headers)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future_a = pool.submit(post_a)
+            assert a_reserved.wait(timeout=5)
+            resp_b = client.post("/api/workouts", json={**WORKOUT, "id": sub_b}, headers=headers)
+            assert resp_b.status_code == 200
+            loop_holder[0].call_soon_threadsafe(b_confirmed_gate.set)
+            resp_a = future_a.result(timeout=5)
+            assert resp_a.status_code == 200
+
+        # Journal rowid order is A then B, but Sheet confirmation order is B then A (A is latest).
+        assert sheet.pending == ["write-b", "write-a"]
+        undo_b = client.post(f"/api/workouts/{sub_b}/undo", json={}, headers=headers)
+        assert undo_b.status_code == 409
+        assert undo_b.json() == {"status": "rejected", "code": "not_latest"}
+
+        undo_a = client.post(f"/api/workouts/{sub_a}/undo", json={}, headers=headers)
+        assert undo_a.status_code == 200
+        assert undo_a.json() == {"status": "undone"}
+        assert sheet.pending == ["write-b"]
+
+
+def test_confirmed_undo_updates_status_and_blocks_workout_replay(setup, monkeypatch):
+    sheet = Sheet()
+    sheet.outcome = {"ok": True, "result": {"writeId": "sheet-action-42"}}
+
+    async def undo(_write_id):
+        return {"ok": True}
+
+    monkeypatch.setattr(sheet, "undo", undo, raising=False)
+    status_path = f"/api/workouts/{SUBMISSION}"
+    undo_path = f"/api/workouts/{SUBMISSION}/undo"
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as first:
+        headers = authenticated(first, sheet)
+        assert first.post("/api/workouts", json=WORKOUT, headers=headers).json() == {"status": "saved"}
+        assert first.get(status_path, headers=headers).json() == {"status": "saved"}
+
+        assert first.post(undo_path, json={}, headers=headers).json() == {"status": "undone"}
+        assert first.get(status_path, headers=headers).json() == {"status": "undone"}
+
+        replay = first.post("/api/workouts", json=WORKOUT, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json() == {"status": "undone"}
+
+        changed = {**WORKOUT, "args": {**WORKOUT["args"], "complete": True}}
+        conflict = first.post("/api/workouts", json=changed, headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json() == {"status": "uncertain", "code": "submission_conflict"}
+        assert len(sheet.writes) == 1
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as restarted:
+        headers = authenticated(restarted, sheet)
+        assert restarted.get(status_path, headers=headers).json() == {"status": "undone"}
+        replay_after_restart = restarted.post("/api/workouts", json=WORKOUT, headers=headers)
+        assert replay_after_restart.status_code == 200
+        assert replay_after_restart.json() == {"status": "undone"}
+        assert len(sheet.writes) == 1
 
 
 def test_claim_is_atomic_across_journal_instances(tmp_path):

@@ -10,6 +10,9 @@ const { boot, storageWith, today, SAMPLE, C } = require('./app_harness');
 const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const SESSION_KEY = 'shape-standalone:session:v1';
 
+const queuePrefix = 'shape-standalone:queue:v1:luan:';
+const queuedKeys = (storage) => [...storage.map.keys()].filter(key => key.startsWith(queuePrefix));
+
 const button = (root, text) => root.querySelectorAll('button').find((b) => b.textContent === text);
 
 function jsonRes(status, body) {
@@ -254,7 +257,7 @@ async function bootStandalone(opts = {}) {
     location: { hash: '', search: opts.search !== undefined ? opts.search : (opts.meta ? '' : '?mode=standalone') },
     localStorage: storage,
     sessionStorage,
-    navigator: {},
+    navigator: { onLine: opts.online },
     fetch: fetchImpl,
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     setTimeout: timers.setTimeout,
@@ -280,6 +283,9 @@ async function bootStandalone(opts = {}) {
     storage,
     sessionStorage,
     calls,
+    storageEvent(key) {
+      for (const listener of windowListeners.storage || []) listener({ key, newValue: storage.getItem(key) });
+    },
     pageEvent(type, persisted = false) {
       for (const listener of windowListeners[type] || []) listener({ type, persisted });
     },
@@ -562,8 +568,10 @@ test('uncertain pending state offers explicit exit button that clears pendingKey
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Confirmação pendente');
   const exitBtn = button(p.view, 'Já conferi na planilha — voltar à ficha');
   assert.ok(exitBtn, 'explicit exit button rendered in uncertain state');
+  assert.deepEqual(queuedKeys(storage), [], 'legacy record is not copied into the queue');
   exitBtn.click();
   assert.equal(storage.getItem(`shape-standalone:pending:v1:${acct}`), null, 'pendingKey cleared');
+  assert.deepEqual(queuedKeys(storage), []);
   assert.equal(p.doc.getElementById('dock').hidden, false);
   // Draft id was rotated so the old id will not be resent
   const draftKey = Object.keys(standaloneDraft(acct, today(), SAMPLE.next))[0];
@@ -578,10 +586,14 @@ test('POST /api/workouts 422 finishes as rejected directly without calling check
     storage,
     fetch: async (url, init) => {
       if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
-      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(422, { code: 'invalid_payload' });
+      if (url === '/api/workouts' && init.method === 'POST') {
+        assert.deepEqual(queuedKeys(storage).map(k => JSON.parse(storage.getItem(k)).json), [init.body], 'queued before POST');
+        return jsonRes(422, { code: 'invalid_payload' });
+      }
       throw new Error('unexpected ' + url);
     },
   });
+  assert.deepEqual(queuedKeys(storage), []);
   p.press(); // Revisar treino
   p.timers.run(1000);
   assert.equal(p.review.hidden, false);
@@ -591,6 +603,7 @@ test('POST /api/workouts 422 finishes as rejected directly without calling check
   assert.equal(p.calls.filter((c) => c.url.startsWith('/api/workouts/')).length, 0, 'no GET checkPending on 422');
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino recusado');
   assert.equal(storage.getItem(`shape-standalone:pending:v1:${acct}`), null);
+  assert.deepEqual(queuedKeys(storage), [], 'rejected item leaves the queue');
 
   // Also verify missing state has "Voltar ao rascunho" preserving draft
   const missId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -607,10 +620,12 @@ test('POST /api/workouts 422 finishes as rejected directly without calling check
       throw new Error('unexpected ' + url);
     },
   });
+  assert.deepEqual(queuedKeys(storage2), []);
   const backBtn = button(p2.view, 'Voltar ao rascunho');
   assert.ok(backBtn);
   backBtn.click();
   assert.equal(storage2.getItem(`shape-standalone:pending:v1:${acct}`), null);
+  assert.deepEqual(queuedKeys(storage2), []);
   const draftKey = Object.keys(standaloneDraft(acct, today(), SAMPLE.next))[0];
   assert.ok(storage2.getItem(draftKey), 'draft preserved');
 });
@@ -623,20 +638,26 @@ test('POST /api/workouts 409 submission_conflict preserves draft, skips checkPen
     storage,
     fetch: async (url, init) => {
       if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
-      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(409, { code: 'submission_conflict' });
+      if (url === '/api/workouts' && init.method === 'POST') {
+        assert.deepEqual(queuedKeys(storage), [queuePrefix + origId], 'queued before POST');
+        return jsonRes(409, { code: 'submission_conflict' });
+      }
       throw new Error('unexpected ' + url);
     },
   });
+  assert.deepEqual(queuedKeys(storage), []);
   p.press();
   p.timers.run(1000);
   p.press();
   await flush();
   assert.equal(p.calls.filter((c) => c.url.startsWith('/api/workouts/')).length, 0, 'no checkPending on submission_conflict');
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Conflito no envio');
+  assert.equal(JSON.parse(storage.getItem(queuePrefix + origId)).conflict, true, 'conflict kept in the queue');
   const backBtn = button(p.view, 'Voltar ao rascunho');
   assert.ok(backBtn);
   backBtn.click();
   assert.equal(storage.getItem(`shape-standalone:pending:v1:${acct}`), null);
+  assert.deepEqual(queuedKeys(storage), [], 'conflict leaves the queue on return');
   const draftKey = Object.keys(standaloneDraft(acct, today(), SAMPLE.next))[0];
   const savedDraft = JSON.parse(storage.getItem(draftKey));
   assert.ok(savedDraft, 'draft preserved');
@@ -666,18 +687,305 @@ test('POST /api/workouts 409 account locks current tab without overwriting other
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'other', 'other account sessionKey preserved');
 });
 
+
+function submitWorkout(page) {
+  page.press();
+  page.timers.run(1000);
+  page.press();
+}
+
+test('offline submission survives an offline reload and repeated online events drain it once', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  let reachable = true;
+  const fetch = async (url) => {
+    if (!reachable) throw new Error('offline');
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    assert.equal(url, '/api/workouts');
+    return jsonRes(200, { status: 'saved' });
+  };
+  const first = await bootStandalone({ storage, fetch, online: false });
+  submitWorkout(first);
+  assert.equal(first.doc.getElementById('standalone-title').textContent, 'Aguardando conexão');
+  assert.equal(first.calls.length, 1);
+  const [key] = queuedKeys(storage);
+  const entry = JSON.parse(storage.getItem(key));
+  reachable = false;
+  const second = await bootStandalone({ storage, fetch, online: false });
+  assert.match(second.view.textContent, /Aguardando conexão/);
+  reachable = true;
+  second.ctx.navigator.onLine = true;
+  second.pageEvent('online');
+  second.pageEvent('online');
+  await flush();
+  assert.deepEqual(second.calls.filter(c => c.method === 'POST').map(c => c.body), [entry.json]);
+  assert.equal(JSON.parse(entry.json).id, entry.id);
+  assert.match(second.view.textContent, /Sincronizado/);
+  first.storageEvent(key);
+  assert.doesNotMatch(first.view.textContent, /Aguardando conexão/);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('lost response and expired session replay the original payload after login', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  const committed = new Set();
+  let attempts = 0;
+  const p = await bootStandalone({ storage, fetch: async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/session') return jsonRes(200, {});
+    assert.equal(url, '/api/workouts');
+    attempts++;
+    if (attempts === 2) return jsonRes(401, {});
+    committed.add(JSON.parse(init.body).id);
+    if (attempts === 1) throw new Error('lost response');
+    return jsonRes(200, { status: 'saved' });
+  } });
+  submitWorkout(p);
+  await flush();
+  assert.match(p.view.textContent, /Aguardando conexão/);
+  p.pageEvent('online');
+  await flush();
+  assert.match(p.view.textContent, /Entrar no Shape/);
+  assert.equal(queuedKeys(storage).length, 1);
+  p.doc.getElementById('standalone-code').value = 'individual-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  assert.equal(attempts, 3);
+  assert.equal(committed.size, 1);
+  assert.equal(new Set(p.calls.filter(c => c.url === '/api/workouts').map(c => c.body)).size, 1);
+  assert.match(p.view.textContent, /Sincronizado/);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('two tabs observe queued items by storage event and drain only their account', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+  const posts = [];
+  const fetch = async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    posts.push(JSON.parse(init.body).id);
+    return jsonRes(200, { status: 'saved' });
+  };
+  const writer = await bootStandalone({ storage, fetch, online: false });
+  const reader = await bootStandalone({ storage, fetch, online: false });
+  submitWorkout(writer);
+  const [key] = queuedKeys(storage);
+  reader.storageEvent(key);
+  assert.match(reader.view.textContent, /Aguardando conexão/);
+  const first = JSON.parse(storage.getItem(key));
+  const id = 'dddddddddddddddddddddddddddddddd';
+  const second = C.serializePayload('workout', { date: today(), session: SAMPLE.sessions[1], complete: true, exercises: [] }, id);
+  storage.setItem(queuePrefix + id, JSON.stringify({ id, json: second.json, created: first.created + 1 }));
+  const foreign = key.replace(':luan:', ':other:');
+  storage.setItem(foreign, JSON.stringify(first));
+  reader.ctx.navigator.onLine = true;
+  reader.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts, [first.id, id]);
+  assert.deepEqual(queuedKeys(storage), []);
+  assert.ok(storage.getItem(foreign));
+});
+
+const DRAFT_KEY = Object.keys(standaloneDraft('luan', today(), SAMPLE.next))[0];
+function notedCards(note) {
+  const cards = C.planCards(SAMPLE, SAMPLE.next);
+  cards[0].sets = [{ kg: '60', reps: '8', rir: '1' }];
+  cards[0].note = note;
+  return cards;
+}
+const noteOf = (json) => JSON.parse(json).args.exercises.find(e => e.note)?.note;
+
+/** Tab A boots with version A; tab B saved version B under the same id before A queued. */
+async function divergentTabs(fetch) {
+  const id = 'e'.repeat(32);
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, { id, cards: notedCards('versão A') }));
+  const a = await bootStandalone({ storage, fetch, online: false });
+  storage.setItem(DRAFT_KEY, JSON.stringify({ v: 1, savedAt: 2, id, date: today(), session: SAMPLE.next, complete: true, cards: notedCards('versão B') }));
+  const b = await bootStandalone({ storage, fetch, online: false });
+  return { id, storage, a, b };
+}
+
+function savingFetch(posts) {
+  return async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    assert.equal(url, '/api/workouts');
+    posts.push(init.body);
+    return jsonRes(200, { status: 'saved' });
+  };
+}
+
+test('two tabs queueing different versions under one id keep both until the user chooses', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  submitWorkout(a);
+  assert.deepEqual(queuedKeys(storage), [queuePrefix + id]);
+  const versionA = JSON.parse(storage.getItem(queuePrefix + id)).json;
+  assert.equal(noteOf(versionA), 'versão A');
+  // Tab B has not seen the storage event and submits its own version of the same draft.
+  submitWorkout(b);
+  assert.equal(b.doc.getElementById('standalone-title').textContent, 'Duas versões deste treino');
+  assert.equal(JSON.parse(storage.getItem(queuePrefix + id)).json, versionA, 'version A untouched');
+  const twinKey = queuedKeys(storage).find(k => k !== queuePrefix + id);
+  const twin = JSON.parse(storage.getItem(twinKey));
+  assert.equal(twin.held, true);
+  assert.notEqual(twin.id, id);
+  assert.equal(noteOf(twin.json), 'versão B');
+  assert.equal(JSON.parse(twin.json).id, twin.id);
+  // A held version is never sent on its own, even when the connection comes back.
+  b.ctx.navigator.onLine = true;
+  b.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  assert.match(b.view.textContent, /Duas versões deste treino/);
+  button(b.view, 'Enviar esta versão também').click();
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A', 'versão B']);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('choosing only the queued version sends it and keeps the other tab edits as a draft', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  submitWorkout(a);
+  submitWorkout(b);
+  b.ctx.navigator.onLine = true;
+  button(b.view, 'Manter só a versão da fila').click();
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  assert.deepEqual(queuedKeys(storage), []);
+  const draft = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(draft.cards[0].note, 'versão B', 'tab B edits survive');
+  assert.notEqual(draft.id, id);
+});
+
+test('saving a queued version never clears a different draft that shares its id', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  submitWorkout(a);
+  // Tab B drains the item tab A queued while still holding its own edits under the same id.
+  b.ctx.navigator.onLine = true;
+  b.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  assert.deepEqual(queuedKeys(storage), []);
+  const draft = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(draft.cards[0].note, 'versão B', 'tab B edits survive the cleanup');
+  assert.notEqual(draft.id, id, 'kept draft gets a new id so it is not a replay');
+
+  // Same cleanup from the sending tab: a late save from another tab under the old id survives.
+  const posts2 = [];
+  const solo = await divergentTabs(savingFetch(posts2));
+  submitWorkout(solo.a);
+  solo.storage.setItem(DRAFT_KEY, JSON.stringify({ v: 1, savedAt: 3, id: solo.id, date: today(), session: SAMPLE.next, complete: true, cards: notedCards('versão B') }));
+  solo.a.ctx.navigator.onLine = true;
+  solo.a.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts2.map(noteOf), ['versão A']);
+  const kept = JSON.parse(solo.storage.getItem(DRAFT_KEY));
+  assert.equal(kept.cards[0].note, 'versão B');
+  assert.notEqual(kept.id, solo.id);
+});
+
+test('a sent draft that still matches the saved payload is cleared', async () => {
+  const posts = [];
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, { cards: notedCards('única') }));
+  const p = await bootStandalone({ storage, fetch: savingFetch(posts) });
+  submitWorkout(p);
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['única']);
+  assert.equal(storage.getItem(DRAFT_KEY), null);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
+test('draining a queued version never writes a stale tab copy over a newer edit in the draft slot', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  // Tab A queues version A offline, goes back to the form and keeps editing (version C, same id).
+  submitWorkout(a);
+  storage.setItem(DRAFT_KEY, JSON.stringify({ v: 1, savedAt: 5, id, date: today(), session: SAMPLE.next, complete: true, cards: notedCards('versão C') }));
+  // Tab B still holds its older version B in memory and drains the queue.
+  b.ctx.navigator.onLine = true;
+  b.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  const slot = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(slot.cards[0].note, 'versão C', 'the newest unsent edit survives the cleanup');
+  assert.notEqual(slot.id, id, 'kept draft gets a new id so it is not a replay');
+
+  // Both tabs closed; a new tab reopens from storage with the connection up.
+  const reopened = await bootStandalone({ storage, fetch: savingFetch(posts), online: true });
+  reopened.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A'], 'nothing is sent again on reopen');
+  assert.deepEqual(queuedKeys(storage), []);
+  const draft = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(draft.cards[0].note, 'versão C');
+  assert.equal(draft.id, slot.id);
+});
+
+test('two divergent versions survive closing both tabs: queued one sent once, held one waits for a choice', async () => {
+  const posts = [];
+  const { id, storage, a, b } = await divergentTabs(savingFetch(posts));
+  submitWorkout(a);
+  submitWorkout(b);
+  const heldKey = queuedKeys(storage).find(k => k !== queuePrefix + id);
+  // Both tabs closed before reconnecting; a new tab reopens online.
+  const reopened = await bootStandalone({ storage, fetch: savingFetch(posts), online: true });
+  reopened.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A'], 'only the queued version is sent, once');
+  assert.deepEqual(queuedKeys(storage), [heldKey], 'held version still on the device');
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].note, 'versão B', 'tab B draft kept');
+  assert.equal(reopened.doc.getElementById('standalone-title').textContent, 'Duas versões deste treino');
+  // The sheet keeps one record per date and session: the choice must not promise two records.
+  assert.match(reopened.view.textContent, /substitui/);
+  assert.doesNotMatch(reopened.view.textContent, /Enviar as duas versões/);
+  button(reopened.view, 'Manter só a versão da fila').click();
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['versão A']);
+  assert.deepEqual(queuedKeys(storage), []);
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].note, 'versão B', 'unsent version kept as a draft');
+});
+
+test('a submission conflict on one queued item does not block the next ready item', async () => {
+  const conflictId = 'a'.repeat(32);
+  const readyId = 'b'.repeat(32);
+  const first = C.serializePayload('workout', { date: today(), session: SAMPLE.next, complete: true, exercises: [] }, conflictId);
+  const second = C.serializePayload('workout', { date: today(), session: SAMPLE.sessions[1], complete: true, exercises: [] }, readyId);
+  const storage = storageWith({
+    [queuePrefix + conflictId]: { id: conflictId, json: first.json, created: 1 },
+    [queuePrefix + readyId]: { id: readyId, json: second.json, created: 2 },
+  });
+  const posts = [];
+  const p = await bootStandalone({ storage, fetch: async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    assert.equal(url, '/api/workouts');
+    const id = JSON.parse(init.body).id;
+    posts.push(id);
+    return id === conflictId ? jsonRes(409, { code: 'submission_conflict' }) : jsonRes(200, { status: 'saved' });
+  } });
+  await flush();
+  assert.deepEqual(posts, [conflictId, readyId]);
+  assert.deepEqual(queuedKeys(storage), [queuePrefix + conflictId]);
+  assert.equal(JSON.parse(storage.getItem(queuePrefix + conflictId)).conflict, true);
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Conflito no envio');
+});
+
 test('saving from review replaces a corrupt pending record and sends the workout once', async () => {
   const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
   const p = await bootStandalone({ storage, fetch: async (url, init) => {
     if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
-    if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+    if (url === '/api/workouts' && init.method === 'POST') {
+      assert.equal(queuedKeys(storage).length, 1, 'queued before POST');
+      return jsonRes(200, { status: 'saved' });
+    }
     throw new Error('unexpected ' + url);
   } });
   p.press();
   p.timers.run(1000);
   storage.setItem('shape-standalone:pending:v1:luan', '{}');
+  assert.deepEqual(queuedKeys(storage), []);
   p.press();
   await flush();
+  assert.deepEqual(queuedKeys(storage), [], 'saved item leaves the queue');
   assert.deepEqual(p.calls.filter(c => c.url.startsWith('/api/workouts')).map(c => [c.method, c.url]),
     [['POST', '/api/workouts']]);
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');

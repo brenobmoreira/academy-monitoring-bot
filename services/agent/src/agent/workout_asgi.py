@@ -315,7 +315,8 @@ def _exercise_key(name: str) -> str:
 async def exercise_history(request: Request) -> JSONResponse:
     await _authorize(request)
     query = request.query_params
-    name = query.get("name", "").strip()
+    raw_name = query.get("name", "")
+    name = "".join(" " if unicodedata.category(c) == "Zs" else c for c in raw_name).strip(" ")
     limit = query.get("limit", "5")
     if (
         set(query) - {"name", "limit"}
@@ -329,6 +330,15 @@ async def exercise_history(request: Request) -> JSONResponse:
 
     sheet: SheetClient = request.app.state.sheet
     response = await sheet.exercise_history(name, int(limit))
+    errors = response.get("errors")
+    if response.get("ok") is False and isinstance(errors, list) and len(errors) == 1:
+        error = errors[0]
+        if (
+            isinstance(error, dict)
+            and error.get("code") == "not_in_catalog"
+            and error.get("path") == "args.name"
+        ):
+            return _reject(404, "unknown_exercise")
     result = response.get("result")
     if (
         response.get("ok") is not True
@@ -437,6 +447,8 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
 
 @asynccontextmanager
 async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
+    # The pilot uses exercise names in query strings, including unauthorized requests.
+    logging.getLogger("uvicorn.access").disabled = True
     install()
     logging.getLogger("httpx").setLevel(logging.WARNING)
     config = PilotConfig.from_env()

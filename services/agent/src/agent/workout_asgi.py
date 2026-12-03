@@ -181,7 +181,13 @@ class Journal:
     @staticmethod
     def _receipt(db: sqlite3.Connection, submission: str, digest: str) -> tuple[str, bool]:
         recorded, status = db.execute(
-            "SELECT digest, status FROM workouts WHERE id = ?", (submission,)
+            """
+            SELECT w.digest, CASE WHEN u.state = 'undone' THEN 'undone' ELSE w.status END
+            FROM workouts w
+            LEFT JOIN workout_undo u ON u.submission = w.id
+            WHERE w.id = ?
+            """,
+            (submission,),
         ).fetchone()
         return status, recorded == digest
 
@@ -201,11 +207,6 @@ class Journal:
                 return "unavailable", None
             if row[0] != "available":
                 return row[0], None
-            latest = db.execute(
-                "SELECT id FROM workouts WHERE status != 'rejected' ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            if latest != (submission,):
-                return "not_latest", None
             db.execute("UPDATE workout_undo SET state = 'uncertain' WHERE submission = ?", (submission,))
             return "claimed", row[1]
 
@@ -215,7 +216,15 @@ class Journal:
 
     def status(self, submission: str) -> str:
         with self.connect() as db:
-            row = db.execute("SELECT status FROM workouts WHERE id = ?", (submission,)).fetchone()
+            row = db.execute(
+                """
+                SELECT CASE WHEN u.state = 'undone' THEN 'undone' ELSE w.status END
+                FROM workouts w
+                LEFT JOIN workout_undo u ON u.submission = w.id
+                WHERE w.id = ?
+                """,
+                (submission,),
+            ).fetchone()
             return row[0] if row else "missing"
 
 

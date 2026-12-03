@@ -3118,9 +3118,22 @@
         }
       }
     } catch (e) { /* Storage unavailable. */ }
+    // Items waiting for a decision (conflict, two versions) never hold back items ready to send.
     return entries.sort(function (a, b) {
-      return Number(!!a.conflict) - Number(!!b.conflict) || a.created - b.created;
+      return Number(needsDecision(a)) - Number(needsDecision(b)) || a.created - b.created;
     })[0] || null;
+  }
+
+  function needsDecision(entry) { return !!(entry.conflict || entry.held); }
+
+  /** Whether a workout draft still holds exactly what a queued entry sends (same id and payload). */
+  function draftSends(d, entry) {
+    if (!d || d.id !== entry.id || !Array.isArray(d.cards)) return false;
+    try {
+      var built = C.buildWorkout({ date: d.date, session: d.session, complete: !!d.complete, cards: d.cards }, S.catalog, { today: S.today });
+      var payload = built && built.args ? C.serializePayload('workout', built.args, d.id) : null;
+      return !!payload && payload.json === entry.json;
+    } catch (e) { return false; }
   }
 
   function resumeQueue(offline) {
@@ -3128,6 +3141,7 @@
     pending = readPending();
     if (!pending) return;
     if (pending.conflict) showPending('conflict');
+    else if (pending.held) showPending('divergent');
     else if (!pending.queued) {
       showPending('uncertain');
       if (!offline) checkPending();
@@ -3408,6 +3422,12 @@
       controls = h('div', { class: 'standalone-actions' },
         h('button', { type: 'button', class: 'btn-primary', text: 'Tentar salvar novamente', onclick: savePending }),
         h('button', { type: 'button', class: 'btn-soft', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(false); } }));
+    } else if (status === 'divergent') {
+      title = 'Duas versões deste treino';
+      message = 'Outra aba já colocou na fila uma versão diferente deste treino. As duas estão guardadas neste dispositivo. Escolha o que enviar.';
+      controls = h('div', { class: 'standalone-actions' },
+        h('button', { type: 'button', class: 'btn-primary', text: 'Enviar as duas versões', onclick: releaseHeld }),
+        h('button', { type: 'button', class: 'btn-soft', text: 'Enviar só a versão da fila', onclick: function () { clearPendingAndReturn(false); } }));
     } else if (status === 'conflict') {
       controls = h('div', { class: 'standalone-actions' },
         h('button', { type: 'button', class: 'btn-primary', text: 'Voltar ao rascunho', onclick: function () { clearPendingAndReturn(true); } }));
@@ -3426,10 +3446,21 @@
     var key = formKey(payload.args.date, payload.args.session);
     var draft = S.workout.forms[key];
     var editable = draft && draft.id === pending.id;
-    if (status === 'saved' && editable) {
-      var persisted = localRead(store.workoutKey(draft.date, draft.session));
-      if (persisted && persisted.id === pending.id) store.clearWorkout(draft.date, draft.session);
-      delete S.workout.forms[key];
+    if (status === 'saved') {
+      // Only a draft that still holds exactly the saved payload is done. Another tab may have
+      // edited the same draft (same id) before its edits reached us: keep that version as a new draft.
+      var draftKey = store.workoutKey(payload.args.date, payload.args.session);
+      var persisted = localRead(draftKey);
+      if (draftSends(persisted, pending)) store.clearWorkout(payload.args.date, payload.args.session);
+      else if (persisted && persisted.id === pending.id) {
+        persisted.id = C.newSubmissionId();
+        localWrite(draftKey, persisted);
+      }
+      if (editable && draftSends(draft, pending)) delete S.workout.forms[key];
+      else if (editable) {
+        draft.id = C.newSubmissionId();
+        saveDraft();
+      }
     } else if (status === 'rejected' && editable) {
       draft.id = C.newSubmissionId();
       saveDraft();
@@ -3458,9 +3489,19 @@
     if (!payload || !payload.ok || payload.json !== json) { showForm(); goReview(); return; }
     var entry = { id: currentId(), json: json, queued: true, created: Date.now() };
     var existing = readEntry(pendingKey()) || readEntry(pendingStorageKey(entry));
+    if (existing && existing.queued && existing.json !== json) {
+      // Another tab queued a different version of this draft under the same id before its
+      // storage event reached us. Keep both: this version goes under a new id, held until the
+      // user chooses what to send.
+      form().id = C.newSubmissionId();
+      var twin = C.serializePayload('workout', result.args, currentId());
+      entry = { id: currentId(), json: twin.json, queued: true, created: Date.now(), held: true };
+      existing = null;
+    }
     if (existing) {
       pending = existing;
       if (existing.conflict) showPending('conflict');
+      else if (existing.held) showPending('divergent');
       else if (existing.queued && navigator.onLine !== false) savePending();
       else showPending(existing.queued ? 'waiting' : 'uncertain');
       return;
@@ -3471,8 +3512,21 @@
       return;
     }
     pending = entry;
-    if (navigator.onLine === false) showPending('waiting');
+    if (entry.held) showPending('divergent');
+    else if (navigator.onLine === false) showPending('waiting');
     else savePending();
+  }
+
+  /** The user chose to send both versions of a draft: release the held one into the queue. */
+  function releaseHeld() {
+    if (!pending || !pending.held || standaloneBusy) return;
+    var released = { id: pending.id, json: pending.json, queued: true, created: pending.created };
+    if (!localWrite(pendingStorageKey(released), released)) {
+      say('alert', 'Não consegui atualizar a fila neste dispositivo. Verifique o armazenamento do navegador.');
+      return;
+    }
+    pending = released;
+    resumeQueue(false);
   }
 
   function checkPending() { resolvePending(false); }
@@ -3517,8 +3571,9 @@
         lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
       } else if (write && err && err.status === 409 && err.code === 'submission_conflict') {
         pending.conflict = true;
-        localWrite(pendingStorageKey(pending), pending);
-        showPending('conflict');
+        // Marked in storage, the conflict waits for the user while the next ready item is sent.
+        if (pending.queued && localWrite(pendingStorageKey(pending), pending)) resumeQueue(false);
+        else showPending('conflict');
       } else if (write && err && standRejectStatus(err.status)) {
         finishPending('rejected');
       } else if (write && err && err.status === 503) checkPending();

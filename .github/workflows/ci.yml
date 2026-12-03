@@ -18,12 +18,17 @@ jobs:
     outputs:
       sheet: ${{ steps.filter.outputs.sheet }}
       agent: ${{ steps.filter.outputs.agent }}
+      backup: ${{ steps.filter.outputs.backup }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
+            backup:
+              - 'scripts/*backup*shape*'
+              - 'scripts/systemd/shape-pilot-backup.*'
+              - '.github/workflows/ci.yml'
             sheet:
               - 'apps/sheet/**'
               - 'apps/sheet4/**'
@@ -40,6 +45,27 @@ jobs:
               - 'apps/sheet4/test/fakes.js'
               - 'apps/sheet4/test/food_helpers.js'
               - '.github/workflows/ci.yml'
+
+  backup:
+    needs: changes
+    if: needs.changes.outputs.backup == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/test_backup_shape_pilot.py
+      - name: Run the backup unit with a closed WAL database
+        run: |
+          sudo useradd --system shape
+          sudo install -d -m 0700 -o shape /var/lib/shape-pilot
+          sudo -u shape sqlite3 /var/lib/shape-pilot/journal.sqlite3 'PRAGMA journal_mode=WAL; CREATE TABLE account(singleton INTEGER); INSERT INTO account VALUES(1);'
+          sudo test ! -e /var/lib/shape-pilot/journal.sqlite3-shm
+          sudo install -D -m 0644 scripts/backup-shape-pilot.py /usr/local/lib/shape/backup-shape-pilot.py
+          sudo install -m 0644 scripts/systemd/shape-pilot-backup.{service,timer} /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start shape-pilot-backup.service
+          snapshot=$(sudo find /var/lib/shape-pilot-backup -name 'journal-*.sqlite3' -type f)
+          test "$(sudo stat -c '%a' "$snapshot")" = 600
+          test "$(sudo sqlite3 -readonly "$snapshot" 'PRAGMA integrity_check; SELECT singleton FROM account;')" = $'ok\n1'
 
   sheet:
     needs: changes

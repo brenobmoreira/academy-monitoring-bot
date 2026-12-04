@@ -601,6 +601,8 @@
       else if (n) say('idle', n + ' de ' + plural(cards().length, 'exercício', 'exercícios') + ' com séries.');
       else say('idle', S.workout.session + ': registre série por série.');
     } else {
+      if (standalone && nutritionState === 'loading') { say('thinking', 'Carregando alimentos e saldo do dia…'); return; }
+      if (standalone && nutritionState === 'error') { say('alert', (nutritionError && nutritionError.message) || 'Não foi possível carregar os alimentos.'); return; }
       var k = S.food.items.length;
       if (r.args) say('happy', S.food.meal + ', ' + plural(k, 'item', 'itens') + '. Pode revisar.');
       else if (!k && S.food.waterAdd > 0) say('happy', C.formatWaterDelta(S.food.waterAdd) + ' de água pronto para revisar.');
@@ -661,7 +663,8 @@
       var f = S.workout.forms[k];
       store.saveWorkout({ id: standalone ? draftId(f) : f.id, date: f.date, session: f.session, complete: f.complete, cards: f.cards, savedAt: f.touchedAt });
     });
-    if (!standalone) store.saveFood({ id: S.food.id, date: S.food.date, meal: S.food.meal, items: S.food.items });
+    var foodId = standalone && !C.foodFormEmpty(S.food) ? draftId(S.food) : S.food.id;
+    store.saveFood({ id: foodId, date: S.food.date, meal: S.food.meal, items: S.food.items });
   }
 
   /** Before clearing what was sent, keep it in the "last sent" history (5 entries). */
@@ -756,6 +759,12 @@
 
   function updateMainForForm() {
     if (isVoiceActive()) return;
+    if (standalone && S.view === 'food' && nutritionState !== 'ready') {
+      hideMain();
+      setSecondary(null);
+      syncVoiceDock();
+      return;
+    }
     var label;
     var handler = goReview;
     if (S.view === 'workout') {
@@ -829,7 +838,10 @@
     if (reaction && !opts.quiet) { syncProgress(); react(reaction); }
     else if (!opts.quiet && (structural || S.showErrors)) updateMood(); else syncProgress();
     syncBody();
-    if (S.view === 'food') syncNutrition();
+    if (S.view === 'food') {
+      clearNutritionStatusNotice();
+      syncNutrition();
+    }
   }
 
   /* chrome: tabs and dates ------------------------------------------------------------------- */
@@ -863,13 +875,16 @@
 
   Array.prototype.forEach.call(els.tabs, function (t) {
     t.addEventListener('click', function () {
-      if (isVoiceActive()) return;
+      if (isVoiceActive() || (standalone && (standaloneBusy || nutritionSubmitting))) return;
       var v = t.getAttribute('data-view');
       if (v === S.view || (S.catalog.view && S.catalog.view !== v)) return;
       if (v !== 'workout') stopRest(true);
       S.view = v;
       S.showErrors = false;
+      nutritionStatusNotice = '';
+      if (standalone) syncStandaloneConnection();
       haptic('select');
+      if (standalone && v === 'food') ensureStandaloneNutrition(false, false);
       render();
       motion('viewIn', els.view, v === 'food' ? 1 : -1); // Refeição sits to the right of Treino
       scheduleSave();
@@ -1676,6 +1691,7 @@
   function stepWater(deltaL) {
     wake();
     cancelReview();
+    clearNutritionStatusNotice();
     S.food.waterRestored = false;
     if (S.food.waterLegacyL !== null) {
       S.food.waterLegacyL = null;
@@ -1805,10 +1821,32 @@
 
   function renderFood() {
     var f = S.food;
+    if (standalone && nutritionState !== 'ready') {
+      var loading = nutritionState !== 'error';
+      var stateHead = h('div', { class: 'view-head' },
+        h('h1', { class: 'view-title', text: 'Refeição' }),
+        h('p', { class: 'view-sub', text: loading ? 'Carregando catálogo nutricional…' : 'Não foi possível carregar os alimentos.' }));
+      var stateBody = loading
+        ? h('section', { class: 'standalone-nutrition-state is-loading', role: 'status', 'aria-busy': 'true' },
+          h('p', { class: 'standalone-nutrition-state-text', text: 'Carregando alimentos e saldo do dia…' }))
+        : h('section', { class: 'standalone-nutrition-state is-error', role: 'alert' },
+          h('p', { class: 'standalone-nutrition-state-text', text: (nutritionError && nutritionError.message) || 'Não foi possível carregar os alimentos agora. Tente novamente.' }),
+          h('button', {
+            type: 'button',
+            class: 'btn-soft standalone-nutrition-retry',
+            text: 'Tentar novamente',
+            onclick: function () { ensureStandaloneNutrition(true, false); },
+          }));
+      els.view.replaceChildren(stateHead, stateBody);
+      return;
+    }
     if (!f.compose) f.compose = freshCompose();
     var head = h('div', { class: 'view-head' },
       h('h1', { class: 'view-title', text: f.meal || 'Refeição' }),
       h('p', { class: 'view-sub', text: f.items.length ? plural(f.items.length, 'item', 'itens') + ' no prato' : 'Escolha a refeição e monte o prato.' }));
+    var savedStatus = standalone && nutritionStatusNotice
+      ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: nutritionStatusNotice })
+      : null;
     var balanceBox = h('section', { id: 'daily-balance', class: 'balance-card', 'aria-label': 'Saldo do dia e hidratação' });
 
     var meals = h('div', { class: 'chip-wrap', role: 'radiogroup', 'aria-label': 'Refeição' }, S.catalog.meals.map(function (m) {
@@ -1844,7 +1882,9 @@
         : status === 'values_unavailable' ? 'Valores da tabela indisponíveis; soma parcial.' : '' });
     notice.hidden = !status || status === 'ready';
     var total = h('p', { id: 'meal-nutrition', class: 'meal-nutrition', 'aria-live': 'polite', 'aria-atomic': 'true' });
-    els.view.replaceChildren(head, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset);
+    var foodNodes = [head, savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset]
+      .filter(function (node) { return !!node; });
+    els.view.replaceChildren.apply(els.view, foodNodes);
     syncNutrition();
     if (isVoiceActive()) setFormLocked(true);
   }
@@ -2292,7 +2332,7 @@
     var p = C.serializePayload('water', r.args, currentWaterId());
     if (!p.ok) {
       haptic('error');
-      say('alert', 'Passou do limite do Telegram.');
+      say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + '.');
       return;
     }
     S.showErrors = false;
@@ -2460,7 +2500,13 @@
     if (reviewOrb) perch(reviewOrb, { mode: 'stage' });
 
     if (standalone) {
-      setMain('Salvar treino', function () { submitStandalone(p.json); });
+      var saveLabel = view === 'workout' ? 'Salvar treino' : view === 'water' ? 'Salvar água' : 'Salvar refeição';
+      if (els.dockPrimary) els.dockPrimary.removeAttribute('aria-busy');
+      if (els.dockSecondary) els.dockSecondary.disabled = false;
+      setMain(saveLabel, function () {
+        if (view === 'workout') submitStandalone(p.json);
+        else submitStandaloneNutrition(view, p.json);
+      });
       setSecondary('Editar', showForm);
     } else if (inTelegram) {
       setMain('Enviar ao bot', function () { send(p.json); });
@@ -3280,8 +3326,331 @@
   var queueRetryTimer = null;
   var queueRetryDelay = 5000;
   var standaloneBusy = false;
+  var standaloneOffline = false;
   var sessionControls;
+  var nutritionCache = { owner: '', raw: null };
+  var nutritionState = 'idle'; // 'idle' | 'loading' | 'ready' | 'error'
+  var nutritionError = null;
+  var nutritionReqSeq = 0;
+  var nutritionGen = 0;
+  var nutritionSubmitting = false;
+  var nutritionStatusNotice = '';
   var EXERCISE_HISTORY_LIMIT = 5;
+
+  function clearStandaloneNutrition() {
+    nutritionCache = { owner: '', raw: null };
+    nutritionState = 'idle';
+    nutritionError = null;
+    nutritionReqSeq++;
+    nutritionGen++;
+    nutritionSubmitting = false;
+    nutritionStatusNotice = '';
+  }
+
+  function clearNutritionStatusNotice() {
+    if (!nutritionStatusNotice) return;
+    nutritionStatusNotice = '';
+    var noticeEl = els.view && els.view.querySelector ? els.view.querySelector('.standalone-nutrition-status') : null;
+    if (noticeEl && noticeEl.parentNode) noticeEl.parentNode.removeChild(noticeEl);
+  }
+
+  function syncStandaloneConnection() {
+    if (!sessionControls) return;
+    var statusEl = sessionControls.querySelector('.standalone-connection');
+    if (!statusEl) return;
+    statusEl.textContent = standaloneOffline
+      ? 'Ficha offline · rascunho neste dispositivo'
+      : (S.view === 'food' ? 'Refeição' : 'Treino');
+  }
+
+  function applyNutritionCatalog(raw) {
+    var merged = Object.assign({}, raw);
+    delete merged.view;
+    var normalized = C.normalizeCatalog(merged);
+    normalized.view = '';
+    S.catalog = normalized;
+    canonicalizeFoodItems();
+  }
+
+  function ensureStandaloneNutrition(force, silent) {
+    if (!standalone || !account) return;
+    var owner = account;
+    if (!force && nutritionCache.owner === owner && nutritionCache.raw) {
+      applyNutritionCatalog(nutritionCache.raw);
+      nutritionState = 'ready';
+      nutritionError = null;
+      return;
+    }
+    if (navigator.onLine === false) {
+      if (silent) return;
+      nutritionState = 'error';
+      nutritionError = {
+        message: 'Sem conexão para carregar os alimentos e o saldo do dia. Verifique sua internet e tente novamente.',
+        retryable: true,
+      };
+      if (S.view === 'food' && S.screen === 'form') {
+        renderFood();
+        updateMainForForm();
+        updateMood();
+      }
+      return;
+    }
+    var reqId = ++nutritionReqSeq;
+    var gen = nutritionGen;
+    if (!silent) {
+      nutritionState = 'loading';
+      nutritionError = null;
+      if (S.view === 'food' && S.screen === 'form') {
+        renderFood();
+        updateMainForForm();
+        updateMood();
+      }
+    }
+    standaloneRequest('catalog?include=nutrition', 'GET', undefined, owner).then(function (response) {
+      if (reqId !== nutritionReqSeq || owner !== account) return;
+      if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
+        saveDraft();
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return;
+      }
+      if (!response || !response.catalog) {
+        if (silent) return;
+        nutritionState = 'error';
+        nutritionError = {
+          message: 'Não foi possível carregar os alimentos agora. Tente novamente.',
+          retryable: true,
+        };
+        if (S.view === 'food' && S.screen === 'form') {
+          renderFood();
+          updateMainForForm();
+          updateMood();
+        }
+        return;
+      }
+      if (gen !== nutritionGen) {
+        // A meal or water save settled while this GET was in flight: refetch fresh totals.
+        ensureStandaloneNutrition(true, silent);
+        return;
+      }
+      nutritionCache = { owner: owner, raw: response.catalog };
+      nutritionState = 'ready';
+      nutritionError = null;
+      applyNutritionCatalog(response.catalog);
+      if (S.view === 'food' && S.screen === 'form') {
+        if (silent) {
+          syncNutrition();
+          updateMainForForm();
+        } else {
+          renderFood();
+          updateMainForForm();
+          updateMood();
+        }
+      }
+    }).catch(function (err) {
+      if (reqId !== nutritionReqSeq || owner !== account) return;
+      if (standAuthFailure(err)) {
+        saveDraft();
+        var snapshot = localRead(sessionKey);
+        lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+        return;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        saveDraft();
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return;
+      }
+      if (silent) return;
+      nutritionState = 'error';
+      if (navigator.onLine === false) {
+        nutritionError = {
+          message: 'Sem conexão para carregar os alimentos e o saldo do dia. Verifique sua internet e tente novamente.',
+          retryable: true,
+        };
+      } else if (err && err.status >= 500) {
+        nutritionError = {
+          message: 'Não foi possível carregar os alimentos agora. O servidor está temporariamente indisponível.',
+          retryable: true,
+        };
+      } else {
+        nutritionError = {
+          message: 'Não foi possível carregar os alimentos agora. A resposta demorou ou falhou — tente novamente.',
+          retryable: true,
+        };
+      }
+      if (S.view === 'food' && S.screen === 'form') {
+        renderFood();
+        updateMainForForm();
+        updateMood();
+      }
+    });
+  }
+
+  function showNutritionReviewError(message) {
+    if (!els.review) return;
+    var existing = els.review.querySelector('.standalone-nutrition-error');
+    if (existing) {
+      existing.textContent = message;
+    } else {
+      var alertEl = h('p', { class: 'standalone-nutrition-error', role: 'alert', text: message });
+      var facts = els.review.querySelector('.facts');
+      if (facts && facts.parentNode === els.review) els.review.insertBefore(alertEl, facts);
+      else els.review.appendChild(alertEl);
+    }
+    haptic('error');
+    say('alert', message);
+  }
+
+  function clearNutritionReviewError() {
+    if (!els.review) return;
+    var existing = els.review.querySelector('.standalone-nutrition-error');
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+  }
+
+  function submitStandaloneNutrition(kind, json) {
+    if (nutritionSubmitting || !account) return;
+    if (standaloneBusy) {
+      showNutritionReviewError('Aguarde a sincronização de treinos terminar antes de salvar.');
+      return;
+    }
+    var r = kind === 'water' ? buildWaterState() : build();
+    var id = kind === 'water' ? currentWaterId() : currentId();
+    var p = r.args ? C.serializePayload(kind, r.args, id) : null;
+    if (!p || !p.ok || p.json !== json) {
+      showForm();
+      if (kind === 'water') goWaterReview();
+      else goReview();
+      return;
+    }
+    if (kind === 'food') saveDraft();
+    if (navigator.onLine === false) {
+      showNutritionReviewError(kind === 'water'
+        ? 'Sem conexão para registrar a água. Verifique sua internet e tente novamente.'
+        : 'Sem conexão para salvar a refeição. Seu rascunho continua salvo neste dispositivo; tente novamente quando a internet voltar.');
+      return;
+    }
+
+    var owner = account;
+    var endpoint = kind === 'water' ? 'water' : 'meals';
+    var retryLabel = kind === 'water' ? 'Salvar água' : 'Salvar refeição';
+    nutritionSubmitting = true;
+    standaloneBusy = true;
+    nutritionGen++;
+    clearNutritionReviewError();
+    setMainActive(false);
+    if (els.dockPrimary) {
+      els.dockPrimary.textContent = kind === 'water' ? 'Salvando água…' : 'Salvando refeição…';
+      els.dockPrimary.setAttribute('aria-busy', 'true');
+    }
+    if (els.dockSecondary) els.dockSecondary.disabled = true;
+    say('thinking', kind === 'water' ? 'Salvando água na planilha…' : 'Salvando refeição na planilha…');
+
+    standaloneRequest(endpoint, 'POST', p.json, owner).then(function (result) {
+      if (owner !== account) return;
+      nutritionSubmitting = false;
+      standaloneBusy = false;
+      if (els.dockSecondary) els.dockSecondary.disabled = false;
+      if (els.dockPrimary) els.dockPrimary.removeAttribute('aria-busy');
+
+      if (!result || result.status !== 'saved') {
+        setMain('Tentar novamente', function () { submitStandaloneNutrition(kind, p.json); });
+        showNutritionReviewError(kind === 'water'
+          ? 'Não foi possível confirmar o registro de água — o envio anterior pode já ter sido gravado na planilha. Confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Não foi possível confirmar o registro na planilha — o envio anterior pode já ter sido gravado. Confira o saldo ou a planilha antes de tentar novamente sem alterar os dados.');
+        return;
+      }
+
+      nutritionCache = { owner: '', raw: null };
+      nutritionGen++;
+      if (kind === 'water') {
+        if (r.args.date === S.today && S.catalog) {
+          if (!S.catalog.day) S.catalog.day = { kcal: null, protein: null, carbs: null, fat: null, water: null };
+          if (r.args.waterDeltaL !== undefined && S.catalog.day.water !== null) {
+            S.catalog.day.water = Math.round((S.catalog.day.water + r.args.waterDeltaL) * 100) / 100;
+          } else if (r.args.waterL !== undefined) {
+            S.catalog.day.water = Math.round(r.args.waterL * 100) / 100;
+          }
+        }
+        S.food.waterAdd = 0;
+        S.food.waterId = '';
+        S.food.waterLegacyL = null;
+        S.food.waterRestored = false;
+        nutritionStatusNotice = 'Água salva na planilha.';
+      } else {
+        S.food.items = [];
+        S.food.id = C.newSubmissionId();
+        if (store) store.clearFood();
+        nutritionStatusNotice = 'Refeição salva na planilha.';
+      }
+
+      showForm();
+      haptic('success');
+      say('happy', kind === 'water' ? 'Água salva na planilha!' : 'Refeição salva na planilha!');
+      ensureStandaloneNutrition(true, true);
+    }).catch(function (err) {
+      if (owner !== account) return;
+      nutritionSubmitting = false;
+      standaloneBusy = false;
+      if (els.dockSecondary) els.dockSecondary.disabled = false;
+      if (els.dockPrimary) els.dockPrimary.removeAttribute('aria-busy');
+
+      if (standAuthFailure(err)) {
+        saveDraft();
+        var snapshot = localRead(sessionKey);
+        lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+        return;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        saveDraft();
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return;
+      }
+
+      var nextJson = p.json;
+      var msg;
+      if (err && err.status === 409) {
+        // Divergent body for the same submission ID: rotate ID so a subsequent attempt is clean.
+        if (kind === 'water') S.food.waterId = C.newSubmissionId();
+        else { S.food.id = C.newSubmissionId(); saveDraft(); }
+        var rotated = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
+        if (rotated && rotated.ok) nextJson = rotated.json;
+        msg = 'Este código de envio já foi usado com outros dados e o envio anterior pode já estar na planilha. Confira o saldo ou a planilha antes de reenviar para evitar duplicidade.';
+      } else if (err && standRejectStatus(err.status)) {
+        if (err.code === 'sheet_rejected') {
+          if (kind === 'water') S.food.waterId = C.newSubmissionId();
+          else { S.food.id = C.newSubmissionId(); saveDraft(); }
+          var fresh = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
+          if (fresh && fresh.ok) nextJson = fresh.json;
+        }
+        if (err.status === 413) {
+          msg = 'O envio passou do limite de tamanho permitido. Divida a refeição em duas partes e tente novamente.';
+        } else if (err.code === 'sheet_rejected') {
+          msg = 'A planilha recusou este registro. Volte para conferir os itens e tente novamente.';
+        } else {
+          msg = 'Os dados deste envio foram recusados pelo servidor. Volte para revisar e tente novamente.';
+        }
+      } else if (navigator.onLine === false) {
+        msg = kind === 'water'
+          ? 'Sem conexão para registrar a água. Verifique sua internet e tente novamente.'
+          : 'Sem conexão. Seu rascunho foi preservado; tente novamente quando a internet voltar.';
+      } else if (err && err.status === 503) {
+        msg = kind === 'water'
+          ? 'Não foi possível confirmar o registro de água — o envio anterior pode já ter sido gravado na planilha. Confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Não foi possível confirmar o registro na planilha — o envio anterior pode já ter sido gravado. Confira o saldo ou a planilha antes de tentar novamente sem alterar os dados.';
+      } else if (err && err.status >= 500) {
+        msg = kind === 'water'
+          ? 'Erro temporário no servidor. O registro de água anterior pode já ter sido gravado — confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Erro temporário no servidor. Não foi possível confirmar o registro — o envio anterior pode já ter sido gravado; confira o saldo ou a planilha antes de tentar novamente.';
+      } else {
+        msg = kind === 'water'
+          ? 'Não foi possível confirmar o registro de água — o envio anterior pode já ter sido gravado na planilha. Confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Não foi possível confirmar o registro na planilha — o envio anterior pode já ter sido gravado. Confira o saldo ou a planilha antes de tentar novamente sem alterar os dados.';
+      }
+
+      var btnLabel = (err && (err.status === 409 || standRejectStatus(err.status))) ? retryLabel : 'Tentar novamente';
+      setMain(btnLabel, function () { submitStandaloneNutrition(kind, nextJson); });
+      showNutritionReviewError(msg);
+    });
+  }
   var exerciseHistoryCache = Object.create(null);
   var historyReqSeq = 0;
   // Bumped on every cache clear (save/undo/account change). A request that
@@ -3706,13 +4075,16 @@
     stopRest(true);
     resetExerciseHistoryState();
     clearExerciseHistoryCache();
+    clearStandaloneNutrition();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
     els.backdrop.hidden = true;
     S.sheetOpen = false;
     S.catalog = null;
+    S.view = 'workout';
     S.workout = { date: '', session: '', forms: {} };
+    S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
     S.bodyOpen = false;
     S.screen = 'form';
     S.reviewView = '';
@@ -3722,6 +4094,7 @@
     pending = null;
     lastSaved = null;
     standaloneBusy = false;
+    standaloneOffline = false;
     sessionControls.replaceChildren();
     var input = h('input', {
       id: 'standalone-code', type: 'password', autocomplete: 'off', required: true,
@@ -3767,9 +4140,9 @@
   }
 
   function standCatalog(raw) {
-    // Only retain fields the workout UI reads. Food data and launch/voice credentials stay out.
-    var compact = { view: 'workout' };
-    ['v', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws'].forEach(function (key) { compact[key] = raw[key]; });
+    // Only retain workout fields in localStorage; nutrition catalog stays in memory per session.
+    var compact = {};
+    ['v', 'today', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws'].forEach(function (key) { compact[key] = raw[key]; });
     return compact;
   }
 
@@ -3782,25 +4155,43 @@
       if (!response || response.account !== owner || !response.catalog) return;
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
       var normalized = C.normalizeCatalog(snapshot.catalog);
-      if (normalized.view !== 'workout') return;
+      normalized.view = '';
       localWrite(sessionKey, snapshot);
-      S.catalog = normalized;
+      if (nutritionCache.owner === owner && nutritionCache.raw) {
+        var combined = Object.assign({}, nutritionCache.raw, snapshot.catalog);
+        nutritionCache.raw = combined;
+        applyNutritionCatalog(combined);
+      } else {
+        if (S.catalog && Array.isArray(S.catalog.foods)) {
+          ['foods', 'nutrition', 'fav', 'meals', 'units', 'fh', 'ft', 'goal', 'day', 'freeFoods', 'tableStatus'].forEach(function (k) {
+            normalized[k] = S.catalog[k];
+          });
+        } else if (nutritionState === 'ready') {
+          nutritionState = 'idle';
+        }
+        S.catalog = normalized;
+        if (S.view !== 'food' && nutritionState === 'ready') {
+          nutritionState = 'idle';
+        }
+      }
     }).catch(function () { /* best-effort */ });
   }
 
   function openStandalone(snapshot, offline) {
     if (!document.hidden) restPageSuspended = false;
     var catalog = C.normalizeCatalog(snapshot.catalog);
-    if (catalog.view !== 'workout') throw new Error('invalid workout catalog');
+    catalog.view = '';
     if (snapshot.account !== account) {
       resetExerciseHistoryState();
       clearExerciseHistoryCache();
+      clearStandaloneNutrition();
     }
     account = snapshot.account;
     pending = readPending();
     standaloneBusy = false;
+    standaloneOffline = !!offline;
     sessionControls.replaceChildren(
-      h('span', { class: 'standalone-connection', role: 'status', text: offline ? 'Ficha offline · rascunho neste dispositivo' : 'Treino' }),
+      h('span', { class: 'standalone-connection', role: 'status', text: offline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino') }),
       h('button', { type: 'button', class: 'btn-text', text: 'Sair', onclick: logoutStandalone }));
     els.view.hidden = false;
     els.dock.hidden = false;
@@ -4451,7 +4842,7 @@
       // Reopen where the user was: the most recently edited workout draft.
       var latest = drafts.slice().sort(function (a, b) { return (b.savedAt || 0) - (a.savedAt || 0); })[0];
       if (latest) { S.workout.date = latest.date; S.workout.session = latest.session; }
-      var foodDraft = !standalone && !catalog.prefillFood ? store.loadFood(S.today) : null;
+      var foodDraft = !catalog.prefillFood ? store.loadFood(S.today) : null;
       if (catalog.prefillFood) {
         var pre = catalog.prefillFood;
         var validDate = S.dates.some(function (d) { return d.key === pre.date; });

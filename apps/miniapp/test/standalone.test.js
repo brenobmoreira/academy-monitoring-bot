@@ -253,7 +253,13 @@ async function bootStandalone(opts = {}) {
   el('div', { id: 'sheet' }).hidden = true;
 
   const fetchImpl = async (url, init) => {
-    calls.push({ url, method: init && init.method, body: init && init.body, headers: (init && init.headers) || {} });
+    calls.push({
+      url,
+      method: init && init.method,
+      body: init && init.body,
+      headers: (init && init.headers) || {},
+      credentials: init && init.credentials,
+    });
     return opts.fetch(url, init);
   };
 
@@ -1943,4 +1949,559 @@ test('standalone: the exercise beat and the "Treino feito" finale keep save and 
   button(p.view, 'Confirmar desfazimento').click();
   await flush();
   assert.ok(p.calls.some((c) => c.url === `/api/workouts/${subId}/undo`), 'undo still works');
+});
+
+/* Standalone Nutrition (Refeição & Água) ---------------------------------------------------- */
+
+function nutritionCatalog(overrides = {}) {
+  return Object.assign({}, SAMPLE, {
+    today: today(),
+    foods: ['Arroz branco cozido', 'Peito de frango grelhado', 'Aveia em flocos'],
+    fu: ['g'],
+    fv: [
+      [0, 0, 100, 128, 2.5, 28.1, 0.2, null, null],
+      [1, 0, 100, 159, 32, 0, 2.5, null, null],
+      [2, 0, 100, 394, 13.9, 66.6, 8.5, null, null],
+    ],
+    fav: ['Shake pós-treino'],
+    meals: ['Café da manhã', 'Almoço', 'Jantar'],
+    units: ['g', 'ml', 'un'],
+    goal: { k: 2200, p: 160, c: 250, g: 65, w: 3 },
+    day: { k: 600, p: 45, c: 70, g: 15, w: 1 },
+  }, overrides);
+}
+
+function typeInput(field, value) {
+  field.value = value;
+  field.dispatchEvent({ type: 'input', target: field, bubbles: true });
+}
+
+function addFoodOnTab(p, mealName, query, foodName, qty) {
+  button(p.view, mealName).click();
+  const search = p.view.querySelector('input[type="search"]');
+  assert.ok(search, 'food search input is visible');
+  typeInput(search, query);
+  const hit = button(p.view, foodName);
+  assert.ok(hit, `food result "${foodName}" is rendered`);
+  hit.click();
+  const qtyInput = p.view.querySelector('.qty-row input');
+  assert.ok(qtyInput, 'quantity input is visible');
+  typeInput(qtyInput, qty);
+  button(p.view, 'Pôr no prato').click();
+}
+
+test('standalone nutrition: lazy-loads GET /api/catalog?include=nutrition on Refeição tab and caches in memory', async () => {
+  const acct = 'luan';
+  let nutFetches = 0;
+  const p = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        nutFetches++;
+        return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Boot stays fast: only workout catalog fetched, tabs are visible.
+  assert.equal(p.calls.length, 1);
+  assert.equal(p.calls[0].url, '/api/catalog');
+  assert.equal(nutFetches, 0);
+  assert.equal(p.doc.querySelector('.tabs').hidden, false);
+
+  // Switch to Refeição tab -> fetches nutrition catalog with credentials and X-Shape-Account.
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(nutFetches, 1);
+  const nutCall = p.calls.find((c) => c.url === '/api/catalog?include=nutrition');
+  assert.ok(nutCall);
+  assert.equal(nutCall.method, 'GET');
+  assert.equal(nutCall.credentials, 'same-origin');
+  assert.equal(nutCall.headers['X-Shape-Account'], acct);
+  assert.equal(p.doc.querySelector('.standalone-connection').textContent, 'Refeição');
+  assert.match(p.view.textContent, /Hoje vs\. meta/);
+  assert.match(p.view.textContent, /600 \/ 2200 kcal/);
+  assert.match(p.view.textContent, /1 L \/ 3 L/);
+
+  // Switching back to Treino and returning to Refeição uses in-memory cache without refetching.
+  p.doc.getElementById('tab-workout').click();
+  await flush();
+  assert.equal(p.doc.querySelector('.standalone-connection').textContent, 'Treino');
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(nutFetches, 1, 'cached nutrition catalog reused');
+  assert.match(p.view.textContent, /600 \/ 2200 kcal/);
+});
+
+test('standalone nutrition: POST /api/meals saves meal, prevents double submit, clears plate and refreshes Hoje vs. Meta', async () => {
+  const acct = 'luan';
+  let dayState = { k: 600, p: 45, c: 70, g: 15, w: 1 };
+  let resolveMeal;
+  const mealCalls = [];
+
+  const p = await bootStandalone({
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        return jsonRes(200, { account: acct, catalog: nutritionCatalog({ day: dayState }) });
+      }
+      if (url === '/api/meals' && init.method === 'POST') {
+        mealCalls.push({ body: JSON.parse(init.body), headers: init.headers, credentials: init.credentials });
+        return new Promise((resolve) => { resolveMeal = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+
+  addFoodOnTab(p, 'Almoço', 'frango', 'Peito de frango grelhado', '200');
+  assert.match(p.view.textContent, /Peito de frango grelhado/);
+
+  // Review meal
+  p.press(); // "Revisar refeição (1)"
+  p.timers.run(400);
+  assert.equal(p.review.hidden, false);
+  assert.equal(p.doc.getElementById('dock-primary').textContent, 'Salvar refeição');
+
+  // Double-click prevention while in flight
+  p.press();
+  p.press();
+  await flush(2);
+  assert.equal(mealCalls.length, 1, 'double-click blocked while request is in flight');
+  assert.equal(p.doc.getElementById('dock-primary').disabled, true);
+  assert.equal(p.doc.getElementById('dock-primary').getAttribute('aria-busy'), 'true');
+  assert.equal(p.doc.getElementById('dock-secondary').disabled, true);
+
+  // Verify exact contract
+  const sent = mealCalls[0];
+  assert.equal(sent.credentials, 'same-origin');
+  assert.equal(sent.headers['X-Shape-Account'], acct);
+  assert.equal(sent.headers['Content-Type'], 'application/json');
+  assert.equal(sent.body.v, 1);
+  assert.equal(sent.body.t, 'food');
+  assert.match(sent.body.id, /^[0-9a-f]{32}$/);
+  assert.equal(sent.body.args.date, today());
+  assert.equal(sent.body.args.meal, 'Almoço');
+  assert.deepEqual(sent.body.args.items, [{ food: 'Peito de frango grelhado', qty: 200, unit: 'g' }]);
+
+  // Server confirms saved and subsequent nutrition refresh returns updated day totals
+  dayState = { k: 918, p: 109, c: 70, g: 20, w: 1 };
+  resolveMeal(jsonRes(200, { status: 'saved' }));
+  await flush(8);
+
+  assert.equal(p.review.hidden, true);
+  assert.equal(p.view.hidden, false);
+  assert.match(p.view.textContent, /Refeição salva na planilha/);
+  assert.match(p.view.textContent, /Prato vazio/);
+  assert.match(p.view.textContent, /918 \/ 2200 kcal/, 'daily balance updated from refreshed catalog');
+  assert.match(p.view.textContent, /109 \/ 160 g/, 'protein balance updated from refreshed catalog');
+});
+
+test('standalone nutrition: POST /api/water saves water delta, prevents double submit and refreshes Hoje vs. Meta', async () => {
+  const acct = 'luan';
+  let dayState = { k: 600, p: 45, c: 70, g: 15, w: 1 };
+  let resolveWater;
+  const waterCalls = [];
+
+  const p = await bootStandalone({
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        return jsonRes(200, { account: acct, catalog: nutritionCatalog({ day: dayState }) });
+      }
+      if (url === '/api/water' && init.method === 'POST') {
+        waterCalls.push({ body: JSON.parse(init.body), headers: init.headers, credentials: init.credentials });
+        return new Promise((resolve) => { resolveWater = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+
+  // Add +500 ml and open water review
+  button(p.view, '+500 ml').click();
+  assert.match(p.view.textContent, /1,5 L \/ 3 L/);
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  assert.equal(p.review.hidden, false);
+  assert.equal(p.doc.getElementById('dock-primary').textContent, 'Salvar água');
+
+  // Double-click prevention
+  p.press();
+  p.press();
+  await flush(2);
+  assert.equal(waterCalls.length, 1);
+  assert.equal(p.doc.getElementById('dock-primary').disabled, true);
+
+  const sent = waterCalls[0];
+  assert.equal(sent.credentials, 'same-origin');
+  assert.equal(sent.headers['X-Shape-Account'], acct);
+  assert.equal(sent.headers['Content-Type'], 'application/json');
+  assert.equal(sent.body.v, 1);
+  assert.equal(sent.body.t, 'water');
+  assert.match(sent.body.id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(sent.body.args, { date: today(), waterDeltaL: 0.5 });
+
+  dayState = { k: 600, p: 45, c: 70, g: 15, w: 1.5 };
+  resolveWater(jsonRes(200, { status: 'saved' }));
+  await flush(8);
+
+  assert.equal(p.review.hidden, true);
+  assert.match(p.view.textContent, /Água salva na planilha/);
+  assert.match(p.view.textContent, /1,5 L \/ 3 L/);
+  assert.equal(p.view.querySelector('#water-send'), null, 'pending water delta cleared after save');
+});
+
+test('standalone nutrition: offline prevents network call and preserves meal draft and submission id', async () => {
+  const acct = 'luan';
+  let postCount = 0;
+  const p = await bootStandalone({
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      if (url === '/api/meals' && init.method === 'POST') {
+        postCount++;
+        return jsonRes(200, { status: 'saved' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '150');
+  p.press();
+  p.timers.run(400);
+
+  // Go offline before tapping save
+  p.ctx.navigator.onLine = false;
+  p.press();
+  await flush();
+  assert.equal(postCount, 0, 'no POST attempted while offline');
+  assert.equal(p.review.hidden, false);
+  const errEl = p.review.querySelector('.standalone-nutrition-error');
+  assert.ok(errEl, 'offline alert shown in review');
+  assert.match(errEl.textContent, /Sem conexão/i);
+
+  // Draft and id are persisted in localStorage
+  const foodDraftKey = `shape-miniapp:v2:f:${encodeURIComponent('standalone:' + acct)}`;
+  const savedDraft = JSON.parse(p.storage.getItem(foodDraftKey));
+  assert.ok(savedDraft && /^[0-9a-f]{32}$/.test(savedDraft.id));
+  assert.equal(savedDraft.items.length, 1);
+
+  // Coming back online and retrying sends the same id
+  p.ctx.navigator.onLine = true;
+  p.press();
+  await flush(8);
+  assert.equal(postCount, 1);
+  const sent = JSON.parse(p.calls.find((c) => c.url === '/api/meals').body);
+  assert.equal(sent.id, savedDraft.id, 'offline retry reuses original submission id');
+});
+
+test('standalone nutrition: timeout and 503 preserve draft and retry idempotently with same submission id', async () => {
+  const acct = 'luan';
+  const sentIds = [];
+  let attempt = 0;
+
+  const p = await bootStandalone({
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      if (url === '/api/meals' && init.method === 'POST') {
+        attempt++;
+        sentIds.push(JSON.parse(init.body).id);
+        if (attempt === 1) return new Promise(() => {}); // triggers 35s timeout
+        if (attempt === 2) return jsonRes(503, { status: 'uncertain' });
+        return jsonRes(200, { status: 'saved' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '60');
+  p.press();
+  p.timers.run(400);
+
+  // Attempt 1: timeout
+  p.press();
+  p.timers.run(36000);
+  await flush();
+  assert.equal(p.review.hidden, false);
+  assert.match(p.review.querySelector('.standalone-nutrition-error').textContent, /Não foi possível confirmar/i);
+  assert.equal(p.doc.getElementById('dock-primary').textContent, 'Tentar novamente');
+
+  // Attempt 2: 503 uncertain
+  p.press();
+  await flush();
+  assert.match(p.review.querySelector('.standalone-nutrition-error').textContent, /Não foi possível confirmar/i);
+
+  // Attempt 3: 200 saved (durable receipt)
+  p.press();
+  await flush(8);
+  assert.equal(sentIds.length, 3);
+  assert.equal(sentIds[0], sentIds[1], '503 retry reuses exact same submission id');
+  assert.equal(sentIds[1], sentIds[2], 'confirmed retry reuses exact same submission id');
+  assert.equal(p.review.hidden, true);
+  assert.match(p.view.textContent, /Refeição salva na planilha/);
+});
+
+test('standalone nutrition: 401, 403 and 409 account lock standalone and preserve food draft', async () => {
+  for (const [label, status, body, expectedMsg] of [
+    ['401', 401, { status: 'rejected', code: 'session' }, /sessão expirou/i],
+    ['403', 403, { status: 'rejected', code: 'origin' }, /sessão expirou/i],
+    ['409 account', 409, { status: 'rejected', code: 'account' }, /outra conta/i],
+  ]) {
+    const acct = 'luan';
+    const storage = storageWith();
+    const p = await bootStandalone({
+      storage,
+      fetch: async (url, init) => {
+        if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+        if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+        if (url === '/api/meals' && init.method === 'POST') return jsonRes(status, body);
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    p.doc.getElementById('tab-food').click();
+    await flush();
+    addFoodOnTab(p, 'Almoço', 'frango', 'Peito de frango grelhado', '180');
+    p.press();
+    p.timers.run(400);
+    p.press();
+    await flush();
+
+    assert.match(p.view.textContent, expectedMsg, `${label} locks standalone with expected message`);
+    assert.ok(p.view.querySelector('#standalone-code'), `${label} shows login screen`);
+
+    const foodDraftKey = `shape-miniapp:v2:f:${encodeURIComponent('standalone:' + acct)}`;
+    const preserved = JSON.parse(storage.getItem(foodDraftKey));
+    assert.ok(preserved, `${label} preserves food draft in localStorage`);
+    assert.equal(preserved.meal, 'Almoço');
+    assert.equal(preserved.items[0].food, 'Peito de frango grelhado');
+  }
+});
+
+test('standalone nutrition: 422 sheet_rejected and 409 submission_conflict show recoverable feedback and rotate id', async () => {
+  const acct = 'luan';
+  const sentIds = [];
+  let attempt = 0;
+
+  const p = await bootStandalone({
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      if (url === '/api/meals' && init.method === 'POST') {
+        attempt++;
+        sentIds.push(JSON.parse(init.body).id);
+        if (attempt === 1) return jsonRes(422, { status: 'rejected', code: 'sheet_rejected' });
+        if (attempt === 2) return jsonRes(409, { status: 'uncertain', code: 'submission_conflict' });
+        return jsonRes(200, { status: 'saved' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  p.press();
+  p.timers.run(400);
+
+  // Attempt 1: 422 sheet_rejected -> shows error & rotates ID
+  p.press();
+  await flush();
+  assert.match(p.review.querySelector('.standalone-nutrition-error').textContent, /planilha recusou/i);
+
+  // Attempt 2: 409 submission_conflict -> uses new ID, then rotates ID again
+  p.press();
+  await flush();
+  assert.notEqual(sentIds[1], sentIds[0], '422 sheet_rejected rotated submission id');
+  assert.match(p.review.querySelector('.standalone-nutrition-error').textContent, /código de envio já foi usado/i);
+
+  // Attempt 3: succeeds with newly rotated ID
+  p.press();
+  await flush(8);
+  assert.notEqual(sentIds[2], sentIds[1], '409 submission_conflict rotated submission id');
+  assert.match(p.view.textContent, /Refeição salva na planilha/);
+});
+
+test('standalone nutrition: catalog load error (offline / 502) allows retry and 401/account mismatch locks standalone', async () => {
+  const acct = 'luan';
+  let catalogAttempts = 0;
+
+  const p = await bootStandalone({
+    online: true,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        catalogAttempts++;
+        if (catalogAttempts === 1) return jsonRes(502, { status: 'rejected', code: 'catalog_unavailable' });
+        return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(catalogAttempts, 1);
+  assert.match(p.view.textContent, /indisponível/i);
+  assert.equal(p.doc.getElementById('dock-primary').hidden, true, 'primary dock hidden while catalog is in error state');
+
+  // Retry succeeds
+  button(p.view, 'Tentar novamente').click();
+  await flush();
+  assert.equal(catalogAttempts, 2);
+  assert.match(p.view.textContent, /Hoje vs\. meta/);
+  assert.equal(p.doc.getElementById('dock-primary').hidden, false);
+
+  // Account mismatch on nutrition catalog locks standalone
+  const pMismatch = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'other', catalog: nutritionCatalog() });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  pMismatch.doc.getElementById('tab-food').click();
+  await flush();
+  assert.match(pMismatch.view.textContent, /outra conta/i);
+  assert.ok(pMismatch.view.querySelector('#standalone-code'));
+});
+
+test('standalone nutrition: failed post-save silent refresh followed by refreshStandaloneCatalog never leaves Refeição empty or stuck', async () => {
+  const acct = 'luan';
+  const workoutSubId = 'f'.repeat(32);
+  let nutFetches = 0;
+  let nutShouldFail = false;
+
+  const p = await bootStandalone({
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: workoutSubId, complete: true, cards: [] })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        nutFetches++;
+        if (nutShouldFail) return jsonRes(502, { status: 'rejected', code: 'catalog_unavailable' });
+        return jsonRes(200, { account: acct, catalog: nutritionCatalog({ day: { k: 600, p: 45, c: 70, g: 15, w: 1.5 } }) });
+      }
+      if (url === '/api/water' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // 1. Open Refeição -> loads nutrition catalog
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(nutFetches, 1);
+
+  // 2. Save water, but post-save silent nutrition refresh fails (502), leaving nutritionCache empty
+  nutShouldFail = true;
+  button(p.view, '+500 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  p.press(); // "Salvar água"
+  await flush(8);
+  assert.equal(nutFetches, 2, 'silent post-save refresh attempted and failed');
+
+  // 3. Switch to Treino and save workout -> triggers refreshStandaloneCatalog (GET /api/catalog)
+  p.doc.getElementById('tab-workout').click();
+  await flush();
+  p.press(); // "Revisar treino"
+  p.timers.run(400);
+  p.press(); // "Salvar treino"
+  await flush(8);
+  button(p.view, 'Voltar à ficha').click();
+  await flush();
+
+  // 4. Return to Refeição while nutrition endpoint is still failing -> shows retryable error (never empty/stuck)
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(nutFetches, 3);
+  const retryBtn = button(p.view, 'Tentar novamente');
+  assert.ok(retryBtn, 'Refeição offers retry instead of rendering empty/broken form');
+
+  // 5. Retry after backend recovers -> full food catalog & Hoje vs. meta restored
+  nutShouldFail = false;
+  retryBtn.click();
+  await flush();
+  assert.equal(nutFetches, 4);
+  assert.match(p.view.textContent, /Hoje vs\. meta/);
+  assert.ok(p.view.querySelector('input[type="search"]'), 'food search catalog available again');
+});
+
+test('standalone nutrition: shows clear feedback when standaloneBusy is active and warns about duplicates on 503 water', async () => {
+  const acct = 'luan';
+  const queuedWorkoutId = 'e'.repeat(32);
+  let waterCalls = 0;
+  let resolveWorkout;
+  const storage = storageWith();
+
+  const p = await bootStandalone({
+    storage,
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveWorkout = resolve; });
+      }
+      if (url === '/api/water' && init.method === 'POST') {
+        waterCalls++;
+        return jsonRes(503, { status: 'uncertain' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open Refeição and enter water review
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  button(p.view, '+250 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  assert.equal(p.review.hidden, false);
+
+  // Trigger a workout queue sync in flight (sets standaloneBusy = true)
+  const queuedPayload = C.serializePayload('workout', { date: today(), session: SAMPLE.next, exercises: [], complete: true }, queuedWorkoutId).json;
+  storage.setItem(
+    `shape-standalone:queue:v1:${encodeURIComponent(acct)}:${queuedWorkoutId}`,
+    JSON.stringify({ id: queuedWorkoutId, json: queuedPayload, queued: true, created: 1 }),
+  );
+  p.pageEvent('online');
+  await flush(2);
+
+  // Attempting to save water while workout sync is active gives explicit pt-BR feedback and does not POST
+  p.press();
+  await flush(2);
+  assert.equal(waterCalls, 0, 'water POST blocked while workout sync is active');
+  assert.match(p.say(), /Aguarde a sincronização de treinos terminar/i);
+
+  // Finish workout sync, return to Refeição water review, and verify 503 warns about duplicate water
+  resolveWorkout(jsonRes(200, { status: 'saved' }));
+  await flush(8);
+  button(p.view, 'Voltar à ficha').click();
+  await flush();
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  button(p.view, '+250 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  p.press();
+  await flush();
+  assert.equal(waterCalls, 1);
+  const errEl = p.review.querySelector('.standalone-nutrition-error');
+  assert.ok(errEl);
+  assert.match(errEl.textContent, /pode já ter sido gravado/i);
+  assert.match(errEl.textContent, /duplicidade/i);
 });

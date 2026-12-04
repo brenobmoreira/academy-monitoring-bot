@@ -1203,6 +1203,52 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-size: 14px;
   font-weight: 600;
 }
+.standalone-nutrition-state {
+  margin-top: 12px;
+  padding: 18px 16px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+.standalone-nutrition-state.is-error {
+  background: var(--alert-soft);
+  box-shadow: none;
+}
+.standalone-nutrition-state-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--hint);
+}
+.standalone-nutrition-state.is-error .standalone-nutrition-state-text {
+  color: var(--alert);
+  font-weight: 600;
+}
+.standalone-nutrition-retry {
+  margin-top: 12px;
+  min-height: 44px;
+}
+.standalone-nutrition-error {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--alert-soft);
+  color: var(--alert);
+  font-size: 14px;
+  font-weight: 600;
+}
+.standalone-nutrition-status {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border-left: 3px solid var(--mint);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
 
 /* Exercise history (standalone pilot) -------------------------------------------------- */
 

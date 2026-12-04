@@ -43,7 +43,14 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
       assert.equal(await exists(join(dest, required)), true, `arquivo esperado ausente: ${required}`);
     }
 
+    // Ember's stroll ships in the standalone PWA too, loaded before app.js and precached.
+    assert.equal(await exists(join(dest, 'src/stroll.js')), true, 'src/stroll.js must be staged');
+    assert.ok(html.indexOf('src/stroll.js') > html.indexOf('src/motion.js'));
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/stroll.js'));
+    assert.equal(await exists(join(dest, 'dev/exercise-transition-proto.html')), false, 'the prototype stays out of the release');
+
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
+    assert.match(sw, /src\/stroll\.js/);
     assert.doesNotMatch(sw, /foods\.taco\.json/);
     assert.doesNotMatch(sw, /src\/voice\.js/);
     assert.doesNotMatch(sw, /voice-stub\.js/);

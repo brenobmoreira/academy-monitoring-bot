@@ -33,6 +33,13 @@
  *   handoff(el)            el lifts and dims while the payload is handed to Telegram; returns the
  *                          Animation (cancel() puts el back) or null
  *   match(o, n, ordered)   pure: pairs two lists of block signatures (see below)
+ *   token(name, fallback)  a motion token from styles.css :root (`--ease-out`, `--dur-base`, ...);
+ *                          `fallback` when the stylesheet is absent (Node, tests)
+ *   ms(name, fallback)     the same token read as a number of milliseconds
+ *
+ * Curves and durations are CSS custom properties in styles.css (`--ease-*`, `--dur-*`) so motion.js,
+ * src/stroll.js and the CSS transitions share one set of numbers; the literals below are fallbacks.
+ * `data-motion="off"` on <html> turns every motion off, like prefers-reduced-motion.
  *
  * It also listens (passively, on document) for clicks on steppers and choice chips to roll the
  * number / pop the chosen chip after the app has handled the click.
@@ -44,10 +51,36 @@
   var IN = 'cubic-bezier(0.4, 0, 1, 1)';         // accelerate: things leaving
   var SPRING = 'cubic-bezier(0.3, 1.5, 0.5, 1)'; // a small overshoot, for pops only
   var MS = { quick: 150, exit: 180, base: 220, pop: 240, shake: 300 };
+  var CURVES = { out: OUT, in: IN, spring: SPRING };
   var STILL = 'none';
 
+  var tokens = {};
+  /** A CSS custom property of :root; misses are not cached (the stylesheet may still be loading). */
+  function token(name, fallback) {
+    if (Object.prototype.hasOwnProperty.call(tokens, name)) return tokens[name];
+    var v = '';
+    try {
+      if (typeof document !== 'undefined' && document.documentElement && root.getComputedStyle) {
+        v = String(root.getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim();
+      }
+    } catch (e) { v = ''; }
+    if (!v) return fallback;
+    tokens[name] = v;
+    return v;
+  }
+  function ms(name, fallback) {
+    var v = parseFloat(token(name, ''));
+    return isFinite(v) ? v : fallback;
+  }
+  function ease(kind) { return token('--ease-' + kind, CURVES[kind]); }
+  function dur(kind) { return ms('--dur-' + kind, MS[kind]); }
+
   function reduced() {
-    try { return !!(root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) { return true; }
+    try {
+      if (typeof document !== 'undefined' && document.documentElement && document.documentElement.getAttribute &&
+          document.documentElement.getAttribute('data-motion') === 'off') return true;
+      return !!(root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) { return true; }
   }
   function on() {
     return typeof Element !== 'undefined' && !!Element.prototype.animate && !reduced();
@@ -65,7 +98,7 @@
   function visible(el) { var r = el.getBoundingClientRect(); return r.width > 0 || r.height > 0; }
   function glide(el, dy) {
     if (Math.abs(dy) < 1) return;
-    play(el, [{ transform: 'translateY(' + dy + 'px)' }, { transform: STILL }], { duration: MS.base, easing: OUT });
+    play(el, [{ transform: 'translateY(' + dy + 'px)' }, { transform: STILL }], { duration: dur('base'), easing: ease('out') });
   }
 
   /* entrances -------------------------------------------------------------------------------- */
@@ -76,44 +109,44 @@
     var kids = el.children;
     for (var i = 0; i < kids.length; i++) {
       play(kids[i], [{ opacity: 0, transform: from }, { opacity: 1, transform: STILL }],
-        { duration: MS.base, delay: Math.min(i, 5) * 20, easing: OUT, fill: 'backwards' });
+        { duration: dur('base'), delay: Math.min(i, 5) * 20, easing: ease('out'), fill: 'backwards' });
     }
   }
   function settle(el) {
-    play(el, [{ opacity: 0, transform: 'scale(0.985)' }, { opacity: 1, transform: STILL }], { duration: 200, easing: OUT });
+    play(el, [{ opacity: 0, transform: 'scale(0.985)' }, { opacity: 1, transform: STILL }], { duration: 200, easing: ease('out') });
   }
   function stagger(list) {
     if (!list || !on()) return;
     for (var i = 0; i < list.length; i++) {
       play(list[i], [{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: STILL }],
-        { duration: MS.base, delay: Math.min(i, 6) * 30, easing: OUT, fill: 'backwards' });
+        { duration: dur('base'), delay: Math.min(i, 6) * 30, easing: ease('out'), fill: 'backwards' });
     }
   }
   function enter(el) {
-    play(el, [{ opacity: 0, transform: 'translateY(10px) scale(0.97)' }, { opacity: 1, transform: STILL }], { duration: 260, easing: OUT });
+    play(el, [{ opacity: 0, transform: 'translateY(10px) scale(0.97)' }, { opacity: 1, transform: STILL }], { duration: 260, easing: ease('out') });
   }
   function review(el) {
     if (!el || !on()) return;
     viewIn(el, 0);
-    play(el.querySelector('.mascot-scene .shape'), [{ transform: 'scale(0.8)' }, { transform: STILL }], { duration: 320, easing: SPRING });
+    play(el.querySelector('.mascot-scene .shape'), [{ transform: 'scale(0.8)' }, { transform: STILL }], { duration: 320, easing: ease('spring') });
     var bar = el.querySelector('.meter-bar i');
     if (bar) {
       bar.style.transformOrigin = '0 50%';
-      play(bar, [{ transform: 'scaleX(0)' }, { transform: STILL }], { duration: 420, delay: 120, easing: OUT, fill: 'backwards' });
+      play(bar, [{ transform: 'scaleX(0)' }, { transform: STILL }], { duration: 420, delay: 120, easing: ease('out'), fill: 'backwards' });
     }
   }
 
   /* touch feedback --------------------------------------------------------------------------- */
 
   function pop(el) {
-    play(el, [{ transform: 'scale(0.9)' }, { transform: STILL }], { duration: MS.pop, easing: SPRING });
+    play(el, [{ transform: 'scale(0.9)' }, { transform: STILL }], { duration: dur('pop'), easing: ease('spring') });
   }
   function roll(el, sign) {
     if (!sign) {
-      play(el, [{ transform: STILL }, { transform: 'translateX(-4px)' }, { transform: 'translateX(3px)' }, { transform: STILL }], { duration: MS.exit, easing: 'ease-out' });
+      play(el, [{ transform: STILL }, { transform: 'translateX(-4px)' }, { transform: 'translateX(3px)' }, { transform: STILL }], { duration: dur('exit'), easing: 'ease-out' });
       return;
     }
-    play(el, [{ opacity: 0.15, transform: 'translateY(' + (sign * 9) + 'px)' }, { opacity: 1, transform: STILL }], { duration: MS.quick, easing: OUT });
+    play(el, [{ opacity: 0.15, transform: 'translateY(' + (sign * 9) + 'px)' }, { opacity: 1, transform: STILL }], { duration: dur('quick'), easing: ease('out') });
   }
   function fill(el) {
     if (!el || !on()) return;
@@ -122,7 +155,7 @@
     for (var i = 0; i < inputs.length; i++) {
       if (!inputs[i].value) continue;
       play(inputs[i], [{ opacity: 0, transform: 'translateY(9px)' }, { opacity: 1, transform: STILL }],
-        { duration: MS.base, delay: Math.min(n++, 8) * 25, easing: OUT, fill: 'backwards' });
+        { duration: dur('base'), delay: Math.min(n++, 8) * 25, easing: ease('out'), fill: 'backwards' });
     }
   }
   function shake(target) {
@@ -130,7 +163,7 @@
     var list = target.nodeType ? [target] : target;
     for (var i = 0; i < list.length; i++) {
       play(list[i], [{ transform: STILL }, { transform: 'translateX(-6px)' }, { transform: 'translateX(5px)' },
-        { transform: 'translateX(-3px)' }, { transform: 'translateX(2px)' }, { transform: STILL }], { duration: MS.shake, easing: 'ease-in-out' });
+        { transform: 'translateX(-3px)' }, { transform: 'translateX(2px)' }, { transform: STILL }], { duration: dur('shake'), easing: 'ease-in-out' });
     }
   }
 
@@ -151,11 +184,11 @@
       'width:' + r.width + 'px;height:' + r.height + 'px;' + (bare ? 'background:var(--surface);' : '');
     document.body.appendChild(g);
     var drop = function () { if (g.parentNode) g.parentNode.removeChild(g); };
-    var a = play(g, [{ opacity: 1, transform: STILL }, { opacity: 0, transform: 'scale(0.96)' }], { duration: MS.exit, easing: IN, fill: 'forwards' });
+    var a = play(g, [{ opacity: 1, transform: STILL }, { opacity: 0, transform: 'scale(0.96)' }], { duration: dur('exit'), easing: ease('in'), fill: 'forwards' });
     if (!a) { drop(); return; }
     a.onfinish = drop;
     a.oncancel = drop;
-    setTimeout(drop, MS.exit + 250);
+    setTimeout(drop, dur('exit') + 250);
   }
 
   /** Elements of `node` that start at or below page-Y `y` (descending only into what straddles it). */
@@ -251,15 +284,15 @@
       var tops = fl.map(function (b) { return b.getBoundingClientRect().top - now.top; });
       var map = match(before.map(function (b) { return b.sig; }), fl.map(sig), !!leaving);
       for (var i = 0; i < fl.length; i++) {
-        if (!map) { if (i) play(fl[i], [{ opacity: 0 }, { opacity: 1 }], { duration: MS.quick, easing: 'ease-out' }); continue; }
-        if (map[i] < 0) play(fl[i], [{ opacity: 0, transform: 'translateY(-6px)' }, { opacity: 1, transform: STILL }], { duration: MS.base, easing: OUT });
+        if (!map) { if (i) play(fl[i], [{ opacity: 0 }, { opacity: 1 }], { duration: dur('quick'), easing: 'ease-out' }); continue; }
+        if (map[i] < 0) play(fl[i], [{ opacity: 0, transform: 'translateY(-6px)' }, { opacity: 1, transform: STILL }], { duration: dur('base'), easing: ease('out') });
         else glide(fl[i], before[map[i]].top - tops[i]);
       }
       var nowHead = fresh.firstElementChild;
       var open = nowHead ? nowHead.getAttribute('aria-expanded') : null;
       if (open !== wasOpen && nowHead) {
         play(nowHead.querySelector('.chev'), [{ transform: 'rotate(' + (open === 'true' ? 0 : 180) + 'deg)' }, { transform: 'rotate(' + (open === 'true' ? 180 : 0) + 'deg)' }],
-          { duration: MS.base, easing: OUT });
+          { duration: dur('base'), easing: ease('out') });
       }
       // Everything after the card, up to the container, follows its new height.
       var dy = box.height - now.height;
@@ -275,7 +308,7 @@
     if (!el || !on()) return false;
     if (el._out) return true;
     var a = play(el, [{ opacity: 1, transform: STILL }, { opacity: 0, transform: el.classList.contains('sheet') ? 'translateY(48px)' : STILL }],
-      { duration: MS.exit, easing: IN, fill: 'forwards' });
+      { duration: dur('exit'), easing: ease('in'), fill: 'forwards' });
     if (!a) return false;
     el._out = a;
     el.style.pointerEvents = 'none'; // what is leaving never catches a tap
@@ -296,7 +329,7 @@
     el.style.pointerEvents = '';
   }
   function handoff(el) {
-    return play(el, [{ opacity: 1, transform: STILL }, { opacity: 0.35, transform: 'translateY(-10px)' }], { duration: 260, easing: IN, fill: 'forwards' });
+    return play(el, [{ opacity: 1, transform: STILL }, { opacity: 0.35, transform: 'translateY(-10px)' }], { duration: 260, easing: ease('in'), fill: 'forwards' });
   }
 
   /* passive listeners: steppers roll, the chosen chip pops ------------------------------------- */
@@ -342,7 +375,7 @@
     pop: safe(pop), roll: safe(roll), fill: safe(fill), shake: safe(shake),
     snapshot: safe(snapshot, null), leave: safe(leave, null),
     out: safe(out, false), keep: safe(keep), handoff: safe(handoff, null),
-    match: match, enabled: on,
+    match: match, enabled: on, token: token, ms: ms,
   };
 
   if (typeof document !== 'undefined' && document.addEventListener) { try { wire(); } catch (e) { /* decoration only */ } }

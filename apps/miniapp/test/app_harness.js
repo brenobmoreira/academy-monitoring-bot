@@ -16,6 +16,11 @@ class FakeNode {
   constructor(doc) { this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
   get firstChild() { return this.childNodes[0] || null; }
   get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const kids = this.parentNode.children;
+    return kids[kids.indexOf(this) + 1] || null;
+  }
   appendChild(c) {
     if (c.parentNode) c.parentNode.removeChild(c);
     c.parentNode = this;
@@ -151,12 +156,25 @@ class FakeElement extends FakeNode {
   removeAttribute(k) { delete this.attrs[k]; }
   hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
   set innerHTML(v) { parseMarkup(this, v); }
-  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  addEventListener(type, fn, opts) {
+    const list = (this.listeners[type] = this.listeners[type] || []);
+    // Capture listeners on a node run before its bubble listeners (enough for document-level ones).
+    const captures = (this.captures = this.captures || {});
+    const set = (captures[type] = captures[type] || new Set());
+    if (opts === true || (opts && opts.capture)) {
+      list.splice(list.filter((f) => set.has(f)).length, 0, fn);
+      set.add(fn);
+    } else list.push(fn);
+  }
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
   dispatchEvent(ev) {
     ev.currentTarget = this;
     if (ev.type === 'click' && typeof this.onclick === 'function') this.onclick.call(this, ev);
-    (this.listeners[ev.type] || []).slice().forEach((fn) => fn.call(this, ev));
+    if (!ev.stopImmediatePropagation) ev.stopImmediatePropagation = () => { ev._stopped = true; ev.bubbles = false; };
+    for (const fn of (this.listeners[ev.type] || []).slice()) {
+      if (ev._stopped) break;
+      fn.call(this, ev);
+    }
     if (ev.bubbles && this.parentNode) this.parentNode.dispatchEvent(ev);
     return true;
   }
@@ -240,6 +258,7 @@ function page(doc) {
 }
 
 const AVATAR = fs.readFileSync(path.join(__dirname, '..', 'src', 'avatar.js'), 'utf8');
+const STROLL = fs.readFileSync(path.join(__dirname, '..', 'src', 'stroll.js'), 'utf8');
 
 function fakeTimers() {
   let now = 0;
@@ -318,7 +337,8 @@ function blob(catalog) {
 }
 
 /**
- * Starts the page inside "Telegram". opts: {view: 'workout'|'food', storage, catalog, globals, loadAvatar}
+ * Starts the page inside "Telegram". opts: {view: 'workout'|'food', storage, catalog, globals, loadAvatar,
+ * loadStroll}
  * (`globals`: extra page globals, or a function of the page context returning them).
  * Resolves once the catalog is decoded and the form rendered.
  */
@@ -355,6 +375,7 @@ async function boot(opts = {}) {
   ctx.window = ctx;
   vm.createContext(ctx);
   if (opts.loadAvatar) vm.runInContext(AVATAR, ctx, { filename: 'avatar.js' });
+  if (opts.loadStroll) vm.runInContext(STROLL, ctx, { filename: 'stroll.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   // DecompressionStream completes off-thread. Count elapsed time rather than event-loop turns:
   // 500 immediates could elapse before zlib got CPU when the sheet suite ran concurrently.

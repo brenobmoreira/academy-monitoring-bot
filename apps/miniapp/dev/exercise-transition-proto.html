@@ -1,0 +1,2132 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Shape — Protótipo de Transição de Exercícios</title>
+  <link rel="icon" href="../assets/shape.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    /* =========================================================================
+       Motion Tokens (tunable CSS custom properties, ready to port to app)
+       Curves reused from ../src/motion.js: OUT, IN, SPRING
+       ========================================================================= */
+    :root {
+      --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+      --ease-in: cubic-bezier(0.4, 0, 1, 1);
+      --ease-spring: cubic-bezier(0.3, 1.5, 0.5, 1);
+      --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
+
+      /* Frequent UI (<300ms) */
+      --dur-press: 110ms;
+      --dur-set-tick: 180ms;
+
+      /* Exercise-complete beat: ONE continuous stroll (~3.1s tap → perched).
+         Each token is the length of one leg of Ember's route; legs blend
+         into each other (spline through the waypoints, no dead stops). */
+      --dur-anticipate: 100ms;  /* squash before the first step */
+      --dur-stroll: 900ms;      /* origin → walks the finished card → drops the chip */
+      --dur-step-down: 280ms;   /* chip → hops down into the sentence */
+      --dur-breath: 600ms;      /* intentional breath: drifts inside "Agora: … " */
+      --dur-dive: 380ms;        /* sentence → lands on the "A seguir" item */
+      --dur-pull: 620ms;        /* item → perch; the next card opens under Ember */
+      --dur-settle: 190ms;      /* perch landing squash */
+      --dur-chip-pop: 220ms;
+
+      /* Gait: hop height per leg (small steps on surfaces, arcs only for big drops) */
+      --hop-walk: 10px;
+      --hop-step: 16px;
+      --hop-dive: 30px;
+
+      /* Word-by-word sentence & next card */
+      --dur-word: 190ms;
+      --dur-word-stagger: 150ms;
+      --dur-row: 240ms;
+      --dur-row-stagger: 65ms;
+
+      /* Workout complete finale */
+      --dur-finale-leap: 470ms;
+      --dur-finale-bg: 480ms;
+      --dur-letter: 340ms;
+      --dur-letter-stagger: 48ms;
+      --dur-celebrate-hop: 360ms;
+
+      /* Reduced motion cross-fade */
+      --dur-reduced: 180ms;
+    }
+
+    /* =========================================================================
+       Layout: Mobile-first 390px target
+       ========================================================================= */
+    body {
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .proto-shell {
+      max-width: 390px;
+      margin: 0 auto;
+      padding: 0 16px calc(var(--safe-bottom) + 56px);
+      position: relative;
+      min-height: 100dvh;
+    }
+
+    /* Top control bar */
+    .ctrl-bar {
+      position: sticky;
+      top: 0;
+      z-index: 65;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0 -16px;
+      padding: calc(var(--safe-top) + 10px) 16px 10px;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+    }
+
+    body:has(#finale:not([hidden])):has(#skip-layer[hidden]) .ctrl-bar { visibility: hidden; }
+    .ctrl-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--hint);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      transition: transform var(--dur-press) var(--ease-out), background 160ms ease, color 160ms ease;
+      white-space: nowrap;
+    }
+    .ctrl-btn:active { transform: scale(0.97); }
+    .ctrl-btn[aria-pressed="true"] {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 1.5px var(--accent-line);
+    }
+    .ctrl-spacer { flex: 1; }
+    .ctrl-icon {
+      width: 32px;
+      padding: 0;
+      font-size: 14px;
+    }
+
+    /* Coach header (reuses .coach, .shape, .bubble from styles.css) */
+    .proto-coach {
+      position: relative;
+      top: auto;
+      margin: 8px 0 6px;
+      padding: 12px 0 6px;
+      background: none;
+    }
+    .proto-coach .pl-bar {
+      left: 0;
+      right: 0;
+      top: 2px;
+    }
+    .proto-coach .bubble-text {
+      height: auto;
+      min-height: 2.64em;
+      max-height: 4.2em;
+    }
+
+    /* Workout header */
+    .wk-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin: 12px 0 10px;
+    }
+    .wk-title {
+      margin: 0;
+      font-size: 24px;
+      line-height: 1.1;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+    }
+    .wk-count {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--hint);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Completed exercise chips stack */
+    .done-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .done-stack:empty { margin-bottom: 0; }
+
+    .done-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      align-self: flex-start;
+      padding: 8px 13px;
+      border-radius: 999px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      transform-origin: left center;
+      will-change: transform, opacity;
+    }
+    .done-chip-check {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--mint);
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 800;
+      flex: none;
+    }
+    :root[data-scheme="dark"] .done-chip-check { color: #052e16; }
+    .done-chip-meta {
+      color: var(--hint);
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Word-by-word next-exercise announcement (overlay in the ghost layer, so
+       it never shifts the layout Ember is walking on) */
+    .announce-sentence {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px 8px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+      text-align: center;
+    }
+    .announce-word {
+      display: inline-block;
+      will-change: transform, opacity, filter;
+    }
+    .announce-word.is-lead {
+      color: var(--hint);
+      font-weight: 600;
+    }
+    .announce-ember-slot {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      height: 40px;
+      vertical-align: middle;
+      flex: none;
+      position: relative;
+    }
+
+    /* Active exercise card wrapper (allows smooth measured height collapse) */
+    .ex-stage {
+      position: relative;
+      z-index: 2; /* the opening card covers the "A seguir" list sliding under it */
+    }
+    .ex-collapse-wrap {
+      overflow: visible;
+      will-change: height;
+    }
+    .ex-collapse-wrap.is-collapsing {
+      overflow: hidden;
+    }
+
+    .ex-card {
+      position: relative;
+      background: var(--surface);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 16px 14px 14px;
+      will-change: transform, opacity;
+      transform-origin: center top;
+    }
+
+    /* Perch slot on top edge of active card */
+    .perch-slot {
+      position: absolute;
+      top: -22px;
+      right: 16px;
+      width: 42px;
+      height: 42px;
+      pointer-events: none;
+      z-index: 4;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .perch-slot { transform-origin: 30% 90%; }
+    .perch-body {
+      width: 42px;
+      height: 42px;
+      transform-origin: 50% 86%;
+    }
+    .perch-slot .shape {
+      width: 42px;
+      height: 42px;
+      margin: 0;
+    }
+
+    .ex-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+      padding-right: 44px;
+    }
+    .ex-card-title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.18;
+    }
+    .ex-card-sub {
+      margin: 3px 0 0;
+      font-size: 13px;
+      color: var(--hint);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ex-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--fill);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Set rows */
+    .set-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .set-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 10px 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--fill);
+      transition: background var(--dur-set-tick) var(--ease-out);
+      will-change: transform, opacity;
+    }
+    .set-row[data-done="true"] {
+      background: var(--mint-soft);
+    }
+
+    .set-info {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .set-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--hint);
+      font-variant-numeric: tabular-nums;
+      flex: none;
+      transition: background var(--dur-set-tick) var(--ease-out), color var(--dur-set-tick) var(--ease-out);
+    }
+    .set-row[data-done="true"] .set-num {
+      background: var(--mint);
+      color: #ffffff;
+      box-shadow: none;
+    }
+    :root[data-scheme="dark"] .set-row[data-done="true"] .set-num {
+      color: #052e16;
+    }
+
+    .set-load {
+      font-family: var(--font-num);
+      font-size: 15px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }
+    .set-load small {
+      color: var(--hint);
+      font-weight: 500;
+      margin-left: 3px;
+    }
+
+    .set-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 36px;
+      padding: 0 13px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 650;
+      background: var(--accent);
+      color: var(--accent-ink);
+      transition: transform var(--dur-press) var(--ease-out), background var(--dur-set-tick) var(--ease-out), color var(--dur-set-tick) var(--ease-out);
+      flex: none;
+    }
+    .set-btn:active {
+      transform: scale(0.97);
+    }
+    .set-btn[data-done="true"] {
+      background: transparent;
+      color: var(--mint);
+      pointer-events: none;
+      padding: 0 8px;
+    }
+    .set-btn-check {
+      display: inline-block;
+      font-weight: 800;
+    }
+
+    /* Upcoming exercise preview (subtle, muted) */
+    .up-next {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .up-next-label {
+      font-size: 12px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--hint);
+      margin: 2px 2px 0;
+    }
+    .up-next-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      opacity: 1;
+      font-size: 14.5px;
+      font-weight: 600;
+    }
+    /* Refine (Opus): the "called" item is the source the next card is born from. */
+    .up-next-item { transition: opacity 180ms var(--ease-out), box-shadow 180ms var(--ease-out); }
+    .up-next-item.is-called {
+      opacity: 1;
+      box-shadow: 0 0 0 1.5px var(--accent);
+    }
+    /* Refine (Opus): no dashed placeholder ring while Ember is away from the header. */
+    #header-avatar[data-vacant="true"]::after { opacity: 0; }
+    /* One body: the header orb hands Ember off on the same frame, no fade. */
+    #header-avatar .dt-svg { transition: none; }
+    .up-next-item span:last-child {
+      font-size: 13px;
+      color: var(--hint);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* =========================================================================
+       Travel layer: while strolling, the single Ember body lives in #actor-wrap,
+       positioned in .proto-shell coordinates (scroll-safe, same space as the
+       ghosts). At rest it lives in the card's .perch-body (or the header).
+       ========================================================================= */
+    .actor-wrap {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 42px;
+      height: 42px;
+      z-index: 55;
+      pointer-events: none;
+      transform-origin: center center;
+      will-change: transform;
+    }
+    .actor-squash {
+      width: 100%;
+      height: 100%;
+      transform-origin: center bottom;
+      will-change: transform;
+    }
+    .actor-squash .shape {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+    }
+    /* Ghosts: the outgoing card, the called "A seguir" item and the sentence
+       are lifted out of flow so the final layout can be committed at t=0. */
+    .ghost-layer {
+      position: absolute;
+      inset: 0;
+      z-index: 3;
+      pointer-events: none;
+    }
+    .ghost {
+      position: absolute;
+      margin: 0;
+    }
+    .motion-clock {
+      position: absolute;
+      width: 0;
+      height: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    /* Tap-to-skip overlay during long beats */
+    .skip-layer {
+      touch-action: none;
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding-bottom: calc(var(--safe-bottom) + 20px);
+      background: transparent;
+      cursor: pointer;
+    }
+    .skip-pill {
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--text) 82%, transparent);
+      color: var(--bg);
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+    }
+    .skip-layer.is-visible .skip-pill {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* =========================================================================
+       Finale Screen: "Treino feito" on Plum Ember / Persimmon Haze textured gradient
+       ========================================================================= */
+    .finale {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: calc(var(--safe-top) + 24px) 24px calc(var(--safe-bottom) + 28px);
+      color: #fffaf5;
+      overflow: hidden;
+      will-change: opacity, transform;
+    }
+
+    /* Multi-stop warm gradient: Plum Ember -> Persimmon Haze -> Soft Peach */
+    #finale-ember-wrap .shape, #actor-wrap .shape[data-form="revisao"] {
+      --orb-core: #ff975c;
+      --orb-mid: #c9410c;
+      --orb-deep: #31101b;
+      --orb-rim: #ffe4d2;
+      --orb-halo: rgba(255, 106, 43, .4);
+    }
+    .finale-bg {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(110% 75% at 50% 100%, #f9c29f 0%, rgba(249, 194, 159, 0) 58%),
+        radial-gradient(95% 70% at 85% 22%, #ff7a3d 0%, rgba(255, 122, 61, 0) 60%),
+        radial-gradient(90% 80% at 15% 15%, #3d1632 0%, rgba(61, 22, 50, 0) 62%),
+        linear-gradient(165deg, #210e1d 0%, #5c1c2c 34%, #c9410c 70%, #f2a07b 100%);
+      z-index: 0;
+    }
+    :root[data-scheme="dark"] .finale-bg {
+      background:
+        radial-gradient(110% 75% at 50% 100%, #e88d67 0%, rgba(232, 141, 103, 0) 56%),
+        radial-gradient(95% 70% at 85% 22%, #d94e14 0%, rgba(217, 78, 20, 0) 58%),
+        radial-gradient(90% 80% at 15% 15%, #2b0f26 0%, rgba(43, 15, 38, 0) 64%),
+        linear-gradient(165deg, #160914 0%, #3d1323 36%, #a6340a 72%, #dc7b54 100%);
+    }
+
+    /* Grain texture via inline SVG feTurbulence */
+    .finale-grain {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      opacity: 0.22;
+      mix-blend-mode: overlay;
+      pointer-events: none;
+    }
+
+    /* Subtle halftone dot veil with radial mask */
+    .finale-halftone {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+      opacity: 0.14;
+      background-image: radial-gradient(rgba(255, 245, 235, 0.85) 1px, transparent 1.2px);
+      background-size: 9px 9px;
+      -webkit-mask-image: radial-gradient(circle at 50% 42%, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.1) 74%);
+      mask-image: radial-gradient(circle at 50% 42%, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.1) 74%);
+    }
+
+    .finale-content {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      max-width: 342px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+    }
+
+    .finale-ember-wrap {
+      width: 96px;
+      height: 96px;
+      margin-bottom: 18px;
+      transform-origin: center bottom;
+      will-change: transform;
+    }
+    .finale-ember-wrap .shape {
+      width: 96px;
+      height: 96px;
+      margin: 0;
+    }
+
+    .finale-title {
+      margin: 0;
+      font-size: 38px;
+      line-height: 1.08;
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      color: #fffaf5;
+      text-shadow: 0 2px 18px rgba(33, 14, 29, 0.25);
+    }
+    .finale-char {
+      display: inline-block;
+      will-change: transform, opacity, filter;
+    }
+    .finale-char.is-space {
+      width: 0.28em;
+    }
+
+    .finale-sub {
+      margin: 8px 0 22px;
+      font-size: 15px;
+      color: rgba(255, 250, 245, 0.86);
+      font-weight: 500;
+    }
+
+    .finale-card {
+      width: 100%;
+      padding: 16px;
+      border-radius: var(--radius);
+      background: rgba(43, 15, 29, 0.72);
+      border: 1px solid rgba(255, 250, 245, 0.24);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      text-align: left;
+      will-change: transform, opacity;
+    }
+    .finale-stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .finale-stat {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: rgba(28, 12, 22, 0.22);
+    }
+    .finale-stat b {
+      display: block;
+      font-family: var(--font-num);
+      font-size: 22px;
+      font-weight: 750;
+      line-height: 1.1;
+      font-variant-numeric: tabular-nums;
+    }
+    .finale-stat small {
+      font-size: 12px;
+      color: rgba(255, 250, 245, 0.8);
+    }
+
+    .finale-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .finale-list li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13.5px;
+      color: rgba(255, 250, 245, 0.94);
+    }
+    .finale-list li span:last-child {
+      font-variant-numeric: tabular-nums;
+      opacity: 0.8;
+    }
+
+    .finale-restart {
+      margin-top: 20px;
+      width: 100%;
+      height: 48px;
+      border-radius: var(--radius-md);
+      background: #fffaf5;
+      color: #2a1019;
+      font-size: 15.5px;
+      font-weight: 700;
+      box-shadow: 0 6px 20px rgba(24, 8, 16, 0.22);
+      transition: transform var(--dur-press) var(--ease-out);
+    }
+    .finale-restart:active {
+      transform: scale(0.97);
+    }
+
+    /* Reduced motion override when simulated via toggle */
+    :root[data-reduced-motion="true"] *,
+    :root[data-reduced-motion="true"] *::before,
+    :root[data-reduced-motion="true"] *::after {
+      animation: none !important;
+      transition-duration: 0.01ms !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="proto-shell" id="proto-shell">
+    <!-- Control bar -->
+    <div class="ctrl-bar" role="toolbar" aria-label="Controles do protótipo">
+      <button type="button" class="ctrl-btn" id="btn-reset">Reiniciar</button>
+      <button type="button" class="ctrl-btn" id="btn-speed" aria-pressed="false">1×</button>
+      <button type="button" class="ctrl-btn" id="btn-reduced" aria-pressed="false">Reduzir mov.</button>
+      <span class="ctrl-spacer"></span>
+      <button type="button" class="ctrl-btn ctrl-icon" id="btn-theme" aria-pressed="false" aria-label="Alternar tema claro/escuro" title="Alternar tema">◐</button>
+    </div>
+
+    <!-- Real mounted ShapeAvatar header -->
+    <header class="coach proto-coach" id="coach-header">
+      <div class="shape" id="header-avatar" data-state="idle" data-form="treino" aria-hidden="true"></div>
+      <div class="bubble">
+        <span class="bubble-name">Shaping</span>
+        <p class="bubble-text" id="bubble-text">Upper A: bora começar pelo Supino reto.</p>
+      </div>
+    </header>
+
+    <div class="wk-head">
+      <h1 class="wk-title">Upper A</h1>
+      <span class="wk-count" id="wk-count">Exercício 1 de 3</span>
+    </div>
+
+    <!-- Completed exercises emerge here as compact chips -->
+    <div class="done-stack" id="done-stack" aria-live="polite"></div>
+
+    <!-- Active exercise card stage -->
+    <main class="ex-stage" id="ex-stage"></main>
+
+    <!-- Upcoming exercises preview -->
+    <section class="up-next" id="up-next" aria-label="Próximos exercícios"></section>
+
+    <!-- Out-of-flow ghosts for the beat (old card, called item, sentence) -->
+    <div class="ghost-layer" id="ghost-layer" aria-live="polite"></div>
+
+    <!-- Ember's travel layer (the one body is re-parented here while moving) -->
+    <div class="actor-wrap" id="actor-wrap" aria-hidden="true">
+      <div class="actor-squash" id="actor-squash"></div>
+    </div>
+    <div class="motion-clock" id="motion-clock" aria-hidden="true"></div>
+  </div>
+
+  <!-- Tap-anywhere-to-skip overlay during long beats -->
+  <div class="skip-layer" id="skip-layer" hidden>
+    <span class="skip-pill">Toque para pular</span>
+  </div>
+
+  <!-- Full-screen "Treino feito" finale -->
+  <section class="finale" id="finale" hidden aria-label="Treino concluído">
+    <div class="finale-bg" aria-hidden="true"></div>
+    <svg class="finale-grain" aria-hidden="true" focusable="false">
+      <filter id="ember-grain">
+        <feTurbulence type="fractalNoise" baseFrequency="0.78" numOctaves="3" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+      <rect width="100%" height="100%" filter="url(#ember-grain)" />
+    </svg>
+    <div class="finale-halftone" aria-hidden="true"></div>
+
+    <div class="finale-content">
+      <div class="finale-ember-wrap" id="finale-ember-wrap"></div>
+      <h2 class="finale-title" id="finale-title" aria-label="Treino feito"></h2>
+      <p class="finale-sub" id="finale-sub">Upper A completo. Bom trabalho!</p>
+
+      <div class="finale-card" id="finale-card">
+        <div class="finale-stats">
+          <div class="finale-stat">
+            <b id="stat-exercises">3</b>
+            <small>exercícios</small>
+          </div>
+          <div class="finale-stat">
+            <b id="stat-sets">11</b>
+            <small>séries feitas</small>
+          </div>
+        </div>
+        <ul class="finale-list" id="finale-list"></ul>
+      </div>
+
+      <button type="button" class="finale-restart" id="finale-restart">Treinar de novo</button>
+    </div>
+  </section>
+
+  <script src="../src/avatar.js"></script>
+  <script src="../src/motion.js"></script>
+  <script>
+  (function () {
+    'use strict';
+
+    var A = window.ShapeAvatar;
+    var M = window.ShapeMotion;
+    var html = document.documentElement;
+
+    /* =========================================================================
+       Workout Fixture (3 exercises)
+       ========================================================================= */
+    var WORKOUT = [
+      { id: 'supino', name: 'Supino reto', group: 'Peito', sets: 4, reps: 10, kg: 60 },
+      { id: 'remada', name: 'Remada curvada', group: 'Costas', sets: 4, reps: 10, kg: 50 },
+      { id: 'elevacao', name: 'Elevação lateral', group: 'Ombro', sets: 3, reps: 12, kg: 12 },
+    ];
+    var TOTAL_SETS = WORKOUT.reduce(function (sum, ex) { return sum + ex.sets; }, 0);
+
+    /* =========================================================================
+       DOM References
+       ========================================================================= */
+    var protoShell = document.getElementById('proto-shell');
+    var headerAvatar = document.getElementById('header-avatar');
+    var bubbleText = document.getElementById('bubble-text');
+    var wkCount = document.getElementById('wk-count');
+    var doneStack = document.getElementById('done-stack');
+    var exStage = document.getElementById('ex-stage');
+    var upNextEl = document.getElementById('up-next');
+    var ghostLayer = document.getElementById('ghost-layer');
+    var clockEl = document.getElementById('motion-clock');
+
+    var actorWrap = document.getElementById('actor-wrap');
+    var actorSquash = document.getElementById('actor-squash');
+    var skipLayer = document.getElementById('skip-layer');
+
+    var finaleEl = document.getElementById('finale');
+    var finaleEmberWrap = document.getElementById('finale-ember-wrap');
+    var finaleTitle = document.getElementById('finale-title');
+    var finaleSub = document.getElementById('finale-sub');
+    var finaleCard = document.getElementById('finale-card');
+    var finaleList = document.getElementById('finale-list');
+    var finaleRestart = document.getElementById('finale-restart');
+
+    var btnReset = document.getElementById('btn-reset');
+    var btnSpeed = document.getElementById('btn-speed');
+    var btnReduced = document.getElementById('btn-reduced');
+    var btnTheme = document.getElementById('btn-theme');
+
+    /* =========================================================================
+       CSS Token Reader
+       ========================================================================= */
+    function cssVar(name, fallback) {
+      var val = getComputedStyle(html).getPropertyValue(name).trim();
+      return val || fallback;
+    }
+    function msToken(name, fallback) {
+      var v = parseFloat(cssVar(name, String(fallback)));
+      return Number.isFinite(v) ? v : fallback;
+    }
+
+    var EASE = {
+      get out() { return cssVar('--ease-out', 'cubic-bezier(0.2, 0.8, 0.2, 1)'); },
+      get in() { return cssVar('--ease-in', 'cubic-bezier(0.4, 0, 1, 1)'); },
+      get spring() { return cssVar('--ease-spring', 'cubic-bezier(0.3, 1.5, 0.5, 1)'); },
+      get soft() { return cssVar('--ease-soft', 'cubic-bezier(0.22, 1, 0.36, 1)'); },
+    };
+    var EASE_DRAWER = 'cubic-bezier(0.32, 0.72, 0, 1)';
+
+    /* =========================================================================
+       Global Controls: Theme, Speed (1x / 0.5x), Reduced Motion
+       ========================================================================= */
+    var darkScheme = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    function applyTheme() {
+      html.setAttribute('data-scheme', darkScheme ? 'dark' : 'light');
+      btnTheme.setAttribute('aria-pressed', String(darkScheme));
+    }
+    applyTheme();
+    if (window.matchMedia) {
+      var schemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      if (schemeQuery.addEventListener) {
+        schemeQuery.addEventListener('change', function (e) { darkScheme = e.matches; applyTheme(); });
+      }
+    }
+    btnTheme.onclick = function () { darkScheme = !darkScheme; applyTheme(); };
+
+    var speed = 1; // 1 = normal, 0.5 = slow-mo
+    function applySpeedToLiveAnimations() {
+      if (!document.getAnimations) return;
+      var anims = document.getAnimations();
+      for (var i = 0; i < anims.length; i++) {
+        try { anims[i].playbackRate = speed; } catch (e) { /* ignore */ }
+      }
+    }
+    btnSpeed.onclick = function () {
+      speed = speed === 1 ? 0.5 : 1;
+      btnSpeed.textContent = speed === 1 ? '1×' : '0.5×';
+      btnSpeed.setAttribute('aria-pressed', String(speed === 0.5));
+      applySpeedToLiveAnimations();
+    };
+
+    var reducedOverride = false;
+    function isReduced() {
+      if (reducedOverride) return true;
+      try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) { return false; }
+    }
+    function syncReducedAttr() {
+      var r = isReduced();
+      if (r) html.setAttribute('data-reduced-motion', 'true');
+      else html.removeAttribute('data-reduced-motion');
+      var shapes = document.querySelectorAll('.shape');
+      for (var i = 0; i < shapes.length; i++) {
+        if (r) shapes[i].setAttribute('data-motion', 'off');
+        else shapes[i].removeAttribute('data-motion');
+      }
+      if (!ember.isConnected) {
+        if (r) ember.setAttribute('data-motion', 'off');
+        else ember.removeAttribute('data-motion');
+      }
+    }
+    btnReduced.onclick = function () {
+      reducedOverride = !reducedOverride;
+      btnReduced.setAttribute('aria-pressed', String(reducedOverride));
+      syncReducedAttr();
+      if (isReduced()) {
+        stopAmbient();
+        if (skipHandler) skipHandler();
+      } else {
+        scheduleAmbient(1200);
+      }
+    };
+
+    /* =========================================================================
+       Mount the real ShapeAvatar header + the ONE Ember body
+       The header orb is Ember's home before the first exercise ends. From the
+       first transition on, a single element (`ember`) is the only Ember on the
+       workout screen: re-parented between the travel layer, the card perch and
+       the finale, always on the same frame at the same position/size/state.
+       ========================================================================= */
+    A.mount(headerAvatar, bubbleText);
+    A.setForm('treino');
+    A.setMood('idle');
+    A.setProgress(0);
+
+    var BODY = 42; // Ember's layout box everywhere except the header (40) and finale (96)
+    var ember = A.create('idle', 0, 'treino');
+    ember.classList.add('ember-body');
+
+    function syncOrbVisuals(orb, mood, progress, form, reaction) {
+      if (!orb) return;
+      if (mood) orb.setAttribute('data-state', mood);
+      if (form) orb.setAttribute('data-form', form);
+      if (reaction) orb.setAttribute('data-reaction', reaction);
+      else orb.removeAttribute('data-reaction');
+      if (isReduced()) orb.setAttribute('data-motion', 'off');
+      else orb.removeAttribute('data-motion');
+      if (typeof progress === 'number') {
+        orb.setAttribute('data-progress', String(Math.round(progress * 100) / 100));
+        var ring = orb.querySelector('.orb-ring');
+        if (ring) ring.setAttribute('data-has-progress', progress > 0 ? 'true' : 'false');
+        var arc = orb.querySelector('.orb-ring-arc');
+        if (arc) {
+          var circ = 285.88;
+          arc.setAttribute('stroke-dashoffset', String(Math.round(circ * (1 - progress) * 100) / 100));
+        }
+        var tip = orb.querySelector('.orb-ring-tip-wrap');
+        if (tip) tip.style.transform = 'rotate(' + (Math.round(progress * 36000) / 100) + 'deg)';
+        var ticks = orb.querySelectorAll('.orb-tick');
+        var lit = A.litTicks(progress, A.TICKS);
+        for (var i = 0; i < ticks.length; i++) {
+          ticks[i].setAttribute('data-lit', i < lit ? 'true' : 'false');
+        }
+      }
+    }
+
+    /** CSS animations (breathing, blink) restart when a node is re-inserted.
+        Snapshot their clocks and restore them so the move is invisible. */
+    function snapshotCssAnims(root) {
+      if (!root.getAnimations || !root.isConnected) return [];
+      return root.getAnimations({ subtree: true }).filter(function (a) { return !!a.animationName; })
+        .map(function (a) { return { target: a.effect && a.effect.target, name: a.animationName, time: a.currentTime }; });
+    }
+    function restoreCssAnims(root, snap) {
+      if (!root.getAnimations || !snap.length) return;
+      root.getAnimations({ subtree: true }).forEach(function (a) {
+        if (!a.animationName) return;
+        for (var i = 0; i < snap.length; i++) {
+          var s = snap[i];
+          if (s.target === (a.effect && a.effect.target) && s.name === a.animationName && s.time != null) {
+            try { a.currentTime = s.time; } catch (e) {}
+            break;
+          }
+        }
+        try { a.playbackRate = speed; } catch (e) {}
+      });
+    }
+    function moveEmber(parent) {
+      if (!parent || ember.parentNode === parent) return;
+      var snap = snapshotCssAnims(ember);
+      parent.appendChild(ember);
+      restoreCssAnims(ember, snap);
+    }
+    /** Header → Ember handoff: copy the header orb's breathing/blink clocks onto
+        the body so the two are frame-identical at the moment of the swap. */
+    function syncCssAnimsFrom(src, dst) {
+      if (!src.getAnimations || !dst.getAnimations) return;
+      var dstAnims = dst.getAnimations({ subtree: true });
+      src.getAnimations({ subtree: true }).forEach(function (a) {
+        var t = a.effect && a.effect.target;
+        if (!a.animationName || !t || !t.classList || !t.classList.length) return;
+        var cls = t.classList[0];
+        var idx = Array.prototype.indexOf.call(src.querySelectorAll('.' + cls), t);
+        var twin = dst.querySelectorAll('.' + cls)[idx];
+        if (!twin) return;
+        for (var i = 0; i < dstAnims.length; i++) {
+          var b = dstAnims[i];
+          if (b.animationName === a.animationName && b.effect && b.effect.target === twin) {
+            try { b.currentTime = a.currentTime; b.playbackRate = speed; } catch (e) {}
+          }
+        }
+      });
+    }
+
+    /* =========================================================================
+       WAAPI Choreography Engine (Interruptible, Skippable, Slow-Mo Aware)
+       ========================================================================= */
+    var seqToken = 0;
+    var activeAnims = [];
+    var activeTimers = [];
+    var skipHandler = null;
+
+    function createRun() {
+      var id = ++seqToken;
+      return { id: id, alive: function () { return id === seqToken; } };
+    }
+
+    function cancelAllMotion() {
+      seqToken++;
+      while (activeAnims.length) {
+        var a = activeAnims.pop();
+        try { a.cancel(); } catch (e) {}
+      }
+      while (activeTimers.length) clearTimeout(activeTimers.pop());
+      hideSkipLayer();
+    }
+
+    function untrack(a) {
+      var idx = activeAnims.indexOf(a);
+      if (idx >= 0) activeAnims.splice(idx, 1);
+    }
+    /** Starts a tracked animation and returns it. Animations whose effect must
+        persist after finishing (fill forwards/both) stay tracked until the next
+        cancelAllMotion(); the others untrack themselves when done. */
+    function startAnim(el, frames, opts, run) {
+      if (!el || !el.animate) return null;
+      if (run && !run.alive()) return null;
+      var o = Object.assign({ fill: 'none' }, opts);
+      var a = el.animate(frames, o);
+      a.playbackRate = speed;
+      activeAnims.push(a);
+      var keeps = o.fill === 'forwards' || o.fill === 'both';
+      a.finished.then(function () { if (!keeps) untrack(a); }, function () { untrack(a); });
+      return a;
+    }
+    function playAnim(el, frames, opts, run) {
+      var a = startAnim(el, frames, opts, run);
+      return a ? a.finished.then(function () {}, function () {}) : Promise.resolve();
+    }
+
+    /** Delay on the WAAPI clock, so slow-mo (playbackRate) and frame-freezing
+        (currentTime) scale cues exactly like the motion they belong to. */
+    function wait(ms, run) {
+      if (run && !run.alive()) return Promise.resolve();
+      if (ms <= 0) return Promise.resolve();
+      if (clockEl.animate) {
+        var a = clockEl.animate([{ opacity: 0 }, { opacity: 0 }], { duration: ms });
+        a.playbackRate = speed;
+        activeAnims.push(a);
+        return a.finished.then(function () { untrack(a); }, function () { untrack(a); });
+      }
+      return new Promise(function (resolve) {
+        activeTimers.push(setTimeout(resolve, ms / speed));
+      });
+    }
+
+    function showSkipLayer(onSkip) {
+      skipHandler = onSkip;
+      skipLayer.hidden = false;
+      requestAnimationFrame(function () {
+        if (!skipLayer.hidden) skipLayer.classList.add('is-visible');
+      });
+    }
+    function hideSkipLayer() {
+      skipHandler = null;
+      skipLayer.classList.remove('is-visible');
+      skipLayer.hidden = true;
+    }
+    skipLayer.addEventListener('click', function () {
+      if (skipHandler) {
+        var fn = skipHandler;
+        hideSkipLayer();
+        fn();
+      }
+    });
+
+    /** One beat = many animations created on the same frame with delays, so
+        they overlap freely and share one clock. `end` tracks the last one. */
+    function Beat(run) { this.run = run; this.end = 0; }
+    Beat.prototype.anim = function (el, frames, delay, duration, extra) {
+      if (!el) return null;
+      var o = Object.assign({ delay: Math.max(0, delay), duration: Math.max(1, duration), fill: 'backwards', easing: 'linear' }, extra || {});
+      this.end = Math.max(this.end, o.delay + o.duration);
+      return startAnim(el, frames, o, this.run);
+    };
+    Beat.prototype.at = function (ms, fn) {
+      var run = this.run;
+      this.end = Math.max(this.end, ms);
+      return wait(ms, run).then(function () { if (run.alive()) fn(); });
+    };
+
+    /* =========================================================================
+       Geometry (all in .proto-shell coordinates → immune to page scroll)
+       ========================================================================= */
+    function relRect(el) {
+      var b = protoShell.getBoundingClientRect();
+      var r = el.getBoundingClientRect();
+      var o = { left: r.left - b.left, top: r.top - b.top, width: r.width, height: r.height };
+      o.right = o.left + o.width;
+      o.bottom = o.top + o.height;
+      o.cx = o.left + o.width / 2;
+      o.cy = o.top + o.height / 2;
+      return o;
+    }
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function easeInOut(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+    function easeOut3(t) { return 1 - Math.pow(1 - t, 3); }
+    function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+    function px(v) { return v.toFixed(1) + 'px'; }
+
+    function setActor(x, y, s) {
+      actorWrap.style.transform = 'translate3d(' + (x - BODY / 2).toFixed(2) + 'px,' + (y - BODY / 2).toFixed(2) + 'px,0) scale(' + (s / BODY).toFixed(4) + ')';
+      actorSquash.style.transform = 'none';
+    }
+    function clearActor() {
+      actorWrap.style.transform = '';
+      actorSquash.style.transform = '';
+    }
+
+    function addGhost(el, r) {
+      var g = document.createElement('div');
+      g.className = 'ghost';
+      g.style.left = r.left + 'px';
+      g.style.top = r.top + 'px';
+      g.style.width = r.width + 'px';
+      g.appendChild(el);
+      ghostLayer.appendChild(g);
+      return g;
+    }
+    function clearGhosts() { ghostLayer.innerHTML = ''; }
+
+    /* =========================================================================
+       Route engine: ONE continuous path for the whole beat.
+       - Waypoints {t,x,y,s} joined by a time-parameterised cubic Hermite spline
+         (Catmull-Rom tangents), so velocity is continuous through every point
+         of interest. `k` < 1 slows Ember near a point without stopping it;
+         `vin`/`vout` override tangents (contacts, dead start/stop).
+       - Gaits superimpose hops (|sin| bounces) on a leg: walking = 2–3 small
+         hops with a squash at each contact; big drops = a single arc.
+       - Squash/stretch, lean and gaze are derived from the sampled velocity.
+       Everything is baked into dense linear WAAPI keyframes → slow-mo, skip and
+       freeze-frame work exactly like any other animation.
+       ========================================================================= */
+    function makeSpline(wps) {
+      var keys = ['x', 'y', 's'];
+      var n = wps.length;
+      wps.forEach(function (w, i) {
+        var auto = { x: 0, y: 0, s: 0 };
+        if (i > 0 && i < n - 1) {
+          var a = wps[i - 1], b = wps[i + 1], dt = b.t - a.t;
+          var k = w.k == null ? 1 : w.k;
+          keys.forEach(function (key) { auto[key] = (b[key] - a[key]) / dt * k; });
+        }
+        w._in = Object.assign({}, auto, w.v || {}, w.vin || {});
+        w._out = Object.assign({}, auto, w.v || {}, w.vout || {});
+      });
+      return function at(t) {
+        var first = wps[0], last = wps[n - 1];
+        if (t <= first.t) return { x: first.x, y: first.y, s: first.s };
+        if (t >= last.t) return { x: last.x, y: last.y, s: last.s };
+        var i = 0;
+        while (i < n - 2 && t >= wps[i + 1].t) i++;
+        var p = wps[i], q = wps[i + 1], dt = q.t - p.t, u = (t - p.t) / dt;
+        var u2 = u * u, u3 = u2 * u;
+        var h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+        var out = {};
+        keys.forEach(function (key) {
+          out[key] = h00 * p[key] + h10 * dt * p._out[key] + h01 * q[key] + h11 * dt * q._in[key];
+        });
+        return out;
+      };
+    }
+
+    function gaitAt(gaits, t) {
+      var off = 0, c = 0;
+      for (var i = 0; i < gaits.length; i++) {
+        var g = gaits[i];
+        if (t < g.t0 || t > g.t1) continue;
+        var ph = (t - g.t0) / (g.t1 - g.t0) * g.n;
+        off -= g.h * Math.abs(Math.sin(Math.PI * ph));
+        var r = Math.round(ph), d = Math.abs(ph - r);
+        if ((r > 0 || g.c0 !== false) && (r < g.n || g.c1 !== false)) c = Math.max(c, 1 - d / 0.14);
+      }
+      return { off: off, c: Math.max(0, c) };
+    }
+
+    /** Landing/launch squash: compress, then a small rebound stretch. */
+    function impactAt(imps, t) {
+      var v = 0;
+      for (var i = 0; i < imps.length; i++) {
+        var m = imps[i], p = (t - m.t) / m.d;
+        if (p < 0 || p > 1) continue;
+        v += p < 0.42 ? m.a * Math.sin(Math.PI * p / 0.42) : -0.35 * m.a * Math.sin(Math.PI * (p - 0.42) / 0.58);
+      }
+      return v;
+    }
+
+    function lookAt(looks, t) {
+      for (var i = 0; i < looks.length; i++) {
+        if (t >= looks[i].t0 && t < looks[i].t1) return looks[i];
+      }
+      return null;
+    }
+
+    function buildMotion(spec) {
+      var at = makeSpline(spec.wps);
+      var gaits = spec.gaits || [], imps = spec.impacts || [], looks = spec.looks || [];
+      var T = spec.end;
+      function pos(t) {
+        var p = at(t);
+        var g = gaitAt(gaits, t);
+        p.y += g.off;
+        p.c = g.c;
+        return p;
+      }
+      var STEP = 1000 / 90;
+      var n = Math.max(2, Math.ceil(T / STEP));
+      var wrapF = [], squashF = [], gazeF = [];
+      var lean = 0, gx = 0, gy = 0;
+      for (var i = 0; i <= n; i++) {
+        var t = T * i / n;
+        var p = pos(t);
+        var ta = Math.max(0, t - 5), tb = Math.min(T, t + 5);
+        var a = pos(ta), b = pos(tb), dtv = (tb - ta) || 1;
+        var vx = (b.x - a.x) / dtv, vy = (b.y - a.y) / dtv, sp = Math.sqrt(vx * vx + vy * vy);
+        lean += (clamp(vx * 22, -8, 8) - lean) * 0.3;
+        var stretch = clamp(Math.abs(vy) * 0.09, 0, 0.1);
+        var squash = 0.13 * p.c * p.c + impactAt(imps, t);
+        var sy = 1 + stretch - squash, sx = 1 - stretch * 0.55 + squash * 0.9;
+        var tgx = 0, tgy = 0, look = lookAt(looks, t);
+        if (look) { tgx = look.x; tgy = look.y; }
+        else if (sp > 0.04) { var m = Math.min(1, sp / 0.25) * 2.6; tgx = vx / sp * m; tgy = vy / sp * m; }
+        gx += (tgx - gx) * 0.16;
+        gy += (tgy - gy) * 0.16;
+        if (i === n) { lean = 0; gx = 0; gy = 0; sx = 1; sy = 1; }
+        var off = i / n;
+        wrapF.push({ offset: off, transform: 'translate3d(' + (p.x - BODY / 2).toFixed(2) + 'px,' + (p.y - BODY / 2).toFixed(2) + 'px,0) scale(' + (p.s / BODY).toFixed(4) + ')' });
+        squashF.push({ offset: off, transform: 'rotate(' + lean.toFixed(2) + 'deg) scale(' + sx.toFixed(3) + ',' + sy.toFixed(3) + ')' });
+        gazeF.push({ offset: off, transform: 'translate(' + gx.toFixed(2) + 'px,' + gy.toFixed(2) + 'px)' });
+      }
+      return { pos: pos, wrapF: wrapF, squashF: squashF, gazeF: gazeF, T: T };
+    }
+
+    function playEmberMotion(beat, motion) {
+      beat.anim(actorWrap, motion.wrapF, 0, motion.T, { fill: 'both' });
+      beat.anim(actorSquash, motion.squashF, 0, motion.T, { fill: 'both' });
+      beat.anim(ember.querySelector('.dt-gaze'), motion.gazeF, 0, motion.T, { fill: 'both' });
+    }
+
+    /** Dense keyframes for any property that must follow Ember's path. */
+    function sampleWindow(t0, t1, fn) {
+      var frames = [];
+      var n = Math.max(2, Math.ceil((t1 - t0) / 16));
+      for (var i = 0; i <= n; i++) {
+        var f = fn(t0 + (t1 - t0) * i / n);
+        f.offset = i / n;
+        frames.push(f);
+      }
+      return frames;
+    }
+
+    function blink(run) {
+      var eyes = ember.querySelector('.f-' + (ember.getAttribute('data-state') || 'happy') + ' .dt-eyes') ||
+        ember.querySelector('.f-happy .dt-eyes');
+      playAnim(eyes, [
+        { transform: 'scaleY(1)' }, { transform: 'scaleY(.12)', offset: .35 }, { transform: 'scaleY(1)' },
+      ], { duration: 150, easing: EASE.out }, run);
+    }
+
+    /* =========================================================================
+       App State & Rendering
+       ========================================================================= */
+    var state = {
+      exIndex: 0,
+      completedSets: [],
+      doneExercises: [],
+      totalDoneSets: 0,
+      perched: false,
+      busy: false,
+      finished: false,
+    };
+
+    function buildSetRow(ex, idx, isDone) {
+      var row = document.createElement('div');
+      row.className = 'set-row';
+      row.setAttribute('data-set-index', String(idx));
+      row.setAttribute('data-done', String(isDone));
+
+      var info = document.createElement('div');
+      info.className = 'set-info';
+      var num = document.createElement('span');
+      num.className = 'set-num';
+      num.textContent = isDone ? '✓' : String(idx + 1);
+      var load = document.createElement('span');
+      load.className = 'set-load';
+      load.innerHTML = ex.kg + ' kg × ' + ex.reps + '<small>reps</small>';
+      info.append(num, load);
+
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'set-btn';
+      btn.setAttribute('data-done', String(isDone));
+      btn.setAttribute('aria-label', 'Concluir série ' + (idx + 1) + ' de ' + ex.name);
+      btn.innerHTML = isDone ? '<span class="set-btn-check">✓</span> Feita' : 'Concluir série';
+      btn.onclick = function () { handleSetClick(idx, row, btn, num); };
+
+      row.append(info, btn);
+      return row;
+    }
+
+    function buildExerciseCard(ex, setsArr) {
+      var wrap = document.createElement('div');
+      wrap.className = 'ex-collapse-wrap';
+
+      var card = document.createElement('article');
+      card.className = 'ex-card';
+      card.setAttribute('data-ex-id', ex.id);
+
+      // Ember's resting place on this card (the body is moved in, never cloned)
+      var perch = document.createElement('div');
+      perch.className = 'perch-slot';
+      var perchBody = document.createElement('div');
+      perchBody.className = 'perch-body';
+      perch.appendChild(perchBody);
+
+      var head = document.createElement('div');
+      head.className = 'ex-card-head';
+      var titleBox = document.createElement('div');
+      var h2 = document.createElement('h2');
+      h2.className = 'ex-card-title';
+      h2.textContent = ex.name;
+      var sub = document.createElement('p');
+      sub.className = 'ex-card-sub';
+      sub.innerHTML = '<span>' + ex.group + '</span><span class="ex-pill">' + ex.sets + '×' + ex.reps + '</span>';
+      titleBox.append(h2, sub);
+      head.appendChild(titleBox);
+
+      var list = document.createElement('div');
+      list.className = 'set-list';
+      for (var i = 0; i < ex.sets; i++) list.appendChild(buildSetRow(ex, i, !!setsArr[i]));
+
+      card.append(perch, head, list);
+      wrap.appendChild(card);
+      return wrap;
+    }
+
+    function buildDoneChip(ex) {
+      var chip = document.createElement('div');
+      chip.className = 'done-chip';
+      chip.setAttribute('data-ex-id', ex.id);
+      chip.innerHTML =
+        '<span class="done-chip-check" aria-hidden="true">✓</span>' +
+        '<span>' + ex.name + '</span>' +
+        '<span class="done-chip-meta">' + ex.sets + '×' + ex.reps + '</span>';
+      return chip;
+    }
+
+    function renderUpNext() {
+      upNextEl.innerHTML = '';
+      var remaining = WORKOUT.slice(state.exIndex + 1);
+      if (!remaining.length) return;
+      var lbl = document.createElement('div');
+      lbl.className = 'up-next-label';
+      lbl.textContent = 'A seguir';
+      upNextEl.appendChild(lbl);
+      remaining.forEach(function (ex) {
+        var item = document.createElement('div');
+        item.className = 'up-next-item';
+        item.innerHTML = '<span>' + ex.name + '</span><span>' + ex.sets + '×' + ex.reps + '</span>';
+        upNextEl.appendChild(item);
+      });
+    }
+
+    function emberIsPerched() {
+      return !!(ember.parentNode && ember.parentNode.classList && ember.parentNode.classList.contains('perch-body'));
+    }
+
+    function updateProgressAndHeader(sayMsg, mood) {
+      var p = state.totalDoneSets / TOTAL_SETS;
+      A.setProgress(p);
+      if (mood) A.setMood(mood);
+      if (sayMsg) A.say(sayMsg);
+      if (!state.finished) syncOrbVisuals(ember, A.mood(), p, 'treino');
+      wkCount.textContent = state.finished
+        ? '3 de 3 concluídos'
+        : 'Exercício ' + (state.exIndex + 1) + ' de ' + WORKOUT.length;
+    }
+
+    /* =========================================================================
+       Life between sets: subtle ambient loop while Ember is perched and idle.
+       Sway/breathing, a glance at the next "Concluir série", a peek at the
+       "A seguir" list. Pointer-events none; any interaction stops it at once.
+       ========================================================================= */
+    var ambientAnims = [];
+    var ambientTimers = [];
+
+    function stopAmbient() {
+      while (ambientAnims.length) {
+        try { ambientAnims.pop().cancel(); } catch (e) {}
+      }
+      while (ambientTimers.length) clearTimeout(ambientTimers.pop());
+    }
+    function canIdle() {
+      return state.perched && !state.busy && !state.finished && !isReduced() && emberIsPerched();
+    }
+    function ambientLater(ms, fn) { ambientTimers.push(setTimeout(fn, ms / speed)); }
+    function ambientAnim(el, frames, opts) {
+      if (!el || !el.animate) return null;
+      var a = el.animate(frames, opts);
+      a.playbackRate = speed;
+      ambientAnims.push(a);
+      a.finished.then(function () {
+        var i = ambientAnims.indexOf(a);
+        if (i >= 0) ambientAnims.splice(i, 1);
+      }, function () {});
+      return a;
+    }
+    function scheduleAmbient(delay) {
+      stopAmbient();
+      ambientLater(delay, startAmbient);
+    }
+    function dirFromEmber(el, mag) {
+      var a = ember.getBoundingClientRect(), b = el.getBoundingClientRect();
+      var dx = (b.left + b.width / 2) - (a.left + a.width / 2);
+      var dy = (b.top + b.height / 2) - (a.top + a.height / 2);
+      var len = Math.sqrt(dx * dx + dy * dy) || 1;
+      return { x: dx / len * mag, y: dy / len * mag };
+    }
+    function glance(d, hold) {
+      var g = ember.querySelector('.dt-gaze');
+      var total = hold + 520, edge = 260 / total;
+      var to = 'translate(' + d.x.toFixed(2) + 'px,' + d.y.toFixed(2) + 'px)';
+      var curve = 'cubic-bezier(0.3, 0, 0.2, 1)';
+      ambientAnim(g, [
+        { transform: 'translate(0px,0px)', easing: curve },
+        { transform: to, offset: edge },
+        { transform: to, offset: 1 - edge, easing: curve },
+        { transform: 'translate(0px,0px)' },
+      ], { duration: total });
+    }
+    function startAmbient() {
+      stopAmbient();
+      if (!canIdle()) return;
+      var body = ember.parentNode;
+      var curve = 'cubic-bezier(0.45, 0, 0.55, 1)';
+      ambientAnim(body, [
+        { transform: 'rotate(0deg) translateY(0px)', easing: curve },
+        { transform: 'rotate(1.6deg) translateY(-0.6px)', offset: 0.25, easing: curve },
+        { transform: 'rotate(0deg) translateY(0px)', offset: 0.5, easing: curve },
+        { transform: 'rotate(-1.6deg) translateY(-0.6px)', offset: 0.75, easing: curve },
+        { transform: 'rotate(0deg) translateY(0px)' },
+      ], { duration: 5600, iterations: Infinity });
+      ambientCycle();
+    }
+    function ambientCycle() {
+      ambientLater(2200, function () {
+        if (!canIdle()) return;
+        var btn = exStage.querySelector('.set-btn[data-done="false"]');
+        if (btn) glance(dirFromEmber(btn, 3), 1100);
+      });
+      ambientLater(6200, function () {
+        if (!canIdle()) return;
+        var item = upNextEl.querySelector('.up-next-item');
+        if (!item) return;
+        var slot = ember.parentNode.parentNode;
+        var curve = 'cubic-bezier(0.3, 0, 0.2, 1)';
+        ambientAnim(slot, [
+          { transform: 'none', easing: curve },
+          { transform: 'translate(1px,2px) rotate(8deg)', offset: 0.22 },
+          { transform: 'translate(1px,2px) rotate(8deg)', offset: 0.78, easing: curve },
+          { transform: 'none' },
+        ], { duration: 1500 });
+        glance(dirFromEmber(item, 3), 980);
+      });
+      ambientLater(10400, function () { if (canIdle()) ambientCycle(); });
+    }
+    // Any interaction: stop instantly, resume after a quiet moment.
+    function onInteract() {
+      stopAmbient();
+      ambientLater(2200, startAmbient);
+    }
+    document.addEventListener('pointerdown', onInteract, true);
+    document.addEventListener('keydown', onInteract, true);
+
+    /* =========================================================================
+       Beat 1: Single Set Completion (Snappy <= 200ms)
+       ========================================================================= */
+    function handleSetClick(idx, row, btn, numEl) {
+      if (state.busy || state.finished) return;
+      if (state.completedSets[idx]) return;
+
+      var ex = WORKOUT[state.exIndex];
+      state.completedSets[idx] = true;
+      state.totalDoneSets++;
+
+      row.setAttribute('data-done', 'true');
+      btn.setAttribute('data-done', 'true');
+      btn.innerHTML = '<span class="set-btn-check">✓</span> Feita';
+      numEl.textContent = '✓';
+
+      var doneCount = state.completedSets.filter(Boolean).length;
+      var isLastSetOfExercise = doneCount === ex.sets;
+
+      if (!isReduced()) {
+        var tickMs = msToken('--dur-set-tick', 180);
+        playAnim(numEl, [
+          { transform: 'scale(0.9)', opacity: 0.7 },
+          { transform: 'scale(1.06)', opacity: 1, offset: 0.65 },
+          { transform: 'scale(1)', opacity: 1 },
+        ], { duration: tickMs, easing: EASE.out });
+        playAnim(btn, [
+          { transform: 'scale(0.92)', opacity: 0.6 },
+          { transform: 'scale(1)', opacity: 1 },
+        ], { duration: tickMs, easing: EASE.out });
+      }
+
+      if (!isLastSetOfExercise) {
+        var left = ex.sets - doneCount;
+        updateProgressAndHeader(
+          ex.name + ': ' + doneCount + ' de ' + ex.sets + ' feitas. ' + (left === 1 ? 'Falta só a última!' : 'Faltam ' + left + '.'),
+          'focused'
+        );
+        A.pulse('nod');
+        if (emberIsPerched() && !isReduced()) {
+          playAnim(ember, [
+            { transform: 'translateY(0) scale(1, 1)' },
+            { transform: 'translateY(3px) scale(1.04, 0.95)', offset: 0.45 },
+            { transform: 'translateY(0) scale(1, 1)' },
+          ], { duration: 200, easing: EASE.out });
+        }
+        return;
+      }
+
+      if (state.exIndex >= WORKOUT.length - 1) runWorkoutFinaleSequence();
+      else runExerciseTransitionSequence();
+    }
+
+    /* =========================================================================
+       Beat 2: Exercise-Complete Transition — Ember strolls through the app.
+       Route: origin (header or perch) → walks the finished card (it rolls up
+       behind Ember into the summary chip, which Ember stamps down) → hops into
+       "Agora: [Ember] Próximo" → dives onto the "A seguir" item → pulls it up
+       into the next card → perches. The final layout is committed on frame 0;
+       what you see is ghosts + transforms resolving into it, so skip/cancel at
+       any time lands on the exact same end state.
+       ========================================================================= */
+    var lastRoute = null; // exposed read-only for verification (speed profile)
+    function firstSetHint(ex) {
+      return 'Primeira série: ' + ex.kg + ' kg × ' + ex.reps + '. Bora!';
+    }
+
+    function settleTransition() {
+      cancelAllMotion();
+      var body = exStage.querySelector('.perch-body');
+      if (body) moveEmber(body);
+      clearActor();
+      clearGhosts();
+      state.perched = !!body;
+      state.busy = false;
+      updateProgressAndHeader(firstSetHint(WORKOUT[state.exIndex]), 'idle');
+      syncReducedAttr();
+      scheduleAmbient(1400);
+    }
+
+    function runExerciseTransitionSequence() {
+      var finishedEx = WORKOUT[state.exIndex];
+      var nextIndex = state.exIndex + 1;
+      var nextEx = WORKOUT[nextIndex];
+      state.doneExercises.push(finishedEx);
+      state.busy = true;
+      stopAmbient();
+
+      var run = createRun();
+      var progress = state.totalDoneSets / TOTAL_SETS;
+      var fromPerch = emberIsPerched();
+      var reduced = isReduced();
+      // Replace the stale "x de y feitas" line; short so it doesn't compete with the stroll.
+      updateProgressAndHeader(finishedEx.name + ' fechado. Bora pro próximo!', 'happy');
+
+      // ---- 1. Measure the "before" layout --------------------------------
+      var oldWrap = exStage.querySelector('.ex-collapse-wrap');
+      var oldCard = oldWrap && oldWrap.querySelector('.ex-card');
+      var oldCardR = relRect(oldCard);
+      var originR = relRect(fromPerch ? ember : headerAvatar);
+      var oldLabel = upNextEl.querySelector('.up-next-label');
+      var oldLabelR = oldLabel ? relRect(oldLabel) : null;
+      var oldItems = Array.prototype.slice.call(upNextEl.querySelectorAll('.up-next-item'));
+      var oldItemRs = oldItems.map(relRect);
+      var calledR = oldItemRs[0];
+
+      // ---- 2. One body: take Ember into the travel layer on this frame -----
+      if (!reduced) {
+        var fromHeader = !fromPerch;
+        moveEmber(actorSquash);
+        if (fromHeader) {
+          syncCssAnimsFrom(headerAvatar, ember);
+          headerAvatar.setAttribute('data-vacant', 'true');
+        }
+        setActor(originR.cx, originR.cy, originR.width);
+      }
+
+      // ---- 3. Lift the outgoing pieces into ghosts ------------------------
+      var ghostCard = addGhost(oldCard, oldCardR);
+      var ghostItem = oldItems[0] ? addGhost(oldItems[0], calledR) : null;
+
+      // ---- 4. Commit the final layout (hidden by backwards-filled anims) ---
+      var chip = buildDoneChip(finishedEx);
+      doneStack.appendChild(chip);
+      state.exIndex = nextIndex;
+      state.completedSets = new Array(nextEx.sets).fill(false);
+      state.perched = false;
+      exStage.innerHTML = '';
+      var nextWrap = buildExerciseCard(nextEx, state.completedSets);
+      exStage.appendChild(nextWrap);
+      renderUpNext();
+      var ghostLabel = (oldLabel && !upNextEl.querySelector('.up-next-label')) ? addGhost(oldLabel, oldLabelR) : null;
+
+      var beat = new Beat(run);
+      showSkipLayer(settleTransition);
+
+      // Reduced motion: plain 180ms cross-fades into the identical end state.
+      if (reduced) {
+        if (!fromPerch) headerAvatar.setAttribute('data-vacant', 'true');
+        moveEmber(nextWrap.querySelector('.perch-body'));
+        var rMs = msToken('--dur-reduced', 180);
+        var fadeOut = [{ opacity: 1 }, { opacity: 0 }], fadeIn = [{ opacity: 0 }, { opacity: 1 }];
+        beat.anim(ghostCard, fadeOut, 0, rMs, { fill: 'both', easing: 'ease-out' });
+        beat.anim(ghostItem, fadeOut, 0, rMs, { fill: 'both', easing: 'ease-out' });
+        beat.anim(ghostLabel, fadeOut, 0, rMs, { fill: 'both', easing: 'ease-out' });
+        beat.anim(nextWrap, fadeIn, 0, rMs, { easing: 'ease-out' });
+        beat.anim(upNextEl, fadeIn, 0, rMs, { easing: 'ease-out' });
+        beat.anim(chip, fadeIn, 0, rMs, { easing: 'ease-out' });
+        beat.at(beat.end, settleTransition);
+        return;
+      }
+
+      // ---- 5. The sentence, as an overlay that never moves the layout -----
+      var chipR = relRect(chip);
+      var nextCard = nextWrap.querySelector('.ex-card');
+      var cardR = relRect(nextCard);
+      var perchR = relRect(nextWrap.querySelector('.perch-body'));
+
+      var sentence = document.createElement('div');
+      sentence.className = 'announce-sentence ghost';
+      sentence.style.left = '16px';
+      sentence.style.right = '16px';
+      var lead = document.createElement('span');
+      lead.className = 'announce-word is-lead';
+      lead.textContent = 'Agora:';
+      var slot = document.createElement('span');
+      slot.className = 'announce-ember-slot';
+      var words = nextEx.name.split(/\s+/).map(function (w) {
+        var sp = document.createElement('span');
+        sp.className = 'announce-word';
+        sp.textContent = w;
+        return sp;
+      });
+      sentence.appendChild(lead);
+      sentence.appendChild(slot);
+      words.forEach(function (sp) { sentence.appendChild(sp); });
+      ghostLayer.appendChild(sentence);
+      var sentenceCY = Math.min(chipR.bottom + 70, (calledR ? calledR.top : cardR.bottom) - 90);
+      sentence.style.top = (sentenceCY - sentence.offsetHeight / 2) + 'px';
+      var slotR = relRect(slot);
+
+      // ---- 6. Route ------------------------------------------------------
+      var tA = msToken('--dur-anticipate', 100);
+      var tW2 = tA + msToken('--dur-stroll', 900);
+      var tW3 = tW2 + msToken('--dur-step-down', 280);
+      var tW3b = tW3 + msToken('--dur-breath', 600);
+      var tW4 = tW3b + msToken('--dur-dive', 380);
+      var tW5 = tW4 + msToken('--dur-pull', 620);
+      var tEnd = tW5 + msToken('--dur-settle', 190);
+      var hopWalk = msToken('--hop-walk', 10), hopStep = msToken('--hop-step', 16), hopDive = msToken('--hop-dive', 30);
+
+      var surfY = oldCardR.top - 1;                       // standing on the finished card's top edge
+      var w2x = Math.max(slotR.cx + 28, chipR.left + 48); // where Ember steps off, just past the chip
+      var o = { x: originR.cx, y: originR.cy, s: originR.width };
+      var standR = calledR || { left: cardR.left, right: cardR.right, top: cardR.bottom - 46, bottom: cardR.bottom };
+      var item = { x: Math.min(perchR.cx - 10, standR.right - 26), y: standR.top - 1 };
+      var zero = { x: 0, y: 0, s: 0 };
+
+      var wps = [
+        { t: 0, x: o.x, y: o.y, s: o.s, v: zero },
+        { t: tA, x: o.x, y: o.y, s: o.s, v: zero },
+      ];
+      var gaits = [];
+      var tLand = tA;
+      if (fromPerch) {
+        // Walk along the card it was perched on: 3 small steps.
+        gaits.push({ t0: tA, t1: tW2, n: 3, h: hopWalk, c0: false });
+      } else {
+        // Hop out of the header in a hooked arc, land on the card, walk 2 steps.
+        tLand = tA + Math.round((tW2 - tA) * 0.5);
+        var landX = Math.min(oldCardR.right - 56, Math.max(w2x + 110, oldCardR.cx + 40));
+        wps.push({ t: tA + Math.round((tW2 - tA) * 0.27), x: o.x + (landX - o.x) * 0.62, y: Math.min(o.y, surfY) - 34, s: BODY });
+        wps.push({ t: tLand, x: landX, y: surfY, s: BODY,
+          vin: { x: -0.05, y: 0.6, s: 0 },
+          vout: { x: -(landX - w2x) / (tW2 - tLand), y: 0, s: 0 } });
+        gaits.push({ t0: tLand, t1: tW2, n: 2, h: hopWalk });
+      }
+      wps.push({ t: tW2, x: w2x, y: surfY, s: BODY });
+      gaits.push({ t0: tW2, t1: tW3, n: 1, h: hopStep });
+      wps.push({ t: tW3, x: slotR.cx, y: slotR.cy, s: 36, k: 0.6, vout: { x: 0.004, y: -0.006, s: 0 } });
+      wps.push({ t: tW3b, x: slotR.cx + 3, y: slotR.cy - 5, s: 36, k: 0.7, vin: { x: 0.006, y: -0.008, s: 0 } });
+      gaits.push({ t0: tW3b, t1: tW4, n: 1, h: hopDive, c1: false });
+      wps.push({ t: tW4, x: item.x, y: item.y, s: BODY, vout: { x: 0.03, y: -0.1, s: 0 } });
+      wps.push({ t: tW5, x: perchR.cx, y: perchR.cy, s: BODY, v: zero });
+      wps.push({ t: tEnd, x: perchR.cx, y: perchR.cy, s: BODY, v: zero });
+
+      var toItem = { x: item.x - slotR.cx, y: item.y - slotR.cy };
+      var toItemLen = Math.sqrt(toItem.x * toItem.x + toItem.y * toItem.y) || 1;
+      var motion = buildMotion({
+        wps: wps,
+        gaits: gaits,
+        impacts: [
+          { t: 0, d: tA * 2.4, a: 0.13 },        // anticipation squash → launch stretch
+          { t: tW4, d: 220, a: 0.12 },           // grabs the item
+          { t: tW5, d: tEnd - tW5, a: 0.09 },    // perch landing
+        ],
+        looks: [
+          { t0: tW3 + 90, t1: tW3b - 330, x: 2.6, y: 0.2 },                                    // reads the name
+          { t0: tW3b - 330, t1: tW4 - 40, x: toItem.x / toItemLen * 2.8, y: toItem.y / toItemLen * 2.8 }, // spots the item
+          { t0: tW5 - 170, t1: tEnd + 1, x: 0, y: 0 },
+        ],
+        end: tEnd,
+      });
+      playEmberMotion(beat, motion);
+      lastRoute = { pos: motion.pos, marks: { tA: tA, tLand: tLand, tW2: tW2, tW3: tW3, tW3b: tW3b, tW4: tW4, tW5: tW5, tEnd: tEnd } };
+
+      // ---- 7. Finished card rolls up behind Ember into the chip -----------
+      var foldStart = fromPerch ? tA + 30 : tLand + 50;
+      var tC = tW2 - 80;
+      for (var ts = foldStart; ts <= tW3; ts += 8) {
+        if (motion.pos(ts).x <= chipR.right - 22) { tC = ts; break; }
+      }
+      tC = Math.max(tC, foldStart + 260);
+      var rightMin = oldCardR.right;
+      var foldFrames = sampleWindow(foldStart, tC, function (t) {
+        var u = clamp((t - foldStart) / (tC - foldStart), 0, 1), e = easeInOut(u);
+        var trail = Math.min(oldCardR.right, Math.max(chipR.right, motion.pos(t).x + 30));
+        rightMin = Math.min(rightMin, lerp(oldCardR.right, trail, smooth((t - foldStart) / 240)));
+        var right = lerp(rightMin, chipR.right, e * e * e);
+        var top = lerp(oldCardR.top, chipR.top, e), left = lerp(oldCardR.left, chipR.left, e);
+        var bottom = lerp(oldCardR.bottom, chipR.bottom, e);
+        var pad = 1 - e, rad = lerp(16, chipR.height / 2, e);
+        return { clipPath: 'inset(' + px(top - pad - oldCardR.top) + ' ' + px(oldCardR.right - right - pad) + ' ' +
+          px(oldCardR.bottom - bottom - pad) + ' ' + px(left - pad - oldCardR.left) + ' round ' + px(rad + pad) + ')' };
+      });
+      beat.anim(oldCard, foldFrames, foldStart, tC - foldStart, { fill: 'both' });
+      // Its contents fade first, so what reaches the chip is a blank pill.
+      var contentOut = [{ opacity: 1 }, { opacity: 0 }];
+      var contentFadeAt = Math.max(foldStart, tC - 230);
+      beat.anim(oldCard.querySelector('.ex-card-head'), contentOut, contentFadeAt, tC - contentFadeAt, { fill: 'both', easing: 'ease-in' });
+      beat.anim(oldCard.querySelector('.set-list'), contentOut, contentFadeAt - 60, tC - contentFadeAt, { fill: 'both', easing: 'ease-in' });
+      beat.anim(ghostCard, [{ opacity: 1 }, { opacity: 0 }], tC, 120, { fill: 'both', easing: 'ease-out' });
+      // ...and Ember stamps the chip down as it passes over it.
+      beat.anim(chip, [
+        { opacity: 0, transform: 'translateY(-5px) scale(0.97)' },
+        { opacity: 1, transform: 'translateY(0) scale(1.02)', offset: 0.6 },
+        { opacity: 1, transform: 'none' },
+      ], tC - 20, msToken('--dur-chip-pop', 220), { easing: EASE.out });
+
+      // ---- 8. Sentence reveals around Ember while it is still arriving ----
+      var wordMs = msToken('--dur-word', 190), wordStagger = msToken('--dur-word-stagger', 150);
+      var wordIn = [
+        { opacity: 0, filter: 'blur(4px)', transform: 'translateY(6px)' },
+        { opacity: 1, filter: 'blur(0px)', transform: 'translateY(0)' },
+      ];
+      beat.anim(lead, wordIn, tW2 - 120, wordMs, { fill: 'both', easing: EASE.out });
+      words.forEach(function (w, i) {
+        beat.anim(w, wordIn, tW3 - 70 + i * wordStagger, wordMs, { fill: 'both', easing: EASE.out });
+      });
+      // As Ember leaves the sentence it dissolves behind it.
+      beat.anim(sentence, [
+        { opacity: 1, transform: 'translateY(0)', filter: 'blur(0px)' },
+        { opacity: 0, transform: 'translateY(-4px)', filter: 'blur(2px)' },
+      ], tW3b + 30, 220, { fill: 'both', easing: EASE.out });
+
+      // ---- 9. Ember lands on "A seguir" and pulls the next card open -------
+      var dy0 = calledR ? Math.max(0, calledR.bottom - cardR.bottom) : 0;
+      var fromR = calledR || standR;
+      var openU = function (t) { return clamp((t - tW4) / (tW5 - tW4), 0, 1); };
+      var openDy = function (t) { return dy0 * (1 - easeOut3(openU(t))); };
+      var openTop = function (t) { return Math.min(motion.pos(t).y + 1, fromR.top); }; // the card's top edge rides under Ember
+      var rowEls = Array.prototype.slice.call(nextWrap.querySelectorAll('.set-row'));
+      var rowRs = rowEls.map(relRect); // measured before any transform is applied
+      var openFrames = sampleWindow(tW4 - 12, tW5, function (t) {
+        var u = openU(t);
+        var eB = easeOut3(u), eH = easeOut3(Math.min(1, u * 1.6));
+        var dy = openDy(t);
+        var top = openTop(t);
+        var bottom = lerp(fromR.bottom, cardR.bottom, eB);
+        var left = lerp(fromR.left, cardR.left, eH), right = lerp(fromR.right, cardR.right, eH);
+        var pad = eB, rad = lerp(14, 16, eB);
+        var boxTop = cardR.top + dy, boxBottom = cardR.bottom + dy;
+        return {
+          transform: 'translateY(' + px(dy) + ')',
+          clipPath: 'inset(' + px(top - boxTop - pad) + ' ' + px(cardR.right - right - pad) + ' ' +
+            px(boxBottom - bottom - pad) + ' ' + px(left - cardR.left - pad) + ' round ' + px(rad + pad) + ')',
+        };
+      });
+      beat.anim(nextCard, openFrames, tW4 - 12, tW5 - tW4 + 12, {});
+      beat.anim(ghostItem, [{ opacity: 1 }, { opacity: 0 }], tW4 - 10, 140, { fill: 'both', easing: 'ease-out' });
+      beat.anim(ghostLabel, [{ opacity: 1 }, { opacity: 0 }], tW4, 200, { fill: 'both', easing: 'ease-out' });
+      beat.at(tW3b - 330, function () {
+        if (ghostItem && ghostItem.firstChild) ghostItem.firstChild.classList.add('is-called');
+      });
+
+      // The rest of the list slides into its new place as the card opens.
+      var newUp = Array.prototype.slice.call(upNextEl.children);
+      var newItemIdx = 0;
+      newUp.forEach(function (el) {
+        var from = el.classList.contains('up-next-label') ? oldLabelR : oldItemRs[++newItemIdx];
+        if (!from) return;
+        var d = from.top - relRect(el).top;
+        if (Math.abs(d) < 0.5) return;
+        beat.anim(el, [{ transform: 'translateY(' + px(d) + ')' }, { transform: 'none' }], tW4, tW5 - tW4, { easing: EASE_DRAWER });
+      });
+
+      // Rows fill in as Ember's edge uncovers them (bottom-up, following the
+      // pull); never closer than --dur-row-stagger, the top ones land while
+      // Ember settles on the perch.
+      var rowMs = msToken('--dur-row', 240), rowStagger = msToken('--dur-row-stagger', 65);
+      var nextRowAt = Infinity;
+      for (var ri = rowEls.length - 1; ri >= 0; ri--) {
+        var rr = rowRs[ri], at = tW5;
+        for (var tr = tW4; tr <= tW5; tr += 8) {
+          if (openTop(tr) <= rr.top + openDy(tr) + rr.height * 0.6) { at = tr; break; }
+        }
+        at = nextRowAt === Infinity ? at : Math.max(at, nextRowAt + rowStagger);
+        nextRowAt = at;
+        beat.anim(rowEls[ri], [
+          { opacity: 0, transform: 'translateY(6px)' },
+          { opacity: 1, transform: 'none' },
+        ], at - 30, rowMs, { easing: EASE.out });
+      }
+
+      // ---- 10. Face & copy cues on the same clock --------------------------
+      beat.at(fromPerch ? 40 : tLand, function () { blink(run); });
+      beat.at(tW3 - 50, function () { syncOrbVisuals(ember, 'idle', progress, 'treino'); });
+      beat.at(tW3 + 100, function () {
+        wkCount.textContent = 'Exercício ' + (nextIndex + 1) + ' de ' + WORKOUT.length;
+      });
+      beat.at(tW4 - 20, function () { syncOrbVisuals(ember, 'focused', progress, 'treino'); });
+      beat.at(tW5 - 80, function () { syncOrbVisuals(ember, 'idle', progress, 'treino'); });
+      beat.at(beat.end, settleTransition);
+    }
+
+    /* =========================================================================
+       Beat 3: Finishing the Whole Workout ("Treino feito" + textured gradient)
+       ========================================================================= */
+    function populateFinaleContent() {
+      document.getElementById('stat-exercises').textContent = String(WORKOUT.length);
+      document.getElementById('stat-sets').textContent = String(TOTAL_SETS);
+      finaleList.innerHTML = '';
+      WORKOUT.forEach(function (ex) {
+        var li = document.createElement('li');
+        li.innerHTML = '<span>✓ ' + ex.name + '</span><span>' + ex.sets + '×' + ex.reps + '</span>';
+        finaleList.appendChild(li);
+      });
+
+      finaleTitle.innerHTML = '';
+      var text = 'Treino feito';
+      for (var i = 0; i < text.length; i++) {
+        var ch = document.createElement('span');
+        ch.className = text[i] === ' ' ? 'finale-char is-space' : 'finale-char';
+        ch.textContent = text[i] === ' ' ? ' ' : text[i];
+        finaleTitle.appendChild(ch);
+      }
+    }
+
+    function commitFinaleEndState() {
+      cancelAllMotion();
+      stopAmbient();
+      state.finished = true;
+      state.busy = false;
+      state.perched = false;
+      headerAvatar.setAttribute('data-vacant', 'true');
+      moveEmber(finaleEmberWrap);
+      clearActor();
+      clearGhosts();
+
+      var lastEx = WORKOUT[WORKOUT.length - 1];
+      if (!doneStack.querySelector('[data-ex-id="' + lastEx.id + '"]')) {
+        doneStack.appendChild(buildDoneChip(lastEx));
+      }
+      exStage.innerHTML = '';
+      upNextEl.innerHTML = '';
+      updateProgressAndHeader('Treino feito! 3 exercícios completos.', 'happy');
+
+      populateFinaleContent();
+      syncOrbVisuals(ember, 'happy', 1, 'revisao');
+      finaleEl.hidden = false;
+      finaleEl.style.opacity = '1';
+      finaleEl.style.transform = 'none';
+      finaleSub.style.opacity = '1';
+      finaleCard.style.opacity = '1';
+      finaleRestart.style.opacity = '1';
+      finaleEmberWrap.style.opacity = '1';
+      finaleEmberWrap.style.transform = 'none';
+      syncReducedAttr();
+    }
+
+    async function runWorkoutFinaleSequence() {
+      var lastEx = WORKOUT[state.exIndex];
+      state.doneExercises.push(lastEx);
+      state.busy = true;
+      state.finished = true;
+      stopAmbient();
+
+      var run = createRun();
+      showSkipLayer(commitFinaleEndState);
+
+      updateProgressAndHeader('Treino feito! 3 exercícios completos.', 'record');
+      A.pulse('celebrate');
+      populateFinaleContent();
+
+      if (isReduced()) {
+        var rMs = msToken('--dur-reduced', 180);
+        commitFinaleEndState();
+        playAnim(finaleEl, [{ opacity: 0 }, { opacity: 1 }], { duration: rMs, easing: 'ease-out' });
+        return;
+      }
+
+      var chars = Array.prototype.slice.call(finaleTitle.querySelectorAll('.finale-char'));
+      chars.forEach(function (c) { c.style.opacity = '0'; });
+      finaleSub.style.opacity = '0';
+      finaleCard.style.opacity = '0';
+      finaleRestart.style.opacity = '0';
+      finaleEmberWrap.style.opacity = '0';
+
+      // Same body leaps from its perch to the hero spot (spline, no swap).
+      var fromPerch = emberIsPerched();
+      var originR = relRect(fromPerch ? ember : headerAvatar);
+      moveEmber(actorSquash);
+      if (!fromPerch) {
+        syncCssAnimsFrom(headerAvatar, ember);
+        headerAvatar.setAttribute('data-vacant', 'true');
+      }
+      setActor(originR.cx, originR.cy, originR.width);
+      syncOrbVisuals(ember, 'record', 1, 'revisao', 'celebrate');
+      state.perched = false;
+
+      finaleEl.hidden = false;
+      var heroR = relRect(finaleEmberWrap);
+      var tA = msToken('--dur-anticipate', 100) + 10;
+      var tHero = tA + msToken('--dur-finale-leap', 470);
+      var zero = { x: 0, y: 0, s: 0 };
+      var motion = buildMotion({
+        wps: [
+          { t: 0, x: originR.cx, y: originR.cy, s: originR.width, v: zero },
+          { t: tA, x: originR.cx, y: originR.cy, s: originR.width, v: zero },
+          { t: tA + (tHero - tA) * 0.5, x: lerp(originR.cx, heroR.cx, 0.5), y: Math.min(originR.cy, heroR.cy) - 60, s: 64 },
+          { t: tHero, x: heroR.cx, y: heroR.cy, s: heroR.width, v: zero },
+        ],
+        impacts: [{ t: 0, d: tA * 2.4, a: 0.14 }],
+        looks: [{ t0: tHero - 160, t1: tHero + 1, x: 0, y: 0 }],
+        end: tHero,
+      });
+      var beat = new Beat(run);
+      playEmberMotion(beat, motion);
+      beat.anim(finaleEl, [
+        { opacity: 0, transform: 'scale(0.95)' },
+        { opacity: 1, transform: 'scale(1)' },
+      ], tA, msToken('--dur-finale-bg', 480), { easing: EASE.out });
+
+      await wait(tHero, run);
+      if (!run.alive()) return;
+
+      // Hand the body to the hero slot on the same frame.
+      finaleEmberWrap.style.opacity = '1';
+      moveEmber(finaleEmberWrap);
+      activeAnims.slice().forEach(function (a) {
+        var t = a.effect && a.effect.target;
+        if (t === actorWrap || t === actorSquash) { a.cancel(); untrack(a); }
+      });
+      clearActor();
+
+      if (!doneStack.querySelector('[data-ex-id="' + lastEx.id + '"]')) {
+        doneStack.appendChild(buildDoneChip(lastEx));
+      }
+      exStage.innerHTML = '';
+      upNextEl.innerHTML = '';
+
+      var letterMs = msToken('--dur-letter', 340);
+      var letterStagger = msToken('--dur-letter-stagger', 48);
+      var charPromises = chars.map(function (c, i) {
+        return playAnim(c, [
+          { opacity: 0, filter: 'blur(6px)', transform: 'translateY(8px) scale(0.94)' },
+          { opacity: 1, filter: 'blur(0px)', transform: 'translateY(0) scale(1)' },
+        ], { duration: letterMs, delay: i * letterStagger, easing: EASE.out, fill: 'forwards' }, run);
+      });
+
+      var hopMs = msToken('--dur-celebrate-hop', 360);
+      var bounceOnce = function (height) {
+        return playAnim(finaleEmberWrap, [
+          { transform: 'translateY(0) scaleX(1.12) scaleY(0.86)', offset: 0 },
+          { transform: 'translateY(' + (-height) + 'px) scaleX(0.92) scaleY(1.1)', offset: 0.44 },
+          { transform: 'translateY(0) scaleX(1.08) scaleY(0.9)', offset: 0.82 },
+          { transform: 'translateY(0) scaleX(1) scaleY(1)', offset: 1 },
+        ], { duration: hopMs, easing: EASE.out }, run);
+      };
+      var celebrateP = bounceOnce(22).then(function () {
+        if (!run.alive()) return;
+        return bounceOnce(14);
+      }).then(function () {
+        if (!run.alive()) return;
+        syncOrbVisuals(ember, 'happy', 1, 'revisao');
+      });
+
+      var summaryDelay = Math.round(chars.length * letterStagger * 0.65);
+      var subP = playAnim(finaleSub, [
+        { opacity: 0, transform: 'translateY(8px)' },
+        { opacity: 1, transform: 'translateY(0)' },
+      ], { duration: 280, delay: summaryDelay, easing: EASE.out, fill: 'forwards' }, run);
+      var cardP = playAnim(finaleCard, [
+        { opacity: 0, transform: 'translateY(14px) scale(0.96)' },
+        { opacity: 1, transform: 'translateY(0) scale(1)' },
+      ], { duration: 340, delay: summaryDelay + 90, easing: EASE.out, fill: 'forwards' }, run);
+      var btnP = playAnim(finaleRestart, [
+        { opacity: 0, transform: 'translateY(10px) scale(0.97)' },
+        { opacity: 1, transform: 'translateY(0) scale(1)' },
+      ], { duration: 280, delay: summaryDelay + 170, easing: EASE.out, fill: 'forwards' }, run);
+
+      await Promise.all([celebrateP, subP, cardP, btnP].concat(charPromises));
+      if (!run.alive()) return;
+      commitFinaleEndState();
+    }
+
+    /* =========================================================================
+       Reset / Init
+       ========================================================================= */
+    function resetWorkout() {
+      cancelAllMotion();
+      stopAmbient();
+      clearGhosts();
+      clearActor();
+      if (ember.parentNode) ember.parentNode.removeChild(ember);
+      finaleEl.hidden = true;
+      finaleEl.style.opacity = '';
+      finaleEl.style.transform = '';
+      finaleEmberWrap.style.opacity = '';
+      finaleEmberWrap.style.transform = '';
+      doneStack.innerHTML = '';
+
+      state.exIndex = 0;
+      state.completedSets = new Array(WORKOUT[0].sets).fill(false);
+      state.doneExercises = [];
+      state.totalDoneSets = 0;
+      state.perched = false;
+      state.busy = false;
+      state.finished = false;
+
+      headerAvatar.removeAttribute('data-vacant');
+      A.setForm('treino');
+      A.setMood('idle');
+      A.setProgress(0);
+      A.say('Upper A: bora começar pelo Supino reto.');
+      syncOrbVisuals(ember, 'idle', 0, 'treino');
+      wkCount.textContent = 'Exercício 1 de ' + WORKOUT.length;
+
+      exStage.innerHTML = '';
+      exStage.appendChild(buildExerciseCard(WORKOUT[0], state.completedSets));
+      renderUpNext();
+      syncReducedAttr();
+    }
+
+    btnReset.onclick = resetWorkout;
+    finaleRestart.onclick = resetWorkout;
+
+    resetWorkout();
+
+    // Read-only hooks for verification scripts.
+    window.__PROTO__ = {
+      getState: function () {
+        return Object.assign({}, state, { speed: speed, reduced: isReduced(), emberParent: ember.parentNode ? (ember.parentNode.id || ember.parentNode.className) : null });
+      },
+      ember: ember,
+      lastRoute: function () { return lastRoute; },
+      reset: resetWorkout,
+    };
+  })();
+  </script>
+</body>
+</html>

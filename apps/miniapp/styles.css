@@ -40,6 +40,44 @@
   --safe-top: max(env(safe-area-inset-top, 0px), var(--tg-content-safe-area-inset-top, 0px));
   --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
   --dock-h: 0px;
+
+  /* Motion tokens: read by src/motion.js and src/stroll.js (ms values), used by CSS transitions.
+     Frequent actions stay under 300ms; only the exercise beat and the finale are longer. */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(0.3, 1.5, 0.5, 1);
+  --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-press: 110ms;
+  --dur-quick: 150ms;
+  --dur-exit: 180ms;
+  --dur-base: 220ms;
+  --dur-pop: 240ms;
+  --dur-shake: 300ms;
+  /* Exercise-complete beat: ONE continuous stroll of Ember (~3.1s). Each token is one leg. */
+  --dur-anticipate: 100ms;  /* squash before the first step */
+  --dur-stroll: 900ms;      /* origin -> walks the finished card while it rolls up -> stamps it */
+  --dur-step-down: 280ms;   /* hops down into "Agora: ..." */
+  --dur-breath: 600ms;      /* drifts inside the sentence */
+  --dur-dive: 380ms;        /* sentence -> lands on the next card's head */
+  --dur-pull: 620ms;        /* drags the head up to the perch; the card unrolls under Ember */
+  --dur-settle: 190ms;      /* perch landing squash */
+  --dur-chip-pop: 220ms;
+  --hop-walk: 10px;
+  --hop-step: 16px;
+  --hop-dive: 30px;
+  --dur-word: 190ms;
+  --dur-word-stagger: 150ms;
+  --dur-row: 240ms;
+  --dur-row-stagger: 65ms;
+  /* Workout-complete finale */
+  --dur-finale-leap: 470ms;
+  --dur-finale-bg: 480ms;
+  --dur-letter: 340ms;
+  --dur-letter-stagger: 48ms;
+  --dur-celebrate-hop: 360ms;
+  /* Reduced motion: plain cross-fades into the same end state */
+  --dur-reduced: 180ms;
   color-scheme: light;
 }
 
@@ -1338,3 +1376,109 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 }
 
 
+
+/* Ember's stroll between exercises (src/stroll.js) ------------------------------------------- */
+
+/* Ghosts of the finished card and the next card's head, the sentence: viewport coordinates, under
+   the coach (z 5) so nothing slides over the header, above the cards. */
+.stroll-ghosts { position: fixed; inset: 0; z-index: 4; pointer-events: none; }
+.stroll-ghost { position: absolute; margin: 0; }
+.stroll-ghost > .card { width: 100%; }
+.stroll-ghost > .card.is-called { box-shadow: 0 0 0 1.5px var(--accent); transition: box-shadow var(--dur-exit) var(--ease-out); }
+.stroll-clock { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+.stroll-sentence {
+  position: absolute; left: 16px; right: 16px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 8px;
+  font-size: 22px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.25; text-align: center;
+}
+.stroll-word { display: inline-block; will-change: transform, opacity, filter; }
+.stroll-word.is-lead { color: var(--hint); font-weight: 600; }
+.stroll-slot { display: inline-block; flex: none; width: 36px; height: 36px; }
+/* Tap anywhere to skip (above Ember's flight layer, z 16). */
+.stroll-skip {
+  position: fixed; inset: 0; z-index: 17; touch-action: none; cursor: pointer; background: transparent;
+  display: flex; align-items: flex-end; justify-content: center;
+  padding-bottom: calc(var(--dock-h) + var(--safe-bottom) + 20px);
+}
+.stroll-skip-pill {
+  padding: 7px 14px; border-radius: 999px; pointer-events: none;
+  background: color-mix(in srgb, var(--text) 82%, transparent); color: var(--bg);
+  font-size: 12.5px; font-weight: 600; letter-spacing: 0.01em;
+  opacity: 0; transform: translateY(6px);
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+}
+.stroll-skip.is-visible .stroll-skip-pill { opacity: 1; transform: none; }
+
+/* "Treino feito": Plum Ember -> Persimmon Haze textured gradient, under Ember's flight layer. */
+.stroll-finale {
+  position: fixed; inset: 0; z-index: 15; overflow: hidden; color: #fffaf5;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: calc(var(--safe-top) + 24px) 24px calc(var(--safe-bottom) + 28px);
+}
+.stroll-finale-bg {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(110% 75% at 50% 100%, #f9c29f 0%, rgba(249, 194, 159, 0) 58%),
+    radial-gradient(95% 70% at 85% 22%, #ff7a3d 0%, rgba(255, 122, 61, 0) 60%),
+    radial-gradient(90% 80% at 15% 15%, #3d1632 0%, rgba(61, 22, 50, 0) 62%),
+    linear-gradient(165deg, #210e1d 0%, #5c1c2c 34%, #c9410c 70%, #f2a07b 100%);
+}
+:root[data-scheme="dark"] .stroll-finale-bg {
+  background:
+    radial-gradient(110% 75% at 50% 100%, #e88d67 0%, rgba(232, 141, 103, 0) 56%),
+    radial-gradient(95% 70% at 85% 22%, #d94e14 0%, rgba(217, 78, 20, 0) 58%),
+    radial-gradient(90% 80% at 15% 15%, #2b0f26 0%, rgba(43, 15, 38, 0) 64%),
+    linear-gradient(165deg, #160914 0%, #3d1323 36%, #a6340a 72%, #dc7b54 100%);
+}
+.stroll-finale-grain { position: absolute; inset: 0; opacity: 0.22; mix-blend-mode: overlay; pointer-events: none; }
+.stroll-finale-grain svg { display: block; }
+.stroll-finale-halftone {
+  position: absolute; inset: 0; pointer-events: none; opacity: 0.14;
+  background-image: radial-gradient(rgba(255, 245, 235, 0.85) 1px, transparent 1.2px);
+  background-size: 9px 9px;
+  -webkit-mask-image: radial-gradient(circle at 50% 42%, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.1) 74%);
+  mask-image: radial-gradient(circle at 50% 42%, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.1) 74%);
+}
+.stroll-finale-content {
+  position: relative; z-index: 1; width: 100%; max-width: 342px;
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+}
+.stroll-finale-hero { width: 96px; height: 96px; margin-bottom: 18px; }
+.stroll-finale .stroll-finale-hero .shape { width: 96px; height: 96px; margin: 0; }
+.stroll-finale .stroll-finale-hero .shape, .shape.orb-glider.is-celebrating {
+  --orb-core: #ff975c; --orb-mid: #c9410c; --orb-deep: #31101b; --orb-rim: #ffe4d2; --orb-halo: rgba(255, 106, 43, .4);
+}
+.stroll-finale-title {
+  margin: 0; font-size: 38px; line-height: 1.08; font-weight: 750; letter-spacing: -0.03em;
+  color: #fffaf5; text-shadow: 0 2px 18px rgba(33, 14, 29, 0.25);
+}
+.stroll-char { display: inline-block; will-change: transform, opacity, filter; }
+.stroll-char.is-space { width: 0.28em; }
+.stroll-finale-sub { margin: 8px 0 22px; font-size: 15px; font-weight: 500; color: rgba(255, 250, 245, 0.9); }
+.stroll-finale-card {
+  width: 100%; padding: 16px; border-radius: var(--radius); text-align: left;
+  background: rgba(43, 15, 29, 0.72); border: 1px solid rgba(255, 250, 245, 0.24);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+}
+.stroll-finale-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.stroll-finale-stat { padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(28, 12, 22, 0.22); }
+.stroll-finale-stat b { display: block; font-family: var(--font-num); font-size: 22px; font-weight: 750; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.stroll-finale-stat small { font-size: 12px; color: rgba(255, 250, 245, 0.85); }
+.stroll-finale-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 28vh; overflow-y: auto; }
+.stroll-finale-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; color: rgba(255, 250, 245, 0.94); }
+.stroll-finale-list li span:last-child { font-variant-numeric: tabular-nums; opacity: 0.85; white-space: nowrap; }
+.stroll-finale-actions { width: 100%; display: flex; flex-direction: column; gap: 6px; margin-top: 20px; }
+.stroll-finale-primary {
+  width: 100%; min-height: 48px; border-radius: var(--radius-md); background: #fffaf5; color: #2a1019;
+  font-size: 15.5px; font-weight: 700; box-shadow: 0 6px 20px rgba(24, 8, 16, 0.22);
+  transition: transform var(--dur-press) var(--ease-out);
+}
+.stroll-finale-secondary {
+  width: 100%; min-height: 44px; border-radius: var(--radius-md); background: transparent; color: #fffaf5;
+  font-size: 15px; font-weight: 600; transition: transform var(--dur-press) var(--ease-out);
+}
+.stroll-finale-primary:active, .stroll-finale-secondary:active { transform: scale(0.97); }
+.stroll-finale-primary:focus-visible, .stroll-finale-secondary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) {
+  .stroll-skip-pill { transition: none; }
+}

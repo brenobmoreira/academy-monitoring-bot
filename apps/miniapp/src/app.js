@@ -138,6 +138,7 @@
   var Avatar = window.ShapeAvatar;
   var MM = window.MuscleMotion || null; // progressive enhancement – absent = no-op
   var Body = window.ShapeBody || null; // the muscle map (src/body.js); the page works without it
+  var Stroll = window.ShapeStroll || null; // Ember's stroll between exercises (src/stroll.js); optional
   if (Avatar) Avatar.mount(els.shape, els.say);
   if (MM && typeof MM.attachLife === 'function') {
     try { MM.attachLife(els.shape); } catch (e) { /* ignore */ }
@@ -636,8 +637,10 @@
         // Validation may have just installed a new target while removing the old input.
         if (gazeTarget === leaving) {
           glance(null);
-          perch(null);
+          // An exercise beat is about to start from this card: Ember stays perched on it.
+          if (!strollPending) perch(null);
         }
+        strollKick();
       }
     }, 0);
   });
@@ -746,7 +749,8 @@
     if (S.sheetOpen || S.screen === 'review') tg.BackButton.show(); else tg.BackButton.hide();
   }
   function onBack() {
-    if (S.sheetOpen) closeSheet();
+    if (Stroll && Stroll.finaleOpen()) Stroll.closeFinale('back');
+    else if (S.sheetOpen) closeSheet();
     else if (S.screen === 'review') showForm();
   }
 
@@ -969,6 +973,7 @@
   }
 
   function renderWorkout(validationErrors) {
+    strollStop();
     var w = S.workout;
     var list = cards();
     var errors = S.showErrors ? (validationErrors || build().errors) : [];
@@ -1050,6 +1055,7 @@
     var headBtn = h('button', {
       type: 'button', class: 'card-head', 'aria-expanded': String(!!card.open), 'aria-controls': bodyId,
       onclick: function () {
+        strollStop();
         focusedCard = i;
         card.open = !card.open;
         replaceCard(i);
@@ -1209,13 +1215,14 @@
     return p;
   }
 
-  /** `leaving`: the block of the old card this re-render drops (it fades out instead of vanishing). */
-  function replaceCard(i, leaving) {
+  /** `leaving`: the block of the old card this re-render drops (it fades out instead of vanishing).
+   *  `still`: no motion here (the exercise beat in src/stroll.js animates the swap itself). */
+  function replaceCard(i, leaving, still) {
     var old = cardEls[i];
     var fresh = renderCard(cards()[i], i, S.showErrors ? build().errors : []);
     cardEls[i] = fresh;
     if (!old || !old.parentNode) return;
-    var after = motion('snapshot', old, leaving);
+    var after = still ? null : motion('snapshot', old, leaving);
     old.parentNode.replaceChild(fresh, old);
     if (after) after(fresh, els.view);
     if (isVoiceActive()) setFormLocked(true);
@@ -1234,9 +1241,183 @@
         motion('pop', el._summary);
         if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       }
+      strollWatch(i, card, el._done, done, j);
       el._done = done;
     }
     changed(false, { cardIndex: i, setIndex: j });
+  }
+
+  /* exercise beat: Ember strolls to the next exercise (src/stroll.js) --------------------------- */
+
+  // The last planned set is "done" as soon as kg and reps are valid, while the user may still be
+  // typing (10 reps passes through 1). The beat waits until focus has left the card's fields and
+  // nothing was touched for a moment, so it never interrupts typing or steals focus.
+  var STROLL_QUIET_MS = 1800;
+  var strollPending = null; // { card, timer }
+
+  /** An explicit NxReps prescription whose sets are all filled (prose prescriptions never are). */
+  function plannedDone(card) {
+    var n = C.plannedSets(card.p);
+    return n !== null && card.sets.filter(C.workSetDone).length >= n;
+  }
+  function cardUnfinished(card) {
+    var n = C.plannedSets(card.p);
+    return n !== null ? card.sets.filter(C.workSetDone).length < n : C.cardIsEmpty(card);
+  }
+  /** The next exercise to open: the first unfinished card after `i`, then from the top. */
+  function nextUnfinished(i) {
+    var list = cards();
+    for (var k = 1; k < list.length; k++) {
+      var j = (i + k) % list.length;
+      if (cardUnfinished(list[j])) return j;
+    }
+    return -1;
+  }
+  function strollDisarm() {
+    if (!strollPending) return;
+    clearTimeout(strollPending.timer);
+    strollPending = null;
+  }
+  function strollKick() {
+    if (!strollPending) return;
+    clearTimeout(strollPending.timer);
+    strollPending.timer = setTimeout(strollFire, STROLL_QUIET_MS);
+  }
+  /** Drop a pending beat and land a running one on its end state; `all` also closes the finale. */
+  function strollStop(all) {
+    strollDisarm();
+    if (!Stroll) return;
+    if (Stroll.active()) Stroll.settle('cancel');
+    if (all && Stroll.finaleOpen()) Stroll.closeFinale('cancel');
+  }
+  /** Called by liveCard after every work-set edit (`j` = the set typed in). */
+  function strollWatch(i, card, before, now, j) {
+    var n = C.plannedSets(card.p);
+    if (n === null) return;
+    var mine = strollPending && strollPending.card === card;
+    if (now >= n && before < n && j !== undefined && card.open) {
+      strollDisarm();
+      strollPending = { card: card, timer: null };
+      strollKick();
+    } else if (mine && now < n) strollDisarm();
+    else if (mine) strollKick();
+  }
+  document.addEventListener('pointerdown', function () { strollKick(); }, true);
+
+  function focusedField() {
+    var a = document.activeElement;
+    return a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) ? a : null;
+  }
+  function contains(box, el) {
+    for (var n = el; n; n = n.parentNode) if (n === box) return true;
+    return false;
+  }
+  function strollFire() {
+    var p = strollPending;
+    if (!p) return;
+    p.timer = null;
+    var i = cards().indexOf(p.card);
+    if (i < 0 || !cardEls[i] || S.view !== 'workout' || S.screen !== 'form' || S.sheetOpen || isVoiceActive() ||
+        sending || reviewTimer !== null || !p.card.open || !plannedDone(p.card)) { strollDisarm(); return; }
+    var field = focusedField();
+    if (field) {
+      if (!contains(cardEls[i], field)) strollDisarm(); // typing somewhere else: the user took over
+      return; // still typing in this card: focusout starts the quiet timer again
+    }
+    strollDisarm();
+    var k = nextUnfinished(i);
+    if (k >= 0) runExerciseBeat(i, k);
+    else if (C.pulsoPlan(cards(), currentPlan()).complete) runFinale(i);
+  }
+
+  function coachBottom() {
+    var coach = els.shape && els.shape.parentNode;
+    var r = coach && coach.getBoundingClientRect ? coach.getBoundingClientRect() : null;
+    return r ? r.bottom || 0 : 0;
+  }
+  function dockInset() {
+    if (!els.dock || els.dock.hidden || !els.dock.getBoundingClientRect) return 0;
+    var r = els.dock.getBoundingClientRect();
+    return r && r.height ? Math.max(0, (window.innerHeight || 0) - r.top) : 0;
+  }
+  function strollCue(name) {
+    if (!Avatar || !Avatar.setMood) return;
+    if (name === 'read' || name === 'perch') Avatar.setMood('idle');
+    else if (name === 'grab') Avatar.setMood('focused');
+  }
+  /** What Ember looks at while it rests on the card: the next empty field, then the next card. */
+  function ambientTargets() {
+    var i = focusedCard;
+    var el = Number.isInteger(i) ? cardEls[i] : null;
+    if (!el || !el.parentNode) return {};
+    var look = null;
+    var inputs = el.querySelectorAll('.step-input');
+    for (var n = 0; n < inputs.length; n++) if (!inputs[n].value) { look = inputs[n]; break; }
+    var peek = cardEls[i + 1] ? cardEls[i + 1].querySelector('.card-head') : null;
+    return { look: look, peek: peek };
+  }
+
+  function runExerciseBeat(i, k) {
+    var list = cards(), done = list[i], next = list[k];
+    var oldEl = cardEls[i], headEl = cardEls[k];
+    var commit = function () {
+      done.open = false;
+      next.open = true;
+      replaceCard(i, null, true);
+      replaceCard(k, null, true);
+      focusedCard = k;
+      scheduleSave();
+      return { chip: cardEls[i], card: cardEls[k] };
+    };
+    var settled = function (how) {
+      if (how === 'cancel') return;
+      var last = C.parseLastWork(next.l);
+      say('idle', next.name + (last && last[0] ? ': última vez ' + C.describeSet(last[0]) + '.' : ': bora pra primeira série.'));
+      if (Stroll) Stroll.ambient({ avatar: Avatar, targets: ambientTargets });
+    };
+    glance(null);
+    // aria-live: the bubble announces what the stroll shows.
+    say('happy', done.name + ' fechado. Agora: ' + next.name + '.');
+    haptic('success');
+    var started = !!(Stroll && Stroll.exercise({
+      avatar: Avatar, oldCard: oldEl, nextHead: headEl, commit: commit, root: els.view,
+      topInset: coachBottom(), bottomInset: dockInset(), nextName: next.name,
+      onCue: strollCue, onSettle: settled,
+    }));
+    if (!started) {
+      if (done.open) commit();
+      perch(cardEls[k], { mode: 'card' });
+      settled('end');
+    }
+  }
+
+  function runFinale(i) {
+    var list = cards();
+    var worked = list.filter(function (c) { return doneSets(c) > 0; });
+    var total = worked.reduce(function (sum, c) { return sum + doneSets(c); }, 0);
+    list[i].open = false;
+    replaceCard(i, null, true);
+    focusedCard = null;
+    scheduleSave();
+    glance(null);
+    perch(null);
+    say('record', 'Treino feito! ' + plural(worked.length, 'exercício completo', 'exercícios completos') + '.');
+    haptic('success');
+    if (!Stroll) return;
+    if (Avatar && Avatar.setForm) Avatar.setForm('revisao');
+    Stroll.finale({
+      avatar: Avatar,
+      title: 'Treino feito',
+      sub: (S.workout.session || 'Treino') + ' completo. Bom trabalho!',
+      stats: [
+        { value: worked.length, label: worked.length === 1 ? 'exercício' : 'exercícios' },
+        { value: total, label: total === 1 ? 'série feita' : 'séries feitas' },
+      ],
+      items: worked.map(function (c) { return { name: c.name, meta: plural(doneSets(c), 'série', 'séries') }; }),
+      primary: { text: 'Revisar e salvar', onClick: function () { goReview(); } },
+      secondary: { text: 'Voltar à ficha' },
+      onClose: function () { updateMood(); },
+    });
   }
 
   function refreshErrors() {
@@ -1373,6 +1554,7 @@
   }
 
   function openSheet(title, content, focusEl) {
+    strollStop(true);
     resetExerciseHistoryState();
     if (!S.sheetOpen) sheetOpener = document.activeElement || null;
     clearTimeout(sheetFocusTimer);
@@ -2134,6 +2316,7 @@
   }
 
   function goReview() {
+    strollStop(true);
     cancelReview(); // a double tap builds the review once
     var r = build();
     if (r.errors.length) {
@@ -4095,6 +4278,7 @@
   /* render / init ---------------------------------------------------------------------------- */
 
   function render() {
+    strollStop(true);
     cancelReview(); // navigation (tab, date, restore) drops a review being prepared
     S.reviewView = '';
     focusedCard = null;

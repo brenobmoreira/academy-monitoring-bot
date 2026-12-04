@@ -80,7 +80,15 @@ def test_exercise_history_is_authenticated_bounded_and_scoped(setup, monkeypatch
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
         assert client.get(path, params={"name": "Supino"}).status_code == 401
         assert logging.getLogger("uvicorn.access").disabled
-        authenticated(client, sheet)
+        headers = authenticated(client, sheet)
+        client.headers.update({"X-Shape-Account": headers["X-Shape-Account"]})
+        assert (
+            client.get(path, params={"name": "Supino"}, headers={"X-Shape-Account": "other"}).status_code
+            == 409
+        )
+        del client.headers["X-Shape-Account"]
+        assert client.get(path, params={"name": "Supino"}).status_code == 409
+        client.headers.update({"X-Shape-Account": headers["X-Shape-Account"]})
         for query in ("", "name=", "name=A&name=B", "name=A&limit=11", "name=A&limit=-2"):
             assert client.get(path + "?" + query).status_code == 400
         assert calls == []

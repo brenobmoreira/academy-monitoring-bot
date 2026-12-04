@@ -947,6 +947,14 @@
     if (!counts) return null;
     var scale = Math.max.apply(null, counts) || 1;
     var weeks = ['Há 3 semanas', 'Há 2 semanas', 'Semana passada', 'Semana atual (parcial)'];
+    var options = standalone && account ? historyExerciseOptions() : [];
+    var historyBtn = options.length
+      ? h('button', {
+        type: 'button',
+        class: 'btn-soft btn-block evolution-history-btn',
+        onclick: function () { openExerciseHistory(options[0]); },
+      }, icon('clock'), 'Histórico por exercício')
+      : null;
     return h('section', { class: 'panel workout-evolution', 'aria-labelledby': 'workout-evolution-title' },
       h('h2', { id: 'workout-evolution-title', text: 'Evolução' }),
       h('p', { text: 'Treinos concluídos por semana' }),
@@ -956,7 +964,8 @@
           h('span', { class: 'evolution-track', 'aria-hidden': 'true' },
             h('span', { class: 'evolution-bar', style: 'width: ' + (count / scale * 100) + '%' })),
           h('strong', { class: 'evolution-count', text: String(count) }));
-      })));
+      })),
+      historyBtn);
   }
 
   function renderWorkout(validationErrors) {
@@ -1064,8 +1073,9 @@
       h('div', { class: 'ref-box' + (card.p ? '' : ' empty') }, h('small', { text: 'Plano' }), h('b', { text: card.p || 'sem prescrição' })),
       h('div', { class: 'ref-box' + (card.l ? '' : ' empty') }, h('small', { text: 'Última' }), h('b', { text: card.l || 'sem registro' }))));
 
+    var refActions = [];
     if (C.repeatSets(card.l)) {
-      body.appendChild(h('button', {
+      refActions.push(h('button', {
         type: 'button', class: 'btn-soft repeat',
         onclick: function () {
           card.sets = C.repeatSets(card.l);
@@ -1075,6 +1085,19 @@
           changed(true, { action: 'repeat', cardIndex: i });
         },
       }, icon('repeat'), 'Repetir última'));
+    }
+    if (standalone && account) {
+      refActions.push(h('button', {
+        type: 'button',
+        class: 'btn-soft history-btn',
+        'aria-label': 'Ver histórico de ' + card.name,
+        onclick: function () { openExerciseHistory(card.name); },
+      }, icon('clock'), 'Ver histórico'));
+    }
+    if (refActions.length === 1) {
+      body.appendChild(refActions[0]);
+    } else if (refActions.length > 1) {
+      body.appendChild(h('div', { class: 'ref-actions' }, refActions));
     }
 
     card.sets.forEach(function (s, j) {
@@ -1350,6 +1373,7 @@
   }
 
   function openSheet(title, content, focusEl) {
+    resetExerciseHistoryState();
     if (!S.sheetOpen) sheetOpener = document.activeElement || null;
     clearTimeout(sheetFocusTimer);
     sheetFocusTimer = null;
@@ -1375,6 +1399,7 @@
   }
   /** The state closes at once; the sheet and backdrop only finish sliding out (taps pass through). */
   function closeSheet() {
+    resetExerciseHistoryState();
     clearTimeout(sheetFocusTimer);
     sheetFocusTimer = null;
     document.removeEventListener('keydown', onSheetKeydown);
@@ -3073,6 +3098,278 @@
   var queueRetryDelay = 5000;
   var standaloneBusy = false;
   var sessionControls;
+  var EXERCISE_HISTORY_LIMIT = 5;
+  var exerciseHistoryCache = Object.create(null);
+  var historyReqSeq = 0;
+  var historySheetOpen = false;
+  var historyActiveName = '';
+
+  function historyCacheKey(owner, name) {
+    return owner + '\0' + C.fold(name);
+  }
+
+  function clearExerciseHistoryCache() {
+    exerciseHistoryCache = Object.create(null);
+  }
+
+  function resetExerciseHistoryState() {
+    historySheetOpen = false;
+    historyActiveName = '';
+    historyReqSeq++;
+  }
+
+  function historyExerciseOptions(currentName) {
+    var out = [];
+    var seen = Object.create(null);
+    function add(name) {
+      var trimmed = String(name || '').trim();
+      if (!trimmed) return;
+      var k = C.fold(trimmed);
+      if (seen[k]) return;
+      seen[k] = true;
+      out.push(trimmed);
+    }
+    if (S.catalog && S.workout.session) {
+      cards().forEach(function (card) { add(card.name); });
+    }
+    if (S.catalog && Array.isArray(S.catalog.ex)) {
+      S.catalog.ex.forEach(function (ex) { add(ex && ex.name); });
+    }
+    if (currentName) add(currentName);
+    return out;
+  }
+
+  function formatHistoryDate(iso) {
+    if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return String(iso || '');
+    var label = C.weekday(iso) + ', ' + C.shortDate(iso);
+    if (S.today && iso.slice(0, 4) !== S.today.slice(0, 4)) label += '/' + iso.slice(0, 4);
+    return label;
+  }
+
+  function formatHistoryWorkSet(row) {
+    var hasKg = typeof row.kg === 'number' && Number.isFinite(row.kg);
+    var hasReps = typeof row.reps === 'number' && Number.isFinite(row.reps);
+    if (hasKg && hasReps) return C.formatBR(row.kg) + ' kg × ' + row.reps;
+    if (hasKg) return C.formatBR(row.kg) + ' kg';
+    if (hasReps) return plural(row.reps, 'rep', 'reps');
+    return '—';
+  }
+
+  function topSetSummary(work) {
+    var best = null;
+    work.forEach(function (row) {
+      if (!row || typeof row.kg !== 'number' || !Number.isFinite(row.kg)) return;
+      var reps = typeof row.reps === 'number' && Number.isFinite(row.reps) ? row.reps : -1;
+      if (!best || row.kg > best.kg || (row.kg === best.kg && reps > best.reps)) {
+        best = { kg: row.kg, reps: reps };
+      }
+    });
+    if (!best) return '';
+    return best.reps >= 0
+      ? 'topo ' + C.formatBR(best.kg) + ' kg × ' + best.reps
+      : 'topo ' + C.formatBR(best.kg) + ' kg';
+  }
+
+  function historySummaryText(sessions) {
+    var countText = sessions.length === 1
+      ? '1 sessão registrada'
+      : 'Últimas ' + sessions.length + ' sessões';
+    var maxKg = null;
+    sessions.forEach(function (session) {
+      var work = Array.isArray(session.work) ? session.work : [];
+      work.forEach(function (row) {
+        if (row && typeof row.kg === 'number' && Number.isFinite(row.kg)) {
+          if (maxKg === null || row.kg > maxKg) maxKg = row.kg;
+        }
+      });
+    });
+    return maxKg !== null ? countText + ' · maior carga: ' + C.formatBR(maxKg) + ' kg' : countText;
+  }
+
+  function renderHistoryBody(bodyEl, state, onRetry) {
+    if (state.kind === 'loading') {
+      bodyEl.setAttribute('aria-busy', 'true');
+      bodyEl.replaceChildren(
+        h('div', { class: 'history-state history-loading', role: 'status' },
+          h('p', { class: 'history-state-text', text: 'Carregando histórico…' })));
+      return;
+    }
+    bodyEl.removeAttribute('aria-busy');
+    if (state.kind === 'empty') {
+      bodyEl.replaceChildren(
+        h('div', { class: 'history-state history-empty', role: 'status' },
+          h('p', { class: 'history-state-title', text: 'Sem histórico anterior' }),
+          h('p', { class: 'history-state-text', text: 'Nenhuma sessão registrada para este exercício até agora.' })));
+      return;
+    }
+    if (state.kind === 'error') {
+      var retryBtn = state.retryable
+        ? h('button', {
+          type: 'button',
+          class: 'btn-soft history-retry',
+          text: 'Tentar novamente',
+          onclick: onRetry,
+        })
+        : null;
+      bodyEl.replaceChildren(
+        h('div', { class: 'history-state history-error', role: 'alert' },
+          h('p', { class: 'history-state-text', text: state.message }),
+          retryBtn));
+      return;
+    }
+    var sessions = state.sessions;
+    var list = h('ol', { class: 'history-list', role: 'list' }, sessions.map(function (session) {
+      var work = Array.isArray(session.work) ? session.work : [];
+      var top = topSetSummary(work);
+      var meta = plural(work.length, 'série', 'séries') + (top ? ' · ' + top : '');
+      var setsEl = work.length
+        ? h('ul', { class: 'history-sets', role: 'list' }, work.map(function (row, idx) {
+          var hasRir = typeof row.rir === 'number' && Number.isFinite(row.rir);
+          return h('li', { class: 'history-set' },
+            h('span', { class: 'history-set-index', text: 'S' + (idx + 1) }),
+            h('span', { class: 'history-set-value', text: formatHistoryWorkSet(row) }),
+            hasRir ? h('span', { class: 'history-set-rir', text: 'RIR ' + C.formatBR(row.rir) }) : null);
+        }))
+        : h('p', { class: 'history-empty-sets', text: 'Sem séries registradas' });
+      return h('li', { class: 'history-session' },
+        h('div', { class: 'history-session-head' },
+          h('strong', { class: 'history-date', text: formatHistoryDate(session.date) }),
+          h('span', { class: 'history-session-meta', text: meta })),
+        setsEl);
+    }));
+    bodyEl.replaceChildren(
+      h('p', { class: 'history-summary', text: historySummaryText(sessions) }),
+      list);
+  }
+
+  function openExerciseHistory(exerciseName) {
+    if (!standalone || !account) return;
+    var initial = String(exerciseName || '').trim();
+    if (!initial) return;
+    var options = historyExerciseOptions(initial);
+    var selectEl = h('select', {
+      id: 'history-exercise-select',
+      class: 'history-select',
+      'aria-label': 'Escolher exercício',
+      onchange: function () { load(selectEl.value, false); },
+    }, options.map(function (name) {
+      return h('option', { value: name, text: name });
+    }));
+    selectEl.value = initial;
+    var closeBtn = h('button', {
+      type: 'button',
+      class: 'btn-text history-close',
+      text: 'Fechar',
+      onclick: closeSheet,
+    });
+    var bodyEl = h('div', { class: 'history-body', 'aria-live': 'polite' });
+    var wrapper = h('div', { class: 'sheet-col history-sheet' },
+      h('div', { class: 'history-toolbar' }, selectEl, closeBtn),
+      bodyEl);
+
+    openSheet('Histórico', wrapper, selectEl);
+    historySheetOpen = true;
+
+    function onRetry() {
+      var titleEl = $('sheet-title');
+      if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
+      load(historyActiveName, true);
+    }
+
+    function load(name, force) {
+      var target = String(name || '').trim();
+      if (!target || !account) return;
+      var owner = account;
+      var reqId = ++historyReqSeq;
+      historyActiveName = target;
+      selectEl.value = target;
+      var cacheKey = historyCacheKey(owner, target);
+      if (!force && Object.prototype.hasOwnProperty.call(exerciseHistoryCache, cacheKey)) {
+        var cachedSessions = exerciseHistoryCache[cacheKey];
+        renderHistoryBody(bodyEl, cachedSessions.length
+          ? { kind: 'ready', sessions: cachedSessions }
+          : { kind: 'empty' }, onRetry);
+        return;
+      }
+      if (navigator.onLine === false) {
+        renderHistoryBody(bodyEl, {
+          kind: 'error',
+          message: 'Sem conexão para consultar o histórico. Verifique sua internet e tente novamente.',
+          retryable: true,
+        }, onRetry);
+        return;
+      }
+      renderHistoryBody(bodyEl, { kind: 'loading' }, onRetry);
+      var path = 'exercises/history?name=' + encodeURIComponent(target) + '&limit=' + EXERCISE_HISTORY_LIMIT;
+      standaloneRequest(path, 'GET', undefined, owner).then(function (data) {
+        if (reqId !== historyReqSeq || !historySheetOpen || !S.sheetOpen || owner !== account) return;
+        if (!data || !Array.isArray(data.sessions)) {
+          renderHistoryBody(bodyEl, {
+            kind: 'error',
+            message: 'Não foi possível carregar o histórico agora. Tente novamente.',
+            retryable: true,
+          }, onRetry);
+          return;
+        }
+        exerciseHistoryCache[cacheKey] = data.sessions;
+        renderHistoryBody(bodyEl, data.sessions.length
+          ? { kind: 'ready', sessions: data.sessions }
+          : { kind: 'empty' }, onRetry);
+      }).catch(function (err) {
+        if (reqId !== historyReqSeq || !historySheetOpen || !S.sheetOpen || owner !== account) return;
+        if (standAuthFailure(err)) {
+          saveDraft();
+          var snapshot = localRead(sessionKey);
+          lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+          return;
+        }
+        if (err && err.status === 409 && err.code === 'account') {
+          saveDraft();
+          lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+          return;
+        }
+        if (err && err.status === 404) {
+          renderHistoryBody(bodyEl, {
+            kind: 'error',
+            message: 'Este exercício não foi encontrado na planilha.',
+            retryable: false,
+          }, onRetry);
+          return;
+        }
+        if (err && err.status === 400) {
+          renderHistoryBody(bodyEl, {
+            kind: 'error',
+            message: 'Não foi possível consultar este exercício.',
+            retryable: false,
+          }, onRetry);
+          return;
+        }
+        if (err && err.status >= 500) {
+          renderHistoryBody(bodyEl, {
+            kind: 'error',
+            message: 'Não foi possível carregar o histórico agora. O servidor está temporariamente indisponível.',
+            retryable: true,
+          }, onRetry);
+          return;
+        }
+        if (navigator.onLine === false) {
+          renderHistoryBody(bodyEl, {
+            kind: 'error',
+            message: 'Sem conexão para consultar o histórico. Verifique sua internet e tente novamente.',
+            retryable: true,
+          }, onRetry);
+          return;
+        }
+        renderHistoryBody(bodyEl, {
+          kind: 'error',
+          message: 'Não foi possível carregar o histórico agora. A resposta demorou ou falhou — tente novamente.',
+          retryable: true,
+        }, onRetry);
+      });
+    }
+
+    load(initial, false);
+  }
 
   function localRead(key) {
     try { return storage ? JSON.parse(storage.getItem(key)) : null; }
@@ -3213,6 +3510,8 @@
     if (writeLock) localWrite(sessionKey, { locked: true });
     cancelReview();
     stopRest(true);
+    resetExerciseHistoryState();
+    clearExerciseHistoryCache();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -3299,6 +3598,10 @@
     if (!document.hidden) restPageSuspended = false;
     var catalog = C.normalizeCatalog(snapshot.catalog);
     if (catalog.view !== 'workout') throw new Error('invalid workout catalog');
+    if (snapshot.account !== account) {
+      resetExerciseHistoryState();
+      clearExerciseHistoryCache();
+    }
     account = snapshot.account;
     pending = readPending();
     standaloneBusy = false;
@@ -3512,6 +3815,7 @@
       if (owner !== account || !lastSaved || lastSaved.id !== id) return;
       standaloneBusy = false;
       if (result && result.status === 'undone') {
+        clearExerciseHistoryCache();
         lastSaved.status = 'undone';
         lastSaved.error = '';
         renderStandaloneSavedResult();
@@ -3657,6 +3961,7 @@
     pending = null;
     S.screen = 'result';
     if (status === 'saved' || status === 'undone') {
+      clearExerciseHistoryCache();
       lastSaved = { id: entry.id, owner: owner, status: status, error: '', removed: removed };
       renderStandaloneSavedResult();
       refreshStandaloneCatalog(owner);

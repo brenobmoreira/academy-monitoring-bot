@@ -99,6 +99,15 @@ async function bootStandalone(opts = {}) {
       c.parentNode = null;
       return c;
     }
+    replaceChild(next, old) {
+      const i = this.childNodes.indexOf(old);
+      if (i < 0) return this.appendChild(next);
+      if (next.parentNode) next.parentNode.removeChild(next);
+      old.parentNode = null;
+      next.parentNode = this;
+      this.childNodes[i] = next;
+      return old;
+    }
     get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
     set textContent(v) {
       this.childNodes.forEach((c) => { c.parentNode = null; });
@@ -1408,4 +1417,421 @@ test('Telegram mode is unaffected and never renders standalone undo controls or 
   assert.equal(app.tg.sent.length, 1, 'Telegram mode still sends via sendData');
   assert.equal(button(app.doc, 'Desfazer treino'), undefined);
   assert.equal(fetchCalls.filter((u) => String(u).includes('/undo')).length, 0);
+});
+
+/* Exercise history UI (standalone pilot) --------------------------------------------------- */
+
+test('standalone exercise history happy path: loading state, GET contract, sessions rendering, and focus restoration', async () => {
+  const acct = 'luan';
+  const requests = [];
+  let resolveHistory;
+  const p = await bootStandalone({
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog({ ws: [1, 2, 3, 2] }) });
+      if (url.startsWith('/api/exercises/history?')) {
+        requests.push({ url, method: init.method, credentials: init.credentials, headers: init.headers });
+        return new Promise((resolve) => { resolveHistory = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  const historyBtn = p.view.querySelector('.history-btn');
+  assert.ok(historyBtn, 'open workout card exposes Ver histórico button in standalone');
+  assert.ok(p.view.querySelector('.evolution-history-btn'), 'evolution panel exposes Histórico por exercício button in standalone');
+  historyBtn.focus();
+  historyBtn.click();
+  await flush(1);
+
+  const sheet = p.doc.getElementById('sheet');
+  assert.equal(sheet.hidden, false, 'history sheet opens');
+  const body = sheet.querySelector('.history-body');
+  assert.equal(body.getAttribute('aria-busy'), 'true', 'shows aria-busy while loading');
+  assert.match(body.textContent, /Carregando histórico/i);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'GET');
+  assert.equal(requests[0].credentials, 'same-origin');
+  assert.equal(requests[0].headers['X-Shape-Account'], acct);
+  const qs = new URLSearchParams(requests[0].url.split('?')[1]);
+  assert.equal(qs.get('name'), SAMPLE.plan.find((r) => r.s === SAMPLE.next).e);
+  assert.equal(qs.get('limit'), '5');
+
+  p.timers.run(100);
+  const select = sheet.querySelector('.history-select');
+  assert.equal(p.doc.activeElement, select, 'focus moves to exercise selector on open');
+
+  resolveHistory(jsonRes(200, {
+    name: qs.get('name'),
+    sessions: [
+      { date: '2026-12-01', work: [{ kg: 82.5, reps: 8, rir: 2 }, { kg: 80, reps: 8, rir: null }] },
+      { date: '2026-11-24', work: [{ kg: 80, reps: 7, rir: 1 }] },
+    ],
+  }));
+  await flush();
+
+  assert.equal(body.getAttribute('aria-busy'), null, 'aria-busy cleared on ready');
+  const items = sheet.querySelectorAll('.history-session');
+  assert.equal(items.length, 2);
+  assert.match(sheet.querySelector('.history-summary').textContent, /Últimas 2 sessões.*82,5 kg/);
+  assert.match(items[0].textContent, /01\/12/);
+  assert.match(items[0].textContent, /82,5 kg × 8/);
+  assert.match(items[0].textContent, /RIR 2/);
+  assert.match(items[1].textContent, /24\/11/);
+  assert.match(items[1].textContent, /80 kg × 7/);
+
+  const closeBtn = sheet.querySelector('.history-close');
+  closeBtn.click();
+  assert.equal(sheet.hidden, true, 'sheet closes');
+  assert.equal(p.doc.activeElement, historyBtn, 'focus returns to opener button on close');
+});
+
+test('standalone exercise history renders empty state when backend returns no sessions', async () => {
+  const acct = 'luan';
+  const p = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) return jsonRes(200, { name: 'Supino reto', sessions: [] });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.view.querySelector('.history-btn').click();
+  await flush();
+  const sheet = p.doc.getElementById('sheet');
+  assert.ok(sheet.querySelector('.history-empty'));
+  assert.match(sheet.querySelector('.history-body').textContent, /Sem histórico anterior/i);
+});
+
+test('standalone exercise history caches per account+exercise and invalidates after workout save, undo, and logout', async () => {
+  const acct = 'luan';
+  const subId = '88888888888888888888888888888888';
+  const historyCalls = [];
+  const nextCards = () => C.planCards(C.normalizeCatalog(workoutCatalog()), SAMPLE.next);
+  let version = 1;
+  const p = await bootStandalone({
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId, cards: nextCards() })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId}/undo` && init.method === 'POST') return jsonRes(200, { status: 'undone' });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { status: 'signed_out' });
+      if (url.startsWith('/api/exercises/history?')) {
+        const name = new URLSearchParams(url.split('?')[1]).get('name');
+        historyCalls.push(name);
+        return jsonRes(200, {
+          name,
+          sessions: [{ date: '2026-12-01', work: [{ kg: 50 + version * 5, reps: 8, rir: 2 }] }],
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  const planRows = SAMPLE.plan.filter((r) => r.s === SAMPLE.next);
+  const exA = planRows[0].e;
+  const exB = planRows[1].e;
+
+  // 1) Open A, switch to B, switch back to A -> A comes from cache
+  p.view.querySelector('.history-btn').click();
+  await flush();
+  const sheet = p.doc.getElementById('sheet');
+  const select = sheet.querySelector('.history-select');
+  assert.deepEqual(historyCalls, [exA]);
+
+  select.value = exB;
+  select.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.deepEqual(historyCalls, [exA, exB]);
+
+  select.value = exA;
+  select.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.deepEqual(historyCalls, [exA, exB], 'switching back to A uses cache');
+  sheet.querySelector('.history-close').click();
+
+  // 2) Save workout -> invalidates cache -> reopening A fetches fresh data
+  version = 2;
+  submitWorkout(p);
+  await flush();
+  button(p.view, 'Voltar à ficha').click();
+  await flush();
+  if (!p.view.querySelector('.history-btn')) p.view.querySelector('.card-head').click();
+  p.view.querySelector('.history-btn').click();
+  await flush();
+  assert.deepEqual(historyCalls, [exA, exB, exA], 'cache invalidated after saving workout');
+  assert.match(sheet.querySelector('.history-body').textContent, /60 kg × 8/);
+  sheet.querySelector('.history-close').click();
+
+  // 3) Undo workout -> invalidates cache again
+  const pUndo = await bootStandalone({
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId, cards: nextCards() })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId}/undo` && init.method === 'POST') return jsonRes(200, { status: 'undone' });
+      if (url.startsWith('/api/exercises/history?')) {
+        const name = new URLSearchParams(url.split('?')[1]).get('name');
+        historyCalls.push('undo:' + name);
+        return jsonRes(200, {
+          name,
+          sessions: [{ date: '2026-12-01', work: [{ kg: 70, reps: 10, rir: 1 }] }],
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  pUndo.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(historyCalls.filter((x) => x.startsWith('undo:')).length, 1);
+  pUndo.doc.getElementById('sheet').querySelector('.history-close').click();
+
+  submitWorkout(pUndo);
+  await flush();
+  button(pUndo.view, 'Desfazer treino').click();
+  button(pUndo.view, 'Confirmar desfazimento').click();
+  await flush();
+  button(pUndo.view, 'Voltar à ficha').click();
+  await flush();
+  if (!pUndo.view.querySelector('.history-btn')) pUndo.view.querySelector('.card-head').click();
+  pUndo.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(historyCalls.filter((x) => x.startsWith('undo:')).length, 2, 'cache invalidated after undo');
+
+  // 4) Logout -> clears cache; signing back in fetches fresh data
+  let loginCalls = 0;
+  const pLogout = await bootStandalone({
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { status: 'signed_out' });
+      if (url === '/api/session' && init.method === 'POST') return jsonRes(200, { status: 'signed_in' });
+      if (url.startsWith('/api/exercises/history?')) {
+        loginCalls++;
+        return jsonRes(200, { name: exA, sessions: [{ date: '2026-12-01', work: [{ kg: 80, reps: 8, rir: 2 }] }] });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  pLogout.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(loginCalls, 1);
+  pLogout.doc.getElementById('sheet').querySelector('.history-close').click();
+  button(pLogout.doc, 'Sair').click();
+  await flush();
+  const codeInput = pLogout.doc.getElementById('standalone-code');
+  codeInput.value = 'secret-code';
+  pLogout.view.querySelector('.standalone-login').submit();
+  await flush();
+  pLogout.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(loginCalls, 2, 'cache cleared on logout/lock');
+});
+
+test('standalone exercise history discards stale responses on rapid exercise switch or sheet close', async () => {
+  const acct = 'luan';
+  const pendingByName = new Map();
+  const p = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) {
+        const name = new URLSearchParams(url.split('?')[1]).get('name');
+        return new Promise((resolve, reject) => { pendingByName.set(name, { resolve, reject }); });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  const planRows = SAMPLE.plan.filter((r) => r.s === SAMPLE.next);
+  const exA = planRows[0].e;
+  const exB = planRows[1].e;
+
+  // Open A (pending), rapidly switch to B (pending), resolve B first, then stale A resolves later
+  p.view.querySelector('.history-btn').click();
+  await flush(1);
+  const sheet = p.doc.getElementById('sheet');
+  const select = sheet.querySelector('.history-select');
+  assert.ok(pendingByName.has(exA));
+
+  select.value = exB;
+  select.dispatchEvent({ type: 'change' });
+  await flush(1);
+  assert.ok(pendingByName.has(exB));
+
+  pendingByName.get(exB).resolve(jsonRes(200, {
+    name: exB,
+    sessions: [{ date: '2026-12-02', work: [{ kg: 45, reps: 12, rir: 1 }] }],
+  }));
+  await flush();
+  assert.match(sheet.querySelector('.history-body').textContent, /45 kg × 12/);
+
+  // Stale response for A arrives late -> must be discarded and not overwrite B
+  pendingByName.get(exA).resolve(jsonRes(200, {
+    name: exA,
+    sessions: [{ date: '2026-11-10', work: [{ kg: 99, reps: 5, rir: 0 }] }],
+  }));
+  await flush();
+  assert.match(sheet.querySelector('.history-body').textContent, /45 kg × 12/);
+  assert.doesNotMatch(sheet.querySelector('.history-body').textContent, /99 kg/);
+
+  // Switch back to A (not cached because stale response was discarded), then close sheet before it resolves
+  pendingByName.clear();
+  select.value = exA;
+  select.dispatchEvent({ type: 'change' });
+  await flush(1);
+  assert.ok(pendingByName.has(exA), 'discarded stale response was not cached');
+  sheet.querySelector('.history-close').click();
+  assert.equal(sheet.hidden, true);
+
+  // Late 401 on closed sheet request must be ignored
+  pendingByName.get(exA).resolve(jsonRes(401, { status: 'rejected', code: 'session' }));
+  await flush();
+  assert.equal(sheet.hidden, true);
+  assert.equal(p.doc.getElementById('standalone-title'), null, 'late error after close does not lock app');
+});
+
+test('standalone exercise history handles offline, timeout, 5xx+retry, 401/403, and 409 account errors', async () => {
+  const acct = 'luan';
+  const otherSession = SAMPLE.sessions.find((s) => s !== SAMPLE.next);
+  const otherDraftKey = `shape-miniapp:v2:w:${encodeURIComponent('standalone:' + acct)}:${today()}:${encodeURIComponent(otherSession)}`;
+  const notedCards = (note) => C.planCards(C.normalizeCatalog(workoutCatalog()), otherSession)
+    .map((c, idx) => (idx === 0 ? Object.assign({}, c, { note }) : c));
+
+  // 1) Offline -> "Sem conexão…" without calling fetch; recovers on retry when online
+  let historyFetchCount = 0;
+  const pOffline = await bootStandalone({
+    online: false,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) {
+        historyFetchCount++;
+        return jsonRes(200, { name: 'Supino', sessions: [{ date: '2026-12-01', work: [{ kg: 60, reps: 10, rir: 2 }] }] });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  pOffline.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(historyFetchCount, 0, 'offline skips network fetch');
+  const offlineSheet = pOffline.doc.getElementById('sheet');
+  assert.match(offlineSheet.querySelector('[role="alert"]').textContent, /Sem conexão/i);
+
+  pOffline.ctx.navigator.onLine = true;
+  button(offlineSheet, 'Tentar novamente').click();
+  await flush();
+  assert.equal(historyFetchCount, 1);
+  assert.match(offlineSheet.querySelector('.history-body').textContent, /60 kg × 10/);
+
+  // 2) Timeout / network error without status (online) -> neutral copy (not "Sem conexão") + retry
+  let timeoutAttempt = 0;
+  const pTimeout = await bootStandalone({
+    online: true,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) {
+        timeoutAttempt++;
+        if (timeoutAttempt === 1) throw new Error('timeout');
+        return jsonRes(200, { name: 'Supino', sessions: [{ date: '2026-12-01', work: [{ kg: 75, reps: 6, rir: 1 }] }] });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  pTimeout.view.querySelector('.history-btn').click();
+  await flush();
+  const timeoutSheet = pTimeout.doc.getElementById('sheet');
+  const timeoutAlert = timeoutSheet.querySelector('[role="alert"]').textContent;
+  assert.doesNotMatch(timeoutAlert, /sem conexão/i, 'timeout while online uses neutral message');
+  assert.match(timeoutAlert, /tente novamente/i);
+  button(timeoutSheet, 'Tentar novamente').click();
+  await flush();
+  assert.equal(timeoutAttempt, 2);
+  assert.match(timeoutSheet.querySelector('.history-body').textContent, /75 kg × 6/);
+
+  // 3) 503 / 5xx -> retryable error + focus kept inside sheet on retry
+  let serverAttempt = 0;
+  const p503 = await bootStandalone({
+    online: true,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) {
+        serverAttempt++;
+        if (serverAttempt === 1) return jsonRes(503, { status: 'rejected', code: 'history_unavailable' });
+        return jsonRes(200, { name: 'Supino', sessions: [{ date: '2026-12-01', work: [{ kg: 85, reps: 5, rir: 1 }] }] });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p503.view.querySelector('.history-btn').click();
+  await flush();
+  const sheet503 = p503.doc.getElementById('sheet');
+  assert.match(sheet503.querySelector('[role="alert"]').textContent, /indisponível/i);
+  const retry503 = button(sheet503, 'Tentar novamente');
+  retry503.focus();
+  retry503.click();
+  assert.equal(p503.doc.activeElement, p503.doc.getElementById('sheet-title'), 'focus moves to sheet title when retry button is replaced');
+  await flush();
+  assert.equal(serverAttempt, 2);
+  assert.match(sheet503.querySelector('.history-body').textContent, /85 kg × 5/);
+
+  // 4) 401 -> locks standalone preserving drafts
+  const storage401 = storageWith(standaloneDraft(acct, today(), otherSession, { cards: notedCards('rascunho 401') }));
+  const p401 = await bootStandalone({
+    storage: storage401,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) return jsonRes(401, { status: 'rejected', code: 'session' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p401.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(p401.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.match(p401.view.textContent, /sessão expirou/i);
+  assert.equal(JSON.parse(storage401.getItem(otherDraftKey)).cards[0].note, 'rascunho 401', 'drafts preserved after 401 on history');
+
+  // 5) 403 -> locks standalone preserving drafts
+  const storage403 = storageWith(standaloneDraft(acct, today(), otherSession, { cards: notedCards('rascunho 403') }));
+  const p403 = await bootStandalone({
+    storage: storage403,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) return jsonRes(403, { status: 'rejected', code: 'origin' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p403.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(p403.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.equal(JSON.parse(storage403.getItem(otherDraftKey)).cards[0].note, 'rascunho 403', 'drafts preserved after 403 on history');
+
+  // 6) 409 account -> locks standalone without clobbering other account sessionKey and preserving drafts
+  const storage409 = storageWith(standaloneDraft(acct, today(), otherSession, { cards: notedCards('rascunho 409') }));
+  const p409 = await bootStandalone({
+    storage: storage409,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url.startsWith('/api/exercises/history?')) {
+        storage409.setItem(SESSION_KEY, JSON.stringify({ account: 'other', catalog: workoutCatalog() }));
+        return jsonRes(409, { status: 'rejected', code: 'account' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p409.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(p409.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.match(p409.view.textContent, /sessão mudou para outra conta/i);
+  assert.equal(JSON.parse(storage409.getItem(SESSION_KEY)).account, 'other');
+  assert.equal(JSON.parse(storage409.getItem(otherDraftKey)).cards[0].note, 'rascunho 409', 'drafts preserved after 409 account on history');
+});
+
+test('Telegram mode never renders exercise history controls or calls /api/exercises/history', async () => {
+  const fetchCalls = [];
+  const app = await boot({
+    catalog: Object.assign({}, SAMPLE, { wk: [1, 2, 3, 2] }),
+    globals: {
+      fetch: async (url) => { fetchCalls.push(url); return jsonRes(200, {}); },
+    },
+  });
+  assert.equal(app.doc.querySelector('.history-btn'), null);
+  assert.equal(app.doc.querySelector('.evolution-history-btn'), null);
+  assert.equal(fetchCalls.filter((u) => String(u).includes('/exercises/history')).length, 0);
 });

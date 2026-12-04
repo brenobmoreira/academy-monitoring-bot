@@ -3101,6 +3101,9 @@
   var EXERCISE_HISTORY_LIMIT = 5;
   var exerciseHistoryCache = Object.create(null);
   var historyReqSeq = 0;
+  // Bumped on every cache clear (save/undo/account change). A request that
+  // started under an older generation must not repopulate the cache.
+  var historyCacheGen = 0;
   var historySheetOpen = false;
   var historyActiveName = '';
 
@@ -3110,6 +3113,7 @@
 
   function clearExerciseHistoryCache() {
     exerciseHistoryCache = Object.create(null);
+    historyCacheGen++;
   }
 
   function resetExerciseHistoryState() {
@@ -3281,6 +3285,7 @@
       if (!target || !account) return;
       var owner = account;
       var reqId = ++historyReqSeq;
+      var gen = historyCacheGen;
       historyActiveName = target;
       selectEl.value = target;
       var cacheKey = historyCacheKey(owner, target);
@@ -3309,6 +3314,12 @@
             message: 'Não foi possível carregar o histórico agora. Tente novamente.',
             retryable: true,
           }, onRetry);
+          return;
+        }
+        if (gen !== historyCacheGen) {
+          // A save/undo settled while this request was in flight: the
+          // response may predate it. Discard and refetch fresh data.
+          load(target, true);
           return;
         }
         exerciseHistoryCache[cacheKey] = data.sessions;

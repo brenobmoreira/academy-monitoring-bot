@@ -1626,6 +1626,61 @@ test('standalone exercise history caches per account+exercise and invalidates af
   assert.equal(loginCalls, 2, 'cache cleared on logout/lock');
 });
 
+test('standalone exercise history does not cache a response that predates a save settled while it was in flight', async () => {
+  const acct = 'luan';
+  const subId = '99999999999999999999999999999999';
+  const nextCards = () => C.planCards(C.normalizeCatalog(workoutCatalog()), SAMPLE.next);
+  const pending = [];
+  const p = await bootStandalone({
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId, cards: nextCards() })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url.startsWith('/api/exercises/history?')) {
+        const name = new URLSearchParams(url.split('?')[1]).get('name');
+        return new Promise((resolve) => { pending.push({ name, resolve }); });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const reply = (entry, kg) => entry.resolve(jsonRes(200, {
+    name: entry.name,
+    sessions: [{ date: '2026-12-01', work: [{ kg, reps: 8, rir: 2 }] }],
+  }));
+
+  p.view.querySelector('.history-btn').click();
+  await flush();
+  assert.equal(pending.length, 1, 'history request in flight');
+  const sheet = p.doc.getElementById('sheet');
+
+  // A save settles (cache cleared) while the history request is still pending.
+  submitWorkout(p);
+  await flush();
+
+  // The stale (pre-save) response arrives afterwards.
+  reply(pending[0], 50);
+  await flush();
+  assert.equal(sheet.hidden, false, 'history sheet still open');
+  assert.equal(pending.length, 2, 'stale response discarded and history refetched');
+  reply(pending[1], 60);
+  await flush();
+  assert.match(sheet.querySelector('.history-body').textContent, /60 kg × 8/);
+  sheet.querySelector('.history-close').click();
+
+  // Reopening must not serve the stale pre-save payload from cache.
+  button(p.view, 'Voltar à ficha').click();
+  await flush();
+  if (!p.view.querySelector('.history-btn')) p.view.querySelector('.card-head').click();
+  const before = pending.length;
+  p.view.querySelector('.history-btn').click();
+  await flush();
+  if (pending.length > before) {
+    reply(pending[pending.length - 1], 60);
+    await flush();
+  }
+  assert.doesNotMatch(sheet.querySelector('.history-body').textContent, /50 kg × 8/, 'stale pre-save history never cached');
+});
+
 test('standalone exercise history discards stale responses on rapid exercise switch or sheet close', async () => {
   const acct = 'luan';
   const pendingByName = new Map();

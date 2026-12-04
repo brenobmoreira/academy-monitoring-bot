@@ -3362,6 +3362,7 @@
           var snapshot = localRead(sessionKey);
           if (!snapshot || snapshot.account !== account) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
         } else if ((event.key === pendingKey() || event.key.indexOf(queuePrefix()) === 0) && !standaloneBusy) {
+          if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
           if (!event.newValue && pending && event.key === pendingStorageKey(pending)) {
             els.dock.hidden = false;
             S.screen = 'form';
@@ -3389,6 +3390,7 @@
   }
 
   function showPending(status) {
+    if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
     stopRest(true);
     S.screen = 'pending';
     var title = status === 'conflict' ? 'Conflito no envio' : 'Confirmação pendente';
@@ -3548,14 +3550,16 @@
         lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
       } else if (err && err.status >= 500) {
         lastSaved.error = 'Erro no servidor ao desfazer o treino. Tente novamente em instantes.';
-      } else {
+      } else if (navigator.onLine === false) {
         lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
+      } else {
+        lastSaved.error = 'Não foi possível confirmar o desfazimento. Confira a planilha ou tente novamente.';
       }
       renderStandaloneSavedResult();
     });
   }
 
-  function renderStandaloneSavedResult() {
+  function renderStandaloneSavedResult(focusTarget) {
     if (!lastSaved || lastSaved.owner !== account) return;
     var isUndone = lastSaved.status === 'undone';
     var isConfirming = lastSaved.status === 'confirming';
@@ -3573,12 +3577,14 @@
     } });
     if (isUndoing) backBtn.disabled = true;
 
+    var confirmBtn = null;
+    var undoBtn = null;
     var controls = h('div', { class: 'standalone-actions' });
     if (lastSaved.error) {
       controls.appendChild(h('p', { class: 'standalone-undo-error', role: 'alert', text: lastSaved.error }));
     }
     if (isConfirming || isUndoing) {
-      var confirmBtn = h('button', {
+      confirmBtn = h('button', {
         type: 'button',
         class: 'btn-danger standalone-undo-confirm-btn',
         'aria-busy': isUndoing ? 'true' : null,
@@ -3593,7 +3599,7 @@
           if (standaloneBusy || !lastSaved) return;
           lastSaved.status = 'saved';
           lastSaved.error = '';
-          renderStandaloneSavedResult();
+          renderStandaloneSavedResult('undo');
         },
       });
       if (isUndoing) {
@@ -3613,7 +3619,7 @@
     }
     controls.appendChild(backBtn);
     if (canUndo) {
-      var undoBtn = h('button', {
+      undoBtn = h('button', {
         type: 'button',
         class: 'btn-soft standalone-undo-btn',
         text: 'Desfazer treino',
@@ -3621,7 +3627,7 @@
           if (standaloneBusy || !lastSaved) return;
           lastSaved.status = 'confirming';
           lastSaved.error = '';
-          renderStandaloneSavedResult();
+          renderStandaloneSavedResult('confirm');
         },
       });
       controls.appendChild(undoBtn);
@@ -3634,6 +3640,11 @@
       standalonePanel('Treino salvo', 'Sincronizado. O servidor confirmou o registro na planilha.', controls);
       if (isUndoing) say('thinking', 'Desfazendo treino na planilha…');
       else if (lastSaved.error) say('alert', lastSaved.error);
+    }
+    if (isConfirming && confirmBtn && typeof confirmBtn.focus === 'function') {
+      confirmBtn.focus();
+    } else if (focusTarget === 'undo' && undoBtn && typeof undoBtn.focus === 'function') {
+      undoBtn.focus();
     }
   }
 
@@ -3715,6 +3726,7 @@
 
   function resolvePending(write) {
     if (!pending || !account || standaloneBusy) return;
+    if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
     clearTimeout(queueRetryTimer);
     stopRest(true);
     var owner = account;

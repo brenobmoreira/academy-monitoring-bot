@@ -1166,4 +1166,175 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-weight: 600;
 }
 
+/* Exercise history (standalone pilot) -------------------------------------------------- */
+
+.ref-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ref-actions .repeat,
+.ref-actions .history-btn {
+  margin-top: 0;
+  width: 100%;
+  padding: 0 12px;
+  font-size: 14px;
+}
+.card-body > .history-btn {
+  margin-top: 10px;
+  width: 100%;
+}
+.evolution-history-btn {
+  margin-top: 12px;
+}
+.history-sheet {
+  gap: 10px;
+}
+.history-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.history-select {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+}
+.history-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.history-close {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 10px;
+}
+.history-body {
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+  padding-bottom: 4px;
+}
+.history-summary {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hint);
+  font-variant-numeric: tabular-nums;
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.history-session {
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--fill);
+}
+.history-session-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 8px;
+}
+.history-date {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.history-session-meta {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hint);
+  font-variant-numeric: tabular-nums;
+}
+.history-sets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.history-set {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.history-set-index {
+  min-width: 24px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--hint);
+}
+.history-set-value {
+  font-weight: 650;
+  color: var(--text);
+}
+.history-set-rir {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hint);
+}
+.history-empty-sets {
+  margin: 0;
+  font-size: 13px;
+  color: var(--hint);
+}
+.history-state {
+  padding: 16px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+  text-align: center;
+}
+.history-state-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.history-state-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--hint);
+}
+.history-error {
+  background: var(--alert-soft);
+}
+.history-error .history-state-text {
+  color: var(--alert);
+  font-weight: 600;
+}
+.history-retry {
+  margin-top: 12px;
+  min-height: 44px;
+}
+@media (max-width: 380px) {
+  .ref-actions {
+    grid-template-columns: 1fr;
+  }
+}
+
 

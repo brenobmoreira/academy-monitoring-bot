@@ -156,12 +156,25 @@ class FakeElement extends FakeNode {
   removeAttribute(k) { delete this.attrs[k]; }
   hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
   set innerHTML(v) { parseMarkup(this, v); }
-  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  addEventListener(type, fn, opts) {
+    const list = (this.listeners[type] = this.listeners[type] || []);
+    // Capture listeners on a node run before its bubble listeners (enough for document-level ones).
+    const captures = (this.captures = this.captures || {});
+    const set = (captures[type] = captures[type] || new Set());
+    if (opts === true || (opts && opts.capture)) {
+      list.splice(list.filter((f) => set.has(f)).length, 0, fn);
+      set.add(fn);
+    } else list.push(fn);
+  }
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
   dispatchEvent(ev) {
     ev.currentTarget = this;
     if (ev.type === 'click' && typeof this.onclick === 'function') this.onclick.call(this, ev);
-    (this.listeners[ev.type] || []).slice().forEach((fn) => fn.call(this, ev));
+    if (!ev.stopImmediatePropagation) ev.stopImmediatePropagation = () => { ev._stopped = true; ev.bubbles = false; };
+    for (const fn of (this.listeners[ev.type] || []).slice()) {
+      if (ev._stopped) break;
+      fn.call(this, ev);
+    }
     if (ev.bubbles && this.parentNode) this.parentNode.dispatchEvent(ev);
     return true;
   }

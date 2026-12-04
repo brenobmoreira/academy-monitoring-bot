@@ -359,3 +359,115 @@ test('index.html loads stroll.js after motion.js and before app.js; Pages deploy
   assert.match(pages, /apps\/miniapp\/src\/stroll\.js/);
   assert.doesNotMatch(pages, /exercise-transition-proto/, 'the prototype stays in dev/, never deployed');
 });
+
+test('a commit that throws after the body was borrowed gives it back and leaves nothing behind', async () => {
+  const app = await boot({ loadStroll: true, loadAvatar: true, globals: RAF });
+  landIntro(app);
+  giveHostSize(app);
+  const A = app.ctx.ShapeAvatar, St = app.ctx.ShapeStroll;
+  const host = app.doc.getElementById('shape');
+  let borrowed = 0, released = 0;
+  const avatar = Object.assign({}, A, {
+    borrowBody: () => { const b = A.borrowBody(); if (b) borrowed++; return b; },
+    releaseBody: (...a) => { released++; return A.releaseBody(...a); },
+  });
+  const clean = () => {
+    assert.equal(St.active(), false);
+    assert.equal(ghosts(app), null, 'no ghost layer leaks');
+    assert.equal(skipLayer(app), null, 'no skip layer leaks');
+    assert.equal(host.getAttribute('data-handoff'), null, 'the header orb is no longer handed off');
+  };
+
+  // Throws inside commit(), right after borrowBody().
+  const [c0, c1] = cardEls(app);
+  assert.equal(St.exercise({ avatar, oldCard: c0, nextHead: c1, commit() { throw new Error('boom'); } }), false);
+  assert.equal(borrowed, 1);
+  assert.equal(released, 1, 'the borrowed body went back to the avatar');
+  clean();
+
+  // Throws later, once the ghost layer exists.
+  const old = app.doc.createElement('article'), head = app.doc.createElement('article');
+  view(app).appendChild(old);
+  view(app).appendChild(head);
+  const chip = app.doc.createElement('article');
+  const card = { getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0 }), querySelector() { throw new Error('late'); } };
+  assert.equal(St.exercise({ avatar, oldCard: old, nextHead: head, commit: () => ({ chip, card }) }), false);
+  assert.equal(borrowed, 2);
+  assert.equal(released, 2);
+  clean();
+
+  // The orb still works: it can be lent and given back again, and it perches as usual.
+  assert.ok(A.borrowBody());
+  A.releaseBody(null, null);
+  const target = cardEls(app)[0];
+  target._rect = { top: 300, left: 16, width: 358, height: 64, right: 374, bottom: 364 };
+  assert.equal(A.perch(target, { mode: 'card' }), true);
+});
+
+test('a finale that fails while being built leaves no overlay and no inert page behind', async () => {
+  const app = await boot({ loadStroll: true });
+  const St = app.ctx.ShapeStroll;
+  const ok = St.finale({ title: 'Treino feito', stats: [{ get value() { throw new Error('boom'); }, label: 'x' }] });
+  assert.equal(ok, false);
+  assert.equal(finaleEl(app), null);
+  assert.equal(St.finaleOpen(), false);
+  assert.deepEqual(app.doc.body.children.filter((el) => el.hasAttribute('inert') || el.getAttribute('aria-hidden') === 'true'), []);
+});
+
+/** Short workout with the flying body: the finale intro plays (so it has a skip layer). */
+async function finaleWithIntro() {
+  const app = await boot({ loadStroll: true, loadAvatar: true, catalog: shortCatalog(), globals: RAF });
+  landIntro(app);
+  giveHostSize(app);
+  openCard(app, 0);
+  fillSet(app, 0, 0, '60', '8');
+  app.timers.run(QUIET + 50);
+  skipLayer(app).click();
+  fillSet(app, 1, 0, '50', '10');
+  app.timers.run(QUIET + 50);
+  return app;
+}
+const escape = (app) => app.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: app.doc.body, preventDefault() {} });
+
+test('Escape during the finale intro only skips it; a second Escape closes the finale', async () => {
+  const app = await finaleWithIntro();
+  const St = app.ctx.ShapeStroll;
+  assert.ok(finaleEl(app));
+  assert.ok(St.active(), 'the intro is playing');
+  assert.ok(skipLayer(app));
+  escape(app);
+  assert.equal(St.active(), false, 'the intro jumped to its end state');
+  assert.equal(skipLayer(app), null);
+  assert.ok(finaleEl(app), 'the same Escape did not also close the finale');
+  assert.equal(St.finaleOpen(), true);
+  escape(app);
+  assert.equal(finaleEl(app), null);
+  assert.equal(St.finaleOpen(), false);
+  assert.equal(app.doc.getElementById('shape').getAttribute('data-handoff'), null, 'Ember given back on close');
+});
+
+test('the page behind the finale is inert, and Telegram MainButton closes the finale into the review', async () => {
+  const app = await boot({ loadStroll: true, catalog: shortCatalog() });
+  openCard(app, 0);
+  fillSet(app, 0, 0, '60', '8');
+  app.timers.run(QUIET + 50);
+  skipLayer(app).click();
+  fillSet(app, 1, 0, '50', '10');
+  app.timers.run(QUIET + 50);
+  playToEnd(app);
+  const fin = finaleEl(app);
+  assert.ok(fin);
+  assert.equal(fin.hasAttribute('inert'), false, 'the dialog itself stays interactive');
+  assert.equal(view(app).getAttribute('inert'), '', 'Tab cannot reach the form behind aria-modal');
+  assert.equal(view(app).getAttribute('aria-hidden'), 'true');
+  assert.equal(app.doc.getElementById('dock').getAttribute('inert'), '');
+
+  app.press(); // Telegram's native MainButton ("Revisar treino") stays tappable outside the page
+  assert.equal(finaleEl(app), null, 'the MainButton closes the finale');
+  assert.equal(view(app).hasAttribute('inert'), false, 'the form is interactive again');
+  assert.equal(view(app).getAttribute('aria-hidden'), null);
+  app.timers.run(400);
+  assert.equal(app.review.hidden, false, 'and opens the review');
+  app.press();
+  assert.equal(app.tg.sent.length, 1);
+});

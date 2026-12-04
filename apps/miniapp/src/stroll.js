@@ -16,7 +16,11 @@
  *     add small hops; squash, lean and gaze come from the sampled velocity. All baked into WAAPI.
  *   - prefers-reduced-motion, `data-motion="off"` (on <html> or the avatar) or no Element.animate:
  *     180 ms cross-fades into the identical end state, Ember stays home.
- *   - Tap anywhere, any key or a scroll skips. Focus is never moved during the beat.
+ *   - Tapping anywhere (the transparent `.stroll-skip` layer, which also blocks touch scrolling with
+ *     `touch-action: none`), any key or a mouse-wheel turn skips. Escape only skips: it never also
+ *     closes the finale behind it. Focus is never moved during the beat.
+ *   - Any failure halfway (a throwing commit, a detached node) cleans up after itself: the borrowed
+ *     body goes back to the avatar and no ghost, skip layer or `inert` is left behind.
  *   - Durations and curves are CSS tokens in styles.css (`--dur-*`, `--hop-*`, `--ease-*`).
  *
  * API (never throws)
@@ -24,7 +28,8 @@
  *   exercise(spec)      run the exercise beat; false if it could not (the caller commits instantly)
  *                       spec: { avatar, oldCard, nextHead, commit() -> { chip, card }, root,
  *                               topInset, bottomInset, nextName, onCue(name), onSettle(how) }
- *   finale(spec)        open the "Treino feito" screen; spec: { avatar, title, sub, stats: [{value,
+ *   finale(spec)        open the "Treino feito" screen (role="dialog", aria-modal; the page behind is
+ *                       `inert` + aria-hidden until it closes); spec: { avatar, title, sub, stats: [{value,
  *                       label}], items: [{name, meta}], primary: {text, onClick}, secondary: {text,
  *                       onClick}, onClose(how) }
  *   finaleOpen()        whether the finale is on screen
@@ -257,7 +262,9 @@
   }
   function detach(el) { if (el && el.parentNode) el.parentNode.removeChild(el); }
 
-  /** Tap anywhere / any key / a scroll skips the beat. Returns a remover. */
+  var skippedBy = null; // the key event that skipped a beat (it must not also close the finale)
+
+  /** Tap on the layer / any key / a mouse-wheel turn skips the beat. Returns a remover. */
   function skipLayer(onSkip) {
     var layer = make('div', 'stroll-skip', document.body);
     layer.setAttribute('aria-hidden', 'true');
@@ -265,7 +272,15 @@
     pill.textContent = 'Toque para pular';
     var fired = false;
     var fire = function () { if (fired) return; fired = true; onSkip(); };
-    var onKey = function () { fire(); };
+    var onKey = function (e) {
+      if (fired) return;
+      skippedBy = e || null;
+      if (e && e.key === 'Escape') {
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      }
+      fire();
+    };
     var onScroll = function () { fire(); };
     layer.addEventListener('click', fire);
     document.addEventListener('keydown', onKey, true);
@@ -330,13 +345,28 @@
   /* exercise beat ------------------------------------------------------------------------------ */
 
   function exercise(spec) {
-    try { return exerciseUnsafe(spec); } catch (e) {
-      if (run && !run.done) { try { run.finish('cancel'); } catch (ignore) { /* ignore */ } }
+    var st = {}; // what has been taken so far, so a failure anywhere can give it all back
+    try { return exerciseUnsafe(spec, st); } catch (e) {
+      cleanupExercise(st);
       return false;
     }
   }
 
-  function exerciseUnsafe(spec) {
+  function cleanupExercise(st) {
+    if (st.run && st.run.finish && !st.run.done) {
+      try { st.run.finish('cancel'); return; } catch (e) { /* fall through to the manual cleanup */ }
+    }
+    if (st.run) { st.run.done = true; cancelAll(st.run); if (run === st.run) run = null; }
+    if (st.removeSkip) { try { st.removeSkip(); } catch (e) { /* ignore */ } }
+    (st.restore || []).forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
+    detach(st.layer);
+    if (st.body && st.avatar && st.avatar.releaseBody) {
+      try { st.avatar.releaseBody(null, null); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function exerciseUnsafe(spec, st) {
+    st = st || {};
     if (typeof document === 'undefined' || !document.body || !spec || !spec.oldCard || !spec.nextHead || !spec.commit) return false;
     settle('cancel');
     stopAmbient();
@@ -354,16 +384,19 @@
 
     // 2. One body: take Ember out of the header / perch on this frame.
     var body = !still && avatar && avatar.borrowBody ? avatar.borrowBody() : null;
+    st.avatar = avatar;
+    st.body = body;
     if (!body) still = true;
 
     // 3. Commit the final layout (the app re-renders both cards; the old nodes are now detached).
     var fresh = spec.commit();
     var chip = fresh && fresh.chip, card = fresh && fresh.card;
     if (!chip || !card) {
-      if (body) avatar.releaseBody(null, null);
+      cleanupExercise(st);
       return false;
     }
     var layer = ghostLayer();
+    st.layer = layer;
     var ghostCard = addGhost(layer, oldCard, oldR);
     var ghostHead = addGhost(layer, nextHead, fromR);
 
@@ -381,8 +414,10 @@
     var rowRs = rows.map(rect); // before any transform lands on the card
 
     var r = newRun(null);
+    st.run = r;
     var removeSkip = null;
     var restore = [];
+    st.restore = restore;
     var clock = make('div', 'stroll-clock', layer);
     var finished = false;
 
@@ -403,6 +438,7 @@
     }
     r.finish = finish;
     removeSkip = skipLayer(function () { finish('skip'); });
+    st.removeSkip = removeSkip;
 
     var fadeOut = [{ opacity: 1 }, { opacity: 0 }], fadeIn = [{ opacity: 0 }, { opacity: 1 }];
     if (still) {
@@ -624,7 +660,33 @@
   function finaleOpen() { return !!(fin && !fin.closed); }
 
   function finale(spec) {
-    try { return finaleUnsafe(spec); } catch (e) { closeFinale('cancel'); return false; }
+    try { return finaleUnsafe(spec); } catch (e) {
+      if (run && !run.done && !run.finish) run = null; // a run that never got its finish()
+      closeFinale('cancel');
+      return false;
+    }
+  }
+
+  /** aria-modal is not enough: the page behind the finale is made inert (and hidden from assistive
+   *  tech) so Tab cannot wander into the form. Returns a restore function. */
+  var OVERLAY = /\b(stroll-finale|stroll-skip|stroll-ghosts|orb-flight-layer|pl-intro)\b/;
+  function inertBackground(dialog) {
+    var kids = document.body && document.body.children ? Array.prototype.slice.call(document.body.children) : [];
+    var saved = [];
+    kids.forEach(function (el) {
+      if (el === dialog || !el.setAttribute || /^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(el.tagName)) return;
+      if (OVERLAY.test(el.className || '')) return;
+      saved.push({ el: el, inert: el.hasAttribute('inert'), hidden: el.getAttribute('aria-hidden') });
+      el.setAttribute('inert', '');
+      el.setAttribute('aria-hidden', 'true');
+    });
+    return function restore() {
+      saved.forEach(function (s) {
+        if (!s.inert) s.el.removeAttribute('inert');
+        if (s.hidden === null) s.el.removeAttribute('aria-hidden'); else s.el.setAttribute('aria-hidden', s.hidden);
+      });
+      saved = [];
+    };
   }
 
   function finaleUnsafe(spec) {
@@ -637,6 +699,9 @@
     var still = reduced(host);
 
     var el = make('section', 'stroll-finale', document.body);
+    // Registered at once, so closeFinale() can undo everything even if building it fails below.
+    fin = { el: el, body: null, avatar: avatar, spec: spec, closed: false, onKey: null, focusTimer: null, heroAt: null, uninert: null };
+    fin.uninert = inertBackground(el);
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-modal', 'true');
     el.setAttribute('aria-labelledby', 'stroll-finale-title');
@@ -694,9 +759,8 @@
       secondary.addEventListener('click', function () { var fn = spec.secondary.onClick; closeFinale('secondary'); if (fn) fn(); });
     }
 
-    fin = { el: el, body: null, avatar: avatar, spec: spec, closed: false, onKey: null, focusTimer: null, heroAt: null };
     fin.onKey = function (e) {
-      if (active()) return; // the intro's own skip handles keys first
+      if (active() || e === skippedBy) return; // that key skipped the intro: it does not close too
       if (e && e.key === 'Escape') { closeFinale('escape'); if (spec.secondary && spec.secondary.onClick) spec.secondary.onClick(); }
     };
     document.addEventListener('keydown', fin.onKey);
@@ -710,15 +774,17 @@
     };
 
     var body = !still && avatar && avatar.borrowBody ? avatar.borrowBody() : null;
+    fin.body = body;
     var r = newRun(null);
     var clock = make('div', 'stroll-clock', el);
     var removeSkip = null;
     var restore = [];
     var heroR = rect(hero);
-    fin.body = body;
     fin.heroAt = { x: heroR.cx, y: heroR.cy, size: heroR.width || 96 };
     if (!body) {
-      still = true; // no flying body (reduced motion, no avatar): a static Ember and a cross-fade
+      // No flying body (reduced motion, no avatar): a static Ember in the hero slot and a cross-fade.
+      // The header orb stays home, covered by the full-screen finale, so there is still one Ember.
+      still = true;
       var orb = avatar && avatar.create ? avatar.create('happy', { progress: 1, form: 'revisao' }) : null;
       if (orb) hero.appendChild(orb);
     } else if (body.el.classList) {
@@ -730,16 +796,17 @@
       r.done = true;
       cancelAll(r);
       if (removeSkip) removeSkip();
+      removeSkip = null;
       restore.forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
       if (body && body.el && body.el.style) {
         var at0 = fin && fin.heroAt;
         if (at0) body.el.style.transform = 'translate3d(' + (at0.x - BODY / 2).toFixed(2) + 'px,' + (at0.y - BODY / 2).toFixed(2) + 'px,0) scale(' + (at0.size / BODY).toFixed(4) + ')';
       }
       if (run === r) run = null;
-      focusPrimary();
-      void how;
+      if (how !== 'cancel') focusPrimary();
     }
     r.finish = end;
+    fin.end = end;
 
     if (still) {
       anim(r, el, [{ opacity: 0 }, { opacity: 1 }], 0, ms('--dur-reduced', 180), { easing: 'ease-out' });
@@ -801,9 +868,11 @@
     if (!fin || fin.closed) return;
     var f = fin;
     f.closed = true;
-    if (run && !run.done) run.finish('cancel');
-    document.removeEventListener('keydown', f.onKey);
+    if (f.end) { try { f.end('cancel'); } catch (e) { /* ignore */ } }
+    else if (run && !run.done && run.finish) { try { run.finish('cancel'); } catch (e) { /* ignore */ } }
+    if (f.onKey) document.removeEventListener('keydown', f.onKey);
     detach(f.el);
+    if (f.uninert) f.uninert();
     if (f.body && f.avatar && f.avatar.releaseBody) {
       if (f.body.el && f.body.el.classList) f.body.el.classList.remove('is-celebrating');
       f.avatar.releaseBody(null, f.heroAt);

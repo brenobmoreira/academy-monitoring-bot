@@ -373,7 +373,7 @@ def _exercise_key(name: str) -> str:
 
 
 async def exercise_history(request: Request) -> JSONResponse:
-    await _authorize(request)
+    await _authorize(request, check_account=True)
     query = request.query_params
     raw_name = query.get("name", "")
     name = "".join(" " if unicodedata.category(c) == "Zs" else c for c in raw_name).strip(" ")

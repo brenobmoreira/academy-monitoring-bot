@@ -2378,3 +2378,130 @@ test('standalone nutrition: catalog load error (offline / 502) allows retry and 
   assert.match(pMismatch.view.textContent, /outra conta/i);
   assert.ok(pMismatch.view.querySelector('#standalone-code'));
 });
+
+test('standalone nutrition: failed post-save silent refresh followed by refreshStandaloneCatalog never leaves Refeição empty or stuck', async () => {
+  const acct = 'luan';
+  const workoutSubId = 'f'.repeat(32);
+  let nutFetches = 0;
+  let nutShouldFail = false;
+
+  const p = await bootStandalone({
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: workoutSubId, complete: true, cards: [] })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        nutFetches++;
+        if (nutShouldFail) return jsonRes(502, { status: 'rejected', code: 'catalog_unavailable' });
+        return jsonRes(200, { account: acct, catalog: nutritionCatalog({ day: { k: 600, p: 45, c: 70, g: 15, w: 1.5 } }) });
+      }
+      if (url === '/api/water' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // 1. Open Refeição -> loads nutrition catalog
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(nutFetches, 1);
+
+  // 2. Save water, but post-save silent nutrition refresh fails (502), leaving nutritionCache empty
+  nutShouldFail = true;
+  button(p.view, '+500 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  p.press(); // "Salvar água"
+  await flush(8);
+  assert.equal(nutFetches, 2, 'silent post-save refresh attempted and failed');
+
+  // 3. Switch to Treino and save workout -> triggers refreshStandaloneCatalog (GET /api/catalog)
+  p.doc.getElementById('tab-workout').click();
+  await flush();
+  p.press(); // "Revisar treino"
+  p.timers.run(400);
+  p.press(); // "Salvar treino"
+  await flush(8);
+  button(p.view, 'Voltar à ficha').click();
+  await flush();
+
+  // 4. Return to Refeição while nutrition endpoint is still failing -> shows retryable error (never empty/stuck)
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(nutFetches, 3);
+  const retryBtn = button(p.view, 'Tentar novamente');
+  assert.ok(retryBtn, 'Refeição offers retry instead of rendering empty/broken form');
+
+  // 5. Retry after backend recovers -> full food catalog & Hoje vs. meta restored
+  nutShouldFail = false;
+  retryBtn.click();
+  await flush();
+  assert.equal(nutFetches, 4);
+  assert.match(p.view.textContent, /Hoje vs\. meta/);
+  assert.ok(p.view.querySelector('input[type="search"]'), 'food search catalog available again');
+});
+
+test('standalone nutrition: shows clear feedback when standaloneBusy is active and warns about duplicates on 503 water', async () => {
+  const acct = 'luan';
+  const queuedWorkoutId = 'e'.repeat(32);
+  let waterCalls = 0;
+  let resolveWorkout;
+  const storage = storageWith();
+
+  const p = await bootStandalone({
+    storage,
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      if (url === '/api/workouts' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveWorkout = resolve; });
+      }
+      if (url === '/api/water' && init.method === 'POST') {
+        waterCalls++;
+        return jsonRes(503, { status: 'uncertain' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open Refeição and enter water review
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  button(p.view, '+250 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  assert.equal(p.review.hidden, false);
+
+  // Trigger a workout queue sync in flight (sets standaloneBusy = true)
+  const queuedPayload = C.serializePayload('workout', { date: today(), session: SAMPLE.next, exercises: [], complete: true }, queuedWorkoutId).json;
+  storage.setItem(
+    `shape-standalone:queue:v1:${encodeURIComponent(acct)}:${queuedWorkoutId}`,
+    JSON.stringify({ id: queuedWorkoutId, json: queuedPayload, queued: true, created: 1 }),
+  );
+  p.pageEvent('online');
+  await flush(2);
+
+  // Attempting to save water while workout sync is active gives explicit pt-BR feedback and does not POST
+  p.press();
+  await flush(2);
+  assert.equal(waterCalls, 0, 'water POST blocked while workout sync is active');
+  assert.match(p.say(), /Aguarde a sincronização de treinos terminar/i);
+
+  // Finish workout sync, return to Refeição water review, and verify 503 warns about duplicate water
+  resolveWorkout(jsonRes(200, { status: 'saved' }));
+  await flush(8);
+  button(p.view, 'Voltar à ficha').click();
+  await flush();
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  button(p.view, '+250 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  p.press();
+  await flush();
+  assert.equal(waterCalls, 1);
+  const errEl = p.review.querySelector('.standalone-nutrition-error');
+  assert.ok(errEl);
+  assert.match(errEl.textContent, /pode já ter sido gravado/i);
+  assert.match(errEl.textContent, /duplicidade/i);
+});

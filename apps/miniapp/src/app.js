@@ -3507,7 +3507,11 @@
   }
 
   function submitStandaloneNutrition(kind, json) {
-    if (standaloneBusy || nutritionSubmitting || !account) return;
+    if (nutritionSubmitting || !account) return;
+    if (standaloneBusy) {
+      showNutritionReviewError('Aguarde a sincronização de treinos terminar antes de salvar.');
+      return;
+    }
     var r = kind === 'water' ? buildWaterState() : build();
     var id = kind === 'water' ? currentWaterId() : currentId();
     var p = r.args ? C.serializePayload(kind, r.args, id) : null;
@@ -3549,7 +3553,9 @@
 
       if (!result || result.status !== 'saved') {
         setMain('Tentar novamente', function () { submitStandaloneNutrition(kind, p.json); });
-        showNutritionReviewError('Não foi possível confirmar o registro na planilha. Confira ou tente novamente sem alterar os dados.');
+        showNutritionReviewError(kind === 'water'
+          ? 'Não foi possível confirmar o registro de água — o envio anterior pode já ter sido gravado na planilha. Confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Não foi possível confirmar o registro na planilha — o envio anterior pode já ter sido gravado. Confira o saldo ou a planilha antes de tentar novamente sem alterar os dados.');
         return;
       }
 
@@ -3607,7 +3613,7 @@
         else { S.food.id = C.newSubmissionId(); saveDraft(); }
         var rotated = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
         if (rotated && rotated.ok) nextJson = rotated.json;
-        msg = 'Este código de envio já foi usado com outros dados. Volte para conferir ou tente enviar novamente.';
+        msg = 'Este código de envio já foi usado com outros dados e o envio anterior pode já estar na planilha. Confira o saldo ou a planilha antes de reenviar para evitar duplicidade.';
       } else if (err && standRejectStatus(err.status)) {
         if (err.code === 'sheet_rejected') {
           if (kind === 'water') S.food.waterId = C.newSubmissionId();
@@ -3627,11 +3633,17 @@
           ? 'Sem conexão para registrar a água. Verifique sua internet e tente novamente.'
           : 'Sem conexão. Seu rascunho foi preservado; tente novamente quando a internet voltar.';
       } else if (err && err.status === 503) {
-        msg = 'Não foi possível confirmar o registro na planilha. Confira ou tente novamente sem alterar os dados.';
+        msg = kind === 'water'
+          ? 'Não foi possível confirmar o registro de água — o envio anterior pode já ter sido gravado na planilha. Confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Não foi possível confirmar o registro na planilha — o envio anterior pode já ter sido gravado. Confira o saldo ou a planilha antes de tentar novamente sem alterar os dados.';
       } else if (err && err.status >= 500) {
-        msg = 'Erro temporário no servidor. Não foi possível confirmar o registro — confira ou tente novamente.';
+        msg = kind === 'water'
+          ? 'Erro temporário no servidor. O registro de água anterior pode já ter sido gravado — confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Erro temporário no servidor. Não foi possível confirmar o registro — o envio anterior pode já ter sido gravado; confira o saldo ou a planilha antes de tentar novamente.';
       } else {
-        msg = 'Não foi possível confirmar o registro na planilha. Confira ou tente novamente sem alterar os dados.';
+        msg = kind === 'water'
+          ? 'Não foi possível confirmar o registro de água — o envio anterior pode já ter sido gravado na planilha. Confira o saldo ou a planilha antes de tentar novamente para evitar duplicidade.'
+          : 'Não foi possível confirmar o registro na planilha — o envio anterior pode já ter sido gravado. Confira o saldo ou a planilha antes de tentar novamente sem alterar os dados.';
       }
 
       var btnLabel = (err && (err.status === 409 || standRejectStatus(err.status))) ? retryLabel : 'Tentar novamente';
@@ -4150,7 +4162,17 @@
         nutritionCache.raw = combined;
         applyNutritionCatalog(combined);
       } else {
+        if (S.catalog && Array.isArray(S.catalog.foods)) {
+          ['foods', 'nutrition', 'fav', 'meals', 'units', 'fh', 'ft', 'goal', 'day', 'freeFoods', 'tableStatus'].forEach(function (k) {
+            normalized[k] = S.catalog[k];
+          });
+        } else if (nutritionState === 'ready') {
+          nutritionState = 'idle';
+        }
         S.catalog = normalized;
+        if (S.view !== 'food' && nutritionState === 'ready') {
+          nutritionState = 'idle';
+        }
       }
     }).catch(function () { /* best-effort */ });
   }

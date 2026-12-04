@@ -29,6 +29,13 @@
  *   ShapeAvatar.say(text)                replace the speech-bubble text (with a short fade)
  *   ShapeAvatar.glance(fieldOrNull)      shift gaze up to 3 SVG units toward field (0 if reduced)
  *   ShapeAvatar.perch(targetOrNull, o)   smoothly glide the orb to a visible card/stage or home
+ *   ShapeAvatar.borrowBody()             lend the ONE flying body to an outside choreographer (src/stroll.js):
+ *                                        pauses the spring, hands the header orb off on the same frame
+ *                                        (no fade) and returns `{ el, x, y, size }` in viewport px, or
+ *                                        null when it cannot glide (reduced motion, intro, no rAF)
+ *   ShapeAvatar.releaseBody(target, at)  take the body back at `at` `{ x, y, size }` and perch it on
+ *                                        `target` (a card) or fly it home (null); true when perched
+ *   ShapeAvatar.perchedBody()            the body element while it rests perched on a card, else null
  *   ShapeAvatar.setDozing(bool)          dim ember slits, zz and slow breathing; preserves mood
  *   ShapeAvatar.dozing()                 whether the header avatar is dozing
  *   ShapeAvatar.intro(text)              first-open centred orb that FLIP-glides into the header
@@ -341,6 +348,8 @@
     '.shape .dt-svg { display: block; width: 100%; height: 100%; overflow: visible; transition: opacity 160ms ease-out; }\n' +
     '.shape .dt-svg * { transform-box: view-box; }\n' +
     '.shape[data-vacant="true"] .dt-svg { opacity: 0; }\n' +
+    '.shape[data-handoff] .dt-svg { transition: none; }\n' +
+    '.shape[data-handoff]::after { display: none; }\n' +
     '.shape[data-vacant="true"]::after {\n' +
     '  content: ""; position: absolute; inset: 4px; border-radius: 50%;\n' +
     '  border: 1.5px dashed var(--orb-ring-track); pointer-events: none;\n' +
@@ -547,6 +556,7 @@
     history: [],
     scrollBound: false,
     doc: null,
+    borrowed: false, // true while src/stroll.js drives the body (the spring is paused)
   };
 
   function docOf(el) {
@@ -670,7 +680,8 @@
     flight.target = null;
     flight.mode = 'home';
     flight.history = [];
-    if (host) host.removeAttribute('data-vacant');
+    flight.borrowed = false;
+    if (host) { host.removeAttribute('data-vacant'); host.removeAttribute('data-handoff'); }
     if (flight.layer && flight.layer.parentNode) {
       flight.layer.parentNode.removeChild(flight.layer);
     }
@@ -721,6 +732,7 @@
 
   function stepFlight() {
     flight.raf = 0;
+    if (flight.borrowed) return; // the choreographer owns the body until releaseBody()
     if (!host || !flight.glider || reducedMotion(host)) { teardownFlight(); return; }
     var home = measureAnchor(host, 'home');
     if (!home) { teardownFlight(); return; }
@@ -803,7 +815,7 @@
     if (flight.scrollBound || !doc || !doc.addEventListener) return;
     flight.scrollBound = true;
     var onMove = function () {
-      if (!flight.target || flight.mode !== 'card' || !flight.glider) return;
+      if (flight.borrowed || !flight.target || flight.mode !== 'card' || !flight.glider) return;
       kickFlight();
     };
     doc.addEventListener('scroll', onMove, true);
@@ -815,7 +827,7 @@
   }
 
   function perch(targetEl, opts) {
-    if (!host) return false;
+    if (!host || flight.borrowed) return false;
     var doc = docOf(host);
     var w = winOf(doc);
     var canGlide = !!(w && typeof w.requestAnimationFrame === 'function' && doc && doc.body && !reducedMotion(host) && !introState);
@@ -862,6 +874,87 @@
     syncGliderFromHost();
     kickFlight();
     return true;
+  }
+
+  function placeGlider(x, y, size) {
+    if (!flight.glider || !flight.glider.style) return;
+    flight.glider.style.transform = 'translate3d(' + round2(x - 22) + 'px,' + round2(y - 22) + 'px,0) scale(' + round2(size / 44) + ')';
+  }
+
+  /** Copy the CSS animation clocks (breathing, blink) of `src` onto the twin parts of `dst`, so a
+   *  body that replaces another on the same frame is frame-identical (no breathing restart). */
+  function syncClocks(src, dst) {
+    if (!src || !dst || !src.getAnimations || !dst.getAnimations || !src.querySelectorAll) return;
+    try {
+      var dstAnims = dst.getAnimations({ subtree: true });
+      src.getAnimations({ subtree: true }).forEach(function (a) {
+        var t = a.effect && a.effect.target;
+        if (!a.animationName || !t || !t.classList || !t.classList.length) return;
+        var cls = t.classList[0];
+        var twin = dst.querySelectorAll('.' + cls)[Array.prototype.indexOf.call(src.querySelectorAll('.' + cls), t)];
+        if (!twin) return;
+        for (var i = 0; i < dstAnims.length; i++) {
+          var b = dstAnims[i];
+          if (b.animationName === a.animationName && b.effect && b.effect.target === twin) b.currentTime = a.currentTime;
+        }
+      });
+    } catch (e) { /* decoration only */ }
+  }
+
+  function borrowBody() {
+    if (!host || introState || reducedMotion(host)) return null;
+    var doc = docOf(host);
+    var w = winOf(doc);
+    if (!doc || !doc.body || !w || typeof w.requestAnimationFrame !== 'function') return null;
+    if (flight.borrowed && flight.glider) return { el: flight.glider, x: flight.x, y: flight.y, size: flight.size };
+    var fresh = !flight.glider;
+    if (fresh) {
+      var art = host.querySelector ? host.querySelector('.dt-svg') : null;
+      var start = measureAnchor(art || host, 'home') || measureAnchor(host, 'home');
+      if (!start || !ensureFlightLayer(doc)) return null;
+      flight.x = start.x; flight.y = start.y; flight.size = start.size;
+      flight.history = [];
+    }
+    if (flight.raf && typeof w.cancelAnimationFrame === 'function') w.cancelAnimationFrame(flight.raf);
+    flight.raf = 0;
+    if (flight.mode === 'stage' && flight.target && flight.target.style) flight.target.style.opacity = '';
+    flight.borrowed = true;
+    flight.target = null;
+    flight.mode = 'borrowed';
+    flight.vx = 0; flight.vy = 0; flight.vs = 0;
+    for (var i = 0; i < flight.trails.length; i++) flight.trails[i].style.opacity = '0';
+    host.setAttribute('data-handoff', 'instant');
+    host.setAttribute('data-vacant', 'true');
+    syncGliderFromHost();
+    placeGlider(flight.x, flight.y, flight.size);
+    if (fresh) syncClocks(host, flight.glider);
+    return { el: flight.glider, x: flight.x, y: flight.y, size: flight.size };
+  }
+
+  function releaseBody(targetEl, at) {
+    if (!flight.borrowed) return false;
+    flight.borrowed = false;
+    if (host) host.removeAttribute('data-handoff');
+    if (!host || !flight.glider) { teardownFlight(); return false; }
+    if (at && isFinite(at.x) && isFinite(at.y) && isFinite(at.size)) {
+      flight.x = at.x; flight.y = at.y; flight.size = at.size;
+    }
+    flight.vx = 0; flight.vy = 0; flight.vs = 0;
+    flight.history = [];
+    placeGlider(flight.x, flight.y, flight.size);
+    flight.target = null;
+    flight.mode = 'home';
+    if (targetEl && !reducedMotion(host) && measureAnchor(targetEl, 'card')) {
+      flight.target = targetEl;
+      flight.mode = 'card';
+    }
+    bindFlightScroll(docOf(host));
+    kickFlight();
+    return flight.mode === 'card';
+  }
+
+  function perchedBody() {
+    return flight.glider && !flight.borrowed && flight.mode === 'card' && !flight.raf ? flight.glider : null;
   }
 
   var MOTION_PARTS = ['.dt-anim', '.dt-check', '.dt-oopsdrop'];
@@ -1156,6 +1249,9 @@
     pulse: pulse,
 
     perch: perch,
+    borrowBody: borrowBody,
+    releaseBody: releaseBody,
+    perchedBody: perchedBody,
 
     glance: function (field) {
       if (!host || !host.querySelector) return;

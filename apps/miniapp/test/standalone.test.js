@@ -282,6 +282,7 @@ async function bootStandalone(opts = {}) {
   doc.defaultView = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
+  for (const [filename, source] of opts.prelude || []) vm.runInContext(source, ctx, { filename });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   await flush(opts.noFlush ? 2 : 16);
 
@@ -1889,4 +1890,57 @@ test('Telegram mode never renders exercise history controls or calls /api/exerci
   assert.equal(app.doc.querySelector('.history-btn'), null);
   assert.equal(app.doc.querySelector('.evolution-history-btn'), null);
   assert.equal(fetchCalls.filter((u) => String(u).includes('/exercises/history')).length, 0);
+});
+
+test('standalone: the exercise beat and the "Treino feito" finale keep save and undo intact', async () => {
+  const STROLL = fs.readFileSync(path.join(__dirname, '..', 'src', 'stroll.js'), 'utf8');
+  const acct = 'luan';
+  const subId = '77777777777777777777777777777777';
+  const plan = SAMPLE.plan.filter((r) => r.s === SAMPLE.next).slice(0, 2).map((r) => Object.assign({}, r, { p: '1×8–10' }));
+  const catalog = () => workoutCatalog({ plan });
+  const cardsFresh = C.planCards(C.normalizeCatalog(catalog()), SAMPLE.next);
+  const p = await bootStandalone({
+    prelude: [['stroll.js', STROLL]],
+    storage: storageWith(standaloneDraft(acct, today(), SAMPLE.next, { id: subId, complete: false, cards: cardsFresh })),
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: catalog() });
+      if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+      if (url === `/api/workouts/${subId}/undo` && init.method === 'POST') return jsonRes(200, { status: 'undone' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const cardEls = () => p.view.querySelectorAll('.card');
+  const open = (i) => { if (cardEls()[i].querySelector('.card-head').getAttribute('aria-expanded') !== 'true') cardEls()[i].querySelector('.card-head').click(); };
+  const type = (field, value) => { field.value = value; field.dispatchEvent({ type: 'input', target: field, bubbles: true }); };
+  const fill = (i, kg, reps) => {
+    type(cardEls()[i].querySelectorAll('.step-input')[0], kg);
+    type(cardEls()[i].querySelectorAll('.step-input')[1], reps);
+  };
+
+  open(0);
+  fill(0, '60', '8');
+  p.timers.run(2000); // quiet window, then the (no-WAAPI) cross-fade beat
+  p.timers.run(400);
+  assert.equal(p.doc.body.querySelector('.stroll-ghosts'), null, 'the beat finished on its own');
+  assert.equal(cardEls()[0].querySelector('.card-head').getAttribute('aria-expanded'), 'false');
+  assert.equal(cardEls()[1].querySelector('.card-head').getAttribute('aria-expanded'), 'true');
+
+  fill(1, '50', '10');
+  p.timers.run(2000);
+  const finale = p.doc.body.querySelector('.stroll-finale');
+  assert.ok(finale, 'finale on screen');
+  p.timers.run(400);
+  button(finale, 'Revisar e salvar').click();
+  assert.equal(p.doc.body.querySelector('.stroll-finale'), null);
+  p.timers.run(1000);
+  p.press(); // "Salvar treino"
+  await flush();
+  const post = p.calls.find((c) => c.url === '/api/workouts');
+  assert.ok(post, 'the workout is saved through the normal standalone path');
+  const sent = JSON.parse(post.body);
+  assert.equal(sent.args.exercises.length, 2);
+  button(p.view, 'Desfazer treino').click();
+  button(p.view, 'Confirmar desfazimento').click();
+  await flush();
+  assert.ok(p.calls.some((c) => c.url === `/api/workouts/${subId}/undo`), 'undo still works');
 });

@@ -16,6 +16,11 @@ class FakeNode {
   constructor(doc) { this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
   get firstChild() { return this.childNodes[0] || null; }
   get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const kids = this.parentNode.children;
+    return kids[kids.indexOf(this) + 1] || null;
+  }
   appendChild(c) {
     if (c.parentNode) c.parentNode.removeChild(c);
     c.parentNode = this;
@@ -240,6 +245,7 @@ function page(doc) {
 }
 
 const AVATAR = fs.readFileSync(path.join(__dirname, '..', 'src', 'avatar.js'), 'utf8');
+const STROLL = fs.readFileSync(path.join(__dirname, '..', 'src', 'stroll.js'), 'utf8');
 
 function fakeTimers() {
   let now = 0;
@@ -318,7 +324,8 @@ function blob(catalog) {
 }
 
 /**
- * Starts the page inside "Telegram". opts: {view: 'workout'|'food', storage, catalog, globals, loadAvatar}
+ * Starts the page inside "Telegram". opts: {view: 'workout'|'food', storage, catalog, globals, loadAvatar,
+ * loadStroll}
  * (`globals`: extra page globals, or a function of the page context returning them).
  * Resolves once the catalog is decoded and the form rendered.
  */
@@ -355,6 +362,7 @@ async function boot(opts = {}) {
   ctx.window = ctx;
   vm.createContext(ctx);
   if (opts.loadAvatar) vm.runInContext(AVATAR, ctx, { filename: 'avatar.js' });
+  if (opts.loadStroll) vm.runInContext(STROLL, ctx, { filename: 'stroll.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   // DecompressionStream completes off-thread. Count elapsed time rather than event-loop turns:
   // 500 immediates could elapse before zlib got CPU when the sheet suite ran concurrently.

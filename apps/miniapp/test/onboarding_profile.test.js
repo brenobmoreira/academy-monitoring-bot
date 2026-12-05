@@ -495,7 +495,7 @@ test('new user (needsOnboarding: true): full 4-step Ember onboarding with valida
   assert.equal('fat' in savedPayload.goals, false, 'empty fat omitted in onboarding');
 
   // Draft cleared, returned to main app with Ember celebration.
-  assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:novato'), null);
+  assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:novato:onboarding'), null);
   assert.equal(p.doc.querySelector('.tabs').hidden, false);
   assert.match(p.say(), /Tudo pronto/);
 
@@ -576,7 +576,7 @@ test('PUT /api/profile integrates with __shapeUpdateGuard, preserves draft on 50
   assert.deepEqual(guardEvents, [true, false]);
   assert.match(p.view.textContent, /Não foi possível confirmar/);
   assert.ok(button(p.view, 'Tentar novamente'));
-  const savedDraft = JSON.parse(p.storage.getItem('shape-standalone:profile-draft:v1:luan'));
+  const savedDraft = JSON.parse(p.storage.getItem('shape-standalone:profile-draft:v1:luan:profile'));
   assert.ok(savedDraft);
   assert.equal(savedDraft.submitId, putIds[0]);
 
@@ -586,7 +586,7 @@ test('PUT /api/profile integrates with __shapeUpdateGuard, preserves draft on 50
 
   assert.equal(putIds.length, 2);
   assert.equal(putIds[1], putIds[0], 'retry must reuse the same idempotent id');
-  assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:luan'), null);
+  assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:luan:profile'), null);
   assert.match(p.view.textContent, /Perfil salvo na planilha/);
 });
 
@@ -667,4 +667,199 @@ test('food tab falls back to default water goal (2,5 L) when profile waterL is a
   p.doc.getElementById('tab-food').click();
   await flush();
   assert.match(p.view.textContent, /1,5 L \/ 2,5 L/);
+});
+
+test('Finding 1 (HIGH): late GET /api/profile does not interrupt active rest timer or open onboarding', async () => {
+  let resolveProfile;
+  const p = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'novato', catalog: workoutCatalog() });
+      if (url === '/api/profile') return new Promise((resolve) => { resolveProfile = resolve; });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // User starts a 60s rest timer before GET /api/profile settles.
+  const chip60 = button(p.doc, '60s');
+  assert.ok(chip60, '60s rest chip should be visible');
+  chip60.click();
+  const restBar = p.doc.getElementById('rest-bar');
+  assert.equal(restBar.hidden, false);
+  assert.equal(restBar.querySelector('.rest-time').textContent, '1:00');
+
+  // Late GET /api/profile arrives with needsOnboarding: true.
+  resolveProfile(jsonRes(200, newUserProfile()));
+  await flush();
+
+  // Must NOT steal screen to onboarding and must NOT kill the active rest timer.
+  assert.equal(p.doc.querySelector('.onboarding-panel'), null);
+  assert.equal(p.doc.querySelector('.tabs').hidden, false);
+  assert.equal(restBar.hidden, false, 'active rest timer must remain untouched');
+  assert.ok(button(p.doc.querySelector('.standalone-controls'), 'Meu perfil'));
+});
+
+test('Finding 2 (MEDIUM): profile drafts are scoped by mode, expire after 24h, and discard when server baseSignature changes', async () => {
+  const now = 10 * 24 * 60 * 60 * 1000;
+  const serverProf = configuredProfile();
+  const staleBySignature = {
+    draft: { name: 'Velho', analysisType: 'deficit', weightKg: '99', heightCm: '170', kcal: '1800', protein: '120', waterL: '2', strengthPerWeek: '3', cardioPerWeek: '1' },
+    submitId: 'staleid12345678',
+    step: 1,
+    updatedAt: now - 1000,
+    baseSignature: '["old-server-signature"]',
+  };
+  const expiredOnboarding = {
+    draft: { analysisType: 'deficit', weightKg: '99' },
+    submitId: 'expiredid123456',
+    step: 2,
+    updatedAt: now - (25 * 60 * 60 * 1000),
+    baseSignature: '',
+  };
+  const storage = storageWith({
+    'shape-standalone:profile-draft:v1:luan:profile': staleBySignature,
+    'shape-standalone:profile-draft:v1:luan:onboarding': expiredOnboarding,
+  });
+
+  const p = await bootStandalone({
+    now,
+    storage,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(200, serverProf);
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  button(p.doc.querySelector('.standalone-controls'), 'Meu perfil').click();
+  // Stale profile draft with mismatched baseSignature must be discarded in favor of live server data.
+  assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:luan:profile'), null);
+  assert.equal(p.doc.getElementById('pf-name').value, 'Luan');
+  assert.equal(p.doc.getElementById('pf-kcal').value, '2400');
+  assert.equal(p.doc.getElementById('pf-weight').value, '80,5');
+
+  // Opening onboarding also discards the >24h expired onboarding draft.
+  button(p.view, 'Refazer guia com o Ember').click();
+  assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:luan:onboarding'), null);
+});
+
+test('Finding 3 (MEDIUM): opening Meu perfil while GET /api/profile is pending disables fields and hydrates on resolve', async () => {
+  let resolveProfile;
+  const p = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return new Promise((resolve) => { resolveProfile = resolve; });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open Meu perfil while GET /api/profile is still in flight.
+  button(p.doc.querySelector('.standalone-controls'), 'Meu perfil').click();
+  assert.match(p.view.textContent, /Carregando perfil/);
+  assert.equal(p.doc.getElementById('pf-kcal').disabled, true);
+  assert.equal(button(p.view, 'Salvar perfil').disabled, true);
+
+  // Resolve GET /api/profile -> fields populate with server data and become enabled!
+  resolveProfile(jsonRes(200, configuredProfile()));
+  await flush();
+
+  assert.equal(p.doc.getElementById('pf-name').value, 'Luan');
+  assert.equal(p.doc.getElementById('pf-kcal').value, '2400');
+  assert.equal(p.doc.getElementById('pf-kcal').disabled, false);
+  assert.equal(button(p.view, 'Salvar perfil').disabled, false);
+});
+
+test('Finding 4 (MEDIUM): onboarding-dismiss handles 401 by locking session and preserving draft, and clears draft only on 200', async () => {
+  // (a) 401 on dismiss -> locks session and keeps onboarding draft intact.
+  const storage401 = storageWith();
+  const p401 = await bootStandalone({
+    storage: storage401,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'novato', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(200, newUserProfile());
+      if (url === '/api/profile/onboarding-dismiss' && init.method === 'POST') {
+        return jsonRes(401, { error: 'unauthorized' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p401.view.querySelector('[data-objective="deficit"]').click();
+  assert.ok(storage401.getItem('shape-standalone:profile-draft:v1:novato:onboarding'));
+  button(p401.view, 'Pular por agora').click();
+  await flush();
+
+  assert.match(p401.view.textContent, /Entrar no Shape/);
+  assert.ok(storage401.getItem('shape-standalone:profile-draft:v1:novato:onboarding'), '401 must preserve onboarding draft');
+
+  // (b) 200 on dismiss -> clears onboarding draft and returns to app.
+  const storage200 = storageWith();
+  const p200 = await bootStandalone({
+    storage: storage200,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'novato', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(200, newUserProfile());
+      if (url === '/api/profile/onboarding-dismiss' && init.method === 'POST') {
+        return jsonRes(200, {
+          ok: true,
+          onboarding: { needsOnboarding: false, completed: false, dismissed: true, completedAt: null, dismissedAt: 1760983200 },
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p200.view.querySelector('[data-objective="deficit"]').click();
+  assert.ok(storage200.getItem('shape-standalone:profile-draft:v1:novato:onboarding'));
+  button(p200.view, 'Pular por agora').click();
+  await flush();
+
+  assert.equal(storage200.getItem('shape-standalone:profile-draft:v1:novato:onboarding'), null);
+  assert.equal(p200.doc.querySelector('.tabs').hidden, false);
+});
+
+test('Finding 5 (MEDIUM — Privacy): explicit logout (Sair) wipes health drafts from localStorage while 401 preserves draft', async () => {
+  const draftData = { draft: { weightKg: '80', heightCm: '178' }, submitId: 'sub12345678', step: 1, updatedAt: 1000, baseSignature: '' };
+  const storageLogout = storageWith({
+    'shape-standalone:profile-draft:v1:luan:profile': draftData,
+    'shape-standalone:profile-draft:v1:luan:onboarding': draftData,
+    'shape-standalone:profile-dismiss:v1:luan': { pending: true, at: 1000 },
+  });
+  const pOut = await bootStandalone({
+    storage: storageLogout,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(200, configuredProfile());
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  button(pOut.doc.querySelector('.standalone-controls'), 'Sair').click();
+  await flush();
+
+  assert.equal(storageLogout.getItem('shape-standalone:profile-draft:v1:luan:profile'), null);
+  assert.equal(storageLogout.getItem('shape-standalone:profile-draft:v1:luan:onboarding'), null);
+  assert.equal(storageLogout.getItem('shape-standalone:profile-dismiss:v1:luan'), null);
+
+  // Contrast: 401 on PUT /api/profile preserves the profile draft so user doesn't lose edits.
+  const storage401 = storageWith();
+  const p401 = await bootStandalone({
+    storage: storage401,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile' && (!init || init.method === 'GET')) return jsonRes(200, configuredProfile());
+      if (url === '/api/profile' && init.method === 'PUT') return jsonRes(401, { error: 'unauthorized' });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  button(p401.doc.querySelector('.standalone-controls'), 'Meu perfil').click();
+  p401.input(p401.doc.getElementById('pf-kcal'), '2600');
+  button(p401.view, 'Salvar perfil').click();
+  await flush();
+
+  assert.match(p401.view.textContent, /Entrar no Shape/);
+  const preserved = JSON.parse(storage401.getItem('shape-standalone:profile-draft:v1:luan:profile'));
+  assert.ok(preserved);
+  assert.equal(preserved.draft.kcal, '2600');
 });

@@ -787,6 +787,7 @@
   }
 
   function startRest(seconds, label) {
+    userInteractedSinceBoot = true;
     restPageSuspended = false;
     clearRestAlert();
     unlockRestAudio();
@@ -1105,6 +1106,7 @@
 
   /** After any edit: draft, button label, live errors once they were shown. */
   function changed(structural, options) {
+    userInteractedSinceBoot = true;
     clearRestAlert();
     var opts = options || {};
     opts.plan = currentPlan();
@@ -1162,6 +1164,7 @@
   Array.prototype.forEach.call(els.tabs, function (t) {
     t.addEventListener('click', function () {
       if (isVoiceActive() || (standalone && (standaloneBusy || nutritionSubmitting || profileSubmitting))) return;
+      userInteractedSinceBoot = true;
       var v = t.getAttribute('data-view');
       if (v === S.view || (S.catalog.view && S.catalog.view !== v)) return;
       if (v !== 'workout') stopRest(true);
@@ -1856,6 +1859,7 @@
   }
 
   function openSheet(title, content, focusEl) {
+    userInteractedSinceBoot = true;
     strollStop(true);
     resetExerciseHistoryState();
     if (!S.sheetOpen) sheetOpener = document.activeElement || null;
@@ -1976,6 +1980,7 @@
   }
 
   function stepWater(deltaL) {
+    userInteractedSinceBoot = true;
     wake();
     cancelReview();
     clearNutritionStatusNotice();
@@ -3691,10 +3696,14 @@
     NAME_MAX: 100,
   };
 
+  var PROFILE_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+  var AUTO_ONBOARDING_WINDOW_MS = 15000;
+
   var profileReqSeq = 0;
   var profileState = 'idle'; // 'idle' | 'loading' | 'ready' | 'error'
   var profileSubmitting = false;
   var profileDraft = null;
+  var profileDraftDirty = false;
   var profileSubmitId = '';
   var profileError = '';
   var profileErrors = {};
@@ -3703,9 +3712,32 @@
   var onboardingError = '';
   var onboardingErrors = {};
   var onboardingSuggested = false;
+  var standaloneBootAt = 0;
+  var userInteractedSinceBoot = false;
 
-  function profileDraftKey() {
-    return 'shape-standalone:profile-draft:v1:' + encodeURIComponent(account);
+  function profileDraftKey(mode) {
+    var suffix = mode === 'onboarding' ? 'onboarding' : 'profile';
+    return 'shape-standalone:profile-draft:v1:' + encodeURIComponent(account) + ':' + suffix;
+  }
+
+  function profileDismissKey() {
+    return 'shape-standalone:profile-dismiss:v1:' + encodeURIComponent(account);
+  }
+
+  function hasPendingDismissLocal() {
+    if (!standalone || !account) return false;
+    var saved = localRead(profileDismissKey());
+    return !!(saved && saved.pending);
+  }
+
+  function setPendingDismissLocal() {
+    if (!standalone || !account) return;
+    localWrite(profileDismissKey(), { pending: true, at: nowMs() });
+  }
+
+  function clearPendingDismissLocal() {
+    if (!standalone || !account) return;
+    localWrite(profileDismissKey(), null);
   }
 
   function clearStandaloneProfile() {
@@ -3713,6 +3745,7 @@
     profileState = 'idle';
     profileSubmitting = false;
     profileDraft = null;
+    profileDraftDirty = false;
     profileSubmitId = '';
     profileError = '';
     profileErrors = {};
@@ -3785,29 +3818,60 @@
     return d;
   }
 
-  function saveProfileDraftLocal(step) {
+  function profileBaseSignature(data) {
+    if (!data || typeof data !== 'object') return '';
+    var base = draftFromProfile(data);
+    return JSON.stringify([
+      base.name, base.analysisType, base.objectiveName,
+      base.weightKg, base.heightCm,
+      base.waistCm, base.hipCm, base.chestCm, base.armCm, base.thighCm,
+      base.strengthPerWeek, base.cardioPerWeek,
+      base.kcal, base.protein, base.waterL, base.carbs, base.fat,
+    ]);
+  }
+
+  function saveProfileDraftLocal(mode, step) {
     if (!standalone || !account || !profileDraft) return;
-    localWrite(profileDraftKey(), {
+    localWrite(profileDraftKey(mode), {
       draft: profileDraft,
       submitId: profileSubmitId || '',
       step: step || onboardingStep,
       updatedAt: nowMs(),
+      baseSignature: profileBaseSignature(S.profile),
     });
   }
 
-  function readProfileDraftLocal() {
+  function readProfileDraftLocal(mode) {
     if (!standalone || !account) return null;
-    var saved = localRead(profileDraftKey());
+    var key = profileDraftKey(mode);
+    var saved = localRead(key);
     if (!saved || typeof saved !== 'object' || !saved.draft || typeof saved.draft !== 'object') return null;
+    if (typeof saved.updatedAt !== 'number' || !Number.isFinite(saved.updatedAt) || (nowMs() - saved.updatedAt) > PROFILE_DRAFT_TTL_MS) {
+      localWrite(key, null);
+      return null;
+    }
+    if (S.profile && typeof saved.baseSignature === 'string') {
+      var curSig = profileBaseSignature(S.profile);
+      if (saved.baseSignature !== curSig) {
+        localWrite(key, null);
+        return null;
+      }
+    }
     return saved;
   }
 
-  function clearProfileDraftLocal() {
+  function clearProfileDraftLocal(mode) {
     if (!standalone || !account) return;
-    localWrite(profileDraftKey(), null);
+    if (mode === 'onboarding' || mode === 'profile') {
+      localWrite(profileDraftKey(mode), null);
+    } else {
+      localWrite(profileDraftKey('onboarding'), null);
+      localWrite(profileDraftKey('profile'), null);
+    }
   }
 
   function markProfileDraftDirty() {
+    profileDraftDirty = true;
     profileSubmitId = '';
     profileNotice = '';
     if (profileError) profileError = '';
@@ -4010,15 +4074,47 @@
   }
 
   function ensureProfileDraftFor(mode) {
-    var saved = readProfileDraftLocal();
+    var saved = readProfileDraftLocal(mode);
     if (saved && saved.draft) {
       profileDraft = Object.assign(emptyProfileDraft(), saved.draft);
+      profileDraftDirty = true;
       if (C.isSubmissionId(saved.submitId)) profileSubmitId = saved.submitId;
       if (mode === 'onboarding' && saved.step >= 1 && saved.step <= 4) onboardingStep = saved.step;
       return;
     }
     profileDraft = draftFromProfile(S.profile);
+    profileDraftDirty = false;
     profileSubmitId = '';
+  }
+
+  function isStrollActive() {
+    return !!(strollPending || (Stroll && (
+      (typeof Stroll.active === 'function' && Stroll.active()) ||
+      (typeof Stroll.finaleOpen === 'function' && Stroll.finaleOpen())
+    )));
+  }
+
+  function canAutoOpenOnboarding(data) {
+    if (!data || !data.onboarding || data.onboarding.needsOnboarding !== true) return false;
+    if (data.supportsProfileWrite === false) return false;
+    if (hasPendingDismissLocal()) return false;
+    if (S.screen !== 'form' || S.sheetOpen || pending || standaloneBusy || nutritionSubmitting || profileSubmitting) return false;
+    if (rest.active || rest.alertActive) return false;
+    if (isStrollActive()) return false;
+    if (isVoiceActive()) return false;
+    if (userInteractedSinceBoot) return false;
+    if (standaloneBootAt && (nowMs() - standaloneBootAt) > AUTO_ONBOARDING_WINDOW_MS) return false;
+    return true;
+  }
+
+  function flushPendingOnboardingDismiss(owner) {
+    if (!standalone || !owner || navigator.onLine === false || !hasPendingDismissLocal()) return;
+    standaloneRequest('profile/onboarding-dismiss', 'POST', '{}', owner).then(function (res) {
+      if (owner !== account) return;
+      clearPendingDismissLocal();
+      clearProfileDraftLocal('onboarding');
+      if (res && res.onboarding && S.profile) S.profile.onboarding = res.onboarding;
+    }).catch(function () { /* retry on next online boot */ });
   }
 
   function fetchStandaloneProfile(owner, autoOpenOnboarding) {
@@ -4026,10 +4122,12 @@
     if (navigator.onLine === false) return;
     var reqId = ++profileReqSeq;
     profileState = 'loading';
+    if (S.screen === 'profile') renderProfile();
     standaloneRequest('profile', 'GET', undefined, owner).then(function (data) {
       if (reqId !== profileReqSeq || owner !== account) return;
       if (!data || typeof data !== 'object') {
         profileState = 'error';
+        if (S.screen === 'profile') renderProfile();
         return;
       }
       S.profile = data;
@@ -4038,15 +4136,12 @@
       if (S.view === 'food' && S.screen === 'form') syncDailyBalance();
       renderSessionControls();
       if (S.screen === 'profile') {
-        if (!profileDraft) ensureProfileDraftFor('profile');
+        if (!profileDraftDirty) ensureProfileDraftFor('profile');
         renderProfile();
         return;
       }
-      if (autoOpenOnboarding &&
-          data.onboarding && data.onboarding.needsOnboarding === true &&
-          data.supportsProfileWrite !== false &&
-          S.screen === 'form' && !S.sheetOpen && !pending && !standaloneBusy && !nutritionSubmitting) {
-        openOnboardingScreen(false);
+      if (autoOpenOnboarding && canAutoOpenOnboarding(data)) {
+        openOnboardingScreen(false, { auto: true });
       }
     }).catch(function () {
       if (reqId !== profileReqSeq || owner !== account) return;
@@ -4085,29 +4180,67 @@
   function dismissOnboarding() {
     if (profileSubmitting) return;
     var owner = account;
-    clearProfileDraftLocal();
-    profileSubmitId = '';
     onboardingError = '';
     onboardingErrors = {};
-    if (S.profile && S.profile.onboarding) {
-      S.profile.onboarding = Object.assign({}, S.profile.onboarding, {
-        needsOnboarding: false,
-        dismissed: true,
-      });
+    if (!owner || navigator.onLine === false) {
+      setPendingDismissLocal();
+      if (S.profile && S.profile.onboarding) {
+        S.profile.onboarding = Object.assign({}, S.profile.onboarding, {
+          needsOnboarding: false,
+          dismissed: true,
+        });
+      }
+      showForm();
+      say('idle', 'Sem problemas! Quando quiser configurar, toque em "Meu perfil" no topo.');
+      return;
     }
-    if (owner && navigator.onLine !== false) {
-      standaloneRequest('profile/onboarding-dismiss', 'POST', '{}', owner).then(function (res) {
-        if (owner !== account) return;
-        if (res && res.onboarding && S.profile) S.profile.onboarding = res.onboarding;
-      }).catch(function () { /* never block user when offline/failing */ });
-    }
-    showForm();
-    say('idle', 'Sem problemas! Quando quiser configurar, toque em "Meu perfil" no topo.');
+    setProfileSubmitting(true);
+    renderOnboarding();
+    standaloneRequest('profile/onboarding-dismiss', 'POST', '{}', owner).then(function (res) {
+      if (owner !== account) return;
+      setProfileSubmitting(false);
+      clearProfileDraftLocal('onboarding');
+      clearPendingDismissLocal();
+      profileSubmitId = '';
+      if (S.profile) {
+        S.profile.onboarding = (res && res.onboarding) ? res.onboarding : Object.assign({}, S.profile.onboarding || {}, {
+          needsOnboarding: false,
+          dismissed: true,
+        });
+      }
+      showForm();
+      say('idle', 'Sem problemas! Quando quiser configurar, toque em "Meu perfil" no topo.');
+    }).catch(function (err) {
+      if (owner !== account) return;
+      setProfileSubmitting(false);
+      if (standAuthFailure(err)) {
+        saveDraft();
+        var snapshot = localRead(sessionKey);
+        lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+        return;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        saveDraft();
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return;
+      }
+      // Network/5xx failure: record pending dismiss locally so we never trap the user offline.
+      setPendingDismissLocal();
+      if (S.profile && S.profile.onboarding) {
+        S.profile.onboarding = Object.assign({}, S.profile.onboarding, {
+          needsOnboarding: false,
+          dismissed: true,
+        });
+      }
+      showForm();
+      say('idle', 'Sem problemas! Quando quiser configurar, toque em "Meu perfil" no topo.');
+    });
   }
 
-  function openOnboardingScreen(prefillFromCurrent) {
+  function openOnboardingScreen(prefillFromCurrent, opts) {
     if (!standalone || !account || !S.catalog || S.catalog.view) return;
-    stopRest(true);
+    var isAuto = !!(opts && opts.auto);
+    if (!isAuto) stopRest(true);
     strollStop(true);
     cancelReview();
     if (S.sheetOpen) closeSheet();
@@ -4115,7 +4248,9 @@
     onboardingErrors = {};
     onboardingSuggested = false;
     if (prefillFromCurrent) {
+      clearProfileDraftLocal('onboarding');
       profileDraft = draftFromProfile(S.profile);
+      profileDraftDirty = false;
       profileSubmitId = '';
       onboardingStep = 1;
     } else {
@@ -4136,6 +4271,7 @@
 
   function openProfileScreen() {
     if (!standalone || !account || !S.catalog || S.catalog.view) return;
+    userInteractedSinceBoot = true;
     stopRest(true);
     strollStop(true);
     cancelReview();
@@ -4276,7 +4412,7 @@
               d.objectiveName = opt.label;
               delete onboardingErrors.analysisType;
               markProfileDraftDirty();
-              saveProfileDraftLocal(1);
+              saveProfileDraftLocal('onboarding', 1);
               haptic('select');
               if (Avatar && Avatar.pulse) Avatar.pulse('nod');
               renderOnboarding();
@@ -4384,7 +4520,7 @@
           onboardingError = '';
           onboardingErrors = {};
           onboardingStep = Math.max(1, onboardingStep - 1);
-          saveProfileDraftLocal(onboardingStep);
+          saveProfileDraftLocal('onboarding', onboardingStep);
           haptic('select');
           renderOnboarding();
           window.scrollTo(0, 0);
@@ -4438,7 +4574,7 @@
         onboardingSuggested = true;
       }
     }
-    saveProfileDraftLocal(onboardingStep);
+    saveProfileDraftLocal('onboarding', onboardingStep);
     haptic('light');
     if (Avatar && Avatar.pulse) Avatar.pulse('nod');
     renderOnboarding();
@@ -4449,18 +4585,27 @@
     if (S.screen !== 'profile') return;
     if (!profileDraft) ensureProfileDraftFor('profile');
     var d = profileDraft;
+    var isLoadingInitial = !S.profile && profileState === 'loading';
+    var isLoadErrorInitial = !S.profile && profileState === 'error';
     var readOnly = !!(S.profile && S.profile.supportsProfileWrite === false);
+    var fieldsDisabled = readOnly || profileSubmitting || isLoadingInitial;
     syncForm();
     if (!profileError && Object.keys(profileErrors).length === 0) {
-      say('idle', readOnly
-        ? 'Seu perfil está em modo somente leitura por enquanto.'
-        : (profileNotice || 'Aqui você pode revisar e atualizar seu perfil e suas metas.'));
+      say('idle', isLoadingInitial
+        ? 'Carregando perfil…'
+        : isLoadErrorInitial
+          ? 'Não foi possível carregar seu perfil agora.'
+          : readOnly
+            ? 'Seu perfil está em modo somente leitura por enquanto.'
+            : (profileNotice || 'Aqui você pode revisar e atualizar seu perfil e suas metas.'));
     }
 
     var head = h('div', { class: 'profile-head' },
       h('div', {},
         h('h1', { class: 'view-title', text: 'Meu perfil' }),
-        h('p', { class: 'view-sub', text: readOnly ? 'Visualização dos dados da planilha.' : 'Objetivo, medidas, rotina semanal e metas diárias.' })),
+        h('p', { class: 'view-sub', text: isLoadingInitial
+          ? 'Carregando perfil…'
+          : readOnly ? 'Visualização dos dados da planilha.' : 'Objetivo, medidas, rotina semanal e metas diárias.' })),
       h('button', {
         type: 'button',
         class: 'btn-soft profile-back-btn',
@@ -4469,8 +4614,23 @@
         onclick: showForm,
       }));
 
-    var loadingBanner = (!S.profile && profileState === 'loading')
-      ? h('p', { class: 'hint', role: 'status', text: 'Carregando dados do perfil…' })
+    if (isLoadErrorInitial) {
+      els.view.replaceChildren(
+        h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
+          head,
+          h('div', { class: 'standalone-nutrition-state is-error', role: 'alert' },
+            h('p', { class: 'standalone-nutrition-state-text', text: 'Não foi possível carregar seu perfil agora. Tente novamente para evitar sobrescrever seus dados.' }),
+            h('button', {
+              type: 'button',
+              class: 'btn-soft standalone-nutrition-retry',
+              text: 'Tentar novamente',
+              onclick: function () { fetchStandaloneProfile(account, false); },
+            }))));
+      return;
+    }
+
+    var loadingBanner = isLoadingInitial
+      ? h('p', { class: 'hint', role: 'status', 'aria-busy': 'true', text: 'Carregando perfil…' })
       : null;
 
     var readOnlyBanner = readOnly
@@ -4495,7 +4655,7 @@
           class: 'objective-card' + (selected ? ' is-selected' : ''),
           'aria-pressed': String(selected),
           'data-objective': opt.value,
-          disabled: readOnly || profileSubmitting,
+          disabled: fieldsDisabled,
           onclick: function () {
             d.analysisType = opt.value;
             d.objectiveName = opt.label;
@@ -4512,24 +4672,24 @@
       h('h2', { class: 'section-title m-0', text: 'Dados e medidas' }),
       profileField({
         id: 'pf-name', label: 'Nome', type: 'text', inputmode: 'text', optional: true, placeholder: 'Seu nome',
-        value: d.name, error: profileErrors.name, disabled: readOnly || profileSubmitting,
+        value: d.name, error: profileErrors.name, disabled: fieldsDisabled,
         onChange: function (v) { d.name = v; delete profileErrors.name; markProfileDraftDirty(); },
       }),
       h('div', { class: 'profile-grid-2' },
         profileField({
           id: 'pf-weight', label: 'Peso atual', unit: 'kg', placeholder: 'Ex.: 80,5',
-          value: d.weightKg, error: profileErrors.weightKg, disabled: readOnly || profileSubmitting,
+          value: d.weightKg, error: profileErrors.weightKg, disabled: fieldsDisabled,
           onChange: function (v) { d.weightKg = v; delete profileErrors.weightKg; markProfileDraftDirty(); },
         }),
         profileField({
           id: 'pf-height', label: 'Altura', unit: 'cm', placeholder: 'Ex.: 178',
-          value: d.heightCm, error: profileErrors.heightCm, disabled: readOnly || profileSubmitting,
+          value: d.heightCm, error: profileErrors.heightCm, disabled: fieldsDisabled,
           onChange: function (v) { d.heightCm = v; delete profileErrors.heightCm; markProfileDraftDirty(); },
         })),
       h('div', { class: 'profile-grid-2' }, MEASURE_FIELDS.map(function (pair) {
         return profileField({
           id: 'pf-' + pair[0], label: pair[1], unit: 'cm', optional: true, placeholder: '–',
-          value: d[pair[0]], error: profileErrors[pair[0]], disabled: readOnly || profileSubmitting,
+          value: d[pair[0]], error: profileErrors[pair[0]], disabled: fieldsDisabled,
           onChange: function (v) { d[pair[0]] = v; delete profileErrors[pair[0]]; markProfileDraftDirty(); },
         });
       })));
@@ -4538,12 +4698,12 @@
       h('h2', { class: 'section-title m-0', text: 'Rotina semanal' }),
       routineStepper({
         id: 'pf-strength', label: 'Musculação por semana', start: 4,
-        value: d.strengthPerWeek, error: profileErrors.strengthPerWeek, disabled: readOnly || profileSubmitting,
+        value: d.strengthPerWeek, error: profileErrors.strengthPerWeek, disabled: fieldsDisabled,
         onChange: function (v) { d.strengthPerWeek = v; delete profileErrors.strengthPerWeek; markProfileDraftDirty(); },
       }),
       routineStepper({
         id: 'pf-cardio', label: 'Cardio por semana', start: 2,
-        value: d.cardioPerWeek, error: profileErrors.cardioPerWeek, disabled: readOnly || profileSubmitting,
+        value: d.cardioPerWeek, error: profileErrors.cardioPerWeek, disabled: fieldsDisabled,
         onChange: function (v) { d.cardioPerWeek = v; delete profileErrors.cardioPerWeek; markProfileDraftDirty(); },
       }));
 
@@ -4552,28 +4712,28 @@
       h('div', { class: 'profile-grid-2' },
         profileField({
           id: 'pf-kcal', label: 'Calorias / dia', unit: 'kcal', placeholder: 'Ex.: 2400',
-          value: d.kcal, error: profileErrors.kcal, disabled: readOnly || profileSubmitting,
+          value: d.kcal, error: profileErrors.kcal, disabled: fieldsDisabled,
           onChange: function (v) { d.kcal = v; delete profileErrors.kcal; markProfileDraftDirty(); },
         }),
         profileField({
           id: 'pf-protein', label: 'Proteína / dia', unit: 'g', placeholder: 'Ex.: 150',
-          value: d.protein, error: profileErrors.protein, disabled: readOnly || profileSubmitting,
+          value: d.protein, error: profileErrors.protein, disabled: fieldsDisabled,
           onChange: function (v) { d.protein = v; delete profileErrors.protein; markProfileDraftDirty(); },
         })),
       profileField({
         id: 'pf-water', label: 'Água / dia', unit: 'L', placeholder: 'Ex.: 3,0',
-        value: d.waterL, error: profileErrors.waterL, disabled: readOnly || profileSubmitting,
+        value: d.waterL, error: profileErrors.waterL, disabled: fieldsDisabled,
         onChange: function (v) { d.waterL = v; delete profileErrors.waterL; markProfileDraftDirty(); },
       }),
       h('div', { class: 'profile-grid-2' },
         profileField({
           id: 'pf-carbs', label: 'Carboidratos', unit: 'g', optional: true, placeholder: 'Opcional',
-          value: d.carbs, error: profileErrors.carbs, disabled: readOnly || profileSubmitting,
+          value: d.carbs, error: profileErrors.carbs, disabled: fieldsDisabled,
           onChange: function (v) { d.carbs = v; delete profileErrors.carbs; markProfileDraftDirty(); },
         }),
         profileField({
           id: 'pf-fat', label: 'Gorduras', unit: 'g', optional: true, placeholder: 'Opcional',
-          value: d.fat, error: profileErrors.fat, disabled: readOnly || profileSubmitting,
+          value: d.fat, error: profileErrors.fat, disabled: fieldsDisabled,
           onChange: function (v) { d.fat = v; delete profileErrors.fat; markProfileDraftDirty(); },
         })));
 
@@ -4582,7 +4742,7 @@
       footerActions.push(h('button', {
         type: 'button',
         class: 'btn-primary profile-save-btn',
-        disabled: profileSubmitting,
+        disabled: fieldsDisabled,
         'aria-busy': profileSubmitting ? 'true' : null,
         text: profileSubmitting ? 'Salvando perfil…' : (profileError ? 'Tentar novamente' : 'Salvar perfil'),
         onclick: function () { submitProfile(false); },
@@ -4590,7 +4750,7 @@
       footerActions.push(h('button', {
         type: 'button',
         class: 'btn-soft btn-block profile-redo-guide',
-        disabled: profileSubmitting,
+        disabled: fieldsDisabled,
         text: 'Refazer guia com o Ember',
         onclick: function () { openOnboardingScreen(true); },
       }));
@@ -4633,8 +4793,9 @@
     if (!C.isSubmissionId(profileSubmitId)) {
       profileSubmitId = C.newSubmissionId();
     }
+    var draftMode = isOnboarding ? 'onboarding' : 'profile';
     var bodyObj = Object.assign({ id: profileSubmitId }, built.payload);
-    saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+    saveProfileDraftLocal(draftMode, isOnboarding ? onboardingStep : 1);
 
     if (navigator.onLine === false) {
       var offMsg = 'Sem conexão para salvar o perfil. Seu rascunho foi guardado neste dispositivo; tente novamente quando a internet voltar.';
@@ -4674,7 +4835,9 @@
       profileState = 'ready';
       profileSubmitId = '';
       profileDraft = draftFromProfile(res);
-      clearProfileDraftLocal();
+      profileDraftDirty = false;
+      clearProfileDraftLocal(draftMode);
+      if (isOnboarding) clearPendingDismissLocal();
       nutritionCache = { owner: '', raw: null };
       syncCatalogGoalFromProfile();
       haptic('success');
@@ -4715,17 +4878,17 @@
         msg = 'A planilha ainda não suporta edição de perfil (@12). Tente novamente após atualizar para @13.';
       } else if (err && err.status === 400 && err.code === 'invalid_profile') {
         profileSubmitId = '';
-        saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+        saveProfileDraftLocal(draftMode, isOnboarding ? onboardingStep : 1);
         msg = (Array.isArray(err.errors) && err.errors.length)
           ? 'Confira os dados informados: ' + err.errors.map(function (e) { return e.message || e; }).join(' · ')
           : 'Algum campo do perfil está fora do limite permitido. Confira e tente novamente.';
       } else if (err && err.status === 409) {
         profileSubmitId = '';
-        saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+        saveProfileDraftLocal(draftMode, isOnboarding ? onboardingStep : 1);
         msg = 'Houve um conflito ao salvar o perfil. Tente novamente para gerar uma nova tentativa.';
       } else if (err && err.status === 422) {
         profileSubmitId = '';
-        saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+        saveProfileDraftLocal(draftMode, isOnboarding ? onboardingStep : 1);
         msg = 'A planilha recusou os dados do perfil. Confira os valores e tente novamente.';
       } else if (navigator.onLine === false) {
         msg = 'Sem conexão para salvar o perfil. Seu rascunho foi guardado neste dispositivo; tente novamente quando a internet voltar.';
@@ -5535,6 +5698,8 @@
   function logoutStandalone() {
     if (standaloneBusy || profileSubmitting) return;
     saveDraft();
+    clearProfileDraftLocal();
+    clearPendingDismissLocal();
     lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
     var submitBtn = els.view.querySelector('.standalone-login button');
@@ -5597,6 +5762,8 @@
     }
     account = snapshot.account;
     pending = readPending();
+    standaloneBootAt = nowMs();
+    userInteractedSinceBoot = false;
     setStandaloneBusy(false);
     standaloneOffline = !!offline;
     renderSessionControls();
@@ -5608,6 +5775,7 @@
       resumeQueue(offline);
     } else restoreRest();
     if (!offline && navigator.onLine !== false && !catalog.view) {
+      flushPendingOnboardingDismiss(account);
       fetchStandaloneProfile(account, true);
     }
   }

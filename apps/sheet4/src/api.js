@@ -130,6 +130,20 @@ const SheetApi = {
       validate: (a) => ApiValidator.foodsSeed(a),
       run: (v) => SheetApi.foodsSeed_(v),
     },
+    'profile.get': {
+      write: false,
+      validate: (a) => ApiValidator.empty(a),
+      run: () => Tabs.reading(() => SheetApi.profileGet_()),
+    },
+    'profile.upsert': {
+      write: true,
+      validate: (a) => ApiValidator.profileUpsert(a),
+      meta: (v) => {
+        const sections = ['profile', 'objective', 'routine', 'goals'].filter((k) => v[k] !== null);
+        return { op: 'profile.upsert', date: v.date, sections };
+      },
+      run: (v) => SheetApi.profileUpsert_(v),
+    },
   },
 
   /* Entry points ------------------------------------------------------------------------------ */
@@ -219,6 +233,16 @@ const SheetApi = {
               ids: r.ids,
             };
             if (r.waterDeltaL !== undefined) meta.snapshot.waterDeltaL = r.waterDeltaL;
+            ChangeLog.setLabel(SheetApi.label_(meta));
+          } else if (reqId && op === 'profile.upsert') {
+            meta.snapshot = {
+              today: r.today,
+              profile: r.profile,
+              objective: r.objective,
+              routine: r.routine,
+              goals: r.goals,
+              changed: r.changed,
+            };
             ChangeLog.setLabel(SheetApi.label_(meta));
           }
         }
@@ -488,6 +512,13 @@ const SheetApi = {
       if (existing.undone) out.undone = true;
       return out;
     }
+    if (op === 'profile.upsert') {
+      const snap = existing.meta && existing.meta.snapshot;
+      const base = snap && typeof snap === 'object' ? Object.assign({}, snap) : SheetApi.profileGet_();
+      const out = Object.assign({}, base, { writeId: existing.id, deduplicated: true });
+      if (existing.undone) out.undone = true;
+      return out;
+    }
     const targetDate = op === 'food.copy' ? value.to : value.date;
     const foodName = Tabs.get('food').name;
     const dayRows = !existing.undone && SheetApi.has_('food') ? FoodLog.rows(targetDate) : [];
@@ -575,8 +606,9 @@ const SheetApi = {
     const text = meta.op === 'diary.upsert' ? `Diário ${day}`
       : meta.op === 'workout.upsert' ? `treino ${meta.session} ${day}`
         : meta.op === 'measures.upsert' ? `Medidas ${day}`
-          : meta.op === 'food.copy' ? `cópia alimentação ${Dates.format(meta.from)} → ${day}`
-            : `alimentação ${meta.meal} ${day}`;
+          : meta.op === 'profile.upsert' ? `Perfil ${day}`
+            : meta.op === 'food.copy' ? `cópia alimentação ${Dates.format(meta.from)} → ${day}`
+              : `alimentação ${meta.meal} ${day}`;
     return `${SheetApi.LABEL_PREFIX} ${text} ${JSON.stringify(meta)}`;
   },
 
@@ -839,6 +871,7 @@ const SheetApi = {
       objective.weeks = Math.floor((objective.days - 1) / 7) + 1;
     }
     const goal = g ? SheetApi.pick_(Object.assign({}, g.fields, { id: g.id, start: g.start, end: g.end, status: g.status }), SheetApi.GOAL_KEYS) : null;
+    if (goal) goal.waterL = Config.get('routine.waterGoalL');
     const plan = p ? {
       id: p.id, start: Dates.key(p.start), end: p.end ? Dates.key(p.end) : null, status: p.status,
       sessions: Sessions.planSessions(date), trainingPhase: Sessions.phaseOn(date, p),
@@ -1056,6 +1089,249 @@ const SheetApi = {
       fields: SheetApi.pick_(saved, Object.keys(v.fields)),
       objective: saved ? saved.objective : Measures.objectiveOn_(Dates.fromKey(v.date)),
     };
+  },
+
+  /* profile --------------------------------------------------------------------------------------- */
+
+  PROFILE_MEASURE_KEYS: ['waistCm', 'hipCm', 'chestCm', 'armCm', 'thighCm'],
+
+  latestMeasures_() {
+    if (!SheetApi.has_('measures')) return null;
+    const rows = Measures.list();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i];
+      if (SheetApi.PROFILE_MEASURE_KEYS.some((k) => SheetApi.isNum_(r[k]))) {
+        return Object.assign({ date: Dates.key(r.date) }, SheetApi.pick_(r, SheetApi.PROFILE_MEASURE_KEYS));
+      }
+    }
+    return null;
+  },
+
+  profileGet_() {
+    const today = Dates.today();
+    const phase = SheetApi.phase_(today);
+    const latestWeight = SheetApi.has_('diary') ? Diary.latestWeight(today) : null;
+    const startWeightKg = Config.get('client.startWeightKg');
+    const cfgStrength = Config.get('routine.strengthPerWeek');
+    const cfgCardio = Config.get('routine.cardioPerWeek');
+    const waterL = Config.get('routine.waterGoalL');
+    const objective = phase.objective ? {
+      id: phase.objective.id,
+      name: phase.objective.name,
+      analysisType: phase.objective.analysisType,
+      label: phase.objective.label,
+      start: phase.objective.start,
+      status: phase.objective.status,
+    } : null;
+    return {
+      today: Dates.key(today),
+      profile: {
+        name: Config.get('client.name'),
+        heightCm: Config.get('client.heightCm'),
+        startWeightKg,
+        weightKg: latestWeight ? latestWeight.weightKg : startWeightKg,
+        weightDate: latestWeight ? Dates.key(latestWeight.date) : null,
+        measures: SheetApi.latestMeasures_(),
+      },
+      objective,
+      routine: {
+        strengthPerWeek: cfgStrength !== null ? cfgStrength : (phase.goal ? phase.goal.strengthPerWeek : null),
+        cardioPerWeek: cfgCardio !== null ? cfgCardio : (phase.goal ? phase.goal.cardioPerWeek : null),
+      },
+      goals: {
+        id: phase.goal ? phase.goal.id : null,
+        start: phase.goal ? phase.goal.start : null,
+        kcal: phase.goal ? phase.goal.kcal : null,
+        protein: phase.goal ? phase.goal.protein : null,
+        carbs: phase.goal ? phase.goal.carbs : null,
+        fat: phase.goal ? phase.goal.fat : null,
+        waterL,
+      },
+    };
+  },
+
+  profileUpsert_(v) {
+    const day = Dates.fromKey(v.date);
+    const changed = { config: [], objective: null, goal: null, diary: false, measures: false };
+    const setConfigIfChanged = (key, value) => {
+      if (value === undefined) return;
+      if (!Tabs.sameCell(Config.get(key), value)) {
+        Config.set(key, value);
+        changed.config.push(key);
+      }
+    };
+
+    if (v.profile) {
+      if (v.profile.name !== undefined) setConfigIfChanged('client.name', v.profile.name);
+      if (v.profile.heightCm !== undefined) setConfigIfChanged('client.heightCm', v.profile.heightCm);
+      if (v.profile.startWeightKg !== undefined) {
+        setConfigIfChanged('client.startWeightKg', v.profile.startWeightKg);
+      } else if (v.profile.weightKg !== undefined && Config.get('client.startWeightKg') === null) {
+        setConfigIfChanged('client.startWeightKg', v.profile.weightKg);
+      }
+      if (v.profile.weightKg !== undefined) {
+        const diaryRes = Diary.save(v.date, { weightKg: v.profile.weightKg });
+        if (diaryRes.changed.length) changed.diary = true;
+      }
+      if (v.profile.measures) {
+        const before = Measures.on(v.date);
+        Measures.save(v.date, v.profile.measures);
+        const after = Measures.on(v.date);
+        if (!before || Object.keys(v.profile.measures).some((k) => !Tabs.sameCell(before[k], after ? after[k] : null))) {
+          changed.measures = true;
+        }
+      }
+    }
+
+    if (v.routine) {
+      if (v.routine.strengthPerWeek !== undefined) setConfigIfChanged('routine.strengthPerWeek', v.routine.strengthPerWeek);
+      if (v.routine.cardioPerWeek !== undefined) setConfigIfChanged('routine.cardioPerWeek', v.routine.cardioPerWeek);
+    }
+
+    if (v.goals && v.goals.waterL !== undefined) {
+      setConfigIfChanged('routine.waterGoalL', v.goals.waterL);
+    }
+
+    const beforeObj = SheetApi.has_('objectives') ? Objectives.on(day) : null;
+    const beforeGoal = SheetApi.has_('goals') ? Goals.on(day) : null;
+    const beforePlan = SheetApi.has_('plans') ? Plans.on(day) : null;
+    const beforeIds = {
+      objective: beforeObj ? beforeObj.id : null,
+      goal: beforeGoal ? beforeGoal.id : null,
+      plan: beforePlan ? beforePlan.id : null,
+    };
+
+    let activeObjId = beforeIds.objective;
+    let activeGoalId = beforeIds.goal;
+    let createdObjRow = null;
+
+    if (v.objective && SheetApi.has_('objectives')) {
+      const rule = Rules.resolve(v.objective.analysisType);
+      const defaultName = rule && rule.rule ? rule.rule.label : v.objective.analysisType;
+      const nextName = v.objective.name !== undefined ? v.objective.name : defaultName;
+      const sameType = beforeObj && beforeObj.fields.analysisType === v.objective.analysisType;
+      const sameName = beforeObj && (v.objective.name === undefined || String(beforeObj.fields.name || '').trim() === nextName);
+      if (!beforeObj || !sameType || !sameName) {
+        const latestObj = Objectives.latest();
+        const reason = v.objective.reason || 'Perfil atualizado no app';
+        if (beforeObj && latestObj && beforeObj.id === latestObj.id && Dates.sameDay(beforeObj.start, day)) {
+          Tabs.update('objectives', beforeObj.rows[0]._row, {
+            analysisType: v.objective.analysisType,
+            name: nextName,
+            reason,
+          });
+          changed.objective = 'updated';
+        } else {
+          const objFields = {
+            name: nextName,
+            analysisType: v.objective.analysisType,
+            reason,
+            reviewer: Config.get('client.reviewer') || null,
+            strengthPerWeek: Config.get('routine.strengthPerWeek'),
+            cardioPerWeek: Config.get('routine.cardioPerWeek'),
+          };
+          if (beforeGoal) objFields.goal = beforeGoal.id;
+          if (beforePlan) objFields.plan = beforePlan.id;
+          const opened = Objectives.open(objFields, day);
+          activeObjId = opened.id;
+          createdObjRow = opened.rows[0];
+          changed.objective = 'created';
+        }
+      }
+    }
+
+    const hasGoalFields = !!(v.goals && (
+      v.goals.kcal !== undefined
+      || v.goals.protein !== undefined
+      || v.goals.carbs !== undefined
+      || v.goals.fat !== undefined
+    ));
+    if (hasGoalFields && SheetApi.has_('goals')) {
+      const nextKcal = v.goals.kcal !== undefined ? v.goals.kcal : beforeGoal.fields.kcal;
+      const nextProtein = v.goals.protein !== undefined ? v.goals.protein : beforeGoal.fields.protein;
+      const nextFat = v.goals.fat !== undefined ? v.goals.fat : (beforeGoal ? beforeGoal.fields.fat : null);
+      const energyInputsChanged = !beforeGoal
+        || !Tabs.sameCell(beforeGoal.fields.kcal, nextKcal)
+        || !Tabs.sameCell(beforeGoal.fields.protein, nextProtein)
+        || !Tabs.sameCell(beforeGoal.fields.fat, nextFat);
+      let nextCarbs;
+      if (v.goals.carbs !== undefined) {
+        nextCarbs = v.goals.carbs;
+      } else if ((energyInputsChanged || beforeGoal.fields.carbs === null) && SheetApi.isNum_(nextFat)) {
+        nextCarbs = Energy.carbs(nextKcal, nextProtein, nextFat);
+      } else {
+        nextCarbs = beforeGoal ? beforeGoal.fields.carbs : null;
+      }
+      const nextStrength = v.routine && v.routine.strengthPerWeek !== undefined
+        ? v.routine.strengthPerWeek
+        : (beforeGoal ? beforeGoal.fields.strengthPerWeek : Config.get('routine.strengthPerWeek'));
+      const nextCardio = v.routine && v.routine.cardioPerWeek !== undefined
+        ? v.routine.cardioPerWeek
+        : (beforeGoal ? beforeGoal.fields.cardioPerWeek : Config.get('routine.cardioPerWeek'));
+
+      const sameGoal = beforeGoal
+        && Tabs.sameCell(beforeGoal.fields.kcal, nextKcal)
+        && Tabs.sameCell(beforeGoal.fields.protein, nextProtein)
+        && Tabs.sameCell(beforeGoal.fields.fat, nextFat)
+        && Tabs.sameCell(beforeGoal.fields.carbs, nextCarbs)
+        && Tabs.sameCell(beforeGoal.fields.strengthPerWeek, nextStrength)
+        && Tabs.sameCell(beforeGoal.fields.cardioPerWeek, nextCardio);
+
+      if (!sameGoal) {
+        const latestGoal = Goals.latest();
+        const reason = (v.objective && v.objective.reason) || 'Perfil atualizado no app';
+        if (beforeGoal && latestGoal && beforeGoal.id === latestGoal.id && Dates.sameDay(beforeGoal.start, day)) {
+          const patch = {
+            kcal: nextKcal,
+            protein: nextProtein,
+            fat: nextFat,
+            carbs: nextCarbs,
+            strengthPerWeek: nextStrength,
+            cardioPerWeek: nextCardio,
+            reason,
+          };
+          if (activeObjId) patch.objective = activeObjId;
+          Tabs.update('goals', beforeGoal.rows[0]._row, patch);
+          changed.goal = 'updated';
+        } else {
+          const goalFields = {
+            objective: activeObjId,
+            kcal: nextKcal,
+            protein: nextProtein,
+            fat: nextFat,
+            carbs: nextCarbs,
+            strengthPerWeek: nextStrength,
+            cardioPerWeek: nextCardio,
+            reason,
+            reviewer: Config.get('client.reviewer') || null,
+          };
+          const weightArg = v.profile && v.profile.weightKg !== undefined ? v.profile.weightKg : undefined;
+          const opened = Goals.open(goalFields, day, { weightKg: weightArg });
+          if (v.goals.carbs !== undefined) {
+            const savedRow = Tabs.readRow('goals', opened.rows[0]);
+            if (!Tabs.sameCell(savedRow.carbs, v.goals.carbs)) {
+              Tabs.update('goals', opened.rows[0], { carbs: v.goals.carbs });
+            }
+          }
+          activeGoalId = opened.id;
+          changed.goal = 'created';
+        }
+      }
+    }
+
+    if (createdObjRow && activeGoalId && activeGoalId !== beforeIds.goal) {
+      Tabs.update('objectives', createdObjRow, { goal: activeGoalId });
+    }
+
+    if (changed.objective || changed.goal) {
+      Core.emit('phase.changed', {
+        date: day,
+        before: beforeIds,
+        after: { objective: activeObjId, goal: activeGoalId, plan: beforeIds.plan },
+      });
+    }
+
+    return Object.assign(SheetApi.profileGet_(), { changed });
   },
 
   /* day.get --------------------------------------------------------------------------------------- */

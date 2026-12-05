@@ -30,7 +30,15 @@ WriteOutcome = Literal["committed", "not_committed", "uncertain"]
 
 # Every other op is a read and keeps "unavailable" for any failure.
 MUTATING_OPS = frozenset(
-    {"diary.upsert", "workout.upsert", "food.add", "food.copy", "measures.upsert", "write.undo"}
+    {
+        "diary.upsert",
+        "workout.upsert",
+        "food.add",
+        "food.copy",
+        "measures.upsert",
+        "profile.upsert",
+        "write.undo",
+    }
 )
 
 # Error codes the Web App produces only before a write begins, each with where it is born in
@@ -313,6 +321,14 @@ class SheetClient:
     async def week(self, date: str) -> Response:
         """Weekly analysis (Semanas) of the week containing `date`."""
         return await self.call("week.get", {"date": date})
+
+    async def profile_get(self) -> Response:
+        """Current profile, active objective, weekly routine and daily goals."""
+        return await self.call("profile.get", {})
+
+    async def profile_upsert(self, payload: dict[str, Any], *, request_id: str | None = None) -> Response:
+        """Updates Config, active Objective/Goal (append-only), Diary weight and Measures."""
+        return await self.call("profile.upsert", payload, request_id=request_id)
 
 
 def _request_of(err: httpx.HTTPError) -> httpx.Request | None:

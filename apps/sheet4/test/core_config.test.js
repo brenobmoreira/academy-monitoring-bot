@@ -22,6 +22,7 @@ const SPEC_KEYS = [
   'routine.rotationMode',
   'routine.adaptationWeeks',
   'routine.loadIncrementKg',
+  'routine.waterGoalL',
   'energy.bmrMethod',
   'energy.activityFactor',
   'analysis.weightTrendDays',

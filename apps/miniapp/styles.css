@@ -141,6 +141,48 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
   font-size: 13px;
   line-height: 1.35;
 }
+.sw-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.sw-banner-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-weight: 600;
+}
+.sw-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.sw-update-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.sw-update-btn:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+.sw-dismiss-btn {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 
 /* Coach: Shape + speech bubble -------------------------------------------------------------- */
 
@@ -778,6 +820,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   top: calc(var(--safe-top) + 78px);
   z-index: 4;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -787,7 +830,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   background: var(--surface);
   box-shadow: inset 0 0 0 1.5px var(--accent-line);
 }
-.rest-bar-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.rest-bar-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 120px; }
 .rest-bar-main svg { flex: 0 0 auto; width: 16px; height: 16px; color: var(--accent-text); }
 .rest-time {
   flex: 0 0 auto;
@@ -804,6 +847,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   white-space: nowrap;
 }
 .rest-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.rest-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .rest-btn {
   min-height: 36px;
   padding: 0 10px;
@@ -813,7 +857,84 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
+.rest-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 10px;
+  color: var(--hint);
+}
+.rest-toggle svg { width: 15px; height: 15px; flex: 0 0 auto; }
+.rest-toggle[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
 .rest-skip { background: var(--accent-soft); color: var(--accent-text); }
+
+.rest-alert {
+  position: sticky;
+  top: calc(var(--safe-top) + 78px);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 14px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: 0 0 0 2px var(--accent-line);
+  animation: rest-alert-pulse 1.1s var(--ease-soft) 3;
+}
+.rest-alert-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+.rest-alert-dismiss {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.shape.is-rest-done {
+  box-shadow: 0 0 0 3px var(--accent);
+  animation: rest-ember-pulse 0.9s var(--ease-soft) 4;
+}
+.coach.is-rest-done .bubble {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+@keyframes rest-ember-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 2px var(--accent); }
+  50% { transform: scale(1.1); box-shadow: 0 0 0 6px var(--accent-line); }
+}
+@keyframes rest-alert-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px var(--accent-line); }
+  50% { box-shadow: 0 0 0 5px var(--accent-line); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shape.is-rest-done,
+  .rest-alert {
+    animation: none !important;
+    transform: none !important;
+  }
+  .shape.is-rest-done {
+    box-shadow: 0 0 0 3px var(--accent);
+  }
+  .rest-alert {
+    box-shadow: 0 0 0 2px var(--accent-line);
+  }
+}
 
 .rest-row {
   display: flex;

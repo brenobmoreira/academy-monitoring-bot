@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 from typing import Any
 
 import pytest
@@ -450,3 +452,61 @@ def test_onboarding_dismiss_persists_without_sheet_write_and_clears_on_complete(
         assert done.status_code == 200
         assert done.json()["onboarding"]["completed"] is True
         assert done.json()["onboarding"]["dismissed"] is False
+
+
+def test_orphaned_pending_and_cancelled_profile_write_recover_to_uncertain(setup, tmp_path):
+    db_path = tmp_path / "pilot.sqlite3"
+    sheet = ProfileSheet()
+    payload = {"id": "orphan-pending-01", "goals": {"waterL": 3.0}}
+
+    # (a) Simulate an orphaned 'pending' row left behind by a crashed process before restart
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as first:
+        headers = auth_headers(first, sheet)
+        digest = workout_asgi._canonical_digest(
+            {"payload": {"goals": {"waterL": 3.0}}, "completeOnboarding": False}
+        )
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                "INSERT INTO profile_writes(id, digest, status, response_json) "
+                "VALUES (?, ?, 'pending', NULL)",
+                ("orphan-pending-01", digest),
+            )
+        token = first.cookies[workout_asgi.COOKIE_NAME]
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as restarted:
+        restarted.app.state.sheet = sheet
+        restarted.cookies.set(workout_asgi.COOKIE_NAME, token)
+        with sqlite3.connect(db_path) as db:
+            status = db.execute(
+                "SELECT status FROM profile_writes WHERE id = ?", ("orphan-pending-01",)
+            ).fetchone()[0]
+        assert status == "uncertain"
+
+        r_recovered = restarted.put("/api/profile", json=payload, headers=headers)
+        assert r_recovered.status_code == 200
+        assert r_recovered.json()["status"] == "saved"
+
+        # (b) CancelledError during profile_upsert marks 'uncertain' instead of leaving 'pending'
+        cancel_payload = {"id": "cancelled-write-01", "goals": {"waterL": 3.2}}
+        orig_upsert = sheet.profile_upsert
+
+        async def cancel_once(p, *, request_id=None):
+            sheet.upserts.append((p, request_id))
+            raise asyncio.CancelledError
+
+        sheet.profile_upsert = cancel_once  # type: ignore[method-assign]
+        r_cancelled = restarted.put("/api/profile", json=cancel_payload, headers=headers)
+        assert r_cancelled.status_code == 503
+
+        first_req_id = sheet.upserts[-1][1]
+        with sqlite3.connect(db_path) as db:
+            status = db.execute(
+                "SELECT status FROM profile_writes WHERE id = ?", ("cancelled-write-01",)
+            ).fetchone()[0]
+        assert status == "uncertain"
+
+        sheet.profile_upsert = orig_upsert  # type: ignore[method-assign]
+        r_retry = restarted.put("/api/profile", json=cancel_payload, headers=headers)
+        assert r_retry.status_code == 200
+        assert r_retry.json()["status"] == "saved"
+        assert sheet.upserts[-1][1] == first_req_id

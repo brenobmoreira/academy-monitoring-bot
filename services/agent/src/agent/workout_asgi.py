@@ -160,6 +160,7 @@ class Journal:
                     response_json TEXT
                 );
             """)
+            db.execute("UPDATE profile_writes SET status = 'uncertain' WHERE status = 'pending'")
             db.execute(
                 "INSERT OR IGNORE INTO account (singleton, id, sheet_url_hash) VALUES (1, ?, ?)",
                 (secrets.token_hex(16), sheet_hash),
@@ -1138,6 +1139,7 @@ async def put_profile(request: Request) -> JSONResponse:
     if sheet_payload is None:
         return _json({"status": "rejected", "code": "invalid_profile", "errors": errors}, 400)
 
+    claimed = False
     if submission_id is not None:
         digest = _canonical_digest({"payload": sheet_payload, "completeOnboarding": complete_onboarding})
         receipt = await run_in_threadpool(journal.claim_profile_write, submission_id, digest)
@@ -1150,61 +1152,65 @@ async def put_profile(request: Request) -> JSONResponse:
             if status in ("uncertain", "pending"):
                 return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
             return _reject(422, "sheet_rejected")
+        claimed = True
 
+    settled = False
     sheet: SheetClient = request.app.state.sheet
     request_id = f"shape:{journal.account}:profile:{submission_id}" if submission_id else None
     try:
-        response = await sheet.profile_upsert(sheet_payload, request_id=request_id)
-    except Exception as exc:
-        log.warning("Shape pilot profile write failed: %s", describe(exc))
-        if submission_id is not None:
-            await run_in_threadpool(journal.finish_profile_write, submission_id, "uncertain")
-        return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+        try:
+            response = await sheet.profile_upsert(sheet_payload, request_id=request_id)
+        except Exception as exc:
+            log.warning("Shape pilot profile write failed: %s", describe(exc))
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
 
-    outcome = write_outcome(response)
-    if outcome == "uncertain":
-        if submission_id is not None:
-            await run_in_threadpool(journal.finish_profile_write, submission_id, "uncertain")
-        return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
-    if outcome == "not_committed":
-        codes = _response_error_codes(response)
-        if codes & {"unknown_op", "unauthorized", "unavailable"}:
-            if submission_id is not None:
-                await run_in_threadpool(journal.release_profile_write, submission_id)
-            if "unknown_op" in codes:
-                return _reject(503, "profile_write_unsupported")
-            return _reject(502, "profile_unavailable")
-        if submission_id is not None:
-            await run_in_threadpool(journal.finish_profile_write, submission_id, "rejected")
-        return _reject(422, "sheet_rejected")
+        outcome = write_outcome(response)
+        if outcome == "uncertain":
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+        if outcome == "not_committed":
+            codes = _response_error_codes(response)
+            if codes & {"unknown_op", "unauthorized", "unavailable"}:
+                if claimed and submission_id is not None:
+                    await run_in_threadpool(journal.release_profile_write, submission_id)
+                    settled = True
+                if "unknown_op" in codes:
+                    return _reject(503, "profile_write_unsupported")
+                return _reject(502, "profile_unavailable")
+            if claimed and submission_id is not None:
+                await run_in_threadpool(journal.finish_profile_write, submission_id, "rejected")
+                settled = True
+            return _reject(422, "sheet_rejected")
 
-    result = response.get("result")
-    if not isinstance(result, dict):
-        if submission_id is not None:
-            await run_in_threadpool(journal.finish_profile_write, submission_id, "uncertain")
-        return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
 
-    normalized = _normalize_profile_payload(result, today.isoformat())
-    missing = _missing_onboarding_fields(normalized)
-    if complete_onboarding or not missing:
-        completed_at, dismissed_at = await run_in_threadpool(
-            journal.mark_onboarding_completed, int(time.time())
-        )
-    else:
-        completed_at, dismissed_at = await run_in_threadpool(journal.onboarding_state)
+        normalized = _normalize_profile_payload(result, today.isoformat())
+        missing = _missing_onboarding_fields(normalized)
+        if complete_onboarding or not missing:
+            completed_at, dismissed_at = await run_in_threadpool(
+                journal.mark_onboarding_completed, int(time.time())
+            )
+        else:
+            completed_at, dismissed_at = await run_in_threadpool(journal.onboarding_state)
 
-    body = {
-        "ok": True,
-        "status": "saved",
-        **normalized,
-        "changed": result.get("changed") if isinstance(result.get("changed"), dict) else {},
-        "onboarding": _onboarding_summary(completed_at, dismissed_at, missing),
-        "supportsProfileWrite": True,
-        "sheetApiVersion": "v13",
-    }
-    if submission_id is not None:
-        await run_in_threadpool(journal.finish_profile_write, submission_id, "saved", body)
-    return _json(body)
+        body = {
+            "ok": True,
+            "status": "saved",
+            **normalized,
+            "changed": result.get("changed") if isinstance(result.get("changed"), dict) else {},
+            "onboarding": _onboarding_summary(completed_at, dismissed_at, missing),
+            "supportsProfileWrite": True,
+            "sheetApiVersion": "v13",
+        }
+        if claimed and submission_id is not None:
+            await run_in_threadpool(journal.finish_profile_write, submission_id, "saved", body)
+            settled = True
+        return _json(body)
+    finally:
+        if claimed and not settled and submission_id is not None:
+            with suppress(Exception):
+                journal.finish_profile_write(submission_id, "uncertain")
 
 
 async def dismiss_onboarding(request: Request) -> JSONResponse:

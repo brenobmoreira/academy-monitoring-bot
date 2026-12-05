@@ -216,23 +216,26 @@ sudo systemctl start shape-pilot-backup.service
 sudo journalctl -u shape-pilot-backup.service -n 20
 
 # Conferir integridade e schema esperado (user_version e tabelas principais) no snapshot mais recente
-LATEST_SNAP=$(sudo -u shape ls -1t /var/lib/shape-sqlite-backup/*.sqlite3 | head -n 1)
-sudo -u shape sqlite3 "$LATEST_SNAP" "
-  PRAGMA integrity_check;
-  PRAGMA user_version;
-  SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','training_plans','workout_logs','meal_logs','water_logs','body_checkins') ORDER BY name;
-"
+sudo -u shape sh -eu -c '
+  LATEST_SNAP=$(find /var/lib/shape-sqlite-backup -maxdepth 1 -type f -name "*.sqlite3" -printf "%T@ %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
+  test -n "$LATEST_SNAP" && test -f "$LATEST_SNAP"
+  sqlite3 "$LATEST_SNAP" "
+    PRAGMA integrity_check;
+    PRAGMA user_version;
+    SELECT name FROM sqlite_master WHERE type='\''table'\'' AND name IN ('\''users'\'','\''training_plans'\'','\''workout_logs'\'','\''meal_logs'\'','\''water_logs'\'','\''body_checkins'\'') ORDER BY name;
+  "
+'
 ```
 
 ### 5. Rollback seguro para `SHAPE_BACKEND=sheet` (com preservação e reconciliação)
 
-Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilha não é modificada pela importação, o retorno ao backend legado é direto — mas **qualquer gravação feita no SQLite após a virada** precisa ser preservada antes de reabrir o backend `sheet`:
+Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilha não é modificada pela importação, o retorno ao backend legado é direto — mas **qualquer gravação feita no SQLite após a virada** precisa ser preservada, reconciliada e conferida na planilha **antes** de religar o serviço ou liberar outros escritores:
 
-1. Pare o serviço para encerrar novas gravações no SQLite:
+1. Pare o serviço para encerrar novas gravações no SQLite e mantenha pausados os demais escritores da planilha (bot do Telegram e edições manuais) até concluir a reconciliação:
    ```sh
    sudo systemctl stop shape-pilot.service
    ```
-2. Gere um snapshot final do banco e exporte os dados de cada usuário com `shape_admin.py export-user` para preservar e reconciliar posteriormente na planilha quaisquer treinos, refeições, água ou check-ins registrados após a virada:
+2. Gere um snapshot final do banco e exporte os dados de cada usuário com `shape_admin.py export-user` para preservar quaisquer treinos, refeições, água ou check-ins registrados após a virada:
    ```sh
    sudo systemctl start shape-pilot-backup.service
    sudo -u shape /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/shape_admin.py \
@@ -241,8 +244,8 @@ Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilh
      --output /var/lib/shape-sqlite-backup/export-luan-rollback.json
    ```
    (Repita `export-user` para cada conta ativa que tenha gravado dados após a virada.)
-3. Em `/etc/shape/pilot.env`, troque `SHAPE_BACKEND=sheet` (mantendo `SHAPE_PILOT_ACCESS_CODE`, `SHAPE_PILOT_DB`, `SHEET_API_URL` e `SHEET_API_KEY`).
-4. Restaure **tanto a origem quanto o destino** no `shape-pilot-backup.service` de volta para o journal legado (`StateDirectory=shape-pilot-backup` e `ExecStart=/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py /var/lib/shape-pilot/journal.sqlite3 /var/lib/shape-pilot-backup`) e recarregue o systemd (`sudo systemctl daemon-reload`).
-5. Execute `sudo systemctl start shape-pilot.service`.
-6. Confirme `GET /api/capabilities` retornando `{"authMode":"single",...}` — o PWA `/shape/` revalida `/api/capabilities` ao abrir o login e volta automaticamente ao fluxo legado de código único.
-7. Reconcilie manualmente (ou via importação controlada) na planilha Google Sheets os registros posteriores à virada salvos em `export-<slug>-rollback.json` antes de descartar o arquivo de exportação.
+3. **Ainda com o serviço parado e demais escritores pausados**, reconcilie na planilha Google Sheets os registros posteriores à virada salvos em `export-<slug>-rollback.json` e **confira** que os últimos registros (datas/totais de treinos, refeições, água e peso/medidas) estão presentes na planilha antes de reabrir escritas.
+4. Em `/etc/shape/pilot.env`, troque `SHAPE_BACKEND=sheet` (mantendo `SHAPE_PILOT_ACCESS_CODE`, `SHAPE_PILOT_DB`, `SHEET_API_URL` e `SHEET_API_KEY`).
+5. Restaure **tanto a origem quanto o destino** no `shape-pilot-backup.service` de volta para o journal legado (`StateDirectory=shape-pilot-backup` e `ExecStart=/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py /var/lib/shape-pilot/journal.sqlite3 /var/lib/shape-pilot-backup`) e recarregue o systemd (`sudo systemctl daemon-reload`).
+6. Somente após concluir e conferir a reconciliação do passo 3, execute `sudo systemctl start shape-pilot.service` e libere os demais escritores da planilha.
+7. Confirme `GET /api/capabilities` retornando `{"authMode":"single",...}` — o PWA `/shape/` revalida `/api/capabilities` ao abrir o login e volta automaticamente ao fluxo legado de código único. Guarde os arquivos `export-<slug>-rollback.json` até confirmar a operação normal.

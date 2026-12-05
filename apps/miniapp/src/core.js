@@ -1886,7 +1886,7 @@
       protein: goal ? goal.protein : null,
       carbs: goal ? goal.carbs : null,
       fat: goal ? goal.fat : null,
-      water: (goal && goal.water) || WATER_LIMITS.DEFAULT_GOAL,
+      water: (goal && (goal.waterL || goal.water)) || WATER_LIMITS.DEFAULT_GOAL,
     };
     var total = {
       kcal: round(logged.kcal + plate.kcal, 1),

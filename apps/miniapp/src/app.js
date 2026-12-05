@@ -66,6 +66,7 @@
     food: { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null },
     sheetOpen: false,
     bodyOpen: false, // the week's muscle map on the workout form
+    profile: null,
   };
 
   /* helpers ---------------------------------------------------------------------------------- */
@@ -197,11 +198,12 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = Avatar.formFor ? Avatar.formFor(ctx)
-      : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
-        : ctx.resting ? 'descanso'
-          : ctx.intro ? 'base' : ctx.view === 'workout' ? 'treino' : ctx.view === 'food' ? 'refeicao'
-            : ctx.view === 'water' ? 'agua' : 'base');
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile') ? 'base'
+      : Avatar.formFor ? Avatar.formFor(ctx)
+        : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
+          : ctx.resting ? 'descanso'
+            : ctx.intro ? 'base' : ctx.view === 'workout' ? 'treino' : ctx.view === 'food' ? 'refeicao'
+              : ctx.view === 'water' ? 'agua' : 'base');
     var currentForm = els.shape && els.shape.getAttribute ? els.shape.getAttribute('data-form') : null;
     if (MM && typeof MM.morph === 'function' && currentForm !== nextForm) {
       try { MM.morph(els.shape, nextForm); } catch (e) { Avatar.setForm(nextForm); }
@@ -857,6 +859,10 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
+    if (S.screen === 'onboarding' || S.screen === 'profile') {
+      syncForm();
+      return;
+    }
     syncForm();
     syncProgress();
     if (S.screen === 'review') {
@@ -1155,7 +1161,7 @@
 
   Array.prototype.forEach.call(els.tabs, function (t) {
     t.addEventListener('click', function () {
-      if (isVoiceActive() || (standalone && (standaloneBusy || nutritionSubmitting))) return;
+      if (isVoiceActive() || (standalone && (standaloneBusy || nutritionSubmitting || profileSubmitting))) return;
       var v = t.getAttribute('data-view');
       if (v === S.view || (S.catalog.view && S.catalog.view !== v)) return;
       if (v !== 'workout') stopRest(true);
@@ -2012,7 +2018,15 @@
   function renderDailyBalance(box) {
     if (!box || !S.catalog) return;
     var hasTodaySnap = isFoodToday() && !(S.catalog.today && S.catalog.today !== S.today);
-    var bal = C.dailyBalance(S.catalog, S.food.items, { isToday: hasTodaySnap, waterAddL: S.food.waterAdd });
+    var balanceCatalog = S.catalog;
+    var profileWaterGoal = S.profile && S.profile.goals && typeof S.profile.goals.waterL === 'number' && isFinite(S.profile.goals.waterL) && S.profile.goals.waterL > 0
+      ? S.profile.goals.waterL : null;
+    if (profileWaterGoal !== null && (!S.catalog.goal || !S.catalog.goal.waterL)) {
+      balanceCatalog = Object.assign({}, S.catalog, {
+        goal: Object.assign({}, S.catalog.goal || {}, { water: profileWaterGoal, waterL: profileWaterGoal }),
+      });
+    }
+    var bal = C.dailyBalance(balanceCatalog, S.food.items, { isToday: hasTodaySnap, waterAddL: S.food.waterAdd });
     var kcalNow = Math.round(bal.total.kcal);
     var kcalText = bal.targets.kcal ? kcalNow + ' / ' + Math.round(bal.targets.kcal) + ' kcal' : kcalNow + ' kcal';
     var plateKcal = Math.round(bal.plate.kcal);
@@ -2802,7 +2816,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || (lastSaved && lastSaved.status === 'undoing'));
   }
   function notifyUpdateGuard() {
     var busy = isMutationInFlight();
@@ -2839,7 +2853,7 @@
   }
 
   function showForm() {
-    var back = S.screen === 'review';
+    var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding';
     clearCopyTimer();
     endSend();
     S.screen = 'form';
@@ -2848,6 +2862,10 @@
     els.view.hidden = false;
     els.tabBar.hidden = !!S.catalog.view;
     els.dates.hidden = false;
+    if (standalone) {
+      els.dock.hidden = false;
+      renderSessionControls();
+    }
     render();
     if (back) motion('settle', els.view);
     updateBack();
@@ -3644,6 +3662,1085 @@
   var nutritionStatusNotice = '';
   var EXERCISE_HISTORY_LIMIT = 5;
 
+  /* standalone profile & onboarding (Ember) -------------------------------------------------- */
+
+  var OBJECTIVE_PRESETS = [
+    { value: 'deficit', label: 'Déficit', desc: 'Reduzir gordura preservando massa magra.' },
+    { value: 'recomposicao', label: 'Recomposição', desc: 'Perder gordura e ganhar massa ao mesmo tempo.' },
+    { value: 'manutencao', label: 'Manutenção', desc: 'Sustentar peso, força e rotina estável.' },
+    { value: 'ganho_controlado', label: 'Ganho controlado', desc: 'Construir massa muscular com superávit leve.' },
+    { value: 'performance', label: 'Performance', desc: 'Priorizar energia, cargas e rendimento nos treinos.' },
+  ];
+  var MEASURE_FIELDS = [
+    ['waistCm', 'Cintura'],
+    ['hipCm', 'Quadril'],
+    ['chestCm', 'Peito'],
+    ['armCm', 'Braço'],
+    ['thighCm', 'Coxa'],
+  ];
+  var PROFILE_LIMITS = {
+    WEIGHT_MIN: 25, WEIGHT_MAX: 300,
+    HEIGHT_MIN: 100, HEIGHT_MAX: 250,
+    MEASURE_MIN: 15, MEASURE_MAX: 250,
+    ROUTINE_MIN: 0, ROUTINE_MAX: 14,
+    KCAL_MIN: 500, KCAL_MAX: 10000,
+    PROTEIN_MIN: 20, PROTEIN_MAX: 500,
+    CARBS_MIN: 0, CARBS_MAX: 1500,
+    FAT_MIN: 0, FAT_MAX: 500,
+    WATER_MIN: 0.5, WATER_MAX: 15,
+    NAME_MAX: 100,
+  };
+
+  var profileReqSeq = 0;
+  var profileState = 'idle'; // 'idle' | 'loading' | 'ready' | 'error'
+  var profileSubmitting = false;
+  var profileDraft = null;
+  var profileSubmitId = '';
+  var profileError = '';
+  var profileErrors = {};
+  var profileNotice = '';
+  var onboardingStep = 1;
+  var onboardingError = '';
+  var onboardingErrors = {};
+  var onboardingSuggested = false;
+
+  function profileDraftKey() {
+    return 'shape-standalone:profile-draft:v1:' + encodeURIComponent(account);
+  }
+
+  function clearStandaloneProfile() {
+    profileReqSeq++;
+    profileState = 'idle';
+    profileSubmitting = false;
+    profileDraft = null;
+    profileSubmitId = '';
+    profileError = '';
+    profileErrors = {};
+    profileNotice = '';
+    onboardingStep = 1;
+    onboardingError = '';
+    onboardingErrors = {};
+    onboardingSuggested = false;
+    S.profile = null;
+    notifyUpdateGuard();
+  }
+
+  function setProfileSubmitting(value) {
+    profileSubmitting = !!value;
+    notifyUpdateGuard();
+  }
+
+  function formatProfileNum(v) {
+    if (v === null || v === undefined || v === '') return '';
+    var n = Number(v);
+    if (!Number.isFinite(n)) return '';
+    return C.formatBR(Math.round(n * 100) / 100);
+  }
+
+  function emptyProfileDraft() {
+    return {
+      name: '',
+      analysisType: '',
+      objectiveName: '',
+      weightKg: '',
+      heightCm: '',
+      waistCm: '',
+      hipCm: '',
+      chestCm: '',
+      armCm: '',
+      thighCm: '',
+      strengthPerWeek: '',
+      cardioPerWeek: '',
+      kcal: '',
+      protein: '',
+      waterL: '',
+      carbs: '',
+      fat: '',
+    };
+  }
+
+  function draftFromProfile(data) {
+    var d = emptyProfileDraft();
+    if (!data || typeof data !== 'object') return d;
+    var p = data.profile || {};
+    var m = p.measures || {};
+    var o = data.objective || {};
+    var r = data.routine || {};
+    var g = data.goals || {};
+    d.name = typeof p.name === 'string' ? p.name : '';
+    d.analysisType = typeof o.analysisType === 'string' ? o.analysisType : '';
+    d.objectiveName = typeof o.name === 'string' ? o.name : (typeof o.label === 'string' ? o.label : '');
+    d.weightKg = formatProfileNum(p.weightKg !== null && p.weightKg !== undefined ? p.weightKg : p.startWeightKg);
+    d.heightCm = formatProfileNum(p.heightCm);
+    MEASURE_FIELDS.forEach(function (pair) {
+      d[pair[0]] = formatProfileNum(m[pair[0]]);
+    });
+    d.strengthPerWeek = formatProfileNum(r.strengthPerWeek);
+    d.cardioPerWeek = formatProfileNum(r.cardioPerWeek);
+    d.kcal = formatProfileNum(g.kcal);
+    d.protein = formatProfileNum(g.protein);
+    d.waterL = formatProfileNum(g.waterL);
+    d.carbs = formatProfileNum(g.carbs);
+    d.fat = formatProfileNum(g.fat);
+    return d;
+  }
+
+  function saveProfileDraftLocal(step) {
+    if (!standalone || !account || !profileDraft) return;
+    localWrite(profileDraftKey(), {
+      draft: profileDraft,
+      submitId: profileSubmitId || '',
+      step: step || onboardingStep,
+      updatedAt: nowMs(),
+    });
+  }
+
+  function readProfileDraftLocal() {
+    if (!standalone || !account) return null;
+    var saved = localRead(profileDraftKey());
+    if (!saved || typeof saved !== 'object' || !saved.draft || typeof saved.draft !== 'object') return null;
+    return saved;
+  }
+
+  function clearProfileDraftLocal() {
+    if (!standalone || !account) return;
+    localWrite(profileDraftKey(), null);
+  }
+
+  function markProfileDraftDirty() {
+    profileSubmitId = '';
+    profileNotice = '';
+    if (profileError) profileError = '';
+    if (onboardingError) onboardingError = '';
+  }
+
+  function syncCatalogGoalFromProfile() {
+    if (!S.catalog || !S.profile || !S.profile.goals) return;
+    var g = S.profile.goals;
+    var prev = S.catalog.goal || {};
+    var next = {
+      kcal: typeof g.kcal === 'number' && isFinite(g.kcal) && g.kcal > 0 ? g.kcal : (prev.kcal !== undefined ? prev.kcal : null),
+      protein: typeof g.protein === 'number' && isFinite(g.protein) && g.protein > 0 ? g.protein : (prev.protein !== undefined ? prev.protein : null),
+      carbs: typeof g.carbs === 'number' && isFinite(g.carbs) && g.carbs >= 0 ? g.carbs : (g.carbs === null ? null : (prev.carbs !== undefined ? prev.carbs : null)),
+      fat: typeof g.fat === 'number' && isFinite(g.fat) && g.fat >= 0 ? g.fat : (g.fat === null ? null : (prev.fat !== undefined ? prev.fat : null)),
+      water: typeof g.waterL === 'number' && isFinite(g.waterL) && g.waterL > 0 ? g.waterL : (prev.water !== undefined ? prev.water : null),
+      waterL: typeof g.waterL === 'number' && isFinite(g.waterL) && g.waterL > 0 ? g.waterL : (prev.waterL !== undefined ? prev.waterL : (prev.water !== undefined ? prev.water : null)),
+    };
+    if (next.kcal !== null || next.protein !== null || next.carbs !== null || next.fat !== null || next.water !== null || next.waterL !== null) {
+      S.catalog.goal = next;
+    }
+  }
+
+  function objectivePresetFor(analysisType) {
+    for (var i = 0; i < OBJECTIVE_PRESETS.length; i++) {
+      if (OBJECTIVE_PRESETS[i].value === analysisType) return OBJECTIVE_PRESETS[i];
+    }
+    return null;
+  }
+
+  function objectiveOptionsFor(draft) {
+    var list = OBJECTIVE_PRESETS.slice();
+    var current = draft && draft.analysisType ? String(draft.analysisType).trim() : '';
+    if (current && !objectivePresetFor(current)) {
+      var fromServer = S.profile && S.profile.objective && S.profile.objective.analysisType === current ? S.profile.objective : null;
+      var customLabel = (fromServer && (fromServer.label || fromServer.name)) || (draft && draft.objectiveName) || capFirst(current.replace(/_/g, ' '));
+      list.unshift({
+        value: current,
+        label: customLabel,
+        desc: 'Objetivo atual registrado na sua planilha.',
+        custom: true,
+      });
+    }
+    return list;
+  }
+
+  function suggestGoalsFromDraft(draft) {
+    var weight = C.parseDecimal(draft && draft.weightKg);
+    if (weight === null || !Number.isFinite(weight) || weight < PROFILE_LIMITS.WEIGHT_MIN || weight > PROFILE_LIMITS.WEIGHT_MAX) {
+      weight = 70;
+    }
+    var type = draft && draft.analysisType ? draft.analysisType : '';
+    var factors = {
+      deficit: 25,
+      recomposicao: 29,
+      manutencao: 31,
+      ganho_controlado: 35,
+      performance: 36,
+    };
+    var factor = factors[type] || 30;
+    var kcal = Math.max(PROFILE_LIMITS.KCAL_MIN, Math.min(PROFILE_LIMITS.KCAL_MAX, Math.round((weight * factor) / 50) * 50));
+    var protein = Math.max(PROFILE_LIMITS.PROTEIN_MIN, Math.min(PROFILE_LIMITS.PROTEIN_MAX, Math.round(weight * 2)));
+    var waterL = Math.round(Math.max(1.5, Math.min(6, weight * 0.035)) * 10) / 10;
+    return { kcal: kcal, protein: protein, waterL: waterL };
+  }
+
+  function applyGoalSuggestionsIfEmpty(draft, force) {
+    if (!draft) return false;
+    var emptyAll = isBlank(draft.kcal) && isBlank(draft.protein) && isBlank(draft.waterL);
+    if (!force && !emptyAll) return false;
+    var sug = suggestGoalsFromDraft(draft);
+    if (force || isBlank(draft.kcal)) draft.kcal = formatProfileNum(sug.kcal);
+    if (force || isBlank(draft.protein)) draft.protein = formatProfileNum(sug.protein);
+    if (force || isBlank(draft.waterL)) draft.waterL = formatProfileNum(sug.waterL);
+    return true;
+  }
+
+  function checkProfileNum(errors, raw, key, label, opts) {
+    if (isBlank(raw)) {
+      if (opts.required) errors[key] = 'Informe ' + label + '.';
+      return undefined;
+    }
+    var v = C.parseDecimal(raw);
+    if (v === null || !Number.isFinite(v)) {
+      errors[key] = 'Use um número válido para ' + label + '.';
+      return undefined;
+    }
+    if (opts.integer && !Number.isInteger(v)) {
+      errors[key] = 'Use um número inteiro para ' + label + '.';
+      return undefined;
+    }
+    if (v < opts.min || v > opts.max) {
+      errors[key] = capFirst(label) + ' deve ficar entre ' + C.formatBR(opts.min) + ' e ' + C.formatBR(opts.max) + (opts.unit ? ' ' + opts.unit : '') + '.';
+      return undefined;
+    }
+    return Math.round(v * 100) / 100;
+  }
+
+  function validateOnboardingStep(draft, step) {
+    var errors = {};
+    if (step === 1) {
+      if (isBlank(draft.analysisType)) {
+        errors.analysisType = 'Escolha um objetivo para continuar.';
+      }
+      return { ok: Object.keys(errors).length === 0, errors: errors };
+    }
+    if (step === 2) {
+      checkProfileNum(errors, draft.weightKg, 'weightKg', 'seu peso atual', { required: true, min: PROFILE_LIMITS.WEIGHT_MIN, max: PROFILE_LIMITS.WEIGHT_MAX, unit: 'kg' });
+      checkProfileNum(errors, draft.heightCm, 'heightCm', 'sua altura', { required: true, min: PROFILE_LIMITS.HEIGHT_MIN, max: PROFILE_LIMITS.HEIGHT_MAX, unit: 'cm' });
+      MEASURE_FIELDS.forEach(function (pair) {
+        checkProfileNum(errors, draft[pair[0]], pair[0], pair[1].toLowerCase(), { required: false, min: PROFILE_LIMITS.MEASURE_MIN, max: PROFILE_LIMITS.MEASURE_MAX, unit: 'cm' });
+      });
+      return { ok: Object.keys(errors).length === 0, errors: errors };
+    }
+    if (step === 3) {
+      checkProfileNum(errors, draft.strengthPerWeek, 'strengthPerWeek', 'musculação por semana', { required: true, integer: true, min: PROFILE_LIMITS.ROUTINE_MIN, max: PROFILE_LIMITS.ROUTINE_MAX });
+      checkProfileNum(errors, draft.cardioPerWeek, 'cardioPerWeek', 'cardio por semana', { required: true, integer: true, min: PROFILE_LIMITS.ROUTINE_MIN, max: PROFILE_LIMITS.ROUTINE_MAX });
+      return { ok: Object.keys(errors).length === 0, errors: errors };
+    }
+    checkProfileNum(errors, draft.kcal, 'kcal', 'calorias por dia', { required: true, min: PROFILE_LIMITS.KCAL_MIN, max: PROFILE_LIMITS.KCAL_MAX, unit: 'kcal' });
+    checkProfileNum(errors, draft.protein, 'protein', 'proteína por dia', { required: true, min: PROFILE_LIMITS.PROTEIN_MIN, max: PROFILE_LIMITS.PROTEIN_MAX, unit: 'g' });
+    checkProfileNum(errors, draft.waterL, 'waterL', 'água por dia', { required: true, min: PROFILE_LIMITS.WATER_MIN, max: PROFILE_LIMITS.WATER_MAX, unit: 'L' });
+    checkProfileNum(errors, draft.carbs, 'carbs', 'carboidratos', { required: false, min: PROFILE_LIMITS.CARBS_MIN, max: PROFILE_LIMITS.CARBS_MAX, unit: 'g' });
+    checkProfileNum(errors, draft.fat, 'fat', 'gorduras', { required: false, min: PROFILE_LIMITS.FAT_MIN, max: PROFILE_LIMITS.FAT_MAX, unit: 'g' });
+    return { ok: Object.keys(errors).length === 0, errors: errors };
+  }
+
+  function buildProfilePayload(draft, isOnboarding) {
+    var errors = {};
+    var name = typeof draft.name === 'string' ? draft.name.trim() : '';
+    if (name.length > PROFILE_LIMITS.NAME_MAX) {
+      errors.name = 'Nome muito longo (máximo ' + PROFILE_LIMITS.NAME_MAX + ' caracteres).';
+    } else if (name && C.formulaProblem(name)) {
+      errors.name = 'O nome ' + C.formulaProblem(name) + '.';
+    }
+    if (isBlank(draft.analysisType)) {
+      errors.analysisType = 'Escolha um objetivo.';
+    }
+    var weightKg = checkProfileNum(errors, draft.weightKg, 'weightKg', 'seu peso atual', { required: true, min: PROFILE_LIMITS.WEIGHT_MIN, max: PROFILE_LIMITS.WEIGHT_MAX, unit: 'kg' });
+    var heightCm = checkProfileNum(errors, draft.heightCm, 'heightCm', 'sua altura', { required: true, min: PROFILE_LIMITS.HEIGHT_MIN, max: PROFILE_LIMITS.HEIGHT_MAX, unit: 'cm' });
+    var measures = {};
+    var hasMeasure = false;
+    MEASURE_FIELDS.forEach(function (pair) {
+      var val = checkProfileNum(errors, draft[pair[0]], pair[0], pair[1].toLowerCase(), { required: false, min: PROFILE_LIMITS.MEASURE_MIN, max: PROFILE_LIMITS.MEASURE_MAX, unit: 'cm' });
+      if (val !== undefined) {
+        measures[pair[0]] = val;
+        hasMeasure = true;
+      }
+    });
+    var strengthPerWeek = checkProfileNum(errors, draft.strengthPerWeek, 'strengthPerWeek', 'musculação por semana', { required: true, integer: true, min: PROFILE_LIMITS.ROUTINE_MIN, max: PROFILE_LIMITS.ROUTINE_MAX });
+    var cardioPerWeek = checkProfileNum(errors, draft.cardioPerWeek, 'cardioPerWeek', 'cardio por semana', { required: true, integer: true, min: PROFILE_LIMITS.ROUTINE_MIN, max: PROFILE_LIMITS.ROUTINE_MAX });
+    var kcal = checkProfileNum(errors, draft.kcal, 'kcal', 'calorias por dia', { required: true, min: PROFILE_LIMITS.KCAL_MIN, max: PROFILE_LIMITS.KCAL_MAX, unit: 'kcal' });
+    var protein = checkProfileNum(errors, draft.protein, 'protein', 'proteína por dia', { required: true, min: PROFILE_LIMITS.PROTEIN_MIN, max: PROFILE_LIMITS.PROTEIN_MAX, unit: 'g' });
+    var waterL = checkProfileNum(errors, draft.waterL, 'waterL', 'água por dia', { required: true, min: PROFILE_LIMITS.WATER_MIN, max: PROFILE_LIMITS.WATER_MAX, unit: 'L' });
+    var carbs = checkProfileNum(errors, draft.carbs, 'carbs', 'carboidratos', { required: false, min: PROFILE_LIMITS.CARBS_MIN, max: PROFILE_LIMITS.CARBS_MAX, unit: 'g' });
+    var fat = checkProfileNum(errors, draft.fat, 'fat', 'gorduras', { required: false, min: PROFILE_LIMITS.FAT_MIN, max: PROFILE_LIMITS.FAT_MAX, unit: 'g' });
+
+    if (Object.keys(errors).length) {
+      return { ok: false, errors: errors, payload: null };
+    }
+
+    var analysisType = String(draft.analysisType).trim();
+    var preset = objectivePresetFor(analysisType);
+    var prevObj = S.profile && S.profile.objective ? S.profile.objective : null;
+    var objName = preset ? preset.label
+      : (prevObj && prevObj.analysisType === analysisType && prevObj.name) ? prevObj.name
+      : (draft.objectiveName ? String(draft.objectiveName).trim() : '');
+
+    var profileObj = { heightCm: heightCm, weightKg: weightKg };
+    if (name) profileObj.name = name;
+    if (hasMeasure) profileObj.measures = measures;
+
+    var objectiveObj = { analysisType: analysisType };
+    if (objName) objectiveObj.name = objName;
+
+    var goalsObj = { kcal: kcal, protein: protein, waterL: waterL };
+    var prevGoals = S.profile && S.profile.goals ? S.profile.goals : null;
+    if (carbs !== undefined) {
+      goalsObj.carbs = carbs;
+    } else if (!isOnboarding && prevGoals && prevGoals.carbs !== null && prevGoals.carbs !== undefined) {
+      goalsObj.carbs = null;
+    }
+    if (fat !== undefined) {
+      goalsObj.fat = fat;
+    } else if (!isOnboarding && prevGoals && prevGoals.fat !== null && prevGoals.fat !== undefined) {
+      goalsObj.fat = null;
+    }
+
+    return {
+      ok: true,
+      errors: {},
+      payload: {
+        completeOnboarding: !!isOnboarding,
+        profile: profileObj,
+        objective: objectiveObj,
+        routine: { strengthPerWeek: strengthPerWeek, cardioPerWeek: cardioPerWeek },
+        goals: goalsObj,
+      },
+    };
+  }
+
+  function ensureProfileDraftFor(mode) {
+    var saved = readProfileDraftLocal();
+    if (saved && saved.draft) {
+      profileDraft = Object.assign(emptyProfileDraft(), saved.draft);
+      if (C.isSubmissionId(saved.submitId)) profileSubmitId = saved.submitId;
+      if (mode === 'onboarding' && saved.step >= 1 && saved.step <= 4) onboardingStep = saved.step;
+      return;
+    }
+    profileDraft = draftFromProfile(S.profile);
+    profileSubmitId = '';
+  }
+
+  function fetchStandaloneProfile(owner, autoOpenOnboarding) {
+    if (!standalone || !owner || !S.catalog || S.catalog.view) return;
+    if (navigator.onLine === false) return;
+    var reqId = ++profileReqSeq;
+    profileState = 'loading';
+    standaloneRequest('profile', 'GET', undefined, owner).then(function (data) {
+      if (reqId !== profileReqSeq || owner !== account) return;
+      if (!data || typeof data !== 'object') {
+        profileState = 'error';
+        return;
+      }
+      S.profile = data;
+      profileState = 'ready';
+      syncCatalogGoalFromProfile();
+      if (S.view === 'food' && S.screen === 'form') syncDailyBalance();
+      renderSessionControls();
+      if (S.screen === 'profile') {
+        if (!profileDraft) ensureProfileDraftFor('profile');
+        renderProfile();
+        return;
+      }
+      if (autoOpenOnboarding &&
+          data.onboarding && data.onboarding.needsOnboarding === true &&
+          data.supportsProfileWrite !== false &&
+          S.screen === 'form' && !S.sheetOpen && !pending && !standaloneBusy && !nutritionSubmitting) {
+        openOnboardingScreen(false);
+      }
+    }).catch(function () {
+      if (reqId !== profileReqSeq || owner !== account) return;
+      profileState = 'error';
+      if (S.screen === 'profile') renderProfile();
+    });
+  }
+
+  function renderSessionControls() {
+    if (!sessionControls) return;
+    if (!account) {
+      sessionControls.replaceChildren();
+      return;
+    }
+    var actions = [];
+    if (!S.catalog || !S.catalog.view) {
+      actions.push(h('button', {
+        type: 'button',
+        class: 'btn-profile-chip' + (S.screen === 'profile' ? ' is-active' : ''),
+        id: 'btn-profile',
+        'aria-pressed': String(S.screen === 'profile'),
+        text: 'Meu perfil',
+        onclick: function () {
+          if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+          if (S.screen === 'profile') showForm();
+          else openProfileScreen();
+        },
+      }));
+    }
+    actions.push(h('button', { type: 'button', class: 'btn-text', text: 'Sair', onclick: logoutStandalone }));
+    sessionControls.replaceChildren(
+      h('span', { class: 'standalone-connection', role: 'status', text: standaloneOffline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino') }),
+      h('div', { class: 'standalone-control-actions' }, actions));
+  }
+
+  function dismissOnboarding() {
+    if (profileSubmitting) return;
+    var owner = account;
+    clearProfileDraftLocal();
+    profileSubmitId = '';
+    onboardingError = '';
+    onboardingErrors = {};
+    if (S.profile && S.profile.onboarding) {
+      S.profile.onboarding = Object.assign({}, S.profile.onboarding, {
+        needsOnboarding: false,
+        dismissed: true,
+      });
+    }
+    if (owner && navigator.onLine !== false) {
+      standaloneRequest('profile/onboarding-dismiss', 'POST', '{}', owner).then(function (res) {
+        if (owner !== account) return;
+        if (res && res.onboarding && S.profile) S.profile.onboarding = res.onboarding;
+      }).catch(function () { /* never block user when offline/failing */ });
+    }
+    showForm();
+    say('idle', 'Sem problemas! Quando quiser configurar, toque em "Meu perfil" no topo.');
+  }
+
+  function openOnboardingScreen(prefillFromCurrent) {
+    if (!standalone || !account || !S.catalog || S.catalog.view) return;
+    stopRest(true);
+    strollStop(true);
+    cancelReview();
+    if (S.sheetOpen) closeSheet();
+    onboardingError = '';
+    onboardingErrors = {};
+    onboardingSuggested = false;
+    if (prefillFromCurrent) {
+      profileDraft = draftFromProfile(S.profile);
+      profileSubmitId = '';
+      onboardingStep = 1;
+    } else {
+      ensureProfileDraftFor('onboarding');
+      if (onboardingStep < 1 || onboardingStep > 4) onboardingStep = 1;
+    }
+    S.screen = 'onboarding';
+    els.tabBar.hidden = true;
+    els.dates.hidden = true;
+    els.review.hidden = true;
+    els.dock.hidden = true;
+    els.view.hidden = false;
+    renderSessionControls();
+    renderOnboarding();
+    if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+    window.scrollTo(0, 0);
+  }
+
+  function openProfileScreen() {
+    if (!standalone || !account || !S.catalog || S.catalog.view) return;
+    stopRest(true);
+    strollStop(true);
+    cancelReview();
+    if (S.sheetOpen) closeSheet();
+    profileError = '';
+    profileErrors = {};
+    profileNotice = '';
+    ensureProfileDraftFor('profile');
+    S.screen = 'profile';
+    els.tabBar.hidden = true;
+    els.dates.hidden = true;
+    els.review.hidden = true;
+    els.dock.hidden = true;
+    els.view.hidden = false;
+    renderSessionControls();
+    if (!S.profile && profileState !== 'loading' && navigator.onLine !== false) {
+      fetchStandaloneProfile(account, false);
+    }
+    renderProfile();
+    window.scrollTo(0, 0);
+  }
+
+  function profileField(opts) {
+    var errText = opts.error || '';
+    var input = h('input', {
+      id: opts.id,
+      class: 'text-input' + (errText ? ' is-bad' : ''),
+      type: opts.type || 'text',
+      inputmode: opts.inputmode || 'decimal',
+      autocomplete: 'off',
+      enterkeyhint: 'done',
+      placeholder: opts.placeholder || '',
+      value: opts.value || '',
+      disabled: !!opts.disabled,
+      'aria-invalid': errText ? 'true' : null,
+      'aria-describedby': errText ? opts.id + '-err' : null,
+      oninput: function () {
+        opts.onChange(input.value);
+      },
+    });
+    return h('div', { class: 'profile-field' },
+      h('label', { class: 'field-label', for: opts.id },
+        h('span', { text: opts.label }),
+        opts.optional ? h('span', { class: 'profile-opt', text: 'opcional' }) : null),
+      h('div', { class: 'profile-input-wrap' },
+        input,
+        opts.unit ? h('span', { class: 'profile-unit', text: opts.unit }) : null),
+      errText ? h('p', { id: opts.id + '-err', class: 'field-error', role: 'alert', text: errText }) : null);
+  }
+
+  function routineStepper(opts) {
+    var errText = opts.error || '';
+    var input = h('input', {
+      id: opts.id,
+      class: 'step-input',
+      type: 'text',
+      inputmode: 'numeric',
+      autocomplete: 'off',
+      enterkeyhint: 'done',
+      value: opts.value || '',
+      placeholder: String(opts.start),
+      disabled: !!opts.disabled,
+      'aria-label': opts.label,
+      'aria-invalid': errText ? 'true' : null,
+      oninput: function () { opts.onChange(input.value); },
+    });
+    function step(sign) {
+      if (opts.disabled) return;
+      input.value = C.stepValue(input.value, sign, PROFILE_LIMITS.ROUTINE_MIN, PROFILE_LIMITS.ROUTINE_MAX, opts.start);
+      haptic('select');
+      opts.onChange(input.value);
+    }
+    return h('div', { class: 'profile-field' },
+      h('label', { class: 'field-label', for: opts.id }, h('span', { text: opts.label })),
+      h('div', { class: 'stepper routine-stepper' + (errText ? ' is-bad' : '') },
+        h('button', { type: 'button', class: 'step-btn', disabled: !!opts.disabled, 'aria-label': 'Diminuir ' + opts.label.toLowerCase(), text: '−', onclick: function () { step(-1); } }),
+        h('span', { class: 'step-field' }, input, h('span', { class: 'step-unit', text: '×/sem' })),
+        h('button', { type: 'button', class: 'step-btn', disabled: !!opts.disabled, 'aria-label': 'Aumentar ' + opts.label.toLowerCase(), text: '+', onclick: function () { step(1); } })),
+      errText ? h('p', { class: 'field-error', role: 'alert', text: errText }) : null);
+  }
+
+  function emberOnboardingLine(step) {
+    if (step === 1) return { mood: 'idle', text: 'Oi! Sou o Ember. Qual é o seu objetivo principal agora?' };
+    if (step === 2) return { mood: 'idle', text: 'Boa! Agora me conta seu peso e altura. Medidas são opcionais.' };
+    if (step === 3) return { mood: 'focused', text: 'Quantos dias por semana você pretende treinar?' };
+    return { mood: 'happy', text: 'Último passo! Confira suas metas diárias e ajuste como preferir.' };
+  }
+
+  function renderOnboarding() {
+    if (S.screen !== 'onboarding') return;
+    if (!profileDraft) ensureProfileDraftFor('onboarding');
+    var d = profileDraft;
+    var step = onboardingStep;
+    var line = emberOnboardingLine(step);
+    syncForm();
+    if (!onboardingError && Object.keys(onboardingErrors).length === 0) {
+      say(line.mood, line.text);
+    }
+
+    var progressBars = [1, 2, 3, 4].map(function (n) {
+      return h('span', { class: 'onboarding-seg' + (n <= step ? ' is-filled' : '') });
+    });
+    var progress = h('div', {
+      class: 'onboarding-progress',
+      role: 'progressbar',
+      'aria-label': 'Progresso da configuração',
+      'aria-valuemin': '1',
+      'aria-valuemax': '4',
+      'aria-valuenow': String(step),
+    },
+      h('div', { class: 'onboarding-progress-head' },
+        h('span', { class: 'onboarding-step-label', text: 'Passo ' + step + ' de 4' }),
+        h('button', {
+          type: 'button',
+          class: 'btn-text onboarding-skip',
+          disabled: profileSubmitting,
+          text: 'Pular por agora',
+          onclick: dismissOnboarding,
+        })),
+      h('div', { class: 'onboarding-bars', 'aria-hidden': 'true' }, progressBars));
+
+    var body = null;
+    if (step === 1) {
+      var opts = objectiveOptionsFor(d);
+      body = h('div', { class: 'onboarding-step-body' },
+        h('h1', { class: 'view-title', text: 'Qual é o seu objetivo?' }),
+        h('p', { class: 'view-sub', text: 'Isso ajuda a ajustar suas metas e a leitura do seu progresso.' }),
+        h('div', { class: 'objective-grid', role: 'group', 'aria-label': 'Objetivo principal' }, opts.map(function (opt) {
+          var selected = d.analysisType === opt.value;
+          return h('button', {
+            type: 'button',
+            class: 'objective-card' + (selected ? ' is-selected' : ''),
+            'aria-pressed': String(selected),
+            'data-objective': opt.value,
+            disabled: profileSubmitting,
+            onclick: function () {
+              d.analysisType = opt.value;
+              d.objectiveName = opt.label;
+              delete onboardingErrors.analysisType;
+              markProfileDraftDirty();
+              saveProfileDraftLocal(1);
+              haptic('select');
+              if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+              renderOnboarding();
+            },
+          },
+            h('strong', { class: 'objective-card-title', text: opt.label }),
+            h('span', { class: 'objective-card-desc', text: opt.desc }));
+        })),
+        onboardingErrors.analysisType ? h('p', { class: 'field-error', role: 'alert', text: onboardingErrors.analysisType }) : null);
+    } else if (step === 2) {
+      body = h('div', { class: 'onboarding-step-body' },
+        h('h1', { class: 'view-title', text: 'Peso e medidas' }),
+        h('p', { class: 'view-sub', text: 'Peso e altura são obrigatórios. Medidas corporais são opcionais.' }),
+        h('div', { class: 'profile-grid-2' },
+          profileField({
+            id: 'ob-weight', label: 'Peso atual', unit: 'kg', placeholder: 'Ex.: 78,5',
+            value: d.weightKg, error: onboardingErrors.weightKg, disabled: profileSubmitting,
+            onChange: function (v) { d.weightKg = v; delete onboardingErrors.weightKg; markProfileDraftDirty(); },
+          }),
+          profileField({
+            id: 'ob-height', label: 'Altura', unit: 'cm', placeholder: 'Ex.: 175',
+            value: d.heightCm, error: onboardingErrors.heightCm, disabled: profileSubmitting,
+            onChange: function (v) { d.heightCm = v; delete onboardingErrors.heightCm; markProfileDraftDirty(); },
+          })),
+        h('div', { class: 'onboarding-measures-head' },
+          h('h2', { class: 'section-title m-0', text: 'Medidas corporais (opcional)' }),
+          h('button', {
+            type: 'button',
+            class: 'btn-text onboarding-skip-measures',
+            disabled: profileSubmitting,
+            text: 'Pular medidas',
+            onclick: function () {
+              MEASURE_FIELDS.forEach(function (pair) { d[pair[0]] = ''; delete onboardingErrors[pair[0]]; });
+              advanceOnboarding();
+            },
+          })),
+        h('div', { class: 'profile-grid-2' }, MEASURE_FIELDS.map(function (pair) {
+          return profileField({
+            id: 'ob-' + pair[0], label: pair[1], unit: 'cm', optional: true, placeholder: '–',
+            value: d[pair[0]], error: onboardingErrors[pair[0]], disabled: profileSubmitting,
+            onChange: function (v) { d[pair[0]] = v; delete onboardingErrors[pair[0]]; markProfileDraftDirty(); },
+          });
+        })));
+    } else if (step === 3) {
+      body = h('div', { class: 'onboarding-step-body' },
+        h('h1', { class: 'view-title', text: 'Rotina semanal' }),
+        h('p', { class: 'view-sub', text: 'Quantas sessões por semana você planeja fazer? (0 a 14)' }),
+        routineStepper({
+          id: 'ob-strength', label: 'Musculação por semana', start: 4,
+          value: d.strengthPerWeek, error: onboardingErrors.strengthPerWeek, disabled: profileSubmitting,
+          onChange: function (v) { d.strengthPerWeek = v; delete onboardingErrors.strengthPerWeek; markProfileDraftDirty(); },
+        }),
+        routineStepper({
+          id: 'ob-cardio', label: 'Cardio por semana', start: 2,
+          value: d.cardioPerWeek, error: onboardingErrors.cardioPerWeek, disabled: profileSubmitting,
+          onChange: function (v) { d.cardioPerWeek = v; delete onboardingErrors.cardioPerWeek; markProfileDraftDirty(); },
+        }));
+    } else {
+      body = h('div', { class: 'onboarding-step-body' },
+        h('h1', { class: 'view-title', text: 'Metas diárias' }),
+        h('p', { class: 'view-sub', text: onboardingSuggested
+          ? 'Pré-preenchemos uma sugestão baseada no seu peso e objetivo — ajuste livremente.'
+          : 'Defina suas metas de calorias, proteína e água. Carbo e gordura são opcionais.' }),
+        h('div', { class: 'profile-grid-2' },
+          profileField({
+            id: 'ob-kcal', label: 'Calorias / dia', unit: 'kcal', placeholder: 'Ex.: 2200',
+            value: d.kcal, error: onboardingErrors.kcal, disabled: profileSubmitting,
+            onChange: function (v) { d.kcal = v; delete onboardingErrors.kcal; markProfileDraftDirty(); },
+          }),
+          profileField({
+            id: 'ob-protein', label: 'Proteína / dia', unit: 'g', placeholder: 'Ex.: 150',
+            value: d.protein, error: onboardingErrors.protein, disabled: profileSubmitting,
+            onChange: function (v) { d.protein = v; delete onboardingErrors.protein; markProfileDraftDirty(); },
+          })),
+        profileField({
+          id: 'ob-water', label: 'Água / dia', unit: 'L', placeholder: 'Ex.: 2,8',
+          value: d.waterL, error: onboardingErrors.waterL, disabled: profileSubmitting,
+          onChange: function (v) { d.waterL = v; delete onboardingErrors.waterL; markProfileDraftDirty(); },
+        }),
+        h('div', { class: 'profile-grid-2' },
+          profileField({
+            id: 'ob-carbs', label: 'Carboidratos', unit: 'g', optional: true, placeholder: 'Opcional',
+            value: d.carbs, error: onboardingErrors.carbs, disabled: profileSubmitting,
+            onChange: function (v) { d.carbs = v; delete onboardingErrors.carbs; markProfileDraftDirty(); },
+          }),
+          profileField({
+            id: 'ob-fat', label: 'Gorduras', unit: 'g', optional: true, placeholder: 'Opcional',
+            value: d.fat, error: onboardingErrors.fat, disabled: profileSubmitting,
+            onChange: function (v) { d.fat = v; delete onboardingErrors.fat; markProfileDraftDirty(); },
+          })));
+    }
+
+    var errBanner = onboardingError
+      ? h('p', { class: 'standalone-profile-error', role: 'alert', text: onboardingError })
+      : null;
+
+    var actions = [];
+    if (step > 1) {
+      actions.push(h('button', {
+        type: 'button',
+        class: 'btn-soft onboarding-back',
+        disabled: profileSubmitting,
+        text: 'Voltar',
+        onclick: function () {
+          onboardingError = '';
+          onboardingErrors = {};
+          onboardingStep = Math.max(1, onboardingStep - 1);
+          saveProfileDraftLocal(onboardingStep);
+          haptic('select');
+          renderOnboarding();
+          window.scrollTo(0, 0);
+        },
+      }));
+    }
+    if (step < 4) {
+      actions.push(h('button', {
+        type: 'button',
+        class: 'btn-primary onboarding-next',
+        disabled: profileSubmitting,
+        text: 'Continuar',
+        onclick: advanceOnboarding,
+      }));
+    } else {
+      actions.push(h('button', {
+        type: 'button',
+        class: 'btn-primary onboarding-submit',
+        disabled: profileSubmitting,
+        'aria-busy': profileSubmitting ? 'true' : null,
+        text: profileSubmitting ? 'Salvando…' : (onboardingError ? 'Tentar novamente' : 'Concluir e salvar'),
+        onclick: function () { submitProfile(true); },
+      }));
+    }
+
+    els.view.replaceChildren(
+      h('section', { class: 'standalone-panel onboarding-panel', 'aria-label': 'Configuração inicial com o Ember' },
+        progress,
+        body,
+        errBanner,
+        h('div', { class: 'onboarding-actions' }, actions)));
+  }
+
+  function advanceOnboarding() {
+    if (profileSubmitting || !profileDraft) return;
+    var check = validateOnboardingStep(profileDraft, onboardingStep);
+    if (!check.ok) {
+      onboardingErrors = check.errors;
+      var firstKey = Object.keys(check.errors)[0];
+      haptic('error');
+      say('alert', check.errors[firstKey]);
+      renderOnboarding();
+      nudge(els.view.querySelector('.onboarding-panel'));
+      return;
+    }
+    onboardingErrors = {};
+    onboardingError = '';
+    onboardingStep = Math.min(4, onboardingStep + 1);
+    if (onboardingStep === 4) {
+      if (applyGoalSuggestionsIfEmpty(profileDraft, false)) {
+        onboardingSuggested = true;
+      }
+    }
+    saveProfileDraftLocal(onboardingStep);
+    haptic('light');
+    if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+    renderOnboarding();
+    window.scrollTo(0, 0);
+  }
+
+  function renderProfile() {
+    if (S.screen !== 'profile') return;
+    if (!profileDraft) ensureProfileDraftFor('profile');
+    var d = profileDraft;
+    var readOnly = !!(S.profile && S.profile.supportsProfileWrite === false);
+    syncForm();
+    if (!profileError && Object.keys(profileErrors).length === 0) {
+      say('idle', readOnly
+        ? 'Seu perfil está em modo somente leitura por enquanto.'
+        : (profileNotice || 'Aqui você pode revisar e atualizar seu perfil e suas metas.'));
+    }
+
+    var head = h('div', { class: 'profile-head' },
+      h('div', {},
+        h('h1', { class: 'view-title', text: 'Meu perfil' }),
+        h('p', { class: 'view-sub', text: readOnly ? 'Visualização dos dados da planilha.' : 'Objetivo, medidas, rotina semanal e metas diárias.' })),
+      h('button', {
+        type: 'button',
+        class: 'btn-soft profile-back-btn',
+        disabled: profileSubmitting,
+        text: 'Voltar',
+        onclick: showForm,
+      }));
+
+    var loadingBanner = (!S.profile && profileState === 'loading')
+      ? h('p', { class: 'hint', role: 'status', text: 'Carregando dados do perfil…' })
+      : null;
+
+    var readOnlyBanner = readOnly
+      ? h('p', { class: 'profile-readonly-notice', role: 'status', text: 'Edição indisponível nesta versão da planilha (@12). Assim que atualizar para @13, você poderá salvar alterações por aqui.' })
+      : null;
+
+    var noticeBanner = profileNotice
+      ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: profileNotice })
+      : null;
+
+    var errBanner = profileError
+      ? h('p', { class: 'standalone-profile-error', role: 'alert', text: profileError })
+      : null;
+
+    var opts = objectiveOptionsFor(d);
+    var objectiveSection = h('div', { class: 'profile-section' },
+      h('h2', { class: 'section-title m-0', text: 'Objetivo' }),
+      h('div', { class: 'objective-grid compact', role: 'group', 'aria-label': 'Objetivo' }, opts.map(function (opt) {
+        var selected = d.analysisType === opt.value;
+        return h('button', {
+          type: 'button',
+          class: 'objective-card' + (selected ? ' is-selected' : ''),
+          'aria-pressed': String(selected),
+          'data-objective': opt.value,
+          disabled: readOnly || profileSubmitting,
+          onclick: function () {
+            d.analysisType = opt.value;
+            d.objectiveName = opt.label;
+            delete profileErrors.analysisType;
+            markProfileDraftDirty();
+            haptic('select');
+            renderProfile();
+          },
+        }, h('strong', { class: 'objective-card-title', text: opt.label }));
+      })),
+      profileErrors.analysisType ? h('p', { class: 'field-error', role: 'alert', text: profileErrors.analysisType }) : null);
+
+    var bodySection = h('div', { class: 'profile-section' },
+      h('h2', { class: 'section-title m-0', text: 'Dados e medidas' }),
+      profileField({
+        id: 'pf-name', label: 'Nome', type: 'text', inputmode: 'text', optional: true, placeholder: 'Seu nome',
+        value: d.name, error: profileErrors.name, disabled: readOnly || profileSubmitting,
+        onChange: function (v) { d.name = v; delete profileErrors.name; markProfileDraftDirty(); },
+      }),
+      h('div', { class: 'profile-grid-2' },
+        profileField({
+          id: 'pf-weight', label: 'Peso atual', unit: 'kg', placeholder: 'Ex.: 80,5',
+          value: d.weightKg, error: profileErrors.weightKg, disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d.weightKg = v; delete profileErrors.weightKg; markProfileDraftDirty(); },
+        }),
+        profileField({
+          id: 'pf-height', label: 'Altura', unit: 'cm', placeholder: 'Ex.: 178',
+          value: d.heightCm, error: profileErrors.heightCm, disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d.heightCm = v; delete profileErrors.heightCm; markProfileDraftDirty(); },
+        })),
+      h('div', { class: 'profile-grid-2' }, MEASURE_FIELDS.map(function (pair) {
+        return profileField({
+          id: 'pf-' + pair[0], label: pair[1], unit: 'cm', optional: true, placeholder: '–',
+          value: d[pair[0]], error: profileErrors[pair[0]], disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d[pair[0]] = v; delete profileErrors[pair[0]]; markProfileDraftDirty(); },
+        });
+      })));
+
+    var routineSection = h('div', { class: 'profile-section' },
+      h('h2', { class: 'section-title m-0', text: 'Rotina semanal' }),
+      routineStepper({
+        id: 'pf-strength', label: 'Musculação por semana', start: 4,
+        value: d.strengthPerWeek, error: profileErrors.strengthPerWeek, disabled: readOnly || profileSubmitting,
+        onChange: function (v) { d.strengthPerWeek = v; delete profileErrors.strengthPerWeek; markProfileDraftDirty(); },
+      }),
+      routineStepper({
+        id: 'pf-cardio', label: 'Cardio por semana', start: 2,
+        value: d.cardioPerWeek, error: profileErrors.cardioPerWeek, disabled: readOnly || profileSubmitting,
+        onChange: function (v) { d.cardioPerWeek = v; delete profileErrors.cardioPerWeek; markProfileDraftDirty(); },
+      }));
+
+    var goalsSection = h('div', { class: 'profile-section' },
+      h('h2', { class: 'section-title m-0', text: 'Metas diárias' }),
+      h('div', { class: 'profile-grid-2' },
+        profileField({
+          id: 'pf-kcal', label: 'Calorias / dia', unit: 'kcal', placeholder: 'Ex.: 2400',
+          value: d.kcal, error: profileErrors.kcal, disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d.kcal = v; delete profileErrors.kcal; markProfileDraftDirty(); },
+        }),
+        profileField({
+          id: 'pf-protein', label: 'Proteína / dia', unit: 'g', placeholder: 'Ex.: 150',
+          value: d.protein, error: profileErrors.protein, disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d.protein = v; delete profileErrors.protein; markProfileDraftDirty(); },
+        })),
+      profileField({
+        id: 'pf-water', label: 'Água / dia', unit: 'L', placeholder: 'Ex.: 3,0',
+        value: d.waterL, error: profileErrors.waterL, disabled: readOnly || profileSubmitting,
+        onChange: function (v) { d.waterL = v; delete profileErrors.waterL; markProfileDraftDirty(); },
+      }),
+      h('div', { class: 'profile-grid-2' },
+        profileField({
+          id: 'pf-carbs', label: 'Carboidratos', unit: 'g', optional: true, placeholder: 'Opcional',
+          value: d.carbs, error: profileErrors.carbs, disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d.carbs = v; delete profileErrors.carbs; markProfileDraftDirty(); },
+        }),
+        profileField({
+          id: 'pf-fat', label: 'Gorduras', unit: 'g', optional: true, placeholder: 'Opcional',
+          value: d.fat, error: profileErrors.fat, disabled: readOnly || profileSubmitting,
+          onChange: function (v) { d.fat = v; delete profileErrors.fat; markProfileDraftDirty(); },
+        })));
+
+    var footerActions = [];
+    if (!readOnly) {
+      footerActions.push(h('button', {
+        type: 'button',
+        class: 'btn-primary profile-save-btn',
+        disabled: profileSubmitting,
+        'aria-busy': profileSubmitting ? 'true' : null,
+        text: profileSubmitting ? 'Salvando perfil…' : (profileError ? 'Tentar novamente' : 'Salvar perfil'),
+        onclick: function () { submitProfile(false); },
+      }));
+      footerActions.push(h('button', {
+        type: 'button',
+        class: 'btn-soft btn-block profile-redo-guide',
+        disabled: profileSubmitting,
+        text: 'Refazer guia com o Ember',
+        onclick: function () { openOnboardingScreen(true); },
+      }));
+    }
+
+    els.view.replaceChildren(
+      h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
+        head,
+        loadingBanner,
+        readOnlyBanner,
+        noticeBanner,
+        errBanner,
+        objectiveSection,
+        bodySection,
+        routineSection,
+        goalsSection,
+        footerActions.length ? h('div', { class: 'standalone-actions' }, footerActions) : null));
+  }
+
+  function submitProfile(isOnboarding) {
+    if (profileSubmitting || !account || !profileDraft) return;
+    if (S.profile && S.profile.supportsProfileWrite === false) return;
+    var built = buildProfilePayload(profileDraft, isOnboarding);
+    if (!built.ok) {
+      if (isOnboarding) {
+        onboardingErrors = built.errors;
+        onboardingError = '';
+      } else {
+        profileErrors = built.errors;
+        profileError = '';
+      }
+      var firstKey = Object.keys(built.errors)[0];
+      haptic('error');
+      say('alert', built.errors[firstKey]);
+      if (isOnboarding) renderOnboarding(); else renderProfile();
+      nudge(els.view.querySelector('.standalone-panel'));
+      return;
+    }
+
+    if (!C.isSubmissionId(profileSubmitId)) {
+      profileSubmitId = C.newSubmissionId();
+    }
+    var bodyObj = Object.assign({ id: profileSubmitId }, built.payload);
+    saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+
+    if (navigator.onLine === false) {
+      var offMsg = 'Sem conexão para salvar o perfil. Seu rascunho foi guardado neste dispositivo; tente novamente quando a internet voltar.';
+      if (isOnboarding) { onboardingError = offMsg; renderOnboarding(); }
+      else { profileError = offMsg; renderProfile(); }
+      haptic('error');
+      say('alert', offMsg);
+      return;
+    }
+
+    var owner = account;
+    setProfileSubmitting(true);
+    if (isOnboarding) {
+      onboardingError = '';
+      onboardingErrors = {};
+      renderOnboarding();
+    } else {
+      profileError = '';
+      profileErrors = {};
+      profileNotice = '';
+      renderProfile();
+    }
+    say('thinking', 'Salvando seu perfil na planilha…');
+
+    standaloneRequest('profile', 'PUT', JSON.stringify(bodyObj), owner).then(function (res) {
+      if (owner !== account) return;
+      setProfileSubmitting(false);
+      if (!res || res.ok !== true) {
+        var uncMsg = 'Não foi possível confirmar o salvamento do perfil. Tente novamente sem alterar os dados.';
+        if (isOnboarding) { onboardingError = uncMsg; renderOnboarding(); }
+        else { profileError = uncMsg; renderProfile(); }
+        haptic('error');
+        say('alert', uncMsg);
+        return;
+      }
+      S.profile = res;
+      profileState = 'ready';
+      profileSubmitId = '';
+      profileDraft = draftFromProfile(res);
+      clearProfileDraftLocal();
+      nutritionCache = { owner: '', raw: null };
+      syncCatalogGoalFromProfile();
+      haptic('success');
+      if (isOnboarding) {
+        onboardingStep = 1;
+        onboardingError = '';
+        onboardingErrors = {};
+        showForm();
+        say('happy', 'Tudo pronto! Seu perfil e suas metas estão salvos.');
+        if (Avatar && Avatar.pulse) Avatar.pulse('celebrate');
+        choreograph('proud');
+      } else {
+        profileError = '';
+        profileErrors = {};
+        profileNotice = 'Perfil salvo na planilha.';
+        renderProfile();
+        say('happy', 'Perfil atualizado na planilha!');
+        if (Avatar && Avatar.pulse) Avatar.pulse('celebrate');
+      }
+    }).catch(function (err) {
+      if (owner !== account) return;
+      setProfileSubmitting(false);
+      if (standAuthFailure(err)) {
+        saveDraft();
+        var snapshot = localRead(sessionKey);
+        lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+        return;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        saveDraft();
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return;
+      }
+      var msg;
+      if (err && err.status === 503 && err.code === 'profile_write_unsupported') {
+        if (S.profile) S.profile.supportsProfileWrite = false;
+        else S.profile = { supportsProfileWrite: false };
+        msg = 'A planilha ainda não suporta edição de perfil (@12). Tente novamente após atualizar para @13.';
+      } else if (err && err.status === 400 && err.code === 'invalid_profile') {
+        profileSubmitId = '';
+        saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+        msg = (Array.isArray(err.errors) && err.errors.length)
+          ? 'Confira os dados informados: ' + err.errors.map(function (e) { return e.message || e; }).join(' · ')
+          : 'Algum campo do perfil está fora do limite permitido. Confira e tente novamente.';
+      } else if (err && err.status === 409) {
+        profileSubmitId = '';
+        saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+        msg = 'Houve um conflito ao salvar o perfil. Tente novamente para gerar uma nova tentativa.';
+      } else if (err && err.status === 422) {
+        profileSubmitId = '';
+        saveProfileDraftLocal(isOnboarding ? onboardingStep : 1);
+        msg = 'A planilha recusou os dados do perfil. Confira os valores e tente novamente.';
+      } else if (navigator.onLine === false) {
+        msg = 'Sem conexão para salvar o perfil. Seu rascunho foi guardado neste dispositivo; tente novamente quando a internet voltar.';
+      } else if (err && err.status === 503) {
+        msg = 'Não foi possível confirmar o salvamento na planilha. Seu rascunho está salvo — toque em "Tentar novamente" sem alterar os dados.';
+      } else {
+        msg = 'Não foi possível salvar o perfil agora. Seu rascunho está guardado — tente novamente.';
+      }
+      if (isOnboarding) { onboardingError = msg; renderOnboarding(); }
+      else { profileError = msg; renderProfile(); }
+      haptic('error');
+      say('alert', msg);
+    });
+  }
+
   function clearStandaloneNutrition() {
     nutritionCache = { owner: '', raw: null };
     nutritionState = 'idle';
@@ -3677,6 +4774,7 @@
     var normalized = C.normalizeCatalog(merged);
     normalized.view = '';
     S.catalog = normalized;
+    syncCatalogGoalFromProfile();
     canonicalizeFoodItems();
   }
 
@@ -4345,6 +5443,7 @@
           error.status = res.status;
           if (data && typeof data.code === 'string') error.code = data.code;
           else if (data && typeof data.error === 'string') error.code = data.error;
+          if (data && Array.isArray(data.errors)) error.errors = data.errors;
           throw error;
         });
       }
@@ -4384,6 +5483,7 @@
     resetExerciseHistoryState();
     clearExerciseHistoryCache();
     clearStandaloneNutrition();
+    clearStandaloneProfile();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -4433,7 +5533,7 @@
   }
 
   function logoutStandalone() {
-    if (standaloneBusy) return;
+    if (standaloneBusy || profileSubmitting) return;
     saveDraft();
     lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
@@ -4493,20 +5593,23 @@
       resetExerciseHistoryState();
       clearExerciseHistoryCache();
       clearStandaloneNutrition();
+      clearStandaloneProfile();
     }
     account = snapshot.account;
     pending = readPending();
     setStandaloneBusy(false);
     standaloneOffline = !!offline;
-    sessionControls.replaceChildren(
-      h('span', { class: 'standalone-connection', role: 'status', text: offline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino') }),
-      h('button', { type: 'button', class: 'btn-text', text: 'Sair', onclick: logoutStandalone }));
+    renderSessionControls();
     els.view.hidden = false;
     els.dock.hidden = false;
     activateCatalog(catalog);
+    syncCatalogGoalFromProfile();
     if (pending) {
       resumeQueue(offline);
     } else restoreRest();
+    if (!offline && navigator.onLine !== false && !catalog.view) {
+      fetchStandaloneProfile(account, true);
+    }
   }
 
   function loadStandalone(signingIn) {

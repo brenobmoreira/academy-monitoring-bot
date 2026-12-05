@@ -1649,3 +1649,248 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 @media (prefers-reduced-motion: reduce) {
   .stroll-skip-pill { transition: none; }
 }
+
+/* Onboarding + Profile (standalone) ---------------------------------------------------- */
+
+.standalone-control-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.btn-profile-chip {
+  min-height: 44px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1.5px var(--line);
+  font-size: 13.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  transition: transform 0.12s ease-out;
+}
+.btn-profile-chip:active { transform: scale(0.96); }
+.btn-profile-chip.is-active,
+.btn-profile-chip[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1.5px var(--accent-line);
+}
+.btn-profile-chip:focus-visible,
+.objective-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.onboarding-panel {
+  margin-top: 10px;
+}
+.onboarding-progress {
+  margin-bottom: 16px;
+}
+.onboarding-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.onboarding-step-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+.onboarding-bars {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.onboarding-seg {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill-strong);
+  transition: background-color 0.2s ease-out;
+}
+.onboarding-seg.is-filled {
+  background: var(--accent);
+}
+.onboarding-step-body .view-title {
+  font-size: 24px;
+}
+.onboarding-step-body .view-sub {
+  margin-bottom: 14px;
+}
+.onboarding-measures-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  margin-bottom: 8px;
+}
+.onboarding-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 18px;
+}
+.onboarding-actions .btn-primary {
+  margin-top: 0;
+  flex: 1 1 auto;
+}
+.onboarding-actions .onboarding-back {
+  flex: 0 0 auto;
+  min-width: 96px;
+}
+
+.objective-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.objective-grid.compact {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.objective-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  min-height: 56px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1.5px var(--line);
+  text-align: left;
+  transition: transform 0.12s ease-out;
+}
+.objective-grid.compact .objective-card {
+  min-height: 46px;
+  padding: 10px 12px;
+}
+.objective-card:active { transform: scale(0.98); }
+.objective-card[aria-pressed="true"],
+.objective-card.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.objective-card:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+.objective-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+.objective-card-desc {
+  font-size: 13px;
+  color: var(--hint);
+  line-height: 1.3;
+}
+.objective-card[aria-pressed="true"] .objective-card-desc {
+  color: var(--text);
+}
+
+.profile-panel {
+  margin-top: 10px;
+}
+.profile-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.profile-head .view-title {
+  font-size: 24px;
+}
+.profile-back-btn {
+  flex: 0 0 auto;
+}
+.profile-section {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.profile-section:first-of-type {
+  margin-top: 10px;
+  padding-top: 0;
+  border-top: 0;
+}
+.profile-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.profile-field {
+  margin-top: 10px;
+}
+.profile-opt {
+  font-weight: 500;
+  color: var(--hint);
+}
+.profile-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.profile-input-wrap .text-input {
+  padding-right: 46px;
+}
+.profile-unit {
+  position: absolute;
+  right: 12px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--hint);
+  pointer-events: none;
+}
+.routine-stepper {
+  grid-template-columns: 48px minmax(0, 1fr) 48px;
+}
+.routine-stepper .step-btn {
+  height: 48px;
+  font-size: 22px;
+}
+.routine-stepper .step-input {
+  font-size: 24px;
+  min-height: 44px;
+}
+.profile-readonly-notice {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--amber-soft);
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+.standalone-profile-error {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--alert-soft);
+  color: var(--alert);
+  font-size: 14px;
+  font-weight: 600;
+}
+@media (max-width: 380px) {
+  .profile-grid-2,
+  .objective-grid.compact {
+    grid-template-columns: 1fr;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn-profile-chip,
+  .objective-card,
+  .onboarding-seg {
+    transition: none;
+  }
+}

@@ -101,6 +101,9 @@
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     drop: '<path d="M12 2.7 6.3 8.4a8 8 0 1 0 11.4 0L12 2.7z"/>',
     swap: '<path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>',
+    volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+    volumeOff: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
   };
   function icon(name) {
     var span = document.createElement('span');
@@ -151,13 +154,35 @@
 
   // Rest state stays separate from drafts and sendData payloads.
   var rest = {
-    active: false, totalMs: 0, endAt: 0, label: '', warned10: false,
-    timer: null, lastShownSec: -1, timeEl: null, labelEl: null,
+    active: false, completed: false, alertActive: false, totalMs: 0, endAt: 0, label: '', warned10: false,
+    timer: null, lastShownSec: -1, timeEl: null, labelEl: null, soundBtn: null, wakeBtn: null,
+    alertEl: null, alertTextEl: null,
   };
   var restStorageKey = 'shape-standalone:rest:v1';
+  var REST_SOUND_KEY = 'shape-rest:sound:v1';
+  var REST_WAKELOCK_KEY = 'shape-rest:wakelock:v1';
   var restPageSuspended = false;
   var restCachedAccount = false;
   var restWriteFailed = false;
+  var restAudioCtx = null;
+  var restWakeLock = null;
+  var restWakeLockPending = false;
+
+  function readRestPref(key, fallback) {
+    if (!storage) return fallback;
+    try {
+      var v = storage.getItem(key);
+      if (v === 'on') return true;
+      if (v === 'off') return false;
+      return fallback;
+    } catch (e) { return fallback; }
+  }
+  function writeRestPref(key, enabled) {
+    if (!storage) return;
+    try { storage.setItem(key, enabled ? 'on' : 'off'); } catch (e) { /* ignore quota/private mode */ }
+  }
+  var restSoundEnabled = readRestPref(REST_SOUND_KEY, true);
+  var restWakeLockEnabled = readRestPref(REST_WAKELOCK_KEY, false);
 
   function syncForm(extra) {
     if (!Avatar || !Avatar.setForm) return;
@@ -345,6 +370,195 @@
     return bar;
   }
 
+  function ensureRestAlert() {
+    if (rest.alertEl || !els.tabBar || !els.tabBar.parentNode) return rest.alertEl;
+    var textEl = h('span', { class: 'rest-alert-text', text: 'Hora da próxima série!' });
+    var dismissBtn = h('button', {
+      type: 'button',
+      class: 'rest-alert-dismiss',
+      'aria-label': 'Dispensar aviso de descanso',
+      text: 'Ok',
+      onclick: function () { clearRestAlert(); },
+    });
+    var alertEl = h('div', {
+      class: 'rest-alert',
+      id: 'rest-alert',
+      role: 'status',
+      'aria-live': 'assertive',
+      hidden: true,
+    }, textEl, dismissBtn);
+    alertEl.hidden = true;
+    els.tabBar.parentNode.insertBefore(alertEl, els.tabBar);
+    rest.alertEl = alertEl;
+    rest.alertTextEl = textEl;
+    return alertEl;
+  }
+
+  function showRestAlert(label) {
+    var alertEl = ensureRestAlert();
+    rest.alertActive = true;
+    if (els.shape && els.shape.classList) els.shape.classList.add('is-rest-done');
+    if (els.shape && els.shape.parentNode && els.shape.parentNode.classList) {
+      els.shape.parentNode.classList.add('is-rest-done');
+    }
+    if (alertEl && rest.alertTextEl) {
+      rest.alertTextEl.textContent = 'Hora da próxima série!' + (label ? ' · ' + label : '');
+      alertEl.hidden = false;
+    }
+  }
+
+  function clearRestAlert() {
+    if (!rest.alertActive) return;
+    rest.alertActive = false;
+    if (els.shape && els.shape.classList) els.shape.classList.remove('is-rest-done');
+    if (els.shape && els.shape.parentNode && els.shape.parentNode.classList) {
+      els.shape.parentNode.classList.remove('is-rest-done');
+    }
+    if (rest.alertEl) rest.alertEl.hidden = true;
+  }
+
+  function getRestAudioContext() {
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (typeof Ctx !== 'function') return null;
+    try {
+      if (!restAudioCtx || restAudioCtx.state === 'closed') restAudioCtx = new Ctx();
+      return restAudioCtx;
+    } catch (e) { return null; }
+  }
+
+  function unlockRestAudio() {
+    if (!restSoundEnabled) return;
+    var ctx = getRestAudioContext();
+    if (!ctx) return;
+    try {
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        var p = ctx.resume();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      }
+    } catch (e) { /* silent fallback */ }
+  }
+
+  function playRestBeep() {
+    if (!restSoundEnabled) return;
+    var ctx = getRestAudioContext();
+    if (!ctx || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function') return;
+    try {
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        var p = ctx.resume();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      }
+      var now = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;
+      var pulses = [
+        { start: now, freq: 880, dur: 0.14 },
+        { start: now + 0.2, freq: 1174.66, dur: 0.18 },
+      ];
+      pulses.forEach(function (tone) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'sine';
+        if (osc.frequency && typeof osc.frequency.setValueAtTime === 'function') {
+          osc.frequency.setValueAtTime(tone.freq, tone.start);
+        } else if (osc.frequency) {
+          osc.frequency.value = tone.freq;
+        }
+        if (gain.gain && typeof gain.gain.setValueAtTime === 'function') {
+          gain.gain.setValueAtTime(0.001, tone.start);
+          if (typeof gain.gain.exponentialRampToValueAtTime === 'function') {
+            gain.gain.exponentialRampToValueAtTime(0.18, tone.start + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, tone.start + tone.dur);
+          } else {
+            gain.gain.setValueAtTime(0.18, tone.start + 0.02);
+            gain.gain.setValueAtTime(0.001, tone.start + tone.dur);
+          }
+        }
+        osc.connect(gain);
+        if (ctx.destination) gain.connect(ctx.destination);
+        osc.start(tone.start);
+        osc.stop(tone.start + tone.dur + 0.01);
+      });
+    } catch (e) { /* silent fallback when Web Audio fails */ }
+  }
+
+  function vibrateRestDone() {
+    if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+    try { navigator.vibrate([180, 90, 180]); } catch (e) { /* ignore unsupported/blocked vibration */ }
+  }
+
+  function supportsWakeLock() {
+    return typeof navigator !== 'undefined' && !!navigator.wakeLock && typeof navigator.wakeLock.request === 'function';
+  }
+
+  function releaseRestWakeLock() {
+    var sentinel = restWakeLock;
+    restWakeLock = null;
+    if (sentinel && typeof sentinel.release === 'function') {
+      try {
+        var p = sentinel.release();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  function acquireRestWakeLock() {
+    if (!rest.active || !restWakeLockEnabled || !supportsWakeLock() || document.hidden || restWakeLock || restWakeLockPending) return;
+    restWakeLockPending = true;
+    try {
+      Promise.resolve(navigator.wakeLock.request('screen')).then(function (sentinel) {
+        restWakeLockPending = false;
+        if (!sentinel) return;
+        if (!rest.active || !restWakeLockEnabled || document.hidden) {
+          if (typeof sentinel.release === 'function') {
+            try {
+              var p = sentinel.release();
+              if (p && typeof p.catch === 'function') p.catch(function () {});
+            } catch (e) { /* ignore */ }
+          }
+          return;
+        }
+        restWakeLock = sentinel;
+        if (typeof sentinel.addEventListener === 'function') {
+          sentinel.addEventListener('release', function () {
+            if (restWakeLock === sentinel) restWakeLock = null;
+          });
+        }
+      }).catch(function () {
+        restWakeLockPending = false;
+      });
+    } catch (e) {
+      restWakeLockPending = false;
+    }
+  }
+
+  function syncRestToggleButtons() {
+    if (rest.soundBtn) {
+      rest.soundBtn.setAttribute('aria-pressed', restSoundEnabled ? 'true' : 'false');
+      rest.soundBtn.setAttribute('aria-label', restSoundEnabled ? 'Som do descanso: ligado' : 'Som do descanso: desligado');
+      rest.soundBtn.replaceChildren(icon(restSoundEnabled ? 'volume' : 'volumeOff'), 'Som');
+    }
+    if (rest.wakeBtn) {
+      rest.wakeBtn.setAttribute('aria-pressed', restWakeLockEnabled ? 'true' : 'false');
+      rest.wakeBtn.setAttribute('aria-label', restWakeLockEnabled ? 'Manter tela acesa: ligado' : 'Manter tela acesa: desligado');
+      rest.wakeBtn.replaceChildren(icon('sun'), 'Tela');
+    }
+  }
+
+  function toggleRestSound() {
+    restSoundEnabled = !restSoundEnabled;
+    writeRestPref(REST_SOUND_KEY, restSoundEnabled);
+    if (restSoundEnabled) unlockRestAudio();
+    syncRestToggleButtons();
+    haptic('select');
+  }
+
+  function toggleRestWakeLock() {
+    restWakeLockEnabled = !restWakeLockEnabled;
+    writeRestPref(REST_WAKELOCK_KEY, restWakeLockEnabled);
+    if (restWakeLockEnabled && rest.active) acquireRestWakeLock();
+    else releaseRestWakeLock();
+    syncRestToggleButtons();
+    haptic('select');
+  }
+
   function clearRestTimer() {
     if (rest.timer !== null) {
       clearTimeout(rest.timer);
@@ -406,6 +620,7 @@
       return;
     }
     rest.active = true;
+    rest.completed = false;
     rest.endAt = Math.min(saved.endAt, nowMs() + saved.totalMs);
     rest.totalMs = saved.totalMs;
     rest.label = saved.label;
@@ -425,6 +640,7 @@
     renderRestBar();
     syncForm();
     syncProgress();
+    acquireRestWakeLock();
     rest.timer = setTimeout(tickRest, 250);
   }
 
@@ -433,6 +649,7 @@
     var cached = localRead(sessionKey);
     restCachedAccount = !!(cached && cached.account === account);
     clearRestTimer();
+    releaseRestWakeLock();
     if (els.restBar) els.restBar.hidden = true;
   }
 
@@ -442,13 +659,29 @@
     if (!rest.timeEl) {
       rest.timeEl = h('b', { class: 'rest-time' });
       rest.labelEl = h('span', { class: 'rest-label' });
+      rest.soundBtn = h('button', {
+        type: 'button',
+        class: 'rest-btn rest-toggle rest-sound',
+        onclick: toggleRestSound,
+      });
+      var controls = [rest.soundBtn];
+      if (supportsWakeLock()) {
+        rest.wakeBtn = h('button', {
+          type: 'button',
+          class: 'rest-btn rest-toggle rest-wakelock',
+          onclick: toggleRestWakeLock,
+        });
+        controls.push(rest.wakeBtn);
+      }
       bar.replaceChildren(
         h('div', { class: 'rest-bar-main' }, icon('clock'), rest.timeEl, rest.labelEl),
         h('div', { class: 'rest-actions' },
           h('button', { type: 'button', class: 'rest-btn rest-minus', 'aria-label': 'Tirar 15 segundos de descanso', text: '−15s', onclick: function () { adjustRest(-C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-plus', 'aria-label': 'Somar 15 segundos de descanso', text: '+15s', onclick: function () { adjustRest(C.REST_LIMITS.STEP); } }),
-          h('button', { type: 'button', class: 'rest-btn rest-skip', text: 'Pular', onclick: function () { stopRest(false); } })));
+          h('button', { type: 'button', class: 'rest-btn rest-skip', text: 'Pular', onclick: function () { stopRest(false); } })),
+        h('div', { class: 'rest-controls' }, controls));
     }
+    syncRestToggleButtons();
     bar.hidden = !rest.active;
     var sec = rest.active ? Math.max(0, Math.ceil((rest.endAt - nowMs()) / 1000)) : 0;
     rest.timeEl.textContent = C.formatRestClock(sec);
@@ -462,24 +695,34 @@
   }
 
   function finishRest() {
+    if (!rest.active || rest.completed) return;
     var label = rest.label;
+    rest.completed = true;
+    rest.active = false;
     writeRestSnapshot(null);
     clearRestTimer();
-    rest.active = false;
+    releaseRestWakeLock();
     rest.lastShownSec = -1;
     if (els.restBar) els.restBar.hidden = true;
     syncForm();
     syncProgress();
+    playRestBeep();
+    vibrateRestDone();
     haptic('success');
     say('happy', 'Descanso acabou! Próxima série' + (label ? ' de ' + label : '') + '.');
+    showRestAlert(label);
     if (Avatar && Avatar.pulse) Avatar.pulse('full');
+    choreograph('milestone');
   }
 
   function stopRest(silent) {
     writeRestSnapshot(null);
+    clearRestAlert();
+    releaseRestWakeLock();
     if (!rest.active && rest.timer === null) return;
     clearRestTimer();
     rest.active = false;
+    rest.completed = false;
     rest.lastShownSec = -1;
     if (els.restBar) els.restBar.hidden = true;
     syncForm();
@@ -490,8 +733,14 @@
     }
   }
 
+  function syncRestClock() {
+    if (!rest.active || restPageSuspended) return;
+    clearRestTimer();
+    tickRest();
+  }
+
   function tickRest() {
-    if (!rest.active) return;
+    if (!rest.active || rest.completed) return;
     var remMs = rest.endAt - nowMs();
     if (remMs <= 0) {
       finishRest();
@@ -512,12 +761,15 @@
 
   function startRest(seconds, label) {
     restPageSuspended = false;
+    clearRestAlert();
+    unlockRestAudio();
     var parsed = Math.round(Number(seconds));
     var sec = Number.isFinite(parsed)
       ? Math.min(C.REST_LIMITS.MAX, Math.max(C.REST_LIMITS.MIN, parsed))
       : C.REST_LIMITS.DEFAULT;
     clearRestTimer();
     rest.active = true;
+    rest.completed = false;
     rest.totalMs = sec * 1000;
     rest.endAt = nowMs() + rest.totalMs;
     rest.label = label || '';
@@ -530,13 +782,15 @@
     renderRestBar();
     syncForm();
     syncRestRing(rest.totalMs);
+    acquireRestWakeLock();
     say('focused', 'Descanso ' + C.formatRestClock(sec) + (rest.label ? ' · ' + rest.label : ''));
     choreograph('focus', els.restBar);
     rest.timer = setTimeout(tickRest, 250);
   }
 
   function adjustRest(deltaSec) {
-    if (!rest.active) return;
+    if (!rest.active || rest.completed) return;
+    unlockRestAudio();
     var now = nowMs();
     var maxMs = C.REST_LIMITS.MAX * 1000;
     var nextRem = Math.min(maxMs, (rest.endAt - now) + deltaSec * 1000);
@@ -820,6 +1074,7 @@
 
   /** After any edit: draft, button label, live errors once they were shown. */
   function changed(structural, options) {
+    clearRestAlert();
     var opts = options || {};
     opts.plan = currentPlan();
     var reaction = S.view === 'workout' && S.workout.session && observedForm === form()
@@ -1070,6 +1325,7 @@
     var headBtn = h('button', {
       type: 'button', class: 'card-head', 'aria-expanded': String(!!card.open), 'aria-controls': bodyId,
       onclick: function () {
+        clearRestAlert();
         strollStop();
         focusedCard = i;
         card.open = !card.open;
@@ -2519,6 +2775,30 @@
   }
 
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
+  var updateGuardListeners = [];
+  function isMutationInFlight() {
+    return !!(sending || standaloneBusy || nutritionSubmitting || (lastSaved && lastSaved.status === 'undoing'));
+  }
+  function notifyUpdateGuard() {
+    var busy = isMutationInFlight();
+    updateGuardListeners.slice().forEach(function (fn) {
+      try { fn(busy); } catch (e) { /* ignore */ }
+    });
+  }
+  function setStandaloneBusy(value) {
+    standaloneBusy = !!value;
+    notifyUpdateGuard();
+  }
+  window.__shapeUpdateGuard = {
+    isBusy: isMutationInFlight,
+    subscribe: function (fn) {
+      if (typeof fn !== 'function') return function () {};
+      updateGuardListeners.push(fn);
+      return function () {
+        updateGuardListeners = updateGuardListeners.filter(function (f) { return f !== fn; });
+      };
+    },
+  };
   var lift = null;     // the review's hand-off animation
 
   var sendTimer = null; // gives up waiting for Telegram to close the app
@@ -2526,6 +2806,7 @@
 
   function endSend() {
     sending = false;
+    notifyUpdateGuard();
     clearTimeout(sendTimer);
     sendTimer = null;
     if (lift) { lift.cancel(); lift = null; }
@@ -2557,6 +2838,7 @@
     var p = r.args ? C.serializePayload(targetView, r.args, id) : null;
     if (!p || !p.ok || p.json !== json) { showForm(); if (targetView === 'water') goWaterReview(); else goReview(); return; }
     sending = true;
+    notifyUpdateGuard();
     syncForm();
     var again = mainHandler;
     setMainActive(false); // off before sendData; back only if it fails
@@ -3345,6 +3627,7 @@
     nutritionGen++;
     nutritionSubmitting = false;
     nutritionStatusNotice = '';
+    notifyUpdateGuard();
   }
 
   function clearNutritionStatusNotice() {
@@ -3533,7 +3816,7 @@
     var endpoint = kind === 'water' ? 'water' : 'meals';
     var retryLabel = kind === 'water' ? 'Salvar água' : 'Salvar refeição';
     nutritionSubmitting = true;
-    standaloneBusy = true;
+    setStandaloneBusy(true);
     nutritionGen++;
     clearNutritionReviewError();
     setMainActive(false);
@@ -3547,7 +3830,7 @@
     standaloneRequest(endpoint, 'POST', p.json, owner).then(function (result) {
       if (owner !== account) return;
       nutritionSubmitting = false;
-      standaloneBusy = false;
+      setStandaloneBusy(false);
       if (els.dockSecondary) els.dockSecondary.disabled = false;
       if (els.dockPrimary) els.dockPrimary.removeAttribute('aria-busy');
 
@@ -3589,7 +3872,7 @@
     }).catch(function (err) {
       if (owner !== account) return;
       nutritionSubmitting = false;
-      standaloneBusy = false;
+      setStandaloneBusy(false);
       if (els.dockSecondary) els.dockSecondary.disabled = false;
       if (els.dockPrimary) els.dockPrimary.removeAttribute('aria-busy');
 
@@ -4093,7 +4376,7 @@
     account = '';
     pending = null;
     lastSaved = null;
-    standaloneBusy = false;
+    setStandaloneBusy(false);
     standaloneOffline = false;
     sessionControls.replaceChildren();
     var input = h('input', {
@@ -4105,7 +4388,7 @@
       e.preventDefault();
       var code = input.value.trim();
       if (!code || standaloneBusy) return;
-      standaloneBusy = true;
+      setStandaloneBusy(true);
       button.disabled = true;
       input.value = '';
       say('thinking', 'Conectando à sua ficha…');
@@ -4128,13 +4411,13 @@
     if (standaloneBusy) return;
     saveDraft();
     lockStandalone('Sessão encerrada neste dispositivo.', true);
-    standaloneBusy = true;
+    setStandaloneBusy(true);
     var submitBtn = els.view.querySelector('.standalone-login button');
     if (submitBtn) submitBtn.disabled = true;
     standaloneRequest('session', 'DELETE').catch(function () {
       if (!account) say('idle', 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.');
     }).then(function () {
-      standaloneBusy = false;
+      setStandaloneBusy(false);
       if (submitBtn) submitBtn.disabled = false;
     });
   }
@@ -4188,7 +4471,7 @@
     }
     account = snapshot.account;
     pending = readPending();
-    standaloneBusy = false;
+    setStandaloneBusy(false);
     standaloneOffline = !!offline;
     sessionControls.replaceChildren(
       h('span', { class: 'standalone-connection', role: 'status', text: offline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino') }),
@@ -4392,27 +4675,29 @@
       renderStandaloneSavedResult();
       return;
     }
-    standaloneBusy = true;
     lastSaved.status = 'undoing';
+    setStandaloneBusy(true);
     lastSaved.error = '';
     renderStandaloneSavedResult();
     standaloneRequest('workouts/' + encodeURIComponent(id) + '/undo', 'POST', '{}', owner).then(function (result) {
       if (owner !== account || !lastSaved || lastSaved.id !== id) return;
-      standaloneBusy = false;
       if (result && result.status === 'undone') {
         clearExerciseHistoryCache();
         lastSaved.status = 'undone';
         lastSaved.error = '';
+        setStandaloneBusy(false);
         renderStandaloneSavedResult();
         refreshStandaloneCatalog(owner);
         return;
       }
       lastSaved.status = 'saved';
       lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
+      setStandaloneBusy(false);
       renderStandaloneSavedResult();
     }).catch(function (err) {
       if (owner !== account || !lastSaved || lastSaved.id !== id) return;
-      standaloneBusy = false;
+      lastSaved.status = 'saved';
+      setStandaloneBusy(false);
       if (standAuthFailure(err)) {
         var snapshot = localRead(sessionKey);
         lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
@@ -4621,10 +4906,10 @@
     stopRest(true);
     var owner = account;
     var id = pending.id;
-    standaloneBusy = true;
+    setStandaloneBusy(true);
     function ownsRequest() {
       if (owner !== account || !pending || pending.id !== id) return false;
-      standaloneBusy = false;
+      setStandaloneBusy(false);
       if (readEntry(pendingStorageKey(pending))) return true;
       // A sibling already resolved this item while our request was in flight.
       pending = null;
@@ -4669,6 +4954,7 @@
   /* render / init ---------------------------------------------------------------------------- */
 
   function render() {
+    clearRestAlert();
     strollStop(true);
     cancelReview(); // navigation (tab, date, restore) drops a review being prepared
     S.reviewView = '';
@@ -4751,16 +5037,24 @@
     ensureVoiceEls();
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
+        releaseRestWakeLock();
         if (voiceCtrl) voiceCtrl.hide();
       } else if (rest.active && !restPageSuspended) {
-        clearRestTimer();
-        tickRest();
+        syncRestClock();
+        acquireRestWakeLock();
       }
     });
     if (window.addEventListener) {
+      window.addEventListener('focus', function () {
+        if (!document.hidden && rest.active && !restPageSuspended) {
+          syncRestClock();
+          acquireRestWakeLock();
+        }
+      });
       window.addEventListener('pagehide', function () {
         if (standalone) suspendRest();
         else stopRest(true);
+        releaseRestWakeLock();
         if (voiceCtrl) voiceCtrl.hide();
         mmOnStream(null); // deterministic meter cleanup
       });

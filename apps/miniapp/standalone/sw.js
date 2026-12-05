@@ -23,7 +23,14 @@ self.addEventListener('install', (event) => {
   )));
 });
 
-// Default activation waits for clients of the previous worker to close.
+// Default activation waits for clients of the previous worker to close,
+// unless the client explicitly asks this waiting worker to take over.
+self.addEventListener('message', (event) => {
+  if (event && event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(caches.keys().then((keys) => Promise.all(keys
     .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)

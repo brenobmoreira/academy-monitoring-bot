@@ -243,6 +243,7 @@ def test_put_profile_validation_auth_and_origin(setup):
             {"unknown": 1},
             {"profile": {"weightKg": 20}},
             {"profile": {"heightCm": 99}},
+            {"profile": {"heightCm": 10**400}},
             {"profile": {"weightKg": True}},
             {"profile": {"measures": {"waistCm": 0}}},
             {"objective": {"analysisType": "invalido"}},
@@ -316,27 +317,62 @@ def test_put_profile_upstream_errors(setup):
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
         headers = auth_headers(client, sheet)
 
-        # Legacy @12 sheet refuses profile.upsert with unknown_op -> 503
+        # Legacy @12 sheet refuses profile.upsert with unknown_op -> 503, and does NOT lock the id
         sheet.upsert_response = {
             "ok": False,
             "writeState": "none",
             "errors": [{"path": "op", "code": "unknown_op", "message": "unknown"}],
         }
-        r = client.put("/api/profile", json={"goals": {"waterL": 3.0}}, headers=headers)
+        r = client.put(
+            "/api/profile",
+            json={"id": "retry-after-v12", "goals": {"waterL": 3.0}},
+            headers=headers,
+        )
         assert r.status_code == 503
         assert r.json()["code"] == "profile_write_unsupported"
 
-        # Network unavailable (not_committed) -> 502
+        # Once Apps Script upgrades to @13, retrying the same id succeeds (200 saved)
         sheet.upsert_response = {
-            "ok": False,
-            "writeState": "none",
-            "errors": [{"path": "", "code": "unavailable", "message": "down"}],
+            "ok": True,
+            "result": {**CONFIGURED_PROFILE, "changed": {"config": ["routine.waterGoalL"]}},
         }
-        r = client.put("/api/profile", json={"goals": {"waterL": 3.0}}, headers=headers)
-        assert r.status_code == 502
-        assert r.json()["code"] == "profile_unavailable"
+        r_after_upgrade = client.put(
+            "/api/profile",
+            json={"id": "retry-after-v12", "goals": {"waterL": 3.0}},
+            headers=headers,
+        )
+        assert r_after_upgrade.status_code == 200
+        assert r_after_upgrade.json()["status"] == "saved"
 
-        # Uncertain outcome -> 503 and durable on retry with same id
+        # Transient unauthorized / unavailable (not_committed) -> 502 and does NOT lock the id
+        for transient_code in ("unauthorized", "unavailable"):
+            sheet.upsert_response = {
+                "ok": False,
+                "writeState": "none",
+                "errors": [{"path": "", "code": transient_code, "message": "transient"}],
+            }
+            sub_id = f"retry-{transient_code}"
+            r_err = client.put(
+                "/api/profile",
+                json={"id": sub_id, "goals": {"waterL": 3.0}},
+                headers=headers,
+            )
+            assert r_err.status_code == 502
+            assert r_err.json()["code"] == "profile_unavailable"
+
+            sheet.upsert_response = {
+                "ok": True,
+                "result": {**CONFIGURED_PROFILE, "changed": {"config": ["routine.waterGoalL"]}},
+            }
+            r_ok = client.put(
+                "/api/profile",
+                json={"id": sub_id, "goals": {"waterL": 3.0}},
+                headers=headers,
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["status"] == "saved"
+
+        # Uncertain outcome -> 503; retry with same id + payload resends same requestId and reconciles
         sheet.upsert_response = {
             "ok": False,
             "writeState": "unknown",
@@ -349,14 +385,30 @@ def test_put_profile_upstream_errors(setup):
         )
         assert r.status_code == 503
         assert r.json()["status"] == "uncertain"
-        calls_before = len(sheet.upserts)
-        r_retry = client.put(
+        first_req_id = sheet.upserts[-1][1]
+
+        # Conflicting payload with same id while uncertain -> 409 submission_conflict
+        r_conflict = client.put(
+            "/api/profile",
+            json={"id": "uncertain-id-1234", "goals": {"waterL": 4.0}},
+            headers=headers,
+        )
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["code"] == "submission_conflict"
+
+        # Retry with same id + same payload reconciles with the sheet using the exact same requestId
+        sheet.upsert_response = {
+            "ok": True,
+            "result": {**CONFIGURED_PROFILE, "deduplicated": True, "changed": {"config": []}},
+        }
+        r_reconciled = client.put(
             "/api/profile",
             json={"id": "uncertain-id-1234", "goals": {"waterL": 3.0}},
             headers=headers,
         )
-        assert r_retry.status_code == 503
-        assert len(sheet.upserts) == calls_before
+        assert r_reconciled.status_code == 200
+        assert r_reconciled.json()["status"] == "saved"
+        assert sheet.upserts[-1][1] == first_req_id
 
 
 def test_onboarding_dismiss_persists_without_sheet_write_and_clears_on_complete(setup):

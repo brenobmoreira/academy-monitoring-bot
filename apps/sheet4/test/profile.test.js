@@ -333,3 +333,155 @@ test('profile.upsert rejects invalid inputs before writing anything', () => {
   assert.equal(ctx.Objectives.list().length, 0);
   assert.equal(ctx.Goals.list().length, 0);
 });
+
+test('profile.upsert preserves existing Objective and Goal metadata when opening new versions (#1)', () => {
+  const ctx = setup({
+    tabs: {
+      objectives: [
+        {
+          id: 'O001',
+          name: 'Recomposição corporal',
+          analysisType: 'recomposicao',
+          start: '2026-09-15',
+          status: 'Vigente',
+          expectation: 'Perder gordura mantendo força',
+          weightRateMinPct: -0.4,
+          weightRateMaxPct: 0.1,
+          goal: 'M001',
+          plan: 'F002',
+          reviewer: 'Nutricionista',
+          notes: 'Fase inicial com foco em técnica',
+        },
+      ],
+      goals: [
+        {
+          id: 'M001',
+          objective: 'O001',
+          start: '2026-09-15',
+          status: 'Vigente',
+          kcal: 2400,
+          protein: 150,
+          proteinMin: 140,
+          proteinMax: 165,
+          fat: 65,
+          carbs: 303.75,
+          fiber: 30,
+          kcalTolerance: 0.08,
+          fatTolerance: 0.12,
+          strengthPerWeek: 4,
+          cardioPerWeek: 2,
+          activitiesPerWeek: 1,
+          stepsPerDay: 9000,
+          reviewer: 'Nutricionista',
+        },
+      ],
+    },
+    config: { 'client.reviewer': 'Outro Revisor' },
+  });
+
+  // Update only kcal on a later date -> M002 preserves all other Goal fields
+  const rGoal = ok(ctx.api('profile.upsert', { goals: { kcal: 2250 } }));
+  assert.equal(rGoal.changed.goal, 'created');
+  const m2 = ctx.Goals.get('M002').fields;
+  assert.equal(m2.kcal, 2250);
+  assert.equal(m2.protein, 150);
+  assert.equal(m2.proteinMin, 140);
+  assert.equal(m2.proteinMax, 165);
+  assert.equal(m2.fat, 65);
+  assert.equal(m2.fiber, 30);
+  assert.equal(m2.stepsPerDay, 9000);
+  assert.equal(m2.activitiesPerWeek, 1);
+  assert.equal(m2.kcalTolerance, 0.08);
+  assert.equal(m2.fatTolerance, 0.12);
+  assert.equal(m2.reviewer, 'Nutricionista');
+
+  // Update objective on a later date -> O002 preserves expectation, weightRate*, plan, notes, reviewer
+  const rObj = ok(ctx.api('profile.upsert', { objective: { analysisType: 'deficit' } }));
+  assert.equal(rObj.changed.objective, 'created');
+  const o2 = ctx.Objectives.get('O002').fields;
+  assert.equal(o2.analysisType, 'deficit');
+  assert.equal(o2.expectation, 'Perder gordura mantendo força');
+  assert.equal(o2.weightRateMinPct, -0.4);
+  assert.equal(o2.weightRateMaxPct, 0.1);
+  assert.equal(o2.plan, 'F002');
+  assert.equal(o2.notes, 'Fase inicial com foco em técnica');
+  assert.equal(o2.reviewer, 'Nutricionista');
+  assert.deepEqual(plain(ctx.Objectives.validate()), []);
+  assert.deepEqual(plain(ctx.Goals.validate()), []);
+});
+
+test('invalid routine.waterGoalL cell text does not break phase.get, catalog or profile.get (#2)', () => {
+  const ctx = setup({
+    tabs: configuredTabs(),
+    config: {
+      'client.name': 'Luan',
+      'routine.waterGoalL': '2,5 L',
+    },
+  });
+  const phase = ok(ctx.api('phase.get', { date: '2026-10-20' }));
+  assert.equal(phase.goal.waterL, null);
+  const cat = ok(ctx.api('catalog', {}));
+  assert.equal(cat.phase.goal.waterL, null);
+  const prof = ok(ctx.api('profile.get', {}));
+  assert.equal(prof.goals.waterL, null);
+
+  // Overwriting the invalid cell with a valid value succeeds
+  const fixed = ok(ctx.api('profile.upsert', { goals: { waterL: 2.5 } }));
+  assert.equal(fixed.goals.waterL, 2.5);
+});
+
+test('same-day edit preserves existing reason when reason is omitted (#5)', () => {
+  const ctx = setup({
+    tabs: {
+      objectives: [
+        {
+          id: 'O001',
+          name: 'Déficit',
+          analysisType: 'deficit',
+          start: '2026-10-20',
+          status: 'Vigente',
+          reason: 'Motivo original da fase',
+        },
+      ],
+      goals: [
+        {
+          id: 'M001',
+          objective: 'O001',
+          start: '2026-10-20',
+          status: 'Vigente',
+          kcal: 2100,
+          protein: 150,
+          reason: 'Motivo original da meta',
+        },
+      ],
+    },
+  });
+
+  const res = ok(ctx.api('profile.upsert', {
+    objective: { analysisType: 'recomposicao' },
+    goals: { kcal: 2300, protein: 155 },
+  }));
+  assert.equal(res.changed.objective, 'updated');
+  assert.equal(res.changed.goal, 'updated');
+  assert.equal(ctx.Objectives.get('O001').fields.reason, 'Motivo original da fase');
+  assert.equal(ctx.Goals.get('M001').fields.reason, 'Motivo original da meta');
+});
+
+test('measures saved in the same profile.upsert are stamped with the newly opened objective (#6)', () => {
+  const ctx = setup({ tabs: configuredTabs() });
+  const stampedDuringSave = [];
+  const origSave = ctx.Measures.save;
+  ctx.Measures.save = (date, fields) => {
+    const row = origSave(date, fields);
+    stampedDuringSave.push(ctx.Measures.on(date).objective);
+    return row;
+  };
+
+  const res = ok(ctx.api('profile.upsert', {
+    objective: { analysisType: 'ganho_controlado' },
+    profile: { measures: { waistCm: 81.5 } },
+  }));
+  assert.equal(res.objective.id, 'O002');
+  assert.deepEqual(stampedDuringSave, ['O002']);
+  assert.equal(ctx.Measures.on('2026-10-20').objective, 'O002');
+});

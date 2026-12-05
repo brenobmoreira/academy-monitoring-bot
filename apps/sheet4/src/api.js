@@ -871,7 +871,7 @@ const SheetApi = {
       objective.weeks = Math.floor((objective.days - 1) / 7) + 1;
     }
     const goal = g ? SheetApi.pick_(Object.assign({}, g.fields, { id: g.id, start: g.start, end: g.end, status: g.status }), SheetApi.GOAL_KEYS) : null;
-    if (goal) goal.waterL = Config.get('routine.waterGoalL');
+    if (goal) goal.waterL = SheetApi.waterGoalL_();
     const plan = p ? {
       id: p.id, start: Dates.key(p.start), end: p.end ? Dates.key(p.end) : null, status: p.status,
       sessions: Sessions.planSessions(date), trainingPhase: Sessions.phaseOn(date, p),
@@ -1094,6 +1094,26 @@ const SheetApi = {
   /* profile --------------------------------------------------------------------------------------- */
 
   PROFILE_MEASURE_KEYS: ['waistCm', 'hipCm', 'chestCm', 'armCm', 'thighCm'],
+  OBJECTIVE_SKIP_INHERIT: ['id', 'start', 'end', 'status'],
+  GOAL_SKIP_INHERIT: ['id', 'start', 'end', 'status', 'bmr', 'bmrMethod', 'activityFactor', 'tdee'],
+
+  waterGoalL_() {
+    try {
+      return Config.get('routine.waterGoalL');
+    } catch (err) {
+      return null;
+    }
+  },
+
+  inheritVersionFields_(tabId, fields, skipKeys) {
+    const out = {};
+    if (!fields) return out;
+    Tabs.columns(tabId).forEach((col) => {
+      if (skipKeys.indexOf(col.key) >= 0) return;
+      if (fields[col.key] !== undefined && fields[col.key] !== null) out[col.key] = fields[col.key];
+    });
+    return out;
+  },
 
   latestMeasures_() {
     if (!SheetApi.has_('measures')) return null;
@@ -1114,7 +1134,7 @@ const SheetApi = {
     const startWeightKg = Config.get('client.startWeightKg');
     const cfgStrength = Config.get('routine.strengthPerWeek');
     const cfgCardio = Config.get('routine.cardioPerWeek');
-    const waterL = Config.get('routine.waterGoalL');
+    const waterL = SheetApi.waterGoalL_();
     const objective = phase.objective ? {
       id: phase.objective.id,
       name: phase.objective.name,
@@ -1155,7 +1175,13 @@ const SheetApi = {
     const changed = { config: [], objective: null, goal: null, diary: false, measures: false };
     const setConfigIfChanged = (key, value) => {
       if (value === undefined) return;
-      if (!Tabs.sameCell(Config.get(key), value)) {
+      let cur;
+      try {
+        cur = Config.get(key);
+      } catch (err) {
+        cur = undefined;
+      }
+      if (cur === undefined || !Tabs.sameCell(cur, value)) {
         Config.set(key, value);
         changed.config.push(key);
       }
@@ -1172,14 +1198,6 @@ const SheetApi = {
       if (v.profile.weightKg !== undefined) {
         const diaryRes = Diary.save(v.date, { weightKg: v.profile.weightKg });
         if (diaryRes.changed.length) changed.diary = true;
-      }
-      if (v.profile.measures) {
-        const before = Measures.on(v.date);
-        Measures.save(v.date, v.profile.measures);
-        const after = Measures.on(v.date);
-        if (!before || Object.keys(v.profile.measures).some((k) => !Tabs.sameCell(before[k], after ? after[k] : null))) {
-          changed.measures = true;
-        }
       }
     }
 
@@ -1213,25 +1231,38 @@ const SheetApi = {
       const sameName = beforeObj && (v.objective.name === undefined || String(beforeObj.fields.name || '').trim() === nextName);
       if (!beforeObj || !sameType || !sameName) {
         const latestObj = Objectives.latest();
-        const reason = v.objective.reason || 'Perfil atualizado no app';
         if (beforeObj && latestObj && beforeObj.id === latestObj.id && Dates.sameDay(beforeObj.start, day)) {
-          Tabs.update('objectives', beforeObj.rows[0]._row, {
+          const objPatch = {
             analysisType: v.objective.analysisType,
             name: nextName,
-            reason,
-          });
+          };
+          if (v.objective.reason !== undefined) objPatch.reason = v.objective.reason;
+          Tabs.update('objectives', beforeObj.rows[0]._row, objPatch);
           changed.objective = 'updated';
         } else {
-          const objFields = {
+          const inheritedObj = SheetApi.inheritVersionFields_(
+            'objectives',
+            beforeObj ? beforeObj.fields : null,
+            SheetApi.OBJECTIVE_SKIP_INHERIT,
+          );
+          const objFields = Object.assign(inheritedObj, {
             name: nextName,
             analysisType: v.objective.analysisType,
-            reason,
-            reviewer: Config.get('client.reviewer') || null,
-            strengthPerWeek: Config.get('routine.strengthPerWeek'),
-            cardioPerWeek: Config.get('routine.cardioPerWeek'),
-          };
-          if (beforeGoal) objFields.goal = beforeGoal.id;
-          if (beforePlan) objFields.plan = beforePlan.id;
+            reason: v.objective.reason || 'Perfil atualizado no app',
+          });
+          if (v.routine && v.routine.strengthPerWeek !== undefined) {
+            objFields.strengthPerWeek = v.routine.strengthPerWeek;
+          } else if (objFields.strengthPerWeek === undefined) {
+            objFields.strengthPerWeek = Config.get('routine.strengthPerWeek');
+          }
+          if (v.routine && v.routine.cardioPerWeek !== undefined) {
+            objFields.cardioPerWeek = v.routine.cardioPerWeek;
+          } else if (objFields.cardioPerWeek === undefined) {
+            objFields.cardioPerWeek = Config.get('routine.cardioPerWeek');
+          }
+          if (objFields.reviewer === undefined) objFields.reviewer = Config.get('client.reviewer') || null;
+          if (objFields.goal === undefined && beforeGoal) objFields.goal = beforeGoal.id;
+          if (objFields.plan === undefined && beforePlan) objFields.plan = beforePlan.id;
           const opened = Objectives.open(objFields, day);
           activeObjId = opened.id;
           createdObjRow = opened.rows[0];
@@ -1279,7 +1310,6 @@ const SheetApi = {
 
       if (!sameGoal) {
         const latestGoal = Goals.latest();
-        const reason = (v.objective && v.objective.reason) || 'Perfil atualizado no app';
         if (beforeGoal && latestGoal && beforeGoal.id === latestGoal.id && Dates.sameDay(beforeGoal.start, day)) {
           const patch = {
             kcal: nextKcal,
@@ -1288,13 +1318,18 @@ const SheetApi = {
             carbs: nextCarbs,
             strengthPerWeek: nextStrength,
             cardioPerWeek: nextCardio,
-            reason,
           };
+          if (v.objective && v.objective.reason !== undefined) patch.reason = v.objective.reason;
           if (activeObjId) patch.objective = activeObjId;
           Tabs.update('goals', beforeGoal.rows[0]._row, patch);
           changed.goal = 'updated';
         } else {
-          const goalFields = {
+          const inheritedGoal = SheetApi.inheritVersionFields_(
+            'goals',
+            beforeGoal ? beforeGoal.fields : null,
+            SheetApi.GOAL_SKIP_INHERIT,
+          );
+          const goalFields = Object.assign(inheritedGoal, {
             objective: activeObjId,
             kcal: nextKcal,
             protein: nextProtein,
@@ -1302,9 +1337,9 @@ const SheetApi = {
             carbs: nextCarbs,
             strengthPerWeek: nextStrength,
             cardioPerWeek: nextCardio,
-            reason,
-            reviewer: Config.get('client.reviewer') || null,
-          };
+            reason: (v.objective && v.objective.reason) || 'Perfil atualizado no app',
+          });
+          if (goalFields.reviewer === undefined) goalFields.reviewer = Config.get('client.reviewer') || null;
           const weightArg = v.profile && v.profile.weightKg !== undefined ? v.profile.weightKg : undefined;
           const opened = Goals.open(goalFields, day, { weightKg: weightArg });
           if (v.goals.carbs !== undefined) {
@@ -1321,6 +1356,15 @@ const SheetApi = {
 
     if (createdObjRow && activeGoalId && activeGoalId !== beforeIds.goal) {
       Tabs.update('objectives', createdObjRow, { goal: activeGoalId });
+    }
+
+    if (v.profile && v.profile.measures) {
+      const before = Measures.on(v.date);
+      Measures.save(v.date, v.profile.measures);
+      const after = Measures.on(v.date);
+      if (!before || Object.keys(v.profile.measures).some((k) => !Tabs.sameCell(before[k], after ? after[k] : null))) {
+        changed.measures = true;
+      }
     }
 
     if (changed.objective || changed.goal) {

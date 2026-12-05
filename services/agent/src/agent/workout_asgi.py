@@ -156,7 +156,7 @@ class Journal:
                 CREATE TABLE IF NOT EXISTS profile_writes (
                     id TEXT PRIMARY KEY,
                     digest TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('saved', 'uncertain', 'rejected')),
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'saved', 'uncertain', 'rejected')),
                     response_json TEXT
                 );
             """)
@@ -324,9 +324,10 @@ class Journal:
         self, submission: str, digest: str
     ) -> tuple[str, bool, dict[str, Any] | None] | None:
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if db.execute(
                 "INSERT OR IGNORE INTO profile_writes(id, digest, status, response_json) "
-                "VALUES (?, ?, 'uncertain', NULL)",
+                "VALUES (?, ?, 'pending', NULL)",
                 (submission, digest),
             ).rowcount:
                 return None
@@ -334,8 +335,17 @@ class Journal:
                 "SELECT digest, status, response_json FROM profile_writes WHERE id = ?",
                 (submission,),
             ).fetchone()
+            if recorded != digest:
+                return status, False, None
+            if status == "uncertain":
+                reclaimed = db.execute(
+                    "UPDATE profile_writes SET status = 'pending' WHERE id = ? AND status = 'uncertain'",
+                    (submission,),
+                ).rowcount
+                if reclaimed:
+                    return None
             saved = json.loads(raw_resp) if isinstance(raw_resp, str) and raw_resp else None
-            return status, recorded == digest, saved
+            return status, True, saved
 
     def finish_profile_write(
         self, submission: str, status: str, response: dict[str, Any] | None = None
@@ -350,6 +360,10 @@ class Journal:
                 "UPDATE profile_writes SET status = ?, response_json = ? WHERE id = ?",
                 (status, encoded, submission),
             )
+
+    def release_profile_write(self, submission: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM profile_writes WHERE id = ? AND status = 'pending'", (submission,))
 
 
 class RequestError(Exception):
@@ -688,7 +702,12 @@ async def workout_status(request: Request) -> JSONResponse:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
 
 
 def _is_unknown_op_response(response: dict[str, Any]) -> bool:
@@ -1128,7 +1147,7 @@ async def put_profile(request: Request) -> JSONResponse:
                 return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
             if status == "saved" and isinstance(saved_response, dict):
                 return _json(saved_response)
-            if status == "uncertain":
+            if status in ("uncertain", "pending"):
                 return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
             return _reject(422, "sheet_rejected")
 
@@ -1138,23 +1157,31 @@ async def put_profile(request: Request) -> JSONResponse:
         response = await sheet.profile_upsert(sheet_payload, request_id=request_id)
     except Exception as exc:
         log.warning("Shape pilot profile write failed: %s", describe(exc))
+        if submission_id is not None:
+            await run_in_threadpool(journal.finish_profile_write, submission_id, "uncertain")
         return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
 
     outcome = write_outcome(response)
     if outcome == "uncertain":
+        if submission_id is not None:
+            await run_in_threadpool(journal.finish_profile_write, submission_id, "uncertain")
         return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
     if outcome == "not_committed":
+        codes = _response_error_codes(response)
+        if codes & {"unknown_op", "unauthorized", "unavailable"}:
+            if submission_id is not None:
+                await run_in_threadpool(journal.release_profile_write, submission_id)
+            if "unknown_op" in codes:
+                return _reject(503, "profile_write_unsupported")
+            return _reject(502, "profile_unavailable")
         if submission_id is not None:
             await run_in_threadpool(journal.finish_profile_write, submission_id, "rejected")
-        codes = _response_error_codes(response)
-        if "unknown_op" in codes:
-            return _reject(503, "profile_write_unsupported")
-        if "unavailable" in codes:
-            return _reject(502, "profile_unavailable")
         return _reject(422, "sheet_rejected")
 
     result = response.get("result")
     if not isinstance(result, dict):
+        if submission_id is not None:
+            await run_in_threadpool(journal.finish_profile_write, submission_id, "uncertain")
         return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
 
     normalized = _normalize_profile_payload(result, today.isoformat())

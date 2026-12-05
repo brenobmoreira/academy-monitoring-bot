@@ -7,6 +7,7 @@ import sqlite3
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
@@ -855,9 +856,9 @@ def test_sqlite_v1_to_v2_migration_runs_inside_atomic_transaction(
         def __init__(self, inner: sqlite3.Connection) -> None:
             self._inner = inner
 
-        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
             observed.append((sql.strip(), bool(self._inner.in_transaction)))
-            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+            return self._inner.execute(sql, *args, **kwargs)
 
         def __getattr__(self, name: str) -> object:
             return getattr(self._inner, name)

@@ -58,6 +58,35 @@ class BackupTest(unittest.TestCase):
             with closing(sqlite3.connect(snapshot)) as db:
                 self.assertEqual(db.execute("SELECT singleton FROM account").fetchall(), [(1,)])
 
+    def test_snapshot_of_multiuser_schema_empty_and_populated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "multiuser.sqlite3"
+            dest = Path(tmp) / "backups"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE users(id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL)")
+                db.commit()
+                # Empty users table is valid in multi-user schema
+                snap1 = backup(source, dest)
+                with closing(sqlite3.connect(snap1)) as restored:
+                    self.assertEqual(restored.execute("SELECT COUNT(*) FROM users").fetchone(), (0,))
+                # Populated users table
+                db.execute("INSERT INTO users VALUES ('u1', 'luan')")
+                db.commit()
+                snap2 = backup(source, dest)
+                with closing(sqlite3.connect(snap2)) as restored:
+                    self.assertEqual(restored.execute("SELECT slug FROM users").fetchall(), [("luan",)])
+
+    def test_unknown_schema_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "other.sqlite3"
+            dest = Path(tmp) / "backups"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("CREATE TABLE unrelated(x INTEGER)")
+                db.commit()
+            with self.assertRaises(ValueError):
+                backup(source, dest)
+
 
 if __name__ == "__main__":
     unittest.main()

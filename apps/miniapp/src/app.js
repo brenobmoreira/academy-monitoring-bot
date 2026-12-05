@@ -3867,6 +3867,7 @@
     } else {
       localWrite(profileDraftKey('onboarding'), null);
       localWrite(profileDraftKey('profile'), null);
+      localWrite('shape-standalone:profile-draft:v1:' + encodeURIComponent(account), null);
     }
   }
 
@@ -4074,6 +4075,12 @@
   }
 
   function ensureProfileDraftFor(mode) {
+    if (!S.profile) {
+      profileDraft = emptyProfileDraft();
+      profileDraftDirty = false;
+      profileSubmitId = '';
+      return;
+    }
     var saved = readProfileDraftLocal(mode);
     if (saved && saved.draft) {
       profileDraft = Object.assign(emptyProfileDraft(), saved.draft);
@@ -4108,13 +4115,28 @@
   }
 
   function flushPendingOnboardingDismiss(owner) {
-    if (!standalone || !owner || navigator.onLine === false || !hasPendingDismissLocal()) return;
+    if (!standalone || !owner || navigator.onLine === false) return;
+    var saved = localRead(profileDismissKey());
+    if (!saved || !saved.pending) return;
+    var token = saved.at;
     standaloneRequest('profile/onboarding-dismiss', 'POST', '{}', owner).then(function (res) {
       if (owner !== account) return;
-      clearPendingDismissLocal();
-      clearProfileDraftLocal('onboarding');
+      var cur = localRead(profileDismissKey());
+      if (cur && cur.at === token) clearPendingDismissLocal();
       if (res && res.onboarding && S.profile) S.profile.onboarding = res.onboarding;
-    }).catch(function () { /* retry on next online boot */ });
+    }).catch(function (err) {
+      if (owner !== account) return;
+      if (standAuthFailure(err)) {
+        saveDraft();
+        var snapshot = localRead(sessionKey);
+        lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
+        return;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        saveDraft();
+        lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+      }
+    });
   }
 
   function fetchStandaloneProfile(owner, autoOpenOnboarding) {

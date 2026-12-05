@@ -817,9 +817,10 @@ test('Finding 4 (MEDIUM): onboarding-dismiss handles 401 by locking session and 
   assert.equal(p200.doc.querySelector('.tabs').hidden, false);
 });
 
-test('Finding 5 (MEDIUM — Privacy): explicit logout (Sair) wipes health drafts from localStorage while 401 preserves draft', async () => {
+test('Finding 5 (MEDIUM — Privacy): explicit logout (Sair) wipes health drafts (including legacy key) from localStorage while 401 preserves draft', async () => {
   const draftData = { draft: { weightKg: '80', heightCm: '178' }, submitId: 'sub12345678', step: 1, updatedAt: 1000, baseSignature: '' };
   const storageLogout = storageWith({
+    'shape-standalone:profile-draft:v1:luan': draftData,
     'shape-standalone:profile-draft:v1:luan:profile': draftData,
     'shape-standalone:profile-draft:v1:luan:onboarding': draftData,
     'shape-standalone:profile-dismiss:v1:luan': { pending: true, at: 1000 },
@@ -829,6 +830,7 @@ test('Finding 5 (MEDIUM — Privacy): explicit logout (Sair) wipes health drafts
     fetch: async (url, init) => {
       if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
       if (url === '/api/profile') return jsonRes(200, configuredProfile());
+      if (url === '/api/profile/onboarding-dismiss' && init.method === 'POST') return jsonRes(200, { ok: true });
       if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
       throw new Error('unexpected ' + url);
     },
@@ -837,6 +839,7 @@ test('Finding 5 (MEDIUM — Privacy): explicit logout (Sair) wipes health drafts
   button(pOut.doc.querySelector('.standalone-controls'), 'Sair').click();
   await flush();
 
+  assert.equal(storageLogout.getItem('shape-standalone:profile-draft:v1:luan'), null);
   assert.equal(storageLogout.getItem('shape-standalone:profile-draft:v1:luan:profile'), null);
   assert.equal(storageLogout.getItem('shape-standalone:profile-draft:v1:luan:onboarding'), null);
   assert.equal(storageLogout.getItem('shape-standalone:profile-dismiss:v1:luan'), null);
@@ -862,4 +865,95 @@ test('Finding 5 (MEDIUM — Privacy): explicit logout (Sair) wipes health drafts
   const preserved = JSON.parse(storage401.getItem('shape-standalone:profile-draft:v1:luan:profile'));
   assert.ok(preserved);
   assert.equal(preserved.draft.kcal, '2600');
+});
+
+test('Re-check 1: opening Meu perfil during pending GET with stale draft discards stale draft and hydrates server data on resolve', async () => {
+  let resolveProfile;
+  const now = 10000;
+  const storage = storageWith({
+    'shape-standalone:profile-draft:v1:luan:profile': {
+      draft: { name: 'Obsoleto', analysisType: 'deficit', weightKg: '95', heightCm: '170', kcal: '1700', protein: '110', waterL: '2', strengthPerWeek: '2', cardioPerWeek: '1' },
+      submitId: 'stale12345678',
+      step: 1,
+      updatedAt: now - 500,
+      baseSignature: '["different-server-base"]',
+    },
+  });
+  const p = await bootStandalone({
+    now,
+    storage,
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return new Promise((resolve) => { resolveProfile = resolve; });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open Meu perfil while GET /api/profile is still pending: must NOT prematurely restore stale draft.
+  button(p.doc.querySelector('.standalone-controls'), 'Meu perfil').click();
+  assert.equal(p.doc.getElementById('pf-name').disabled, true);
+  assert.equal(p.doc.getElementById('pf-name').value, '');
+
+  // Resolve GET /api/profile -> stale draft is validated against server baseSignature, discarded, and live data hydrated.
+  resolveProfile(jsonRes(200, configuredProfile()));
+  await flush();
+
+  assert.equal(storage.getItem('shape-standalone:profile-draft:v1:luan:profile'), null);
+  assert.equal(p.doc.getElementById('pf-name').value, 'Luan');
+  assert.equal(p.doc.getElementById('pf-kcal').value, '2400');
+  assert.equal(p.doc.getElementById('pf-name').disabled, false);
+});
+
+test('Re-check 2: background flushPendingOnboardingDismiss preserves new onboarding draft on 200 and locks session on 401', async () => {
+  // (a) Background dismiss in flight while user starts "Refazer guia" and edits step 1 -> 200 must NOT wipe new draft.
+  let resolveDismiss;
+  const storageA = storageWith({
+    'shape-standalone:profile-dismiss:v1:luan': { pending: true, at: 500 },
+  });
+  const pA = await bootStandalone({
+    now: 1000,
+    storage: storageA,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(200, configuredProfile());
+      if (url === '/api/profile/onboarding-dismiss' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveDismiss = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  button(pA.doc.querySelector('.standalone-controls'), 'Meu perfil').click();
+  button(pA.view, 'Refazer guia com o Ember').click();
+  pA.view.querySelector('[data-objective="performance"]').click();
+  assert.ok(storageA.getItem('shape-standalone:profile-draft:v1:luan:onboarding'));
+
+  resolveDismiss(jsonRes(200, { ok: true, onboarding: { needsOnboarding: false, completed: false, dismissed: true } }));
+  await flush();
+
+  assert.equal(storageA.getItem('shape-standalone:profile-dismiss:v1:luan'), null);
+  const newDraft = JSON.parse(storageA.getItem('shape-standalone:profile-draft:v1:luan:onboarding'));
+  assert.ok(newDraft, 'new onboarding draft must survive background dismiss flush');
+  assert.equal(newDraft.draft.analysisType, 'performance');
+
+  // (b) Background dismiss receiving 401 locks session and preserves local drafts.
+  const storageB = storageWith({
+    'shape-standalone:profile-dismiss:v1:luan': { pending: true, at: 500 },
+    'shape-standalone:profile-draft:v1:luan:onboarding': { draft: { analysisType: 'deficit' }, submitId: '', step: 1, updatedAt: 900, baseSignature: '' },
+  });
+  const pB = await bootStandalone({
+    now: 1000,
+    storage: storageB,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(200, configuredProfile());
+      if (url === '/api/profile/onboarding-dismiss' && init.method === 'POST') {
+        return jsonRes(401, { error: 'unauthorized' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  assert.match(pB.view.textContent, /Entrar no Shape/);
+  assert.ok(storageB.getItem('shape-standalone:profile-draft:v1:luan:onboarding'), '401 on background dismiss must preserve draft');
 });

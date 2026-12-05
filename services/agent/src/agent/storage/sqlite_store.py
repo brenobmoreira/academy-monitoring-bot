@@ -351,6 +351,28 @@ class LoginResult:
     user: SessionUser | None = None
 
 
+@dataclass(frozen=True)
+class WriteReceipt:
+    """Atomic outcome of an idempotent store write inside BEGIN IMMEDIATE."""
+
+    status: str
+    matches: bool
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class ProfileWriteReceipt:
+    """Atomic outcome of an idempotent profile write inside BEGIN IMMEDIATE."""
+
+    status: str
+    body: dict[str, Any] | None
+    replayed: bool = False
+
+
+class _IncompatibleFoodUnitError(Exception):
+    """Raised when a food exists in user_foods or taco_foods but the given unit is incompatible."""
+
+
 def exercise_norm(name: str) -> str:
     """Normalize exercise name matching sheet4 Exercises.normalize."""
     plain = re.sub(r"[\u0300-\u036f]", "", unicodedata.normalize("NFD", name))
@@ -799,13 +821,13 @@ class SqliteShapeStore:
         ip_h = hash_ip(ip_key, self._pepper) if (ip_key and ip_key.strip()) else None
         scope_limits: list[tuple[str, int]] = []
         if norm_slug is not None and ip_h is not None:
+            # Never enforce a shared IP-only lockout across different slugs (NAT-safe).
             scope_limits.append((f"slug_ip:{norm_slug}:{ip_h}", self.login_limit))
             scope_limits.append((f"slug:{norm_slug}", self.login_slug_limit))
-            scope_limits.append((f"ip:{ip_h}", self.login_ip_limit))
         elif norm_slug is not None:
             scope_limits.append((f"slug:{norm_slug}", self.login_limit))
         elif ip_h is not None:
-            scope_limits.append((f"ip:{ip_h}", self.login_ip_limit))
+            scope_limits.append((f"invalid_ip:{ip_h}", self.login_ip_limit))
 
         # Check rate limits first (before scrypt work) and prune old attempts.
         with self.connect(write=True) as db:
@@ -1334,7 +1356,7 @@ class SqliteShapeStore:
         payload: dict[str, Any],
         *,
         now: int | None = None,
-    ) -> tuple[str, bool]:
+    ) -> WriteReceipt:
         ts = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
             existing = db.execute(
@@ -1346,8 +1368,8 @@ class SqliteShapeStore:
             ).fetchone()
             if existing is not None:
                 if existing["digest"] != digest:
-                    return existing["status"], False
-                return existing["status"], True
+                    return WriteReceipt(status=existing["status"], matches=False, replayed=False)
+                return WriteReceipt(status=existing["status"], matches=True, replayed=True)
 
             cur = db.execute(
                 """
@@ -1434,7 +1456,7 @@ class SqliteShapeStore:
                 """,
                 (user_id, submission_id, digest, ts),
             )
-            return "saved", True
+            return WriteReceipt(status="saved", matches=True, replayed=False)
 
     def get_workout_status(self, user_id: str, submission_id: str) -> str:
         with self.connect() as db:
@@ -1502,7 +1524,9 @@ class SqliteShapeStore:
                 qty, unit, str(uf["base_unit"]), uf["household_unit"], uf["per_household"]
             )
             if converted is None:
-                return None
+                raise _IncompatibleFoodUnitError(
+                    f"unit {unit!r} incompatible with base_unit {uf['base_unit']!r} for food {name!r}"
+                )
             factor = converted / float(uf["base_qty"])
             return (
                 float(uf["kcal"]) * factor,
@@ -1518,7 +1542,9 @@ class SqliteShapeStore:
         if tf is not None and tf["base_qty"] > 0:
             converted = _convert_to_base_qty(qty, unit, str(tf["base_unit"]), None, None)
             if converted is None:
-                return None
+                raise _IncompatibleFoodUnitError(
+                    f"unit {unit!r} incompatible with base_unit {tf['base_unit']!r} for food {name!r}"
+                )
             factor = converted / float(tf["base_qty"])
             return (
                 float(tf["kcal"]) * factor,
@@ -1553,9 +1579,12 @@ class SqliteShapeStore:
         k = p = c = f = 0.0
         for ing in json.loads(fav["items_json"]):
             if isinstance(ing, dict) and ing.get("food") and isinstance(ing.get("qty"), (int, float)):
-                m = self._resolve_food_macros(
-                    db, user_id, str(ing["food"]), float(ing["qty"]), ing.get("unit")
-                )
+                try:
+                    m = self._resolve_food_macros(
+                        db, user_id, str(ing["food"]), float(ing["qty"]), ing.get("unit")
+                    )
+                except _IncompatibleFoodUnitError:
+                    m = None
                 if m is not None:
                     k += m[0]
                     p += m[1]
@@ -1570,8 +1599,9 @@ class SqliteShapeStore:
         digest: str,
         payload: dict[str, Any],
         *,
+        precomputed_macros: tuple[float, float, float, float] | None = None,
         now: int | None = None,
-    ) -> tuple[str, bool]:
+    ) -> WriteReceipt:
         ts = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
             existing = db.execute(
@@ -1583,39 +1613,48 @@ class SqliteShapeStore:
             ).fetchone()
             if existing is not None:
                 if existing["digest"] != digest:
-                    return existing["status"], False
-                return existing["status"], True
+                    return WriteReceipt(status=existing["status"], matches=False, replayed=False)
+                return WriteReceipt(status=existing["status"], matches=True, replayed=True)
 
-            total_kcal = 0.0
-            total_protein = 0.0
-            total_carbs = 0.0
-            total_fat = 0.0
             items = payload.get("items") or []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                if "food" in item:
-                    macros = self._resolve_food_macros(
-                        db, user_id, str(item["food"]), float(item["qty"]), item.get("unit")
-                    )
-                    if macros is None:
-                        macros = self._resolve_favorite_macros(
-                            db, user_id, str(item["food"]), float(item["qty"])
-                        )
-                    if macros is not None:
-                        total_kcal += macros[0]
-                        total_protein += macros[1]
-                        total_carbs += macros[2]
-                        total_fat += macros[3]
-                elif "favorite" in item:
-                    portions = float(item.get("portions") if item.get("portions") is not None else 1.0)
-                    macros = self._resolve_favorite_macros(db, user_id, str(item["favorite"]), portions)
-                    if macros is not None:
-                        total_kcal += macros[0]
-                        total_protein += macros[1]
-                        total_carbs += macros[2]
-                        total_fat += macros[3]
-                # "description" items contribute 0 macros and are preserved in items_json
+            if precomputed_macros is not None:
+                total_kcal, total_protein, total_carbs, total_fat = precomputed_macros
+            else:
+                total_kcal = 0.0
+                total_protein = 0.0
+                total_carbs = 0.0
+                total_fat = 0.0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if "food" in item:
+                        try:
+                            macros = self._resolve_food_macros(
+                                db, user_id, str(item["food"]), float(item["qty"]), item.get("unit")
+                            )
+                        except _IncompatibleFoodUnitError:
+                            # Food exists in user_foods/taco_foods but unit is incompatible:
+                            # do NOT fall back to a same-named favorite.
+                            macros = None
+                        else:
+                            if macros is None:
+                                macros = self._resolve_favorite_macros(
+                                    db, user_id, str(item["food"]), float(item["qty"])
+                                )
+                        if macros is not None:
+                            total_kcal += macros[0]
+                            total_protein += macros[1]
+                            total_carbs += macros[2]
+                            total_fat += macros[3]
+                    elif "favorite" in item:
+                        portions = float(item.get("portions") if item.get("portions") is not None else 1.0)
+                        macros = self._resolve_favorite_macros(db, user_id, str(item["favorite"]), portions)
+                        if macros is not None:
+                            total_kcal += macros[0]
+                            total_protein += macros[1]
+                            total_carbs += macros[2]
+                            total_fat += macros[3]
+                    # "description" items contribute 0 macros and are preserved in items_json
 
             db.execute(
                 """
@@ -1645,7 +1684,7 @@ class SqliteShapeStore:
                 """,
                 (user_id, submission_id, digest, ts),
             )
-            return "saved", True
+            return WriteReceipt(status="saved", matches=True, replayed=False)
 
     def upsert_water(
         self,
@@ -1655,7 +1694,7 @@ class SqliteShapeStore:
         payload: dict[str, Any],
         *,
         now: int | None = None,
-    ) -> tuple[str, bool]:
+    ) -> WriteReceipt:
         ts = int(time.time()) if now is None else now
         if "waterL" in payload and payload["waterL"] is not None:
             mode = "set"
@@ -1676,8 +1715,8 @@ class SqliteShapeStore:
             ).fetchone()
             if existing is not None:
                 if existing["digest"] != digest:
-                    return existing["status"], False
-                return existing["status"], True
+                    return WriteReceipt(status=existing["status"], matches=False, replayed=False)
+                return WriteReceipt(status=existing["status"], matches=True, replayed=True)
 
             db.execute(
                 """
@@ -1694,7 +1733,7 @@ class SqliteShapeStore:
                 """,
                 (user_id, submission_id, digest, ts),
             )
-            return "saved", True
+            return WriteReceipt(status="saved", matches=True, replayed=False)
 
     # ---- Profile & Onboarding ------------------------------------------------------------------
 
@@ -1852,7 +1891,7 @@ class SqliteShapeStore:
         complete_onboarding: bool = False,
         today: date | None = None,
         now: int | None = None,
-    ) -> tuple[str, dict[str, Any] | None]:
+    ) -> ProfileWriteReceipt:
         ts = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
             if submission_id is not None and digest is not None:
@@ -1865,13 +1904,13 @@ class SqliteShapeStore:
                 ).fetchone()
                 if existing is not None:
                     if existing["digest"] != digest:
-                        return "conflict", None
+                        return ProfileWriteReceipt(status="conflict", body=None, replayed=False)
                     saved = (
                         json.loads(existing["response_json"])
                         if isinstance(existing["response_json"], str) and existing["response_json"]
                         else None
                     )
-                    return existing["status"], saved
+                    return ProfileWriteReceipt(status=existing["status"], body=saved, replayed=True)
 
             user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
             if user is None:
@@ -2126,7 +2165,7 @@ class SqliteShapeStore:
                         ts,
                     ),
                 )
-            return "saved", body
+            return ProfileWriteReceipt(status="saved", body=body, replayed=False)
 
     def dismiss_onboarding(self, user_id: str, *, now: int | None = None) -> dict[str, Any]:
         ts = int(time.time()) if now is None else now

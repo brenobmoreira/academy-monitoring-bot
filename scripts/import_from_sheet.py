@@ -117,8 +117,16 @@ async def fetch_sheet_snapshot(
             "catalog": catalog,
             "profile": profile,
             "phase": phase,
-            "workouts": {"from": start_dt.isoformat(), "to": today_str, "rows": workout_rows},
-            "diary": {"from": start_dt.isoformat(), "to": today_str, "days": diary_days},
+            "workouts": {
+                "from": start_dt.isoformat(),
+                "to": today_str,
+                "rows": workout_rows,
+            },
+            "diary": {
+                "from": start_dt.isoformat(),
+                "to": today_str,
+                "days": diary_days,
+            },
         }
 
     if client is not None:
@@ -212,12 +220,35 @@ def _extract_diary_days(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
 def _read_only_user_and_receipts(
     db_path: Path, slug: str
 ) -> tuple[str | None, dict[tuple[str, str], str], bool]:
-    """Read user id and existing idempotency receipts strictly read-only without creating any file."""
+    """Read user id and existing idempotency receipts strictly read-only without creating any file.
+
+    Uses SQLite ``mode=ro&immutable=1`` so opening the database never creates ``-wal`` or ``-shm``
+    sidecar files. Aborts with a clear diagnostic if an uncheckpointed non-empty ``-wal`` or a
+    ``-shm`` sidecar already exists on disk.
+    """
     norm = normalize_slug(slug)
     if not db_path.exists():
         return None, {}, False
 
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    resolved = db_path.resolve()
+    wal_path = Path(f"{resolved}-wal")
+    shm_path = Path(f"{resolved}-shm")
+    wal_non_empty = wal_path.exists() and wal_path.stat().st_size > 0
+    shm_exists = shm_path.exists()
+    if wal_non_empty or shm_exists:
+        present: list[str] = []
+        if wal_non_empty:
+            present.append(f"{wal_path.name} ({wal_path.stat().st_size} bytes)")
+        if shm_exists:
+            present.append(shm_path.name)
+        raise RuntimeError(
+            f"Cannot run --dry-run safely in immutable read-only mode on {resolved}: "
+            f"uncheckpointed WAL sidecar(s) detected ({', '.join(present)}). "
+            "Run PRAGMA wal_checkpoint(TRUNCATE) after closing writers, "
+            "or run --dry-run against a backup copy."
+        )
+
+    uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
@@ -288,6 +319,7 @@ def import_snapshot(
         "exercises": 0,
         "workouts": 0,
         "meals": 0,
+        "daily_meal_summaries": 0,
         "water_days": 0,
         "body_checkins": 0,
         "user_foods": 0,
@@ -369,33 +401,39 @@ def import_snapshot(
             profile_payload["date"] = eff_date
         p_digest = _canonical_digest(profile_payload)
         sub_id = _deterministic_id("profile", user_id, p_digest)
-        existing = _existing_digest("profile", sub_id)
-        if existing is not None:
-            if existing == p_digest:
-                skipped_identical += 1
+        if dry_run:
+            existing = _existing_digest("profile", sub_id)
+            if existing is not None:
+                if existing == p_digest:
+                    skipped_identical += 1
+                else:
+                    conflict_details.append(
+                        {
+                            "kind": "profile",
+                            "submission_id": sub_id,
+                            "key": str(eff_date),
+                        }
+                    )
             else:
-                conflict_details.append({"kind": "profile", "submission_id": sub_id, "key": str(eff_date)})
-        else:
-            if dry_run:
                 counts["profile"] += 1
                 inserted += 1
+        else:
+            assert store is not None
+            complete_onb = bool(obj_section and goals_out.get("kcal") and goals_out.get("protein"))
+            p_receipt = store.upsert_profile(
+                user_id,
+                sub_id,
+                p_digest,
+                profile_payload,
+                complete_onboarding=complete_onb,
+            )
+            if p_receipt.status == "conflict":
+                conflict_details.append({"kind": "profile", "submission_id": sub_id, "key": str(eff_date)})
+            elif p_receipt.replayed:
+                skipped_identical += 1
             else:
-                assert store is not None
-                complete_onb = bool(obj_section and goals_out.get("kcal") and goals_out.get("protein"))
-                status, _body = store.upsert_profile(
-                    user_id,
-                    sub_id,
-                    p_digest,
-                    profile_payload,
-                    complete_onboarding=complete_onb,
-                )
-                if status == "conflict":
-                    conflict_details.append(
-                        {"kind": "profile", "submission_id": sub_id, "key": str(eff_date)}
-                    )
-                else:
-                    counts["profile"] += 1
-                    inserted += 1
+                counts["profile"] += 1
+                inserted += 1
 
     # 2. Exercises catalog
     for ex in catalog.get("exercises") or []:
@@ -498,21 +536,23 @@ def import_snapshot(
         key = f"{wdate}:{wsession}"
         sub_id = _deterministic_id("workout", user_id, key)
         digest = _canonical_digest(payload)
-        existing = _existing_digest("workout", sub_id)
-        if existing is not None:
-            if existing == digest:
-                skipped_identical += 1
-            else:
-                conflict_details.append({"kind": "workout", "submission_id": sub_id, "key": key})
-            continue
         if dry_run:
-            counts["workouts"] += 1
-            inserted += 1
+            existing = _existing_digest("workout", sub_id)
+            if existing is not None:
+                if existing == digest:
+                    skipped_identical += 1
+                else:
+                    conflict_details.append({"kind": "workout", "submission_id": sub_id, "key": key})
+            else:
+                counts["workouts"] += 1
+                inserted += 1
         else:
             assert store is not None
-            _status, matches = store.upsert_workout(user_id, sub_id, digest, payload)
-            if not matches:
+            wk_receipt = store.upsert_workout(user_id, sub_id, digest, payload)
+            if not wk_receipt.matches:
                 conflict_details.append({"kind": "workout", "submission_id": sub_id, "key": key})
+            elif wk_receipt.replayed:
+                skipped_identical += 1
             else:
                 counts["workouts"] += 1
                 inserted += 1
@@ -565,54 +605,125 @@ def import_snapshot(
             w_payload = {"date": dstr, "waterL": float(water_l)}
             sub_id = _deterministic_id("water", user_id, dstr)
             w_digest = _canonical_digest(w_payload)
-            existing = _existing_digest("water", sub_id)
-            if existing is not None:
-                if existing == w_digest:
-                    skipped_identical += 1
+            if dry_run:
+                existing = _existing_digest("water", sub_id)
+                if existing is not None:
+                    if existing == w_digest:
+                        skipped_identical += 1
+                    else:
+                        conflict_details.append({"kind": "water", "submission_id": sub_id, "key": dstr})
                 else:
-                    conflict_details.append({"kind": "water", "submission_id": sub_id, "key": dstr})
-            elif dry_run:
-                counts["water_days"] += 1
-                inserted += 1
+                    counts["water_days"] += 1
+                    inserted += 1
             else:
                 assert store is not None
-                _status, matches = store.upsert_water(user_id, sub_id, w_digest, w_payload, now=ts)
-                if not matches:
+                w_receipt = store.upsert_water(user_id, sub_id, w_digest, w_payload, now=ts)
+                if not w_receipt.matches:
                     conflict_details.append({"kind": "water", "submission_id": sub_id, "key": dstr})
+                elif w_receipt.replayed:
+                    skipped_identical += 1
                 else:
                     counts["water_days"] += 1
                     inserted += 1
 
-        # Meals
-        for idx, meal in enumerate(day.get("meals") or []):
-            if not isinstance(meal, dict):
-                continue
-            mname = meal.get("meal") or meal.get("name") or "Outro"
-            mitems = meal.get("items")
-            if not isinstance(mitems, list) or not mitems:
-                continue
-            m_payload = {"date": dstr, "meal": str(mname), "items": mitems}
-            mkey = f"{dstr}:{idx}:{mname}"
-            sub_id = _deterministic_id("meal", user_id, mkey)
-            m_digest = _canonical_digest(m_payload)
-            existing = _existing_digest("food", sub_id)
-            if existing is not None:
-                if existing == m_digest:
-                    skipped_identical += 1
+        # Meals: detailed per-meal items when present (e.g. offline JSON), otherwise synthesize a
+        # deterministic daily summary meal from Sheet4 diary.range totals (kcal/protein/carbs/fat).
+        raw_meals = day.get("meals")
+        detailed_meals = [
+            meal
+            for meal in (raw_meals if isinstance(raw_meals, list) else [])
+            if isinstance(meal, dict) and isinstance(meal.get("items"), list) and meal["items"]
+        ]
+        if detailed_meals:
+            for idx, meal in enumerate(detailed_meals):
+                mname = meal.get("meal") or meal.get("name") or "Outro"
+                mitems = meal["items"]
+                m_payload = {"date": dstr, "meal": str(mname), "items": mitems}
+                mkey = f"{dstr}:{idx}:{mname}"
+                sub_id = _deterministic_id("meal", user_id, mkey)
+                m_digest = _canonical_digest(m_payload)
+                if dry_run:
+                    existing = _existing_digest("food", sub_id)
+                    if existing is not None:
+                        if existing == m_digest:
+                            skipped_identical += 1
+                        else:
+                            conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                    else:
+                        counts["meals"] += 1
+                        inserted += 1
                 else:
-                    conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
-                continue
-            if dry_run:
-                counts["meals"] += 1
-                inserted += 1
-            else:
-                assert store is not None
-                _status, matches = store.add_meal(user_id, sub_id, m_digest, m_payload, now=ts)
-                if not matches:
-                    conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                    assert store is not None
+                    m_receipt = store.add_meal(user_id, sub_id, m_digest, m_payload, now=ts)
+                    if not m_receipt.matches:
+                        conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                    elif m_receipt.replayed:
+                        skipped_identical += 1
+                    else:
+                        counts["meals"] += 1
+                        inserted += 1
+        else:
+            kcal = (
+                float(day["kcal"]) if isinstance(day.get("kcal"), (int, float)) and day["kcal"] > 0 else 0.0
+            )
+            protein = (
+                float(day["protein"])
+                if isinstance(day.get("protein"), (int, float)) and day["protein"] > 0
+                else 0.0
+            )
+            carbs = (
+                float(day["carbs"])
+                if isinstance(day.get("carbs"), (int, float)) and day["carbs"] > 0
+                else 0.0
+            )
+            fat = float(day["fat"]) if isinstance(day.get("fat"), (int, float)) and day["fat"] > 0 else 0.0
+            if any(v > 0 for v in (kcal, protein, carbs, fat)):
+                summary_item: dict[str, Any] = {
+                    "description": "Resumo diário importado da Sheet4",
+                    "kcal": round(kcal, 2),
+                    "protein": round(protein, 2),
+                    "carbs": round(carbs, 2),
+                    "fat": round(fat, 2),
+                }
+                if isinstance(day.get("fiber"), (int, float)) and day["fiber"] > 0:
+                    summary_item["fiber"] = round(float(day["fiber"]), 2)
+                m_payload = {
+                    "date": dstr,
+                    "meal": "Resumo importado",
+                    "items": [summary_item],
+                }
+                mkey = f"{dstr}:daily-summary"
+                sub_id = _deterministic_id("meal", user_id, mkey)
+                m_digest = _canonical_digest(m_payload)
+                if dry_run:
+                    existing = _existing_digest("food", sub_id)
+                    if existing is not None:
+                        if existing == m_digest:
+                            skipped_identical += 1
+                        else:
+                            conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                    else:
+                        counts["meals"] += 1
+                        counts["daily_meal_summaries"] += 1
+                        inserted += 1
                 else:
-                    counts["meals"] += 1
-                    inserted += 1
+                    assert store is not None
+                    m_receipt = store.add_meal(
+                        user_id,
+                        sub_id,
+                        m_digest,
+                        m_payload,
+                        precomputed_macros=(kcal, protein, carbs, fat),
+                        now=ts,
+                    )
+                    if not m_receipt.matches:
+                        conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                    elif m_receipt.replayed:
+                        skipped_identical += 1
+                    else:
+                        counts["meals"] += 1
+                        counts["daily_meal_summaries"] += 1
+                        inserted += 1
 
     return {
         "counts": counts,
@@ -647,7 +758,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=365,
         help="Number of days to fetch from sheet for workout/diary ranges (default: 365)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Inspect and report counts without writing")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect and report counts without writing",
+    )
     return parser
 
 
@@ -665,7 +780,10 @@ def main(argv: list[str] | None = None) -> int:
             sheet_key = os.getenv(args.sheet_key_env, "").strip()
             if not sheet_key:
                 print(
-                    json.dumps({"error": f"missing env var {args.sheet_key_env}"}, ensure_ascii=False),
+                    json.dumps(
+                        {"error": f"missing env var {args.sheet_key_env}"},
+                        ensure_ascii=False,
+                    ),
                     file=sys.stderr,
                 )
                 return 1

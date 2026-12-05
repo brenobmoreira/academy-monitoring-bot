@@ -72,7 +72,16 @@ def test_shape_admin_full_lifecycle(tmp_path, capsys, monkeypatch):
     # create-user with --code-stdin (never echoes secret)
     rc, out, err = _run_cli(
         shape_admin,
-        ["--db", str(db_path), "create-user", "--slug", "breno", "--name", "Breno", "--code-stdin"],
+        [
+            "--db",
+            str(db_path),
+            "create-user",
+            "--slug",
+            "breno",
+            "--name",
+            "Breno",
+            "--code-stdin",
+        ],
         capsys,
         stdin_text="breno-stdin-secret-12345\n",
         monkeypatch=monkeypatch,
@@ -114,7 +123,15 @@ def test_shape_admin_full_lifecycle(tmp_path, capsys, monkeypatch):
     # export-user
     rc, out, err = _run_cli(
         shape_admin,
-        ["--db", str(db_path), "export-user", "--slug", "luan", "--output", str(export_file)],
+        [
+            "--db",
+            str(db_path),
+            "export-user",
+            "--slug",
+            "luan",
+            "--output",
+            str(export_file),
+        ],
         capsys,
     )
     assert rc == 0, err
@@ -175,7 +192,11 @@ def test_import_from_sheet_dry_run_and_idempotency(tmp_path, capsys, monkeypatch
                 "weightKg": 80.4,
                 "measures": {"waistCm": 82.5, "chestCm": 101},
             },
-            "objective": {"analysisType": "recomposicao", "name": "Recomp", "start": "2026-09-01"},
+            "objective": {
+                "analysisType": "recomposicao",
+                "name": "Recomp",
+                "start": "2026-09-01",
+            },
             "routine": {"strengthPerWeek": 4, "cardioPerWeek": 2},
             "goals": {
                 "start": "2026-09-01",
@@ -192,7 +213,12 @@ def test_import_from_sheet_dry_run_and_idempotency(tmp_path, capsys, monkeypatch
                     "date": "2026-10-18",
                     "session": "Upper",
                     "complete": True,
-                    "exercises": [{"name": "Supino reto", "work": [{"kg": 80, "reps": 8, "rir": 1}]}],
+                    "exercises": [
+                        {
+                            "name": "Supino reto",
+                            "work": [{"kg": 80, "reps": 8, "rir": 1}],
+                        }
+                    ],
                 }
             ]
         },
@@ -205,7 +231,13 @@ def test_import_from_sheet_dry_run_and_idempotency(tmp_path, capsys, monkeypatch
                     "meals": [
                         {
                             "meal": "Almoço",
-                            "items": [{"food": "Arroz, tipo 1, cozido", "qty": 150, "unit": "g"}],
+                            "items": [
+                                {
+                                    "food": "Arroz, tipo 1, cozido",
+                                    "qty": 150,
+                                    "unit": "g",
+                                }
+                            ],
                         }
                     ],
                 }
@@ -217,7 +249,15 @@ def test_import_from_sheet_dry_run_and_idempotency(tmp_path, capsys, monkeypatch
     # 1. Dry-run writes nothing
     rc, out, err = _run_cli(
         import_from_sheet,
-        ["--db", str(db_path), "--slug", "luan", "--from-json", str(snap_path), "--dry-run"],
+        [
+            "--db",
+            str(db_path),
+            "--slug",
+            "luan",
+            "--from-json",
+            str(snap_path),
+            "--dry-run",
+        ],
         capsys,
     )
     assert rc == 0, err
@@ -316,7 +356,15 @@ def test_import_dry_run_is_strictly_read_only(tmp_path, capsys, monkeypatch):
     missing_db = tmp_path / "never_created" / "shape.sqlite3"
     rc, out, err = _run_cli(
         import_from_sheet,
-        ["--db", str(missing_db), "--slug", "luan", "--from-json", str(snap_path), "--dry-run"],
+        [
+            "--db",
+            str(missing_db),
+            "--slug",
+            "luan",
+            "--from-json",
+            str(snap_path),
+            "--dry-run",
+        ],
         capsys,
     )
     assert rc == 0, err
@@ -327,16 +375,28 @@ def test_import_dry_run_is_strictly_read_only(tmp_path, capsys, monkeypatch):
     assert not missing_db.exists()
     assert not missing_db.parent.exists()
 
-    # 2. Existing DB: --dry-run must NOT alter file bytes or mtime
+    # 2. Existing checkpointed WAL DB: --dry-run must NOT alter file bytes/mtime or create -wal/-shm
     existing_db = tmp_path / "existing.sqlite3"
     store = SqliteShapeStore(existing_db, PEPPER)
     store.create_user("luan", "Luan", "secret-luan-12345")
+    wal_file = Path(f"{existing_db}-wal")
+    shm_file = Path(f"{existing_db}-shm")
+    assert not wal_file.exists()
+    assert not shm_file.exists()
     before_bytes = existing_db.read_bytes()
     before_mtime = existing_db.stat().st_mtime_ns
 
     rc, out, err = _run_cli(
         import_from_sheet,
-        ["--db", str(existing_db), "--slug", "luan", "--from-json", str(snap_path), "--dry-run"],
+        [
+            "--db",
+            str(existing_db),
+            "--slug",
+            "luan",
+            "--from-json",
+            str(snap_path),
+            "--dry-run",
+        ],
         capsys,
     )
     assert rc == 0, err
@@ -346,6 +406,32 @@ def test_import_dry_run_is_strictly_read_only(tmp_path, capsys, monkeypatch):
     assert res2["inserted"] == 1
     assert existing_db.stat().st_mtime_ns == before_mtime
     assert existing_db.read_bytes() == before_bytes
+    assert not wal_file.exists()
+    assert not shm_file.exists()
+
+    # 3. Non-empty -wal file present: --dry-run aborts with clear diagnostic without modifying anything
+    wal_bytes = b"simulated-uncheckpointed-wal-data"
+    wal_file.write_bytes(wal_bytes)
+    rc, out, err = _run_cli(
+        import_from_sheet,
+        [
+            "--db",
+            str(existing_db),
+            "--slug",
+            "luan",
+            "--from-json",
+            str(snap_path),
+            "--dry-run",
+        ],
+        capsys,
+    )
+    assert rc != 0
+    err_payload = json.loads(err)
+    assert "uncheckpointed WAL" in err_payload["error"]
+    assert "checkpoint" in err_payload["error"].lower()
+    assert existing_db.read_bytes() == before_bytes
+    assert wal_file.read_bytes() == wal_bytes
+    assert not shm_file.exists()
 
 
 def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, capsys, monkeypatch):
@@ -379,7 +465,10 @@ def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, 
         async def profile_get(self) -> dict:
             if self.fail_op == "profile":
                 return {"ok": False, "errors": [{"code": "unavailable"}]}
-            return {"ok": True, "result": {"today": "2026-10-20", "profile": {"name": "Luan"}}}
+            return {
+                "ok": True,
+                "result": {"today": "2026-10-20", "profile": {"name": "Luan"}},
+            }
 
         async def phase(self, day: str) -> dict:
             if self.fail_op == "phase":
@@ -390,7 +479,10 @@ def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, 
             self.workout_calls.append((start, end))
             span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
             if span > 92:
-                return {"ok": False, "errors": [{"code": "out_of_range", "message": f"max 92, got {span}"}]}
+                return {
+                    "ok": False,
+                    "errors": [{"code": "out_of_range", "message": f"max 92, got {span}"}],
+                }
             if self.fail_op == "workout_range":
                 return {"ok": False, "errors": [{"code": "sheet_error"}]}
             # Real Sheet4 workout.range format: one row per exercise
@@ -408,7 +500,10 @@ def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, 
                             "equipment": "Barra olímpica",
                             "warmup": {"kg": 40, "reps": 10},
                             "feeder": {"kg": 60, "reps": 5},
-                            "work": [{"kg": 80, "reps": 8, "rir": 1}, {"kg": 80, "reps": 7, "rir": 0}],
+                            "work": [
+                                {"kg": 80, "reps": 8, "rir": 1},
+                                {"kg": 80, "reps": 7, "rir": 0},
+                            ],
                             "workSets": 2,
                             "volume": 1200,
                             "pain": 1,
@@ -481,11 +576,17 @@ def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, 
     assert upper_wk["workout_date"] == "2026-10-18"
     assert upper_wk["session_name"] == "Upper"
     assert upper_wk["complete"] is True
-    assert [e["exercise_name"] for e in upper_wk["exercises"]] == ["Supino reto", "Remada curvada"]
+    assert [e["exercise_name"] for e in upper_wk["exercises"]] == [
+        "Supino reto",
+        "Remada curvada",
+    ]
     supino = upper_wk["exercises"][0]
     assert supino["warmup"] == {"kg": 40, "reps": 10}
     assert supino["feeder"] == {"kg": 60, "reps": 5}
-    assert supino["work"] == [{"kg": 80, "reps": 8, "rir": 1}, {"kg": 80, "reps": 7, "rir": 0}]
+    assert supino["work"] == [
+        {"kg": 80, "reps": 8, "rir": 1},
+        {"kg": 80, "reps": 7, "rir": 0},
+    ]
     assert supino["pain"] == 1
     assert supino["note"] == "Ombro ok"
     assert supino["equipment"] == "Barra olímpica"
@@ -495,6 +596,87 @@ def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, 
         with pytest.raises(RuntimeError, match="failed"):
             asyncio.run(
                 import_from_sheet["fetch_sheet_snapshot"](
-                    "https://sheet.test", "k", days=100, client=FakeSheetClient(fail_op=fail_op)
+                    "https://sheet.test",
+                    "k",
+                    days=100,
+                    client=FakeSheetClient(fail_op=fail_op),
                 )
             )
+
+
+def test_import_real_sheet4_diary_range_daily_totals_without_meals(tmp_path):
+    """Real Sheet4 diary.range payloads omit `meals` and only carry daily macro totals
+    (`kcal`, `protein`, `carbs`, `fat`, `fiber`, `waterL`). Live migration must preserve
+    those daily totals in `meal_logs` and reflect them in `get_catalog(include_nutrition=True)`."""
+    db_path = tmp_path / "sheet4-diary-totals.sqlite3"
+    store = SqliteShapeStore(db_path, PEPPER)
+    user = store.create_user("luan", "Luan", "secret-luan-12345")
+
+    snapshot = {
+        "catalog": {"today": "2026-10-18", "sessions": ["Upper"]},
+        "diary": {
+            "from": "2026-10-17",
+            "to": "2026-10-18",
+            "days": [
+                {
+                    "date": "2026-10-17",
+                    "weightKg": 80.5,
+                    "waterL": 2.5,
+                    "dayState": "Parcial",
+                    "ids": {"objective": "O1", "goal": "M1", "plan": "P1"},
+                },
+                {
+                    "date": "2026-10-18",
+                    "weightKg": 80.2,
+                    "waterL": 3.1,
+                    "kcal": 2350.5,
+                    "protein": 158.4,
+                    "carbs": 265.2,
+                    "fat": 68.1,
+                    "fiber": 29.0,
+                    "dayState": "Completo",
+                    "ids": {"objective": "O1", "goal": "M1", "plan": "P1"},
+                },
+            ],
+        },
+        "workouts": {"rows": []},
+    }
+
+    res = import_from_sheet["import_snapshot"](store, "luan", snapshot, dry_run=False)
+    assert res["conflicts"] == 0
+    assert res["counts"]["meals"] == 1
+    assert res["counts"]["daily_meal_summaries"] == 1
+    assert res["counts"]["water_days"] == 2
+    assert res["inserted"] == 3  # 2 water days + 1 daily meal summary
+
+    dump = store.export_user_data(user.id)
+    assert len(dump["meals"]) == 1
+    meal = dump["meals"][0]
+    assert meal["meal_date"] == "2026-10-18"
+    assert meal["meal_name"] == "Resumo importado"
+    assert meal["kcal"] == 2350.5
+    assert meal["protein_g"] == 158.4
+    assert meal["carbs_g"] == 265.2
+    assert meal["fat_g"] == 68.1
+    assert meal["items"][0]["fiber"] == 29.0
+
+    cat = store.get_catalog(user.id, include_nutrition=True, today=date(2026, 10, 18))
+    assert cat["day"]["k"] == 2350.5
+    assert cat["day"]["p"] == 158.4
+    assert cat["day"]["c"] == 265.2
+    assert cat["day"]["g"] == 68.1
+    assert cat["day"]["w"] == 3.1
+
+    # Re-importing the exact same snapshot is strictly idempotent via atomic WriteReceipt.replayed
+    replay = import_from_sheet["import_snapshot"](store, "luan", snapshot, dry_run=False)
+    assert replay["inserted"] == 0
+    assert replay["skipped_identical"] == 3
+    assert replay["conflicts"] == 0
+
+    # Altering daily kcal for the same date produces a conflict and keeps original meal_logs intact
+    altered = json.loads(json.dumps(snapshot))
+    altered["diary"]["days"][1]["kcal"] = 2600.0
+    conflict = import_from_sheet["import_snapshot"](store, "luan", altered, dry_run=False)
+    assert conflict["conflicts"] == 1
+    assert conflict["conflict_details"][0]["kind"] == "food"
+    assert store.export_user_data(user.id)["meals"][0]["kcal"] == 2350.5

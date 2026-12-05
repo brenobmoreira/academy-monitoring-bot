@@ -21,6 +21,7 @@ from agent.storage.auth import (
 from agent.storage.sqlite_store import (
     SCHEMA_VERSION,
     SqliteShapeStore,
+    WriteReceipt,
     compute_work_metrics,
     format_prescription,
 )
@@ -124,6 +125,26 @@ def test_user_lifecycle_and_rate_limit_isolation(tmp_path):
     assert not store.login("breno", "secret-breno-123456", ip_key="198.51.100.4", now=2102).ok
 
 
+def test_login_nat_no_cross_slug_lockout_after_45_failures(tmp_path):
+    """45 failed logins across multiple slugs from the same NAT IP must never lock out another valid slug."""
+    store = SqliteShapeStore(tmp_path / "nat.sqlite3", PEPPER)
+    store.create_user("luan", "Luan", "secret-luan-123456", now=1000)
+
+    shared_nat_ip = "203.0.113.55"
+    # 9 other slugs × 5 failures each = 45 failures from the exact same IP within 60s
+    for s_idx in range(9):
+        other_slug = f"other{s_idx:02d}"
+        for attempt in range(5):
+            res = store.login(
+                other_slug, "wrong-secret", ip_key=shared_nat_ip, now=3000 + s_idx * 5 + attempt
+            )
+            assert not res.ok and not res.rate_limited
+
+    # Valid login for a different slug from the same NAT IP must succeed
+    ok_luan = store.login("luan", "secret-luan-123456", ip_key=shared_nat_ip, now=3050)
+    assert ok_luan.ok and not ok_luan.rate_limited and ok_luan.token is not None
+
+
 def test_refuses_legacy_journal_database(tmp_path):
     from agent.workout_asgi import Journal
 
@@ -212,12 +233,63 @@ def test_add_meal_unit_conversions_all_base_units_and_household(tmp_path):
             {"food": "Frango Peito Quilo", "qty": 100, "unit": "ml"},
         ],
     }
-    assert store.add_meal(user.id, "9" * 32, "u-digest-1", payload, now=100) == ("saved", True)
+    assert store.add_meal(user.id, "9" * 32, "u-digest-1", payload, now=100) == WriteReceipt(
+        "saved", True, replayed=False
+    )
     cat = store.get_catalog(user.id, include_nutrition=True, today=today)
     # Total kcal = 600 + 300 + 150 + 1200 + 300 + 500 + 240 + 0 = 3290
     assert cat["day"]["k"] == 3290
     # Total protein = 30 + 15 + 7.5 + 200 + 50 + 30 + 48 + 0 = 380.5
     assert cat["day"]["p"] == 380.5
+
+
+def test_add_meal_incompatible_unit_does_not_fallback_to_same_named_favorite(tmp_path):
+    """When a food exists in user_foods or taco_foods with base_unit='g', an incompatible unit ('ml')
+    must NOT fall back to a same-named food_favorites entry."""
+    store = SqliteShapeStore(tmp_path / "no-fav-fallback.sqlite3", PEPPER)
+    user = store.create_user("luan", "Luan", "secret-luan-123456")
+    today = date(2026, 10, 20)
+    today_s = today.isoformat()
+
+    # Custom food in grams + same-named favorite with non-zero macros
+    store.upsert_user_food(user.id, "Aveia Especial", "g", 100.0, 380, 14, 66, 7)
+    store.upsert_food_favorite(
+        user.id,
+        "Aveia Especial",
+        [],
+        kcal=500,
+        protein_g=30,
+        carbs_g=60,
+        fat_g=10,
+    )
+    # Also a favorite with the exact name of a TACO food (base_unit='g')
+    store.upsert_food_favorite(
+        user.id,
+        "Arroz, tipo 1, cozido",
+        [],
+        kcal=999,
+        protein_g=50,
+        carbs_g=100,
+        fat_g=20,
+    )
+
+    payload = {
+        "date": today_s,
+        "meal": "Café da manhã",
+        "items": [
+            {"food": "Aveia Especial", "qty": 100, "unit": "ml"},
+            {"food": "Arroz, tipo 1, cozido", "qty": 100, "unit": "ml"},
+        ],
+    }
+    receipt = store.add_meal(user.id, "e" * 32, "incompat-digest", payload, now=100)
+    assert receipt == WriteReceipt("saved", True, replayed=False)
+
+    dump = store.export_user_data(user.id)
+    assert len(dump["meals"]) == 1
+    assert dump["meals"][0]["kcal"] == 0.0
+    assert dump["meals"][0]["protein_g"] == 0.0
+    assert dump["meals"][0]["carbs_g"] == 0.0
+    assert dump["meals"][0]["fat_g"] == 0.0
 
 
 def test_prescription_and_work_metrics():
@@ -276,14 +348,22 @@ def test_workouts_undo_idempotency_and_catalog(tmp_path):
     }
 
     assert store.get_workout_status(user.id, sub1) == "missing"
-    assert store.upsert_workout(user.id, sub1, "digest1", wk1, now=100) == ("saved", True)
-    # Idempotent replay
-    assert store.upsert_workout(user.id, sub1, "digest1", wk1, now=101) == ("saved", True)
+    assert store.upsert_workout(user.id, sub1, "digest1", wk1, now=100) == WriteReceipt(
+        "saved", True, replayed=False
+    )
+    # Idempotent replay reports replayed=True atomically from transaction
+    assert store.upsert_workout(user.id, sub1, "digest1", wk1, now=101) == WriteReceipt(
+        "saved", True, replayed=True
+    )
     # Conflict with different digest
-    assert store.upsert_workout(user.id, sub1, "digest_other", wk1, now=102) == ("saved", False)
+    assert store.upsert_workout(user.id, sub1, "digest_other", wk1, now=102) == WriteReceipt(
+        "saved", False, replayed=False
+    )
     assert store.get_workout_status(user.id, sub1) == "saved"
 
-    assert store.upsert_workout(user.id, sub2, "digest2", wk2, now=200) == ("saved", True)
+    assert store.upsert_workout(user.id, sub2, "digest2", wk2, now=200) == WriteReceipt(
+        "saved", True, replayed=False
+    )
 
     # Cannot undo non-latest workout
     assert store.undo_workout(user.id, sub1, now=210) == "not_latest"
@@ -350,20 +430,25 @@ def test_nutrition_macros_water_set_delta_and_export(tmp_path):
             {"description": "Salada verde"},
         ],
     }
-    assert store.add_meal(user.id, "1" * 32, "mdigest1", meal_payload, now=100) == ("saved", True)
+    assert store.add_meal(user.id, "1" * 32, "mdigest1", meal_payload, now=100) == WriteReceipt(
+        "saved", True, replayed=False
+    )
+    assert store.add_meal(user.id, "1" * 32, "mdigest1", meal_payload, now=101) == WriteReceipt(
+        "saved", True, replayed=True
+    )
 
     # Water: delta +0.5, set 2.0, delta +0.4 => 2.4 L
     assert store.upsert_water(user.id, "2" * 32, "wd1", {"date": today_s, "waterDeltaL": 0.5}, now=100) == (
-        "saved",
-        True,
+        WriteReceipt("saved", True, replayed=False)
+    )
+    assert store.upsert_water(user.id, "2" * 32, "wd1", {"date": today_s, "waterDeltaL": 0.5}, now=100) == (
+        WriteReceipt("saved", True, replayed=True)
     )
     assert store.upsert_water(user.id, "3" * 32, "wd2", {"date": today_s, "waterL": 2.0}, now=101) == (
-        "saved",
-        True,
+        WriteReceipt("saved", True, replayed=False)
     )
     assert store.upsert_water(user.id, "4" * 32, "wd3", {"date": today_s, "waterDeltaL": 0.4}, now=102) == (
-        "saved",
-        True,
+        WriteReceipt("saved", True, replayed=False)
     )
 
     cat = store.get_catalog(user.id, include_nutrition=True, today=today)

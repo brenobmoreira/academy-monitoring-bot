@@ -764,12 +764,12 @@ async def workouts(request: Request) -> JSONResponse:
             digest = _canonical_digest(args)
         except (ValidationError, ValueError):
             return _reject(422, "workout")
-        status, matches = await run_in_threadpool(
+        receipt = await run_in_threadpool(
             store.upsert_workout, user.user_id, payload.id, digest, args, now=int(time.time())
         )
-        if not matches:
+        if not receipt.matches:
             return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
-        return _outcome(status)
+        return _outcome(receipt.status)
 
     journal = await _authorize(request, check_account=True)
     data = await _body(request)
@@ -870,16 +870,16 @@ async def submit_nutrition(request: Request) -> JSONResponse:
         args = payload.args.model_dump(mode="json", exclude_none=True, warnings=False)
         digest = _canonical_digest(args)
         if isinstance(payload, FoodPayload):
-            status, matches = await run_in_threadpool(
+            receipt = await run_in_threadpool(
                 store.add_meal, user.user_id, payload.id, digest, args, now=int(time.time())
             )
         else:
-            status, matches = await run_in_threadpool(
+            receipt = await run_in_threadpool(
                 store.upsert_water, user.user_id, payload.id, digest, args, now=int(time.time())
             )
-        if not matches:
+        if not receipt.matches:
             return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
-        return _outcome(status)
+        return _outcome(receipt.status)
 
     journal = await _authorize(request, check_account=True)
     body = await _body(request)
@@ -1379,7 +1379,7 @@ async def put_profile(request: Request) -> JSONResponse:
             if submission_id is not None
             else None
         )
-        status, body = await run_in_threadpool(
+        receipt = await run_in_threadpool(
             store.upsert_profile,
             user.user_id,
             submission_id,
@@ -1389,11 +1389,11 @@ async def put_profile(request: Request) -> JSONResponse:
             today=today,
             now=int(time.time()),
         )
-        if status == "conflict":
+        if receipt.status == "conflict":
             return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
-        if body is None:
+        if receipt.body is None:
             return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
-        return _json(body)
+        return _json(receipt.body)
 
     journal = await _authorize(request, check_account=True)
     data = await _body(request)

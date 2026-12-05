@@ -32,6 +32,7 @@ PRODUCTION_FILES = {
     "src/core.js",
     "src/motion.js",
     "src/muscle-motion.js",
+    "src/stroll.js",
     "src/voice.js",
 }
 

@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+
 from agent.miniapp import catalog_v1
 from agent.storage.auth import (
     hash_secret,
@@ -84,33 +85,139 @@ def test_user_lifecycle_and_rate_limit_isolation(tmp_path):
     assert len(luan.id) == 32
     assert [u.slug for u in store.list_users()] == ["luan", "breno"]
 
-    # 8 failed logins for luan from IP A lock luan (even from IP B), but NOT breno from IP B
+    # 8 failed logins for breno from IP A lock breno on IP A, but ALLOW luan from the SAME IP A (NAT-safe)
     for i in range(8):
-        res = store.login("luan", "wrong", ip_key="198.51.100.1", now=2000 + i)
+        res = store.login("breno", "wrong", ip_key="198.51.100.1", now=2000 + i)
         assert not res.ok and not res.rate_limited
 
-    blocked_luan = store.login("luan", "secret-luan-123456", ip_key="198.51.100.2", now=2010)
-    assert blocked_luan.rate_limited and not blocked_luan.ok
+    blocked_breno_same_ip = store.login("breno", "secret-breno-123456", ip_key="198.51.100.1", now=2010)
+    assert blocked_breno_same_ip.rate_limited and not blocked_breno_same_ip.ok
 
-    ok_breno = store.login("breno", "secret-breno-123456", ip_key="198.51.100.2", now=2010)
+    ok_luan_same_ip = store.login("luan", "secret-luan-123456", ip_key="198.51.100.1", now=2010)
+    assert ok_luan_same_ip.ok and ok_luan_same_ip.token is not None
+    assert store.active_session(ok_luan_same_ip.token, now=2011) is not None
+
+    # 8 more failed logins for breno from IP B hit the per-slug limit (16), locking breno even on IP C
+    for i in range(8):
+        res = store.login("breno", "wrong", ip_key="198.51.100.2", now=2011 + i)
+        assert not res.ok and not res.rate_limited
+
+    blocked_breno_ip_c = store.login("breno", "secret-breno-123456", ip_key="198.51.100.3", now=2020)
+    assert blocked_breno_ip_c.rate_limited and not blocked_breno_ip_c.ok
+    # Luan is still unaffected on IP C
+    assert store.login("luan", "secret-luan-123456", ip_key="198.51.100.3", now=2020).ok
+
+    # After 60s window expires, breno can log in again
+    ok_breno = store.login("breno", "secret-breno-123456", ip_key="198.51.100.1", now=2080)
     assert ok_breno.ok and ok_breno.token is not None
-    assert store.active_session(ok_breno.token, now=2011) is not None
-
-    # After 60s window expires, luan can log in
-    ok_luan = store.login("luan", "secret-luan-123456", ip_key="198.51.100.1", now=2070)
-    assert ok_luan.ok and ok_luan.token is not None
 
     # Rotate secret revokes existing sessions
-    store.rotate_user_secret("luan", "new-secret-luan-999", now=2080)
-    assert store.active_session(ok_luan.token, now=2081) is None
-    assert not store.login("luan", "secret-luan-123456", ip_key="198.51.100.3", now=2082).ok
-    rel = store.login("luan", "new-secret-luan-999", ip_key="198.51.100.3", now=2083)
+    store.rotate_user_secret("luan", "new-secret-luan-999", now=2090)
+    assert store.active_session(ok_luan_same_ip.token, now=2091) is None
+    assert not store.login("luan", "secret-luan-123456", ip_key="198.51.100.3", now=2092).ok
+    rel = store.login("luan", "new-secret-luan-999", ip_key="198.51.100.3", now=2093)
     assert rel.ok and rel.token is not None
 
     # Deactivating user revokes sessions and blocks login
-    store.set_user_active("breno", False, now=2090)
-    assert store.active_session(ok_breno.token, now=2091) is None
-    assert not store.login("breno", "secret-breno-123456", ip_key="198.51.100.4", now=2092).ok
+    store.set_user_active("breno", False, now=2100)
+    assert store.active_session(ok_breno.token, now=2101) is None
+    assert not store.login("breno", "secret-breno-123456", ip_key="198.51.100.4", now=2102).ok
+
+
+def test_refuses_legacy_journal_database(tmp_path):
+    from agent.workout_asgi import Journal
+
+    legacy_path = tmp_path / "legacy-journal.sqlite3"
+    Journal(legacy_path, "https://script.google.com/macros/s/legacy/exec")
+    with pytest.raises(RuntimeError, match="legacy Journal"):
+        SqliteShapeStore(legacy_path, PEPPER)
+
+    # Also refuses any DB whose sessions table lacks user_id
+    other_legacy = tmp_path / "legacy-sessions.sqlite3"
+    with sqlite3.connect(other_legacy) as conn:
+        conn.execute("CREATE TABLE sessions (token TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
+    with pytest.raises(RuntimeError, match="user_id"):
+        SqliteShapeStore(other_legacy, PEPPER)
+
+
+def test_login_aborts_on_concurrent_secret_rotation_or_deactivation(tmp_path, monkeypatch):
+    from agent.storage import sqlite_store as store_mod
+
+    store = SqliteShapeStore(tmp_path / "race.sqlite3", PEPPER)
+    luan = store.create_user("luan", "Luan", "secret-luan-initial", now=1000)
+    breno = store.create_user("breno", "Breno", "secret-breno-initial", now=1001)
+    real_verify = store_mod.verify_secret
+
+    # Case 1: secret rotated concurrently right after scrypt verification succeeds
+    def verify_then_rotate(secret: str, stored_hash: str) -> bool:
+        ok = real_verify(secret, stored_hash)
+        if ok:
+            store.rotate_user_secret("luan", "secret-luan-rotated", now=2001)
+        return ok
+
+    monkeypatch.setattr(store_mod, "verify_secret", verify_then_rotate)
+    res_rot = store.login("luan", "secret-luan-initial", ip_key="198.51.100.5", now=2000)
+    assert not res_rot.ok and not res_rot.rate_limited and res_rot.token is None and res_rot.user is None
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (luan.id,)).fetchone()[0] == 0
+
+    # Case 2: user deactivated concurrently right after scrypt verification succeeds
+    def verify_then_deactivate(secret: str, stored_hash: str) -> bool:
+        ok = real_verify(secret, stored_hash)
+        if ok:
+            store.set_user_active("breno", False, now=2002)
+        return ok
+
+    monkeypatch.setattr(store_mod, "verify_secret", verify_then_deactivate)
+    res_deact = store.login("breno", "secret-breno-initial", ip_key="198.51.100.5", now=2000)
+    assert not res_deact.ok and not res_deact.rate_limited and res_deact.token is None
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (breno.id,)).fetchone()[0] == 0
+
+
+def test_add_meal_unit_conversions_all_base_units_and_household(tmp_path):
+    store = SqliteShapeStore(tmp_path / "units.sqlite3", PEPPER)
+    user = store.create_user("luan", "Luan", "secret-luan-123456")
+    today = date(2026, 10, 20)
+    today_s = today.isoformat()
+
+    # base_unit = 'l' (1 l = 600 kcal, 30p, 48c, 32f)
+    store.upsert_user_food(user.id, "Leite Integral Litro", "l", 1.0, 600, 30, 48, 32, "copo", 0.25)
+    # base_unit = 'kg' (1 kg = 1200 kcal, 200p, 0c, 40f)
+    store.upsert_user_food(user.id, "Frango Peito Quilo", "kg", 1.0, 1200, 200, 0, 40)
+    # base_unit = 'ml' (200 ml = 100 kcal, 6p, 10c, 4f)
+    store.upsert_user_food(user.id, "Iogurte Liquido", "ml", 200.0, 100, 6, 10, 4)
+    # base_unit = 'g' with household measure (30g = 120 kcal, 24p, 3c, 1.5f; 1 scoop = 30g)
+    store.upsert_user_food(user.id, "Whey Scoop", "g", 30.0, 120, 24, 3, 1.5, "scoop", 30.0)
+
+    # 1 l of Leite (base 1 l) => factor 1.0 (600 kcal, NOT 600000!)
+    # 500 ml of Leite (base 1 l) => factor 0.5 (300 kcal)
+    # 1 copo of Leite (0.25 l) => factor 0.25 (150 kcal)
+    # 1 kg of Frango (base 1 kg) => factor 1.0 (1200 kcal, NOT 1200000!)
+    # 250 g of Frango (base 1 kg) => factor 0.25 (300 kcal)
+    # 1 l of Iogurte (base 200 ml) => factor 5.0 (500 kcal)
+    # 2 scoop of Whey (base 30 g, per_household 30) => factor 2.0 (240 kcal)
+    # Incompatible family: 100 ml of Frango (base kg) => ignored (0 kcal)
+    payload = {
+        "date": today_s,
+        "meal": "Almoço",
+        "items": [
+            {"food": "Leite Integral Litro", "qty": 1, "unit": "l"},
+            {"food": "Leite Integral Litro", "qty": 500, "unit": "ml"},
+            {"food": "Leite Integral Litro", "qty": 1, "unit": "copo"},
+            {"food": "Frango Peito Quilo", "qty": 1, "unit": "kg"},
+            {"food": "Frango Peito Quilo", "qty": 250, "unit": "g"},
+            {"food": "Iogurte Liquido", "qty": 1, "unit": "l"},
+            {"food": "Whey Scoop", "qty": 2, "unit": "scoop"},
+            {"food": "Frango Peito Quilo", "qty": 100, "unit": "ml"},
+        ],
+    }
+    assert store.add_meal(user.id, "9" * 32, "u-digest-1", payload, now=100) == ("saved", True)
+    cat = store.get_catalog(user.id, include_nutrition=True, today=today)
+    # Total kcal = 600 + 300 + 150 + 1200 + 300 + 500 + 240 + 0 = 3290
+    assert cat["day"]["k"] == 3290
+    # Total protein = 30 + 15 + 7.5 + 200 + 50 + 30 + 48 + 0 = 380.5
+    assert cat["day"]["p"] == 380.5
 
 
 def test_prescription_and_work_metrics():

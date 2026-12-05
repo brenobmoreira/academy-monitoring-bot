@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import time
 from datetime import date, timedelta
@@ -19,12 +20,15 @@ if str(_AGENT_SRC) not in sys.path:
     sys.path.insert(0, str(_AGENT_SRC))
 
 import httpx  # noqa: E402
+
 from agent.miniapp import TACO_NAMES  # noqa: E402
 from agent.sheet_client import SheetClient  # noqa: E402
+from agent.storage.auth import normalize_slug  # noqa: E402
 from agent.storage.sqlite_store import SqliteShapeStore, food_norm  # noqa: E402
 
 _IMPORT_FALLBACK_PEPPER = "shape-import-cli-non-session-pepper"
 _TACO_NORM_SET = frozenset(food_norm(name) for name in TACO_NAMES)
+MAX_RANGE_DAYS = 92
 
 
 def _deterministic_id(kind: str, user_id: str, key: str) -> str:
@@ -36,48 +40,161 @@ def _canonical_digest(obj: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-async def fetch_sheet_snapshot(sheet_url: str, sheet_key: str, *, days: int = 365) -> dict[str, Any]:
-    """Read-only fetch of catalog, profile, phase, workout_range and diary_range from SheetClient."""
-    async with httpx.AsyncClient() as http:
-        client = SheetClient(sheet_url, sheet_key, http)
-        cat_resp = await client.catalog()
-        catalog = cat_resp.get("result") if cat_resp.get("ok") is True else {}
+def _date_range_chunks(start: date, end: date, *, max_days: int = MAX_RANGE_DAYS) -> list[tuple[str, str]]:
+    """Split inclusive [start, end] into chunks of at most *max_days* inclusive days."""
+    if max_days < 1:
+        raise ValueError("max_days must be >= 1")
+    if start > end:
+        return []
+    step = timedelta(days=max_days - 1)
+    chunks: list[tuple[str, str]] = []
+    cur = start
+    while cur <= end:
+        chunk_end = min(cur + step, end)
+        chunks.append((cur.isoformat(), chunk_end.isoformat()))
+        cur = chunk_end + timedelta(days=1)
+    return chunks
+
+
+def _require_ok_result(op: str, resp: Any) -> dict[str, Any]:
+    if not isinstance(resp, dict) or resp.get("ok") is not True or not isinstance(resp.get("result"), dict):
+        detail = resp.get("errors") or resp.get("error") if isinstance(resp, dict) else repr(resp)
+        raise RuntimeError(f"Sheet API call '{op}' failed: {detail}")
+    return resp["result"]
+
+
+async def fetch_sheet_snapshot(
+    sheet_url: str,
+    sheet_key: str,
+    *,
+    days: int = 365,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Read-only fetch of catalog, profile, phase, workout_range and diary_range from SheetClient.
+
+    Raises RuntimeError (or network error) on any failed API call so the caller aborts before
+    writing anything to SQLite.
+    """
+
+    async def _run(api: Any) -> dict[str, Any]:
+        catalog = _require_ok_result("catalog", await api.catalog())
         today_str = (
             catalog.get("today")
-            if isinstance(catalog, dict) and isinstance(catalog.get("today"), str)
+            if isinstance(catalog.get("today"), str) and catalog.get("today")
             else date.today().isoformat()
         )
         today_dt = date.fromisoformat(today_str)
-        start_str = (today_dt - timedelta(days=max(1, days))).isoformat()
+        total_days = max(1, int(days))
+        start_dt = today_dt - timedelta(days=total_days - 1)
 
-        prof_resp = await client.profile_get()
-        profile = prof_resp.get("result") if prof_resp.get("ok") is True else {}
-        phase_resp = await client.phase(today_str)
-        phase = phase_resp.get("result") if phase_resp.get("ok") is True else {}
-        wk_resp = await client.workout_range(start_str, today_str)
-        workouts = wk_resp.get("result") if wk_resp.get("ok") is True else {}
-        diary_resp = await client.diary_range(start_str, today_str)
-        diary = diary_resp.get("result") if diary_resp.get("ok") is True else {}
+        profile = _require_ok_result("profile.get", await api.profile_get())
+        phase = _require_ok_result("phase.get", await api.phase(today_str))
 
-    return {
-        "catalog": catalog if isinstance(catalog, dict) else {},
-        "profile": profile if isinstance(profile, dict) else {},
-        "phase": phase if isinstance(phase, dict) else {},
-        "workouts": workouts if isinstance(workouts, dict) else {},
-        "diary": diary if isinstance(diary, dict) else {},
+        workout_rows: list[dict[str, Any]] = []
+        diary_days: list[dict[str, Any]] = []
+        for c_from, c_to in _date_range_chunks(start_dt, today_dt, max_days=MAX_RANGE_DAYS):
+            wk_res = _require_ok_result(
+                f"workout.range({c_from}..{c_to})",
+                await api.workout_range(c_from, c_to),
+            )
+            for key in ("rows", "sessions", "workouts", "items"):
+                val = wk_res.get(key)
+                if isinstance(val, list):
+                    workout_rows.extend(item for item in val if isinstance(item, dict))
+                    break
+
+            diary_res = _require_ok_result(
+                f"diary.range({c_from}..{c_to})",
+                await api.diary_range(c_from, c_to),
+            )
+            for key in ("days", "rows", "items"):
+                val = diary_res.get(key)
+                if isinstance(val, list):
+                    diary_days.extend(item for item in val if isinstance(item, dict))
+                    break
+
+        return {
+            "catalog": catalog,
+            "profile": profile,
+            "phase": phase,
+            "workouts": {"from": start_dt.isoformat(), "to": today_str, "rows": workout_rows},
+            "diary": {"from": start_dt.isoformat(), "to": today_str, "days": diary_days},
+        }
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient() as http:
+        return await _run(SheetClient(sheet_url, sheet_key, http))
+
+
+def _row_to_exercise(row: dict[str, Any]) -> dict[str, Any]:
+    ex: dict[str, Any] = {
+        "name": str(row["name"]).strip(),
+        "work": row.get("work") if isinstance(row.get("work"), list) else [],
     }
+    for opt_key in ("warmup", "feeder", "pain", "note", "equipment"):
+        if row.get(opt_key) is not None:
+            ex[opt_key] = row[opt_key]
+    return ex
 
 
 def _extract_workout_sessions(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     raw = snapshot.get("workouts")
+    items: list[dict[str, Any]] = []
     if isinstance(raw, list):
-        return [w for w in raw if isinstance(w, dict)]
-    if isinstance(raw, dict):
+        items = [w for w in raw if isinstance(w, dict)]
+    elif isinstance(raw, dict):
         for key in ("sessions", "workouts", "rows", "items"):
             val = raw.get(key)
             if isinstance(val, list):
-                return [w for w in val if isinstance(w, dict)]
-    return []
+                items = [w for w in val if isinstance(w, dict)]
+                break
+
+    sessions_out: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for item in items:
+        wdate = item.get("date")
+        wsession = item.get("session")
+        if not isinstance(wdate, str) or not isinstance(wsession, str):
+            continue
+        wdate = wdate.strip()
+        wsession = wsession.strip()
+        if not wdate or not wsession:
+            continue
+
+        # Already-grouped session format (e.g. offline JSON snapshot)
+        if isinstance(item.get("exercises"), list):
+            sessions_out.append(
+                {
+                    "date": wdate,
+                    "session": wsession,
+                    "complete": bool(item.get("complete", item.get("state") == "Concluído")),
+                    "exercises": item["exercises"],
+                }
+            )
+            continue
+
+        # Real Sheet4 workout.range format: one row per exercise
+        if not isinstance(item.get("name"), str) or not item["name"].strip():
+            continue
+        gkey = (wdate, wsession)
+        is_complete = bool(item.get("complete", item.get("state") == "Concluído"))
+        if gkey not in grouped:
+            sess_obj: dict[str, Any] = {
+                "date": wdate,
+                "session": wsession,
+                "complete": is_complete,
+                "exercises": [],
+            }
+            grouped[gkey] = sess_obj
+            sessions_out.append(sess_obj)
+        else:
+            if is_complete:
+                grouped[gkey]["complete"] = True
+        grouped[gkey]["exercises"].append(_row_to_exercise(item))
+
+    return sessions_out
 
 
 def _extract_diary_days(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
@@ -92,18 +209,75 @@ def _extract_diary_days(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _read_only_user_and_receipts(
+    db_path: Path, slug: str
+) -> tuple[str | None, dict[tuple[str, str], str], bool]:
+    """Read user id and existing idempotency receipts strictly read-only without creating any file."""
+    norm = normalize_slug(slug)
+    if not db_path.exists():
+        return None, {}, False
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if "users" not in tables:
+            raise KeyError(f"user not found: {slug} (create the user first with shape_admin.py)")
+        row = conn.execute("SELECT id FROM users WHERE slug = ?", (norm,)).fetchone()
+        if row is None:
+            raise KeyError(f"user not found: {slug} (create the user first with shape_admin.py)")
+        user_id = str(row["id"])
+        receipts: dict[tuple[str, str], str] = {}
+        if "idempotency_receipts" in tables:
+            for rec in conn.execute(
+                "SELECT kind, submission_id, digest FROM idempotency_receipts WHERE user_id = ?",
+                (user_id,),
+            ).fetchall():
+                receipts[(str(rec["kind"]), str(rec["submission_id"]))] = str(rec["digest"])
+        return user_id, receipts, True
+    finally:
+        conn.close()
+
+
 def import_snapshot(
-    store: SqliteShapeStore,
+    store: SqliteShapeStore | None,
     slug: str,
     snapshot: dict[str, Any],
     *,
     dry_run: bool = False,
-) -> dict[str, int]:
-    """Import *snapshot* into *store* for user *slug* idempotently. Returns summary counts."""
-    user = store.get_user_by_slug(slug)
-    if user is None:
-        raise KeyError(f"user not found: {slug} (create the user first with shape_admin.py)")
-    user_id = user.id
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Import *snapshot* into *store* for user *slug* idempotently.
+
+    When *dry_run* is True and *store* is None, performs a strictly read-only inspection
+    (using *db_path* if provided and existing) without creating or mutating any SQLite file.
+    """
+    ro_receipts: dict[tuple[str, str], str] | None = None
+    db_exists = True
+
+    if store is not None:
+        user = store.get_user_by_slug(slug)
+        if user is None:
+            raise KeyError(f"user not found: {slug} (create the user first with shape_admin.py)")
+        user_id = user.id
+    else:
+        if not dry_run:
+            raise ValueError("store is required when dry_run is False")
+        if db_path is not None:
+            ro_uid, ro_receipts, db_exists = _read_only_user_and_receipts(db_path, slug)
+            user_id = ro_uid if ro_uid is not None else f"dry-run:{normalize_slug(slug)}"
+        else:
+            db_exists = False
+            ro_receipts = {}
+            user_id = f"dry-run:{normalize_slug(slug)}"
+
+    def _existing_digest(kind: str, sub_id: str) -> str | None:
+        if store is not None:
+            return store.get_receipt_digest(user_id, kind, sub_id)
+        return (ro_receipts or {}).get((kind, sub_id))
 
     counts: dict[str, int] = {
         "profile": 0,
@@ -119,6 +293,9 @@ def import_snapshot(
         "user_foods": 0,
         "food_favorites": 0,
     }
+    inserted = 0
+    skipped_identical = 0
+    conflict_details: list[dict[str, str]] = []
 
     catalog = snapshot.get("catalog") if isinstance(snapshot.get("catalog"), dict) else {}
     profile_doc = snapshot.get("profile") if isinstance(snapshot.get("profile"), dict) else {}
@@ -182,7 +359,6 @@ def import_snapshot(
         counts["goals"] += 1
 
     if profile_payload:
-        counts["profile"] = 1
         eff_date = (
             (obj_section or {}).get("start")
             or goals_section.get("start")
@@ -191,21 +367,42 @@ def import_snapshot(
         )
         if isinstance(eff_date, str):
             profile_payload["date"] = eff_date
-        if not dry_run:
-            sub_id = _deterministic_id("profile", user_id, _canonical_digest(profile_payload))
-            store.upsert_profile(
-                user_id,
-                sub_id,
-                _canonical_digest(profile_payload),
-                profile_payload,
-                complete_onboarding=bool(obj_section and goals_out.get("kcal") and goals_out.get("protein")),
-            )
+        p_digest = _canonical_digest(profile_payload)
+        sub_id = _deterministic_id("profile", user_id, p_digest)
+        existing = _existing_digest("profile", sub_id)
+        if existing is not None:
+            if existing == p_digest:
+                skipped_identical += 1
+            else:
+                conflict_details.append({"kind": "profile", "submission_id": sub_id, "key": str(eff_date)})
+        else:
+            if dry_run:
+                counts["profile"] += 1
+                inserted += 1
+            else:
+                assert store is not None
+                complete_onb = bool(obj_section and goals_out.get("kcal") and goals_out.get("protein"))
+                status, _body = store.upsert_profile(
+                    user_id,
+                    sub_id,
+                    p_digest,
+                    profile_payload,
+                    complete_onboarding=complete_onb,
+                )
+                if status == "conflict":
+                    conflict_details.append(
+                        {"kind": "profile", "submission_id": sub_id, "key": str(eff_date)}
+                    )
+                else:
+                    counts["profile"] += 1
+                    inserted += 1
 
     # 2. Exercises catalog
     for ex in catalog.get("exercises") or []:
         if isinstance(ex, dict) and isinstance(ex.get("name"), str) and ex["name"].strip():
             counts["exercises"] += 1
             if not dry_run:
+                assert store is not None
                 store.upsert_exercise(user_id, ex["name"], str(ex.get("group") or ""))
 
     # 3. Training plan (sessions + plan exercises)
@@ -232,6 +429,7 @@ def import_snapshot(
         counts["sessions"] = len(sessions)
         counts["plan_exercises"] = len(plan_exercises)
         if not dry_run:
+            assert store is not None
             store.replace_training_plan(
                 user_id,
                 "Plano importado",
@@ -249,6 +447,7 @@ def import_snapshot(
             continue
         counts["user_foods"] += 1
         if not dry_run:
+            assert store is not None
             store.upsert_user_food(
                 user_id,
                 fname,
@@ -267,10 +466,12 @@ def import_snapshot(
         if isinstance(fav, str) and fav.strip():
             counts["food_favorites"] += 1
             if not dry_run:
+                assert store is not None
                 store.upsert_food_favorite(user_id, fav.strip(), [])
         elif isinstance(fav, dict) and isinstance(fav.get("name"), str) and fav["name"].strip():
             counts["food_favorites"] += 1
             if not dry_run:
+                assert store is not None
                 store.upsert_food_favorite(
                     user_id,
                     fav["name"].strip(),
@@ -296,9 +497,25 @@ def import_snapshot(
         }
         key = f"{wdate}:{wsession}"
         sub_id = _deterministic_id("workout", user_id, key)
-        counts["workouts"] += 1
-        if not dry_run:
-            store.upsert_workout(user_id, sub_id, _canonical_digest(payload), payload)
+        digest = _canonical_digest(payload)
+        existing = _existing_digest("workout", sub_id)
+        if existing is not None:
+            if existing == digest:
+                skipped_identical += 1
+            else:
+                conflict_details.append({"kind": "workout", "submission_id": sub_id, "key": key})
+            continue
+        if dry_run:
+            counts["workouts"] += 1
+            inserted += 1
+        else:
+            assert store is not None
+            _status, matches = store.upsert_workout(user_id, sub_id, digest, payload)
+            if not matches:
+                conflict_details.append({"kind": "workout", "submission_id": sub_id, "key": key})
+            else:
+                counts["workouts"] += 1
+                inserted += 1
 
     # 7. Diary days (meals, water, body check-ins)
     ts = int(time.time())
@@ -329,6 +546,7 @@ def import_snapshot(
         if any(isinstance(v, (int, float)) for v in (weight, waist, hip, chest, arm, thigh)):
             counts["body_checkins"] += 1
             if not dry_run:
+                assert store is not None
                 store.upsert_body_checkin(
                     user_id,
                     dstr,
@@ -344,11 +562,26 @@ def import_snapshot(
         # Water
         water_l = day.get("waterL")
         if isinstance(water_l, (int, float)) and water_l > 0:
-            counts["water_days"] += 1
-            if not dry_run:
-                w_payload = {"date": dstr, "waterL": float(water_l)}
-                sub_id = _deterministic_id("water", user_id, dstr)
-                store.upsert_water(user_id, sub_id, _canonical_digest(w_payload), w_payload, now=ts)
+            w_payload = {"date": dstr, "waterL": float(water_l)}
+            sub_id = _deterministic_id("water", user_id, dstr)
+            w_digest = _canonical_digest(w_payload)
+            existing = _existing_digest("water", sub_id)
+            if existing is not None:
+                if existing == w_digest:
+                    skipped_identical += 1
+                else:
+                    conflict_details.append({"kind": "water", "submission_id": sub_id, "key": dstr})
+            elif dry_run:
+                counts["water_days"] += 1
+                inserted += 1
+            else:
+                assert store is not None
+                _status, matches = store.upsert_water(user_id, sub_id, w_digest, w_payload, now=ts)
+                if not matches:
+                    conflict_details.append({"kind": "water", "submission_id": sub_id, "key": dstr})
+                else:
+                    counts["water_days"] += 1
+                    inserted += 1
 
         # Meals
         for idx, meal in enumerate(day.get("meals") or []):
@@ -358,13 +591,37 @@ def import_snapshot(
             mitems = meal.get("items")
             if not isinstance(mitems, list) or not mitems:
                 continue
-            counts["meals"] += 1
-            if not dry_run:
-                m_payload = {"date": dstr, "meal": str(mname), "items": mitems}
-                sub_id = _deterministic_id("meal", user_id, f"{dstr}:{idx}:{mname}")
-                store.add_meal(user_id, sub_id, _canonical_digest(m_payload), m_payload, now=ts)
+            m_payload = {"date": dstr, "meal": str(mname), "items": mitems}
+            mkey = f"{dstr}:{idx}:{mname}"
+            sub_id = _deterministic_id("meal", user_id, mkey)
+            m_digest = _canonical_digest(m_payload)
+            existing = _existing_digest("food", sub_id)
+            if existing is not None:
+                if existing == m_digest:
+                    skipped_identical += 1
+                else:
+                    conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                continue
+            if dry_run:
+                counts["meals"] += 1
+                inserted += 1
+            else:
+                assert store is not None
+                _status, matches = store.add_meal(user_id, sub_id, m_digest, m_payload, now=ts)
+                if not matches:
+                    conflict_details.append({"kind": "food", "submission_id": sub_id, "key": mkey})
+                else:
+                    counts["meals"] += 1
+                    inserted += 1
 
-    return counts
+    return {
+        "counts": counts,
+        "inserted": inserted,
+        "skipped_identical": skipped_identical,
+        "conflicts": len(conflict_details),
+        "conflict_details": conflict_details,
+        "db_exists": db_exists,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -401,37 +658,48 @@ def main(argv: list[str] | None = None) -> int:
     if len(pepper) < 16:
         pepper = _IMPORT_FALLBACK_PEPPER
 
-    if args.from_json:
-        snapshot = json.loads(args.from_json.read_text(encoding="utf-8"))
-    else:
-        sheet_key = os.getenv(args.sheet_key_env, "").strip()
-        if not sheet_key:
-            print(
-                json.dumps({"error": f"missing env var {args.sheet_key_env}"}, ensure_ascii=False),
-                file=sys.stderr,
-            )
-            return 1
-        snapshot = asyncio.run(fetch_sheet_snapshot(args.sheet_url, sheet_key, days=args.days))
-
-    store = SqliteShapeStore(args.db, pepper)
     try:
-        counts = import_snapshot(store, args.slug, snapshot, dry_run=args.dry_run)
-    except (ValueError, KeyError) as exc:
+        if args.from_json:
+            snapshot = json.loads(args.from_json.read_text(encoding="utf-8"))
+        else:
+            sheet_key = os.getenv(args.sheet_key_env, "").strip()
+            if not sheet_key:
+                print(
+                    json.dumps({"error": f"missing env var {args.sheet_key_env}"}, ensure_ascii=False),
+                    file=sys.stderr,
+                )
+                return 1
+            snapshot = asyncio.run(fetch_sheet_snapshot(args.sheet_url, sheet_key, days=args.days))
+    except (RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 
-    print(
-        json.dumps(
-            {
-                "slug": args.slug,
-                "dry_run": bool(args.dry_run),
-                "counts": counts,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-    return 0
+    try:
+        if args.dry_run:
+            result = import_snapshot(None, args.slug, snapshot, dry_run=True, db_path=args.db)
+        else:
+            store = SqliteShapeStore(args.db, pepper)
+            result = import_snapshot(store, args.slug, snapshot, dry_run=False)
+    except (ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    out_doc: dict[str, Any] = {
+        "slug": args.slug,
+        "dry_run": bool(args.dry_run),
+        "db_exists": result["db_exists"],
+        "counts": result["counts"],
+        "inserted": result["inserted"],
+        "skipped_identical": result["skipped_identical"],
+        "conflicts": result["conflicts"],
+    }
+    if result["conflict_details"]:
+        out_doc["conflict_details"] = result["conflict_details"]
+    if args.dry_run and not result["db_exists"]:
+        out_doc["note"] = "database file does not exist; validated snapshot in memory without creating file"
+
+    print(json.dumps(out_doc, ensure_ascii=False, indent=2))
+    return 1 if result["conflicts"] > 0 else 0
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import os
@@ -34,6 +35,8 @@ SCHEMA_VERSION = 1
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
+LOGIN_SLUG_LIMIT = 16
+LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
 
 DEFAULT_MEALS: tuple[str, ...] = (
@@ -437,24 +440,70 @@ def compute_work_metrics(work: list[dict[str, Any]]) -> tuple[float | None, floa
     return round(best_kg, 2), max(e1rms), len(work)
 
 
+_UNIT_ALIASES: dict[str, str] = {
+    "grama": "g",
+    "gramas": "g",
+    "gr": "g",
+    "miligrama": "mg",
+    "miligramas": "mg",
+    "quilo": "kg",
+    "quilos": "kg",
+    "kilo": "kg",
+    "kilos": "kg",
+    "mililitro": "ml",
+    "mililitros": "ml",
+    "litro": "l",
+    "litros": "l",
+    "unidade": "un",
+    "unidades": "un",
+    "und": "un",
+    "un.": "un",
+    "fatias": "fatia",
+    "colheres": "colher",
+    "porcao": "porção",
+    "porcoes": "porção",
+    "porções": "porção",
+}
+_MASS_UNITS: dict[str, float] = {"mg": 0.001, "g": 1.0, "kg": 1000.0}
+_VOLUME_UNITS: dict[str, float] = {"ml": 1.0, "l": 1000.0}
+
+
+def _normalize_unit(unit: str | None) -> str:
+    if unit is None:
+        return ""
+    u = unicodedata.normalize("NFC", str(unit)).strip().lower()
+    return _UNIT_ALIASES.get(u, u)
+
+
+def _unit_family(unit: str) -> dict[str, float] | None:
+    if unit in _MASS_UNITS:
+        return _MASS_UNITS
+    if unit in _VOLUME_UNITS:
+        return _VOLUME_UNITS
+    return None
+
+
 def _convert_to_base_qty(
     qty: float,
     unit: str | None,
+    base_unit: str,
     household_unit: str | None,
     per_household: float | None,
-) -> float:
-    if unit is None or not unit.strip():
-        return qty
-    u = food_norm(unit)
-    if household_unit and per_household and per_household > 0 and u == food_norm(household_unit):
-        return qty * per_household
-    if u in ("g", "grama", "gramas", "gr", "ml", "mililitro", "mililitros"):
-        return qty
-    if u in ("kg", "l", "litro", "litros"):
-        return qty * 1000.0
-    if u == "mg":
-        return qty / 1000.0
-    return qty
+) -> float | None:
+    norm_base = _normalize_unit(base_unit)
+    norm_unit = _normalize_unit(unit) or norm_base
+    family = _unit_family(norm_unit)
+    base_family = _unit_family(norm_base)
+    if family is not None:
+        if family is not base_family:
+            return None
+        return round(qty * family[norm_unit] / family[norm_base], 4)
+    norm_hh = _normalize_unit(household_unit)
+    if norm_hh and norm_unit == norm_hh and per_household is not None and per_household > 0:
+        return round(qty * per_household, 4)
+    if norm_unit and norm_unit == norm_base:
+        return round(qty, 4)
+    return None
 
 
 def _load_taco_rows() -> list[tuple[str, str, float, float, float, float, float]]:
@@ -526,6 +575,8 @@ class SqliteShapeStore:
         session_seconds: int = SESSION_SECONDS,
         login_window: int = LOGIN_WINDOW,
         login_limit: int = LOGIN_LIMIT,
+        login_slug_limit: int = LOGIN_SLUG_LIMIT,
+        login_ip_limit: int = LOGIN_IP_LIMIT,
     ) -> None:
         if not isinstance(session_pepper, str) or len(session_pepper) < 16:
             raise ValueError("session_pepper must be a string with at least 16 characters")
@@ -535,6 +586,8 @@ class SqliteShapeStore:
         self.session_seconds = session_seconds
         self.login_window = login_window
         self.login_limit = login_limit
+        self.login_slug_limit = login_slug_limit
+        self.login_ip_limit = login_ip_limit
         self._init_db()
 
     @contextmanager
@@ -560,6 +613,24 @@ class SqliteShapeStore:
 
     def _init_db(self) -> None:
         with self.connect() as db:
+            existing_tables = {
+                row["name"]
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "account" in existing_tables and "users" not in existing_tables:
+                raise RuntimeError(
+                    "Refusing to initialize multi-user SqliteShapeStore on a legacy Journal database "
+                    "(found legacy 'account' table without 'users'). "
+                    "Configure a dedicated SHAPE_SQLITE_DB path."
+                )
+            if "sessions" in existing_tables:
+                session_cols = {row["name"] for row in db.execute("PRAGMA table_info(sessions)").fetchall()}
+                if "user_id" not in session_cols:
+                    raise RuntimeError(
+                        "Refusing to initialize multi-user SqliteShapeStore on a legacy database "
+                        "(existing 'sessions' table lacks 'user_id' column). "
+                        "Configure a dedicated SHAPE_SQLITE_DB path."
+                    )
             db.execute("PRAGMA journal_mode = WAL")
         with self.connect(write=True) as db:
             db.executescript(_SCHEMA_SQL)
@@ -725,21 +796,26 @@ class SqliteShapeStore:
     ) -> LoginResult:
         ts = int(time.time()) if now is None else now
         norm_slug = normalize_slug(slug) if validate_slug(slug) else None
-        scopes: list[str] = []
-        if norm_slug is not None:
-            scopes.append(f"slug:{norm_slug}")
-        if ip_key and ip_key.strip():
-            scopes.append(f"ip:{hash_ip(ip_key, self._pepper)}")
+        ip_h = hash_ip(ip_key, self._pepper) if (ip_key and ip_key.strip()) else None
+        scope_limits: list[tuple[str, int]] = []
+        if norm_slug is not None and ip_h is not None:
+            scope_limits.append((f"slug_ip:{norm_slug}:{ip_h}", self.login_limit))
+            scope_limits.append((f"slug:{norm_slug}", self.login_slug_limit))
+            scope_limits.append((f"ip:{ip_h}", self.login_ip_limit))
+        elif norm_slug is not None:
+            scope_limits.append((f"slug:{norm_slug}", self.login_limit))
+        elif ip_h is not None:
+            scope_limits.append((f"ip:{ip_h}", self.login_ip_limit))
 
         # Check rate limits first (before scrypt work) and prune old attempts.
         with self.connect(write=True) as db:
             cutoff = ts - self.login_window
             db.execute("DELETE FROM login_attempts WHERE attempted_at <= ?", (cutoff,))
-            for scope in scopes:
+            for scope, limit in scope_limits:
                 count = db.execute(
                     "SELECT COUNT(*) FROM login_attempts WHERE scope_key = ?", (scope,)
                 ).fetchone()[0]
-                if count >= self.login_limit:
+                if count >= limit:
                     return LoginResult(ok=False, rate_limited=True)
             user_row = (
                 db.execute(
@@ -751,30 +827,44 @@ class SqliteShapeStore:
                 else None
             )
 
+        verified_secret_hash = str(user_row["secret_hash"]) if user_row is not None else ""
         valid = (
             user_row is not None
             and bool(user_row["is_active"])
             and isinstance(code, str)
-            and verify_secret(code, user_row["secret_hash"])
+            and verify_secret(code, verified_secret_hash)
         )
 
         with self.connect(write=True) as db:
             # Re-check rate limits inside the write transaction to prevent concurrent bypasses.
             cutoff = ts - self.login_window
             db.execute("DELETE FROM login_attempts WHERE attempted_at <= ?", (cutoff,))
-            for scope in scopes:
+            for scope, limit in scope_limits:
                 count = db.execute(
                     "SELECT COUNT(*) FROM login_attempts WHERE scope_key = ?", (scope,)
                 ).fetchone()[0]
-                if count >= self.login_limit:
+                if count >= limit:
                     return LoginResult(ok=False, rate_limited=True)
 
             if not valid or user_row is None:
-                for scope in scopes:
+                for scope, _limit in scope_limits:
                     db.execute(
                         "INSERT INTO login_attempts (scope_key, attempted_at) VALUES (?, ?)",
                         (scope, ts),
                     )
+                return LoginResult(ok=False, rate_limited=False)
+
+            # Re-read secret_hash & is_active inside BEGIN IMMEDIATE to prevent login race
+            # against concurrent secret rotation or user deactivation.
+            fresh_user = db.execute(
+                "SELECT id, slug, display_name, secret_hash, timezone, is_active FROM users WHERE id = ?",
+                (user_row["id"],),
+            ).fetchone()
+            if (
+                fresh_user is None
+                or int(fresh_user["is_active"]) != 1
+                or not hmac.compare_digest(str(fresh_user["secret_hash"]), verified_secret_hash)
+            ):
                 return LoginResult(ok=False, rate_limited=False)
 
             token = secrets.token_urlsafe(32)
@@ -782,13 +872,13 @@ class SqliteShapeStore:
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (ts,))
             db.execute(
                 "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-                (token_hash, user_row["id"], ts + self.session_seconds, ts),
+                (token_hash, fresh_user["id"], ts + self.session_seconds, ts),
             )
             session_user = SessionUser(
-                user_id=user_row["id"],
-                slug=user_row["slug"],
-                display_name=user_row["display_name"],
-                timezone=user_row["timezone"],
+                user_id=fresh_user["id"],
+                slug=fresh_user["slug"],
+                display_name=fresh_user["display_name"],
+                timezone=fresh_user["timezone"],
             )
             return LoginResult(ok=True, rate_limited=False, token=token, user=session_user)
 
@@ -1401,15 +1491,19 @@ class SqliteShapeStore:
         fn = food_norm(name)
         uf = db.execute(
             """
-            SELECT base_qty, kcal, protein_g, carbs_g, fat_g, household_unit, per_household
+            SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, household_unit, per_household
             FROM user_foods
             WHERE user_id = ? AND name_norm = ?
             """,
             (user_id, fn),
         ).fetchone()
         if uf is not None and uf["base_qty"] > 0:
-            base_qty = _convert_to_base_qty(qty, unit, uf["household_unit"], uf["per_household"])
-            factor = base_qty / float(uf["base_qty"])
+            converted = _convert_to_base_qty(
+                qty, unit, str(uf["base_unit"]), uf["household_unit"], uf["per_household"]
+            )
+            if converted is None:
+                return None
+            factor = converted / float(uf["base_qty"])
             return (
                 float(uf["kcal"]) * factor,
                 float(uf["protein_g"]) * factor,
@@ -1418,12 +1512,14 @@ class SqliteShapeStore:
             )
 
         tf = db.execute(
-            "SELECT base_qty, kcal, protein_g, carbs_g, fat_g FROM taco_foods WHERE name_norm = ?",
+            "SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g FROM taco_foods WHERE name_norm = ?",
             (fn,),
         ).fetchone()
         if tf is not None and tf["base_qty"] > 0:
-            base_qty = _convert_to_base_qty(qty, unit, None, None)
-            factor = base_qty / float(tf["base_qty"])
+            converted = _convert_to_base_qty(qty, unit, str(tf["base_unit"]), None, None)
+            if converted is None:
+                return None
+            factor = converted / float(tf["base_qty"])
             return (
                 float(tf["kcal"]) * factor,
                 float(tf["protein_g"]) * factor,
@@ -2302,6 +2398,17 @@ class SqliteShapeStore:
                 """,
                 (user_id, checkin_date, weight_kg, waist_cm, hip_cm, chest_cm, arm_cm, thigh_cm, ts),
             )
+
+    def get_receipt_digest(self, user_id: str, kind: str, submission_id: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                """
+                SELECT digest FROM idempotency_receipts
+                WHERE user_id = ? AND kind = ? AND submission_id = ?
+                """,
+                (user_id, kind, submission_id),
+            ).fetchone()
+            return str(row["digest"]) if row is not None else None
 
     # ---- Export --------------------------------------------------------------------------------
 

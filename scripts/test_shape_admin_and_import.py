@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
 import runpy
 import sys
+from datetime import date
 from pathlib import Path
+
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -241,13 +245,17 @@ def test_import_from_sheet_dry_run_and_idempotency(tmp_path, capsys, monkeypatch
     assert len(first_dump["goals"]) == 1
     assert len(first_dump["training_plans"]) == 1
 
-    # 3. Re-import is strictly idempotent (zero duplicates)
+    # 3. Re-import is strictly idempotent (zero duplicates, skipped_identical > 0, conflicts == 0)
     rc, out, err = _run_cli(
         import_from_sheet,
         ["--db", str(db_path), "--slug", "luan", "--from-json", str(snap_path)],
         capsys,
     )
     assert rc == 0, err
+    replay_res = json.loads(out)
+    assert replay_res["inserted"] == 0
+    assert replay_res["skipped_identical"] >= 3  # profile + workout + water + meal
+    assert replay_res["conflicts"] == 0
     second_dump = store.export_user_data(user.id)
     assert len(second_dump["workouts"]) == 1
     assert len(second_dump["meals"]) == 1
@@ -258,3 +266,235 @@ def test_import_from_sheet_dry_run_and_idempotency(tmp_path, capsys, monkeypatch
     assert len(second_dump["objectives"]) == 1
     assert len(second_dump["goals"]) == 1
     assert len(second_dump["training_plans"]) == 1
+
+    # 4. Altered snapshot with same workout submission_id produces conflict and exits non-zero
+    altered = json.loads(json.dumps(snapshot))
+    altered["workouts"]["sessions"][0]["exercises"][0]["work"][0]["kg"] = 95
+    altered_path = tmp_path / "snapshot-altered.json"
+    altered_path.write_text(json.dumps(altered, ensure_ascii=False), encoding="utf-8")
+    rc, out, err = _run_cli(
+        import_from_sheet,
+        ["--db", str(db_path), "--slug", "luan", "--from-json", str(altered_path)],
+        capsys,
+    )
+    assert rc != 0
+    conflict_res = json.loads(out)
+    assert conflict_res["conflicts"] == 1
+    assert conflict_res["counts"]["workouts"] == 0
+    assert conflict_res["conflict_details"][0]["kind"] == "workout"
+    # Original workout remains untouched
+    after_conflict = store.export_user_data(user.id)
+    assert after_conflict["workouts"][0]["exercises"][0]["work"][0]["kg"] == 80
+
+
+def test_import_dry_run_is_strictly_read_only(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
+    snap_path = tmp_path / "snap.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "catalog": {"today": "2026-10-20", "sessions": ["A"]},
+                "workouts": {
+                    "rows": [
+                        {
+                            "date": "2026-10-18",
+                            "session": "A",
+                            "state": "Concluído",
+                            "plan": "P1",
+                            "name": "Supino reto",
+                            "work": [{"kg": 80, "reps": 8, "rir": 1}],
+                        }
+                    ]
+                },
+                "diary": {"days": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Non-existent DB path: --dry-run must NOT create the file or parent directory
+    missing_db = tmp_path / "never_created" / "shape.sqlite3"
+    rc, out, err = _run_cli(
+        import_from_sheet,
+        ["--db", str(missing_db), "--slug", "luan", "--from-json", str(snap_path), "--dry-run"],
+        capsys,
+    )
+    assert rc == 0, err
+    res = json.loads(out)
+    assert res["dry_run"] is True
+    assert res["db_exists"] is False
+    assert res["counts"]["workouts"] == 1
+    assert not missing_db.exists()
+    assert not missing_db.parent.exists()
+
+    # 2. Existing DB: --dry-run must NOT alter file bytes or mtime
+    existing_db = tmp_path / "existing.sqlite3"
+    store = SqliteShapeStore(existing_db, PEPPER)
+    store.create_user("luan", "Luan", "secret-luan-12345")
+    before_bytes = existing_db.read_bytes()
+    before_mtime = existing_db.stat().st_mtime_ns
+
+    rc, out, err = _run_cli(
+        import_from_sheet,
+        ["--db", str(existing_db), "--slug", "luan", "--from-json", str(snap_path), "--dry-run"],
+        capsys,
+    )
+    assert rc == 0, err
+    res2 = json.loads(out)
+    assert res2["dry_run"] is True
+    assert res2["db_exists"] is True
+    assert res2["inserted"] == 1
+    assert existing_db.stat().st_mtime_ns == before_mtime
+    assert existing_db.read_bytes() == before_bytes
+
+
+def test_import_real_sheet4_workout_range_format_pagination_and_abort(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
+    db_path = tmp_path / "sheet4-real.sqlite3"
+    store = SqliteShapeStore(db_path, PEPPER)
+    user = store.create_user("luan", "Luan", "secret-luan-12345")
+
+    class FakeSheetClient:
+        def __init__(self, fail_op: str | None = None) -> None:
+            self.fail_op = fail_op
+            self.workout_calls: list[tuple[str, str]] = []
+            self.diary_calls: list[tuple[str, str]] = []
+
+        async def catalog(self) -> dict:
+            if self.fail_op == "catalog":
+                return {"ok": False, "errors": [{"code": "unauthorized"}]}
+            return {
+                "ok": True,
+                "result": {
+                    "today": "2026-10-20",
+                    "sessions": ["Upper", "Lower"],
+                    "exercises": [
+                        {"name": "Supino reto", "group": "Peito"},
+                        {"name": "Remada curvada", "group": "Costas"},
+                        {"name": "Agachamento livre", "group": "Pernas"},
+                    ],
+                },
+            }
+
+        async def profile_get(self) -> dict:
+            if self.fail_op == "profile":
+                return {"ok": False, "errors": [{"code": "unavailable"}]}
+            return {"ok": True, "result": {"today": "2026-10-20", "profile": {"name": "Luan"}}}
+
+        async def phase(self, day: str) -> dict:
+            if self.fail_op == "phase":
+                return {"ok": False, "errors": [{"code": "unavailable"}]}
+            return {"ok": True, "result": {"date": day}}
+
+        async def workout_range(self, start: str, end: str) -> dict:
+            self.workout_calls.append((start, end))
+            span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+            if span > 92:
+                return {"ok": False, "errors": [{"code": "out_of_range", "message": f"max 92, got {span}"}]}
+            if self.fail_op == "workout_range":
+                return {"ok": False, "errors": [{"code": "sheet_error"}]}
+            # Real Sheet4 workout.range format: one row per exercise
+            rows = []
+            if start <= "2026-10-18" <= end:
+                rows.extend(
+                    [
+                        {
+                            "date": "2026-10-18",
+                            "session": "Upper",
+                            "state": "Concluído",
+                            "plan": "P1",
+                            "name": "Supino reto",
+                            "group": "Peito",
+                            "equipment": "Barra olímpica",
+                            "warmup": {"kg": 40, "reps": 10},
+                            "feeder": {"kg": 60, "reps": 5},
+                            "work": [{"kg": 80, "reps": 8, "rir": 1}, {"kg": 80, "reps": 7, "rir": 0}],
+                            "workSets": 2,
+                            "volume": 1200,
+                            "pain": 1,
+                            "note": "Ombro ok",
+                        },
+                        {
+                            "date": "2026-10-18",
+                            "session": "Upper",
+                            "state": "Concluído",
+                            "plan": "P1",
+                            "name": "Remada curvada",
+                            "group": "Costas",
+                            "work": [{"kg": 70, "reps": 10, "rir": 1}],
+                            "workSets": 1,
+                            "volume": 700,
+                        },
+                    ]
+                )
+            if start <= "2026-06-15" <= end:
+                rows.append(
+                    {
+                        "date": "2026-06-15",
+                        "session": "Lower",
+                        "state": "Parcial",
+                        "plan": "P1",
+                        "name": "Agachamento livre",
+                        "group": "Pernas",
+                        "work": [{"kg": 100, "reps": 6, "rir": 2}],
+                    }
+                )
+            return {"ok": True, "result": {"from": start, "to": end, "rows": rows}}
+
+        async def diary_range(self, start: str, end: str) -> dict:
+            self.diary_calls.append((start, end))
+            span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+            if span > 92:
+                return {"ok": False, "errors": [{"code": "out_of_range"}]}
+            if self.fail_op == "diary_range":
+                return {"ok": False, "errors": [{"code": "sheet_error"}]}
+            days = []
+            if start <= "2026-10-18" <= end:
+                days.append({"date": "2026-10-18", "weightKg": 80.2, "waterL": 3.0})
+            return {"ok": True, "result": {"from": start, "to": end, "days": days}}
+
+    # 1. Fetch 200 days -> must chunk into <= 92 inclusive days per call (3 chunks)
+    fake = FakeSheetClient()
+    snap = asyncio.run(
+        import_from_sheet["fetch_sheet_snapshot"]("https://sheet.test", "k", days=200, client=fake)
+    )
+    assert len(fake.workout_calls) == 3
+    assert fake.workout_calls == fake.diary_calls
+    for c_from, c_to in fake.workout_calls:
+        assert (date.fromisoformat(c_to) - date.fromisoformat(c_from)).days + 1 <= 92
+    # Contiguous coverage from 2026-04-04 to 2026-10-20 (200 inclusive days)
+    assert fake.workout_calls[0][0] == "2026-04-04"
+    assert fake.workout_calls[-1][1] == "2026-10-20"
+
+    # 2. Import grouped real Sheet4 rows into SQLite and verify all fields and ordering
+    res = import_from_sheet["import_snapshot"](store, "luan", snap, dry_run=False)
+    assert res["conflicts"] == 0
+    assert res["counts"]["workouts"] == 2
+    dump = store.export_user_data(user.id)
+    assert len(dump["workouts"]) == 2
+    lower_wk, upper_wk = dump["workouts"]
+    assert lower_wk["workout_date"] == "2026-06-15"
+    assert lower_wk["session_name"] == "Lower"
+    assert lower_wk["complete"] is False
+    assert [e["exercise_name"] for e in lower_wk["exercises"]] == ["Agachamento livre"]
+
+    assert upper_wk["workout_date"] == "2026-10-18"
+    assert upper_wk["session_name"] == "Upper"
+    assert upper_wk["complete"] is True
+    assert [e["exercise_name"] for e in upper_wk["exercises"]] == ["Supino reto", "Remada curvada"]
+    supino = upper_wk["exercises"][0]
+    assert supino["warmup"] == {"kg": 40, "reps": 10}
+    assert supino["feeder"] == {"kg": 60, "reps": 5}
+    assert supino["work"] == [{"kg": 80, "reps": 8, "rir": 1}, {"kg": 80, "reps": 7, "rir": 0}]
+    assert supino["pain"] == 1
+    assert supino["note"] == "Ombro ok"
+    assert supino["equipment"] == "Barra olímpica"
+
+    # 3. Any failed API call aborts with RuntimeError before writing anything
+    for fail_op in ("catalog", "profile", "phase", "workout_range", "diary_range"):
+        with pytest.raises(RuntimeError, match="failed"):
+            asyncio.run(
+                import_from_sheet["fetch_sheet_snapshot"](
+                    "https://sheet.test", "k", days=100, client=FakeSheetClient(fail_op=fail_op)
+                )
+            )

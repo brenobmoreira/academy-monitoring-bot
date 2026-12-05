@@ -6,9 +6,10 @@ from datetime import date
 from typing import Any
 
 import pytest
+from starlette.testclient import TestClient
+
 from agent import workout_asgi
 from agent.storage.sqlite_store import SqliteShapeStore
-from starlette.testclient import TestClient
 
 ORIGIN = "https://shape.example.test"
 PEPPER = "e2e-sqlite-session-pepper-very-secret-1234"
@@ -76,10 +77,19 @@ def _login(client: TestClient, payload: dict[str, Any], ip: str = "203.0.113.1")
 
 
 def test_sqlite_startup_validation(monkeypatch, tmp_path):
-    for var in ("SHEET_API_URL", "SHEET_API_KEY", "SHAPE_PILOT_ACCESS_CODE"):
+    for var in ("SHEET_API_URL", "SHEET_API_KEY", "SHAPE_PILOT_ACCESS_CODE", "SHAPE_SQLITE_DB"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("SHAPE_BACKEND", "sqlite")
     monkeypatch.setenv("SHAPE_PILOT_ORIGIN", ORIGIN)
+    monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
+    # Setting SHAPE_PILOT_DB without SHAPE_SQLITE_DB MUST fail (no silent fallback)
+    monkeypatch.setenv("SHAPE_PILOT_DB", str(tmp_path / "legacy-pilot.sqlite3"))
+    with (
+        pytest.raises(RuntimeError, match="SHAPE_SQLITE_DB"),
+        TestClient(workout_asgi.app, base_url=ORIGIN),
+    ):
+        pass
+
     monkeypatch.setenv("SHAPE_SQLITE_DB", str(tmp_path / "x.sqlite3"))
     monkeypatch.setenv("SHAPE_SESSION_PEPPER", "too-short")
     with (
@@ -362,15 +372,81 @@ def test_two_users_full_cross_isolation_luan_and_breno(sqlite_env):
         assert luan_client.get("/api/catalog").status_code == 401
         assert breno_client.get("/api/catalog").status_code == 200
 
-        # Independent rate limit: 8 bad logins on luan (IP .30) lock luan, not breno (IP .40)
+        # Independent rate limit on the SAME IP (NAT): 8 bad logins on breno lock breno, NOT luan!
         for _ in range(workout_asgi.LOGIN_LIMIT):
             assert (
-                _login(luan_client, {"user": "luan", "code": "bad-code"}, ip="203.0.113.30").status_code
+                _login(breno_client, {"user": "breno", "code": "bad-code"}, ip="203.0.113.30").status_code
                 == 401
             )
-        locked = _login(luan_client, {"user": "luan", "code": LUAN_CODE}, ip="203.0.113.31")
+        locked = _login(breno_client, {"user": "breno", "code": BRENO_CODE}, ip="203.0.113.30")
         assert locked.status_code == 429
         assert "Retry-After" in locked.headers
+        assert _login(luan_client, {"user": "luan", "code": LUAN_CODE}, ip="203.0.113.30").status_code == 200
+
+
+def test_catalog_x_shape_account_header_validation(sqlite_env):
+    with (
+        TestClient(workout_asgi.app, base_url=ORIGIN) as luan_client,
+        TestClient(workout_asgi.app, base_url=ORIGIN) as breno_client,
+    ):
+        assert _login(luan_client, {"user": "luan", "code": LUAN_CODE}).status_code == 200
+        assert _login(breno_client, {"user": "breno", "code": BRENO_CODE}).status_code == 200
+
+        # Without header -> bootstrap 200
+        luan_cat = luan_client.get("/api/catalog")
+        assert luan_cat.status_code == 200
+        luan_id = luan_cat.json()["account"]
+        breno_id = breno_client.get("/api/catalog").json()["account"]
+
+        # With matching header -> 200
+        ok_resp = luan_client.get("/api/catalog", headers={"X-Shape-Account": luan_id})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["account"] == luan_id
+
+        # With mismatched header -> 409
+        bad_resp = luan_client.get("/api/catalog", headers={"X-Shape-Account": breno_id})
+        assert bad_resp.status_code == 409
+        assert bad_resp.json() == {"status": "rejected", "code": "account"}
+
+
+def test_proxy_headers_trusted_only_when_flag_enabled_on_loopback(sqlite_env, monkeypatch):
+    # Default (SHAPE_TRUST_PROXY_HEADERS unset): X-Forwarded-For is ignored, client.host is used.
+    monkeypatch.delenv("SHAPE_TRUST_PROXY_HEADERS", raising=False)
+    with TestClient(workout_asgi.app, base_url=ORIGIN, client=("127.0.0.1", 50000)) as client:
+        for i in range(workout_asgi.LOGIN_LIMIT):
+            # Attacker rotates spoofed X-Forwarded-For on each attempt
+            resp = _login(client, {"user": "breno", "code": "wrong"}, ip=f"198.51.100.{i + 1}")
+            assert resp.status_code == 401
+        # Still rate limited because X-Forwarded-For was ignored and client.host stayed 127.0.0.1
+        assert _login(client, {"user": "breno", "code": BRENO_CODE}, ip="198.51.100.99").status_code == 429
+        # Luan on the same IP is still allowed
+        assert _login(client, {"user": "luan", "code": LUAN_CODE}, ip="198.51.100.99").status_code == 200
+
+    # With SHAPE_TRUST_PROXY_HEADERS=1 on loopback: rightmost XFF hop is trusted
+    monkeypatch.setenv("SHAPE_TRUST_PROXY_HEADERS", "1")
+    with TestClient(workout_asgi.app, base_url=ORIGIN, client=("127.0.0.1", 50000)) as client:
+        for _ in range(workout_asgi.LOGIN_LIMIT):
+            resp = client.post(
+                "/api/session",
+                json={"user": "luan", "code": "wrong"},
+                headers={"Origin": ORIGIN, "X-Forwarded-For": "10.0.0.1, 203.0.113.55"},
+            )
+            assert resp.status_code == 401
+        # Same rightmost IP -> 429
         assert (
-            _login(breno_client, {"user": "breno", "code": BRENO_CODE}, ip="203.0.113.40").status_code == 200
+            client.post(
+                "/api/session",
+                json={"user": "luan", "code": LUAN_CODE},
+                headers={"Origin": ORIGIN, "X-Forwarded-For": "10.0.0.99, 203.0.113.55"},
+            ).status_code
+            == 429
+        )
+        # Different rightmost IP -> 200
+        assert (
+            client.post(
+                "/api/session",
+                json={"user": "luan", "code": LUAN_CODE},
+                headers={"Origin": ORIGIN, "X-Forwarded-For": "203.0.113.56"},
+            ).status_code
+            == 200
         )

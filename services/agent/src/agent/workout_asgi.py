@@ -83,6 +83,7 @@ class PilotConfig:
     backend: str = "sheet"
     session_pepper: str = field(default="", repr=False)
     default_user: str | None = None
+    trust_proxy_headers: bool = False
 
     @classmethod
     def from_env(cls) -> PilotConfig:
@@ -105,15 +106,21 @@ class PilotConfig:
         except (ValueError, ZoneInfoNotFoundError):
             raise RuntimeError("Invalid Shape pilot URL or timezone configuration") from None
 
+        trust_proxy_headers = os.getenv("SHAPE_TRUST_PROXY_HEADERS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
         if backend == "sqlite":
-            db = os.getenv("SHAPE_SQLITE_DB", "").strip() or os.getenv("SHAPE_PILOT_DB", "").strip()
+            db = os.getenv("SHAPE_SQLITE_DB", "").strip()
             pepper = os.getenv("SHAPE_SESSION_PEPPER", "")
             default_user = os.getenv("SHAPE_DEFAULT_USER", "").strip().lower() or None
             valid_pepper = pepper == pepper.strip() and len(pepper) >= 16
             if not valid_origin or not db or not valid_pepper:
                 raise RuntimeError(
                     "Shape pilot sqlite backend requires explicit origin, SHAPE_SQLITE_DB "
-                    "(or SHAPE_PILOT_DB) and SHAPE_SESSION_PEPPER (>= 16 chars)"
+                    "and SHAPE_SESSION_PEPPER (>= 16 chars)"
                 )
             register_secrets((pepper,))
             return cls(
@@ -126,6 +133,7 @@ class PilotConfig:
                 backend="sqlite",
                 session_pepper=pepper,
                 default_user=default_user,
+                trust_proxy_headers=trust_proxy_headers,
             )
 
         raw_code = os.getenv("SHAPE_PILOT_ACCESS_CODE", "")
@@ -459,16 +467,21 @@ def _session(request: Request, config: PilotConfig) -> str | None:
     return None
 
 
-def _client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-    if forwarded:
-        return forwarded
-    real_ip = request.headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip
-    if request.client and request.client.host:
-        return request.client.host
-    return None
+_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+def _client_ip(request: Request, *, trust_proxy_headers: bool = False) -> str | None:
+    direct_host = request.client.host if (request.client and request.client.host) else None
+    if trust_proxy_headers and direct_host in _TRUSTED_PROXY_HOSTS:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            hops = [part.strip() for part in xff.split(",") if part.strip()]
+            if hops:
+                return hops[-1]
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+    return direct_host
 
 
 def _is_sqlite(request: Request) -> bool:
@@ -482,18 +495,23 @@ def _user_timezone(user: SessionUser, fallback: ZoneInfo) -> ZoneInfo:
         return fallback
 
 
-async def _authorize(request: Request, *, check_account: bool = False) -> Journal:
+async def _authorize(
+    request: Request, *, check_account: bool = False, check_account_if_present: bool = False
+) -> Journal:
     journal: Journal = request.app.state.journal
     token = _session(request, request.app.state.config)
     if token is None or not await run_in_threadpool(journal.active, token, int(time.time())):
         raise RequestError(401, "session")
-    if check_account and request.headers.getlist("x-shape-account") != [journal.account]:
+    account_headers = request.headers.getlist("x-shape-account")
+    if check_account and account_headers != [journal.account]:
+        raise RequestError(409, "account")
+    if check_account_if_present and account_headers and account_headers != [journal.account]:
         raise RequestError(409, "account")
     return journal
 
 
 async def _authorize_sqlite(
-    request: Request, *, check_account: bool = False
+    request: Request, *, check_account: bool = False, check_account_if_present: bool = False
 ) -> tuple[SqliteShapeStore, SessionUser]:
     store: SqliteShapeStore = request.app.state.store
     token = _raw_session_token(request)
@@ -502,7 +520,10 @@ async def _authorize_sqlite(
     user = await run_in_threadpool(store.active_session, token, now=int(time.time()))
     if user is None:
         raise RequestError(401, "session")
-    if check_account and request.headers.getlist("x-shape-account") != [user.user_id]:
+    account_headers = request.headers.getlist("x-shape-account")
+    if check_account and account_headers != [user.user_id]:
+        raise RequestError(409, "account")
+    if check_account_if_present and account_headers and account_headers != [user.user_id]:
         raise RequestError(409, "account")
     return store, user
 
@@ -533,7 +554,7 @@ async def sign_in(request: Request) -> JSONResponse:
             store.login,
             raw_slug,
             code,
-            _client_ip(request),
+            _client_ip(request, trust_proxy_headers=config.trust_proxy_headers),
             now=int(time.time()),
         )
         if result.rate_limited:
@@ -605,11 +626,11 @@ async def healthz(_request: Request) -> JSONResponse:
 async def catalog(request: Request) -> JSONResponse:
     nutrition = request.query_params.getlist("include") == ["nutrition"]
     if _is_sqlite(request):
-        store, user = await _authorize_sqlite(request)
+        store, user = await _authorize_sqlite(request, check_account_if_present=True)
         data = await run_in_threadpool(store.get_catalog, user.user_id, include_nutrition=nutrition)
         return _json({"catalog": data, "account": user.user_id})
 
-    journal = await _authorize(request)
+    journal = await _authorize(request, check_account_if_present=True)
     sheet: SheetClient = request.app.state.sheet
     response = await sheet.catalog()
     result = response.get("result")

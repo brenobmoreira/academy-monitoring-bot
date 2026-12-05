@@ -3694,6 +3694,7 @@
     features: { plan: false, progress: false, checkins: false, customFoods: false },
   };
   var account = '';
+  var sessionGen = 0;
   var pending = null;
   var lastSaved = null;
   var queueRetryTimer = null;
@@ -5021,16 +5022,17 @@
   }
 
   function ensureStandaloneNutrition(force, silent) {
-    if (!standalone || !account) return;
+    if (!standalone || !account) return Promise.resolve({ ok: false, stale: true });
     var owner = account;
+    var sGen = sessionGen;
     if (!force && nutritionCache.owner === owner && nutritionCache.raw) {
       applyNutritionCatalog(nutritionCache.raw);
       nutritionState = 'ready';
       nutritionError = null;
-      return;
+      return Promise.resolve({ ok: true, stale: false });
     }
     if (navigator.onLine === false) {
-      if (silent) return;
+      if (silent) return Promise.resolve({ ok: false, stale: false, status: 0, code: 'offline', message: 'offline' });
       nutritionState = 'error';
       nutritionError = {
         message: 'Sem conexão para carregar os alimentos e o saldo do dia. Verifique sua internet e tente novamente.',
@@ -5041,7 +5043,7 @@
         updateMainForForm();
         updateMood();
       }
-      return;
+      return Promise.resolve({ ok: false, stale: false, status: 0, code: 'offline', message: 'offline' });
     }
     var reqId = ++nutritionReqSeq;
     var gen = nutritionGen;
@@ -5054,15 +5056,19 @@
         updateMood();
       }
     }
-    standaloneRequest('catalog?include=nutrition', 'GET', undefined, owner).then(function (response) {
-      if (reqId !== nutritionReqSeq || owner !== account) return;
+    return standaloneRequest('catalog?include=nutrition', 'GET', undefined, owner).then(function (response) {
+      if (sGen !== sessionGen || owner !== account) return { ok: false, stale: true };
+      if (reqId !== nutritionReqSeq) return { ok: false, stale: true };
       if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
         saveDraft();
         lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return;
+        return { ok: false, stale: false, handledAuth: true, status: 409, code: 'account', message: 'account mismatch' };
       }
       if (!response || !response.catalog) {
-        if (silent) return;
+        if (silent) {
+          if (nutritionState === 'ready') nutritionState = 'idle';
+          return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
+        }
         nutritionState = 'error';
         nutritionError = {
           message: 'Não foi possível carregar os alimentos agora. Tente novamente.',
@@ -5073,12 +5079,11 @@
           updateMainForForm();
           updateMood();
         }
-        return;
+        return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
       }
       if (gen !== nutritionGen) {
         // A meal or water save settled while this GET was in flight: refetch fresh totals.
-        ensureStandaloneNutrition(true, silent);
-        return;
+        return ensureStandaloneNutrition(true, silent);
       }
       nutritionCache = { owner: owner, raw: response.catalog };
       nutritionState = 'ready';
@@ -5094,20 +5099,31 @@
           updateMood();
         }
       }
+      return { ok: true, stale: false };
     }).catch(function (err) {
-      if (reqId !== nutritionReqSeq || owner !== account) return;
+      if (sGen !== sessionGen || owner !== account) return { ok: false, stale: true };
       if (standAuthFailure(err)) {
         saveDraft();
         var snapshot = localRead(sessionKey);
         lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
-        return;
+        return { ok: false, stale: false, handledAuth: true, status: err.status, code: err.code || '', message: err.message || 'auth' };
       }
       if (err && err.status === 409 && err.code === 'account') {
         saveDraft();
         lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return;
+        return { ok: false, stale: false, handledAuth: true, status: 409, code: 'account', message: err.message || 'account' };
       }
-      if (silent) return;
+      if (reqId !== nutritionReqSeq) return { ok: false, stale: true };
+      if (silent) {
+        if (nutritionState === 'ready') nutritionState = 'idle';
+        return {
+          ok: false,
+          stale: false,
+          status: (err && typeof err.status === 'number') ? err.status : 0,
+          code: (err && typeof err.code === 'string') ? err.code : '',
+          message: (err && err.message) ? String(err.message) : 'nutrition_reload_failed',
+        };
+      }
       nutritionState = 'error';
       if (navigator.onLine === false) {
         nutritionError = {
@@ -5130,6 +5146,13 @@
         updateMainForForm();
         updateMood();
       }
+      return {
+        ok: false,
+        stale: false,
+        status: (err && typeof err.status === 'number') ? err.status : 0,
+        code: (err && typeof err.code === 'string') ? err.code : '',
+        message: (err && err.message) ? String(err.message) : 'nutrition_reload_failed',
+      };
     });
   }
 
@@ -5751,11 +5774,23 @@
     window.scrollTo(0, 0);
   }
 
-  function reloadCatalogAfterPlanSave(owner) {
+  function reloadCatalogAfterPlanSave(owner, gen) {
+    var expectedGen = typeof gen === 'number' ? gen : sessionGen;
+    if (!owner || owner !== account || expectedGen !== sessionGen) {
+      return Promise.resolve({ ok: false, stale: true });
+    }
     var includeNut = nutritionState === 'ready' || (nutritionCache.owner === owner && !!nutritionCache.raw);
     var path = includeNut ? 'catalog?include=nutrition' : 'catalog';
     return standaloneRequest(path, 'GET', undefined, owner).then(function (response) {
-      if (owner !== account || !response || !response.catalog) return;
+      if (owner !== account || expectedGen !== sessionGen) {
+        return { ok: false, stale: true };
+      }
+      if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
+        return { ok: false, stale: false, status: 409, code: 'account', message: 'account mismatch' };
+      }
+      if (!response || !response.catalog) {
+        return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
+      }
       var snapshot = { account: response.account || owner, catalog: standCatalog(response.catalog) };
       localWrite(sessionKey, snapshot);
       if (includeNut) {
@@ -5774,16 +5809,34 @@
         S.workout.session = S.catalog.next || S.catalog.sessions[0] || '';
       }
       S.view = 'workout';
-    }).catch(function () { /* best-effort; form will still render */ });
+      return { ok: true, stale: false };
+    }).catch(function (err) {
+      if (owner !== account || expectedGen !== sessionGen) {
+        return { ok: false, stale: true };
+      }
+      return {
+        ok: false,
+        stale: false,
+        status: (err && typeof err.status === 'number') ? err.status : 0,
+        code: (err && typeof err.code === 'string') ? err.code : '',
+        message: (err && err.message) ? String(err.message) : 'catalog_reload_failed',
+        err: err,
+      };
+    });
   }
 
-  function invalidateNutritionCatalog() {
+  function invalidateNutritionCatalog(owner, gen) {
+    if (owner && (owner !== account || (typeof gen === 'number' && gen !== sessionGen))) {
+      return Promise.resolve({ ok: false, stale: true });
+    }
     nutritionCache = { owner: '', raw: null };
     if (standalone && account && navigator.onLine !== false) {
-      ensureStandaloneNutrition(true, true);
-    } else if (nutritionState === 'ready') {
+      return ensureStandaloneNutrition(true, true);
+    }
+    if (nutritionState === 'ready') {
       nutritionState = 'idle';
     }
+    return Promise.resolve({ ok: true, stale: false });
   }
 
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
@@ -5794,6 +5847,7 @@
       S: S,
       hasFeature: hasFeature,
       getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
       standAuthFailure: standAuthFailure,
       saveDraft: saveDraft,
@@ -5868,6 +5922,7 @@
   }
 
   function lockStandalone(message, writeLock) {
+    sessionGen++;
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
     if (writeLock) localWrite(sessionKey, { locked: true });
@@ -6038,6 +6093,7 @@
   }
 
   function openStandalone(snapshot, offline) {
+    sessionGen++;
     if (!document.hidden) restPageSuspended = false;
     var catalog = C.normalizeCatalog(snapshot.catalog);
     catalog.view = '';

@@ -708,3 +708,297 @@ test('5. Account isolation & XSS: logout clears Phase 5 state and HTML payloads 
   await flush();
   assert.equal(p.view.querySelectorAll('.p5-session-card').length, 0, 'new account has clean empty plan state');
 });
+
+test('6. Delayed 401 and 409 account errors from account A never lock or disturb account B session', async () => {
+  let currentAccount = 'luan';
+  let resolveCheckinA;
+  let resolvePlanPutA;
+
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: currentAccount, catalog: baseCatalog() });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
+      if (url === '/api/session' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        currentAccount = body.user;
+        return jsonRes(200, { ok: true });
+      }
+      if (url.startsWith('/api/progress')) {
+        return jsonRes(200, {
+          today: '2026-04-15',
+          weeks: 12,
+          streak: { currentDays: currentAccount === 'breno' ? 7 : 2, bestDays: 7, activeToday: true },
+          heatmap: [],
+          weightSeries: [],
+          measuresSeries: [],
+          weeklyConsistency: [],
+          prs: [],
+        });
+      }
+      if (url === '/api/checkins' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveCheckinA = resolve; });
+      }
+      if (url === '/api/plan' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          plan: { id: 1, name: 'Ficha ' + currentAccount, sessions: [] },
+          exercisesCatalog: [],
+          muscleGroups: ['Peito'],
+        });
+      }
+      if (url === '/api/plan' && init.method === 'PUT') {
+        return new Promise((resolve) => { resolvePlanPutA = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Account A starts a check-in POST that stays in flight
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  p.doc.getElementById('checkin-weight').input('78');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.ok(resolveCheckinA, 'check-in POST from A is in flight');
+
+  // Account A also opens Plan Editor and starts a PUT /api/plan that stays in flight
+  p.doc.getElementById('btn-edit-plan')?.click();
+  findBtn(p.view, 'Voltar').click();
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  p.doc.getElementById('p5-save-plan').click();
+  await flush();
+  assert.ok(resolvePlanPutA, 'PUT /api/plan from A is in flight');
+
+  // Logout A and sign in as B
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.getElementById('standalone-user').input('breno');
+  p.doc.getElementById('standalone-code').input('breno-code');
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+
+  // Open B's progress screen and type a draft
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  p.doc.getElementById('checkin-weight').input('81,2');
+  assert.match(p.view.textContent, /7 dias/);
+
+  // Now A's delayed mutations fail with 401 and 409 account
+  resolveCheckinA(jsonRes(401, { error: 'unauthorized' }));
+  resolvePlanPutA(jsonRes(409, { code: 'account', error: 'account' }));
+  await flush();
+
+  // B's session must NOT be locked or disturbed
+  assert.equal(p.view.querySelector('.standalone-login'), null, 'account B must not be locked to login screen');
+  assert.equal(p.doc.getElementById('checkin-weight').value, '81,2', 'account B draft intact');
+  assert.match(p.view.textContent, /7 dias/, 'account B progress screen intact');
+});
+
+test('7. Logout and relogin on SAME account: monotonic sessionGen ignores in-flight GET and POST from old session', async () => {
+  let progressCall = 0;
+  let resolveOldProgressGet;
+  let resolveOldCheckinPost;
+
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
+      if (url === '/api/session' && init.method === 'POST') return jsonRes(200, { ok: true });
+      if (url.startsWith('/api/progress')) {
+        progressCall++;
+        if (progressCall === 1) {
+          return jsonRes(200, {
+            today: '2026-04-15',
+            weeks: 12,
+            streak: { currentDays: 3, bestDays: 5, activeToday: true },
+            heatmap: [],
+            weightSeries: [],
+            measuresSeries: [],
+            weeklyConsistency: [],
+            prs: [],
+          });
+        }
+        if (progressCall === 2) {
+          // Deferred GET from old session (4s period)
+          return new Promise((resolve) => { resolveOldProgressGet = resolve; });
+        }
+        // Fresh GET from new session
+        return jsonRes(200, {
+          today: '2026-04-15',
+          weeks: 12,
+          streak: { currentDays: 9, bestDays: 14, activeToday: true },
+          heatmap: [],
+          weightSeries: [],
+          measuresSeries: [],
+          weeklyConsistency: [],
+          prs: [],
+        });
+      }
+      if (url === '/api/checkins' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveOldCheckinPost = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Session 1 (luan): open Progress, trigger in-flight POST /api/checkins and in-flight GET /api/progress?weeks=4
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  p.doc.getElementById('checkin-weight').input('80');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  findBtn(p.view, '4s').click();
+  await flush();
+  assert.ok(resolveOldCheckinPost, 'old check-in POST is in flight');
+  assert.ok(resolveOldProgressGet, 'old progress GET is in flight');
+
+  // Logout & relogin as the SAME account (luan)
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.getElementById('standalone-user').input('luan');
+  p.doc.getElementById('standalone-code').input('luan-code');
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+
+  // Session 2 (luan): open Progress (loads 9 dias) and type a new check-in value
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  assert.match(p.view.textContent, /9 dias/);
+  p.doc.getElementById('checkin-weight').input('73,5');
+  const progressCallsBeforeOldSettle = p.calls.filter((c) => c.url.startsWith('/api/progress')).length;
+
+  // Now old session's POST and GET settle with 200
+  resolveOldCheckinPost(jsonRes(200, { status: 'saved' }));
+  resolveOldProgressGet(jsonRes(200, {
+    today: '2026-04-15',
+    weeks: 4,
+    streak: { currentDays: 1, bestDays: 1, activeToday: false },
+    heatmap: [],
+    weightSeries: [],
+    measuresSeries: [],
+    weeklyConsistency: [],
+    prs: [],
+  }));
+  await flush();
+
+  // New session state must be completely untouched
+  assert.equal(p.doc.getElementById('checkin-weight').value, '73,5', 'old POST did not wipe new session form');
+  assert.match(p.view.textContent, /9 dias/, 'old GET did not overwrite new session progress');
+  assert.equal(
+    p.calls.filter((c) => c.url.startsWith('/api/progress')).length,
+    progressCallsBeforeOldSettle,
+    'old POST did not trigger a spurious progress reload',
+  );
+});
+
+test('8. PUT /api/plan followed by /api/catalog failure: transient error shows warning + retry; 401 locks to login', async () => {
+  let catalogReloadMode = 'ok';
+  let catalogGets = 0;
+
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') {
+        catalogGets++;
+        if (catalogGets === 1) return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+        if (catalogReloadMode === '500') return jsonRes(500, { error: 'server_error' });
+        if (catalogReloadMode === '401') return jsonRes(401, { error: 'unauthorized' });
+        return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      }
+      if (url === '/api/plan' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          plan: { id: 1, name: 'Ficha A', sessions: [] },
+          exercisesCatalog: [],
+          muscleGroups: ['Peito'],
+        });
+      }
+      if (url === '/api/plan' && init.method === 'PUT') {
+        return jsonRes(200, { status: 'saved' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Part A: PUT succeeds, /api/catalog returns 500
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  catalogReloadMode = '500';
+  p.doc.getElementById('p5-save-plan').click();
+  await flush();
+
+  assert.doesNotMatch(p.say(), /Ficha salva e atualizada/, 'must not announce updated catalog on 500');
+  assert.match(p.view.textContent, /Ficha salva, mas não foi possível recarregar o catálogo agora\./);
+  const retryBtn = p.doc.getElementById('p5-retry-catalog-reload');
+  assert.ok(retryBtn, 'retry catalog reload button rendered');
+  assert.equal(retryBtn.textContent.trim(), 'Recarregar catálogo');
+
+  // Click retry -> /api/catalog succeeds -> returns to workout form
+  catalogReloadMode = 'ok';
+  retryBtn.click();
+  await flush();
+  assert.match(p.say(), /Ficha salva e atualizada!/);
+  assert.ok(p.doc.getElementById('btn-edit-plan'), 'returned to workout form after successful retry');
+
+  // Part B: PUT succeeds, /api/catalog returns 401 -> locks standalone and opens login
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  catalogReloadMode = '401';
+  p.doc.getElementById('p5-save-plan').click();
+  await flush();
+  assert.ok(p.view.querySelector('.standalone-login'), '401 on catalog reload reopens login screen');
+});
+
+test('9. Quick check-in rejects invalid or out-of-range weight/waist client-side without posting', async () => {
+  const p = await bootPhase5({
+    fetch: async (url) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url.startsWith('/api/progress')) {
+        return jsonRes(200, {
+          today: '2026-04-15',
+          weeks: 12,
+          streak: { currentDays: 0, bestDays: 0, activeToday: false },
+          heatmap: [],
+          weightSeries: [],
+          measuresSeries: [],
+          weeklyConsistency: [],
+          prs: [],
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+
+  // Case 1: weight = "abc" + waist = "85" -> blocked client-side
+  p.doc.getElementById('checkin-weight').input('abc');
+  p.doc.getElementById('checkin-waist').input('85');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.equal(p.calls.filter((c) => c.url === '/api/checkins').length, 0, 'no POST for weight="abc"');
+  assert.match(p.view.textContent, /Peso inválido.*20.*350/);
+
+  // Case 2: weight = "0" + waist = "85" -> blocked client-side
+  p.doc.getElementById('checkin-weight').input('0');
+  p.doc.getElementById('checkin-waist').input('85');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.equal(p.calls.filter((c) => c.url === '/api/checkins').length, 0, 'no POST for weight="0"');
+  assert.match(p.view.textContent, /Peso inválido.*20.*350/);
+
+  // Case 3: weight = "75" + waist = "5" (below 10) -> blocked client-side
+  p.doc.getElementById('checkin-weight').input('75');
+  p.doc.getElementById('checkin-waist').input('5');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.equal(p.calls.filter((c) => c.url === '/api/checkins').length, 0, 'no POST for waist="5"');
+  assert.match(p.view.textContent, /Cintura inválida.*10.*250/);
+});

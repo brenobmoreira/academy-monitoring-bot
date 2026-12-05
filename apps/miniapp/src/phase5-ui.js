@@ -20,12 +20,21 @@
     'Treino ou alimentação',
     'Dia completo (treino + alimentação/água)',
   ];
+  var CHECKIN_WEIGHT_MIN = 20;
+  var CHECKIN_WEIGHT_MAX = 350;
+  var CHECKIN_WAIST_MIN = 10;
+  var CHECKIN_WAIST_MAX = 250;
 
   function create(ctx) {
     var h = ctx.h;
     var C = ctx.C;
     var els = ctx.els;
     var S = ctx.S;
+
+    // Monotonic request sequence counters (never reset on logout/resetState)
+    var planReqSeq = 0;
+    var progressReqSeq = 0;
+    var foodsReqSeq = 0;
 
     // -------------------------------------------------------------------------
     // Isolated in-memory state (cleared 100% on logout or account switch)
@@ -40,7 +49,9 @@
         error: '',
         saveError: '',
         saving: false,
-        reqSeq: 0,
+        catalogReloadPending: false,
+        catalogReloadBusy: false,
+        catalogReloadError: '',
         submitId: '',
         name: 'Minha Ficha',
         sessions: [],
@@ -60,7 +71,6 @@
       return {
         status: 'idle',
         error: '',
-        reqSeq: 0,
         weeks: 12,
         data: null,
         checkinWeight: '',
@@ -76,7 +86,6 @@
       return {
         status: 'idle',
         error: '',
-        reqSeq: 0,
         foods: [],
         favorites: [],
         confirmDeleteFoodId: null,
@@ -176,7 +185,18 @@
       return fallback;
     }
 
-    function handleAuthOrAccountError(err, owner) {
+    function currentGen() {
+      return typeof ctx.getSessionGen === 'function' ? ctx.getSessionGen() : 0;
+    }
+
+    function isCurrentSession(gen, owner) {
+      return !!owner && gen === currentGen() && owner === ctx.getAccount();
+    }
+
+    function handleAuthOrAccountError(err, owner, gen) {
+      // Always validate session generation and account BEFORE interpreting 401/409
+      // or triggering any side effect (saveDraft / lockStandalone).
+      if (!isCurrentSession(gen, owner)) return true;
       if (ctx.standAuthFailure(err)) {
         ctx.saveDraft();
         ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
@@ -187,8 +207,24 @@
         ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
         return true;
       }
-      if (owner !== ctx.getAccount()) return true;
       return false;
+    }
+
+    function apiRequest(path, method, body, owner, gen) {
+      return ctx.standaloneRequest(path, method, body, owner).then(function (data) {
+        if (!isCurrentSession(gen, owner)) {
+          return { ok: false, stale: true, handledAuth: false };
+        }
+        return { ok: true, stale: false, handledAuth: false, data: data };
+      }, function (err) {
+        if (!isCurrentSession(gen, owner)) {
+          return { ok: false, stale: true, handledAuth: false };
+        }
+        if (handleAuthOrAccountError(err, owner, gen)) {
+          return { ok: false, stale: false, handledAuth: true, err: err };
+        }
+        return { ok: false, stale: false, handledAuth: false, err: err };
+      });
     }
 
     function enterScreen(screenName) {
@@ -241,6 +277,8 @@
     function markPlanDirty() {
       planState.submitId = '';
       planState.saveError = '';
+      planState.catalogReloadPending = false;
+      planState.catalogReloadError = '';
     }
 
     function openPlanEditor() {
@@ -252,16 +290,27 @@
     function loadPlan() {
       var owner = ctx.getAccount();
       if (!owner) return;
-      var reqId = ++planState.reqSeq;
+      var gen = currentGen();
+      var reqId = ++planReqSeq;
       planState.status = 'loading';
       planState.error = '';
       planState.saveError = '';
+      planState.catalogReloadPending = false;
+      planState.catalogReloadBusy = false;
+      planState.catalogReloadError = '';
       planState.pickerSessionIdx = -1;
       planState.newExOpen = false;
       renderPlanEditor();
-      ctx.standaloneRequest('plan', 'GET', undefined, owner).then(function (res) {
-        if (reqId !== planState.reqSeq || owner !== ctx.getAccount()) return;
-        var plan = (res && res.plan && typeof res.plan === 'object') ? res.plan : { name: 'Minha Ficha', sessions: [] };
+      apiRequest('plan', 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || reqId !== planReqSeq || !isCurrentSession(gen, owner)) return;
+        if (!res.ok) {
+          planState.status = 'error';
+          planState.error = formatApiError(res.err, 'Não foi possível carregar sua ficha agora.');
+          if (S.screen === 'plan_editor') renderPlanEditor();
+          return;
+        }
+        var data = res.data;
+        var plan = (data && data.plan && typeof data.plan === 'object') ? data.plan : { name: 'Minha Ficha', sessions: [] };
         planState.name = typeof plan.name === 'string' && plan.name.trim() ? plan.name : 'Minha Ficha';
         planState.sessions = Array.isArray(plan.sessions) ? plan.sessions.map(function (sess) {
           return {
@@ -269,19 +318,13 @@
             exercises: Array.isArray(sess && sess.exercises) ? sess.exercises.map(clonePlanExercise) : [],
           };
         }) : [];
-        planState.exercisesCatalog = Array.isArray(res && res.exercisesCatalog) ? res.exercisesCatalog.slice() : [];
-        planState.muscleGroups = Array.isArray(res && res.muscleGroups) ? res.muscleGroups.slice() : [];
+        planState.exercisesCatalog = Array.isArray(data && data.exercisesCatalog) ? data.exercisesCatalog.slice() : [];
+        planState.muscleGroups = Array.isArray(data && data.muscleGroups) ? data.muscleGroups.slice() : [];
         if (!planState.newExGroup && planState.muscleGroups.length) {
           planState.newExGroup = planState.muscleGroups[0];
         }
         planState.submitId = '';
         planState.status = 'ready';
-        if (S.screen === 'plan_editor') renderPlanEditor();
-      }).catch(function (err) {
-        if (reqId !== planState.reqSeq) return;
-        if (handleAuthOrAccountError(err, owner)) return;
-        planState.status = 'error';
-        planState.error = formatApiError(err, 'Não foi possível carregar sua ficha agora.');
         if (S.screen === 'plan_editor') renderPlanEditor();
       });
     }
@@ -370,6 +413,8 @@
     function createCustomExerciseForSession(sIdx) {
       if (planState.newExBusy) return;
       var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
       var name = String(planState.newExName || '').trim();
       var group = String(planState.newExGroup || '').trim();
       if (!name) {
@@ -385,10 +430,16 @@
       planState.newExBusy = true;
       planState.newExError = '';
       renderPlanEditor();
-      ctx.standaloneRequest('exercises', 'POST', JSON.stringify({ name: name, muscleGroup: group }), owner).then(function (res) {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('exercises', 'POST', JSON.stringify({ name: name, muscleGroup: group }), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         planState.newExBusy = false;
-        var created = (res && res.exercise) ? res.exercise : { name: name, muscleGroup: group, custom: true };
+        if (!res.ok) {
+          planState.newExError = formatApiError(res.err, 'Não foi possível criar o exercício.');
+          if (S.screen === 'plan_editor') renderPlanEditor();
+          return;
+        }
+        var data = res.data;
+        var created = (data && data.exercise) ? data.exercise : { name: name, muscleGroup: group, custom: true };
         var exists = planState.exercisesCatalog.some(function (c) {
           return normalizeTextKey(c.name) === normalizeTextKey(created.name);
         });
@@ -396,11 +447,6 @@
         planState.newExName = '';
         planState.newExOpen = false;
         appendCatalogExercise(sIdx, created);
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        planState.newExBusy = false;
-        planState.newExError = formatApiError(err, 'Não foi possível criar o exercício.');
-        if (S.screen === 'plan_editor') renderPlanEditor();
       });
     }
 
@@ -438,31 +484,60 @@
       return { id: planState.submitId, name: name, sessions: sessions };
     }
 
-    function savePlan() {
-      if (planState.saving) return;
+    function runCatalogReloadAfterPlanSave(owner, gen) {
+      planState.catalogReloadBusy = true;
+      planState.saveError = '';
+      if (S.screen === 'plan_editor') renderPlanEditor();
+      return ctx.reloadCatalogAfterPlanSave(owner, gen).then(function (reloadRes) {
+        if (!reloadRes || reloadRes.stale || !isCurrentSession(gen, owner)) return;
+        planState.catalogReloadBusy = false;
+        if (reloadRes.ok) {
+          planState.catalogReloadPending = false;
+          planState.catalogReloadError = '';
+          ctx.showForm();
+          ctx.say('happy', 'Ficha salva e atualizada!');
+          return;
+        }
+        var reloadErr = reloadRes.err || { status: reloadRes.status, code: reloadRes.code, message: reloadRes.message };
+        if (handleAuthOrAccountError(reloadErr, owner, gen)) return;
+        planState.catalogReloadPending = true;
+        planState.catalogReloadError = 'Ficha salva, mas não foi possível recarregar o catálogo agora.';
+        if (S.screen === 'plan_editor') renderPlanEditor();
+      });
+    }
+
+    function retryCatalogReload() {
+      if (planState.saving || planState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      var gen = currentGen();
+      runCatalogReloadAfterPlanSave(owner, gen);
+    }
+
+    function savePlan() {
+      if (planState.saving || planState.catalogReloadBusy) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
       var payload = buildPlanPayload();
       planState.saving = true;
       planState.saveError = '';
+      planState.catalogReloadPending = false;
+      planState.catalogReloadError = '';
       renderPlanEditor();
-      ctx.standaloneRequest('plan', 'PUT', JSON.stringify(payload), owner).then(function () {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('plan', 'PUT', JSON.stringify(payload), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         planState.saving = false;
-        planState.submitId = '';
-        return ctx.reloadCatalogAfterPlanSave(owner).then(function () {
-          if (owner !== ctx.getAccount()) return;
-          ctx.showForm();
-          ctx.say('happy', 'Ficha salva e atualizada!');
-        });
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        planState.saving = false;
-        if (err && err.status === 409 && err.code === 'submission_conflict') {
-          planState.submitId = '';
+        if (!res.ok) {
+          if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
+            planState.submitId = '';
+          }
+          planState.saveError = formatApiError(res.err, 'Não foi possível salvar a ficha. Tente novamente.');
+          if (S.screen === 'plan_editor') renderPlanEditor();
+          return;
         }
-        planState.saveError = formatApiError(err, 'Não foi possível salvar a ficha. Tente novamente.');
-        if (S.screen === 'plan_editor') renderPlanEditor();
+        planState.submitId = '';
+        return runCatalogReloadAfterPlanSave(owner, gen);
       });
     }
 
@@ -693,7 +768,7 @@
           h('p', { class: 'view-sub', text: 'Monte suas sessões e exercícios sem sair do app.' })),
         h('button', {
           type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
-          onclick: function () { if (!planState.saving) ctx.showForm(); },
+          onclick: function () { if (!planState.saving && !planState.catalogReloadBusy) ctx.showForm(); },
         }));
 
       if (planState.status === 'loading') {
@@ -790,24 +865,38 @@
         ? h('p', { class: 'p5-error', role: 'alert', text: planState.saveError })
         : null;
 
+      var reloadBanner = planState.catalogReloadPending
+        ? h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+          h('p', { class: 'p5-error-text', text: planState.catalogReloadError }),
+          h('button', {
+            type: 'button',
+            id: 'p5-retry-catalog-reload',
+            class: 'btn-soft mt-8',
+            disabled: planState.catalogReloadBusy || planState.saving,
+            text: planState.catalogReloadBusy ? 'Recarregando…' : 'Recarregar catálogo',
+            onclick: retryCatalogReload,
+          }))
+        : null;
+
+      var busy = planState.saving || planState.catalogReloadBusy;
       var footer = h('div', { class: 'p5-footer-actions' },
         h('button', {
           type: 'button',
           class: 'btn-primary',
           id: 'p5-save-plan',
-          disabled: planState.saving,
-          text: planState.saving ? 'Salvando…' : 'Salvar ficha',
+          disabled: busy,
+          text: planState.saving ? 'Salvando…' : (planState.catalogReloadBusy ? 'Atualizando…' : 'Salvar ficha'),
           onclick: savePlan,
         }),
         h('button', {
           type: 'button',
           class: 'btn-text',
-          disabled: planState.saving,
+          disabled: busy,
           text: 'Voltar',
           onclick: function () { ctx.showForm(); },
         }));
 
-      els.view.replaceChildren.apply(els.view, [header, nameCard, sessionsBox, addSessBtn, saveErr, footer].filter(Boolean));
+      els.view.replaceChildren.apply(els.view, [header, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
     }
 
     // =========================================================================
@@ -823,34 +912,63 @@
     function loadProgress(weeks) {
       var owner = ctx.getAccount();
       if (!owner) return;
+      var gen = currentGen();
       var w = Number(weeks) || 12;
       progressState.weeks = w;
-      var reqId = ++progressState.reqSeq;
+      var reqId = ++progressReqSeq;
       progressState.status = 'loading';
       progressState.error = '';
       renderProgress();
-      ctx.standaloneRequest('progress?weeks=' + encodeURIComponent(String(w)), 'GET', undefined, owner).then(function (data) {
-        if (reqId !== progressState.reqSeq || owner !== ctx.getAccount()) return;
-        progressState.data = data || null;
+      apiRequest('progress?weeks=' + encodeURIComponent(String(w)), 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || reqId !== progressReqSeq || !isCurrentSession(gen, owner)) return;
+        if (!res.ok) {
+          progressState.status = 'error';
+          progressState.error = formatApiError(res.err, 'Não foi possível carregar seu progresso agora.');
+          if (S.screen === 'progress') renderProgress();
+          return;
+        }
+        progressState.data = res.data || null;
         progressState.status = 'ready';
         if (S.screen === 'progress') renderProgress();
-      }).catch(function (err) {
-        if (reqId !== progressState.reqSeq) return;
-        if (handleAuthOrAccountError(err, owner)) return;
-        progressState.status = 'error';
-        progressState.error = formatApiError(err, 'Não foi possível carregar seu progresso agora.');
-        if (S.screen === 'progress') renderProgress();
       });
+    }
+
+    function parseCheckinMetric(raw, min, max, invalidLabel, unit) {
+      var trimmed = raw === null || raw === undefined ? '' : String(raw).trim();
+      if (!trimmed) return { empty: true, value: null, error: '' };
+      var parsed = C.parseDecimal(trimmed);
+      if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+        return {
+          empty: false,
+          value: null,
+          error: invalidLabel + '. Informe um valor entre ' + min + ' e ' + max + ' ' + unit + '.',
+        };
+      }
+      return { empty: false, value: parsed, error: '' };
     }
 
     function submitCheckin() {
       if (progressState.checkinBusy || !ctx.hasFeature('checkins')) return;
       var owner = ctx.getAccount();
       if (!owner) return;
-      var weight = parseNum(progressState.checkinWeight);
-      var waist = parseNum(progressState.checkinWaist);
-      if (weight === null && waist === null) {
+      var gen = currentGen();
+      var weightRes = parseCheckinMetric(progressState.checkinWeight, CHECKIN_WEIGHT_MIN, CHECKIN_WEIGHT_MAX, 'Peso inválido', 'kg');
+      var waistRes = parseCheckinMetric(progressState.checkinWaist, CHECKIN_WAIST_MIN, CHECKIN_WAIST_MAX, 'Cintura inválida', 'cm');
+      if (weightRes.error) {
+        progressState.checkinError = weightRes.error;
+        progressState.checkinNotice = '';
+        renderProgress();
+        return;
+      }
+      if (waistRes.error) {
+        progressState.checkinError = waistRes.error;
+        progressState.checkinNotice = '';
+        renderProgress();
+        return;
+      }
+      if (weightRes.empty && waistRes.empty) {
         progressState.checkinError = 'Informe ao menos o peso ou a cintura.';
+        progressState.checkinNotice = '';
         renderProgress();
         return;
       }
@@ -858,30 +976,30 @@
         progressState.checkinSubmitId = C.newSubmissionId();
       }
       var body = { id: progressState.checkinSubmitId };
-      if (weight !== null) body.weightKg = weight;
-      if (waist !== null) body.waistCm = waist;
+      if (!weightRes.empty) body.weightKg = weightRes.value;
+      if (!waistRes.empty) body.waistCm = waistRes.value;
 
       progressState.checkinBusy = true;
       progressState.checkinError = '';
       progressState.checkinNotice = '';
       renderProgress();
 
-      ctx.standaloneRequest('checkins', 'POST', JSON.stringify(body), owner).then(function () {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('checkins', 'POST', JSON.stringify(body), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         progressState.checkinBusy = false;
+        if (!res.ok) {
+          if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
+            progressState.checkinSubmitId = '';
+          }
+          progressState.checkinError = formatApiError(res.err, 'Não foi possível registrar o check-in.');
+          if (S.screen === 'progress') renderProgress();
+          return;
+        }
         progressState.checkinSubmitId = '';
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
         progressState.checkinNotice = 'Check-in registrado!';
         loadProgress(progressState.weeks);
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        progressState.checkinBusy = false;
-        if (err && err.status === 409 && err.code === 'submission_conflict') {
-          progressState.checkinSubmitId = '';
-        }
-        progressState.checkinError = formatApiError(err, 'Não foi possível registrar o check-in.');
-        if (S.screen === 'progress') renderProgress();
       });
     }
 
@@ -1169,21 +1287,23 @@
     function loadCustomFoods() {
       var owner = ctx.getAccount();
       if (!owner) return;
-      var reqId = ++foodsState.reqSeq;
+      var gen = currentGen();
+      var reqId = ++foodsReqSeq;
       foodsState.status = 'loading';
       foodsState.error = '';
       renderCustomFoods();
-      ctx.standaloneRequest('foods/custom', 'GET', undefined, owner).then(function (res) {
-        if (reqId !== foodsState.reqSeq || owner !== ctx.getAccount()) return;
-        foodsState.foods = Array.isArray(res && res.foods) ? res.foods : [];
-        foodsState.favorites = Array.isArray(res && res.favorites) ? res.favorites : [];
+      apiRequest('foods/custom', 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || reqId !== foodsReqSeq || !isCurrentSession(gen, owner)) return;
+        if (!res.ok) {
+          foodsState.status = 'error';
+          foodsState.error = formatApiError(res.err, 'Não foi possível carregar seus alimentos agora.');
+          if (S.screen === 'custom_foods') renderCustomFoods();
+          return;
+        }
+        var data = res.data;
+        foodsState.foods = Array.isArray(data && data.foods) ? data.foods : [];
+        foodsState.favorites = Array.isArray(data && data.favorites) ? data.favorites : [];
         foodsState.status = 'ready';
-        if (S.screen === 'custom_foods') renderCustomFoods();
-      }).catch(function (err) {
-        if (reqId !== foodsState.reqSeq) return;
-        if (handleAuthOrAccountError(err, owner)) return;
-        foodsState.status = 'error';
-        foodsState.error = formatApiError(err, 'Não foi possível carregar seus alimentos agora.');
         if (S.screen === 'custom_foods') renderCustomFoods();
       });
     }
@@ -1192,6 +1312,7 @@
       if (foodsState.foodBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      var gen = currentGen();
       var d = foodsState.foodDraft;
       var name = String(d.name || '').trim();
       var baseQty = parseNum(d.baseQty);
@@ -1229,41 +1350,41 @@
       foodsState.foodNotice = '';
       renderCustomFoods();
 
-      ctx.standaloneRequest('foods/custom', 'POST', JSON.stringify(payload), owner).then(function () {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('foods/custom', 'POST', JSON.stringify(payload), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.foodBusy = false;
+        if (!res.ok) {
+          foodsState.foodError = formatApiError(res.err, 'Não foi possível salvar o alimento.');
+          if (S.screen === 'custom_foods') renderCustomFoods();
+          return;
+        }
         foodsState.foodFormOpen = false;
         foodsState.foodDraft = freshFoodDraft();
         foodsState.foodNotice = 'Alimento salvo!';
-        ctx.invalidateNutritionCatalog();
+        ctx.invalidateNutritionCatalog(owner, gen);
         loadCustomFoods();
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        foodsState.foodBusy = false;
-        foodsState.foodError = formatApiError(err, 'Não foi possível salvar o alimento.');
-        if (S.screen === 'custom_foods') renderCustomFoods();
       });
     }
 
     function deleteCustomFood(foodId) {
       var owner = ctx.getAccount();
       if (!owner || foodsState.deletingKey) return;
+      var gen = currentGen();
       foodsState.deletingKey = 'food:' + foodId;
       foodsState.foodError = '';
       renderCustomFoods();
-      ctx.standaloneRequest('foods/custom/' + encodeURIComponent(String(foodId)), 'DELETE', undefined, owner).then(function () {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('foods/custom/' + encodeURIComponent(String(foodId)), 'DELETE', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFoodId = null;
+        if (!res.ok) {
+          foodsState.foodError = formatApiError(res.err, 'Não foi possível remover o alimento.');
+          if (S.screen === 'custom_foods') renderCustomFoods();
+          return;
+        }
         foodsState.foodNotice = 'Alimento removido.';
-        ctx.invalidateNutritionCatalog();
+        ctx.invalidateNutritionCatalog(owner, gen);
         loadCustomFoods();
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        foodsState.deletingKey = '';
-        foodsState.confirmDeleteFoodId = null;
-        foodsState.foodError = formatApiError(err, 'Não foi possível remover o alimento.');
-        if (S.screen === 'custom_foods') renderCustomFoods();
       });
     }
 
@@ -1271,6 +1392,7 @@
       if (foodsState.favBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      var gen = currentGen();
       var d = foodsState.favDraft;
       var name = String(d.name || '').trim();
       var items = d.items.map(function (it) {
@@ -1290,41 +1412,41 @@
       foodsState.favNotice = '';
       renderCustomFoods();
 
-      ctx.standaloneRequest('foods/favorites', 'POST', JSON.stringify({ name: name, items: items }), owner).then(function () {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('foods/favorites', 'POST', JSON.stringify({ name: name, items: items }), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.favBusy = false;
+        if (!res.ok) {
+          foodsState.favError = formatApiError(res.err, 'Não foi possível salvar o combo favorito.');
+          if (S.screen === 'custom_foods') renderCustomFoods();
+          return;
+        }
         foodsState.favFormOpen = false;
         foodsState.favDraft = freshFavDraft();
         foodsState.favNotice = 'Combo favorito salvo!';
-        ctx.invalidateNutritionCatalog();
+        ctx.invalidateNutritionCatalog(owner, gen);
         loadCustomFoods();
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        foodsState.favBusy = false;
-        foodsState.favError = formatApiError(err, 'Não foi possível salvar o combo favorito.');
-        if (S.screen === 'custom_foods') renderCustomFoods();
       });
     }
 
     function deleteFavorite(favId) {
       var owner = ctx.getAccount();
       if (!owner || foodsState.deletingKey) return;
+      var gen = currentGen();
       foodsState.deletingKey = 'fav:' + favId;
       foodsState.favError = '';
       renderCustomFoods();
-      ctx.standaloneRequest('foods/favorites/' + encodeURIComponent(String(favId)), 'DELETE', undefined, owner).then(function () {
-        if (owner !== ctx.getAccount()) return;
+      apiRequest('foods/favorites/' + encodeURIComponent(String(favId)), 'DELETE', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFavId = null;
+        if (!res.ok) {
+          foodsState.favError = formatApiError(res.err, 'Não foi possível remover o favorito.');
+          if (S.screen === 'custom_foods') renderCustomFoods();
+          return;
+        }
         foodsState.favNotice = 'Favorito removido.';
-        ctx.invalidateNutritionCatalog();
+        ctx.invalidateNutritionCatalog(owner, gen);
         loadCustomFoods();
-      }).catch(function (err) {
-        if (handleAuthOrAccountError(err, owner)) return;
-        foodsState.deletingKey = '';
-        foodsState.confirmDeleteFavId = null;
-        foodsState.favError = formatApiError(err, 'Não foi possível remover o favorito.');
-        if (S.screen === 'custom_foods') renderCustomFoods();
       });
     }
 

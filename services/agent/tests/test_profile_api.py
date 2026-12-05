@@ -490,8 +490,10 @@ def test_orphaned_pending_and_cancelled_profile_write_recover_to_uncertain(setup
         cancel_payload = {"id": "cancelled-write-01", "goals": {"waterL": 3.2}}
         orig_upsert = sheet.profile_upsert
 
-        async def cancel_once(p, *, request_id=None):
-            sheet.upserts.append((p, request_id))
+        async def cancel_once(
+            payload: dict[str, Any], *, request_id: str | None = None
+        ) -> dict[str, Any]:
+            sheet.upserts.append((payload, request_id))
             raise asyncio.CancelledError
 
         sheet.profile_upsert = cancel_once  # type: ignore[method-assign]

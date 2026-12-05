@@ -727,9 +727,17 @@ def _response_error_codes(response: dict[str, Any]) -> set[str]:
     return {e["code"] for e in errors if isinstance(e, dict) and isinstance(e.get("code"), str)}
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_opt_dict(value: Any) -> dict[str, Any] | None:
+    return value if isinstance(value, dict) else None
+
+
 def _normalize_profile_payload(raw: dict[str, Any], fallback_today: str) -> dict[str, Any]:
-    prof = raw.get("profile") if isinstance(raw.get("profile"), dict) else {}
-    measures_raw = prof.get("measures") if isinstance(prof.get("measures"), dict) else None
+    prof = _as_dict(raw.get("profile"))
+    measures_raw = _as_opt_dict(prof.get("measures"))
     measures = None
     if measures_raw is not None:
         measures = {
@@ -739,7 +747,7 @@ def _normalize_profile_payload(raw: dict[str, Any], fallback_today: str) -> dict
                 for k in PROFILE_MEASURE_RANGES
             },
         }
-    obj_raw = raw.get("objective") if isinstance(raw.get("objective"), dict) else None
+    obj_raw = _as_opt_dict(raw.get("objective"))
     objective = (
         {
             "id": obj_raw.get("id") if isinstance(obj_raw.get("id"), str) else None,
@@ -754,8 +762,8 @@ def _normalize_profile_payload(raw: dict[str, Any], fallback_today: str) -> dict
         if obj_raw is not None
         else None
     )
-    routine_raw = raw.get("routine") if isinstance(raw.get("routine"), dict) else {}
-    goals_raw = raw.get("goals") if isinstance(raw.get("goals"), dict) else {}
+    routine_raw = _as_dict(raw.get("routine"))
+    goals_raw = _as_dict(raw.get("goals"))
     return {
         "today": raw.get("today") if isinstance(raw.get("today"), str) else fallback_today,
         "profile": {
@@ -792,18 +800,12 @@ def _normalize_profile_payload(raw: dict[str, Any], fallback_today: str) -> dict
 def _legacy_profile_from_catalog_phase(
     catalog_result: dict[str, Any], phase_result: dict[str, Any] | None, fallback_today: str
 ) -> dict[str, Any]:
-    client = catalog_result.get("client") if isinstance(catalog_result.get("client"), dict) else {}
-    phase = (
-        phase_result
-        if isinstance(phase_result, dict)
-        else (catalog_result.get("phase") if isinstance(catalog_result.get("phase"), dict) else {})
-    )
-    objective = phase.get("objective") if isinstance(phase.get("objective"), dict) else None
-    goal = phase.get("goal") if isinstance(phase.get("goal"), dict) else {}
-    today_diary = (
-        catalog_result.get("todayDiary") if isinstance(catalog_result.get("todayDiary"), dict) else {}
-    )
-    start_weight = objective.get("startWeightKg") if isinstance(objective, dict) else None
+    client = _as_dict(catalog_result.get("client"))
+    phase = phase_result if isinstance(phase_result, dict) else _as_dict(catalog_result.get("phase"))
+    objective = _as_opt_dict(phase.get("objective"))
+    goal = _as_dict(phase.get("goal"))
+    today_diary = _as_dict(catalog_result.get("todayDiary"))
+    start_weight = objective.get("startWeightKg") if objective is not None else None
     weight_kg = (
         today_diary.get("weightKg") if _is_finite_number(today_diary.get("weightKg")) else start_weight
     )
@@ -841,10 +843,10 @@ def _legacy_profile_from_catalog_phase(
 
 def _missing_onboarding_fields(data: dict[str, Any]) -> list[str]:
     missing: list[str] = []
-    obj = data.get("objective")
-    if not isinstance(obj, dict) or not obj.get("analysisType"):
+    obj = _as_opt_dict(data.get("objective"))
+    if obj is None or not obj.get("analysisType"):
         missing.append("objective")
-    goals = data.get("goals") if isinstance(data.get("goals"), dict) else {}
+    goals = _as_dict(data.get("goals"))
     if not _is_finite_number(goals.get("kcal")):
         missing.append("goals.kcal")
     if not _is_finite_number(goals.get("protein")):

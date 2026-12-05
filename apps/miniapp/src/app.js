@@ -67,6 +67,7 @@
     sheetOpen: false,
     bodyOpen: false, // the week's muscle map on the workout form
     profile: null,
+    capabilities: null,
   };
 
   /* helpers ---------------------------------------------------------------------------------- */
@@ -198,7 +199,7 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile') ? 'base'
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods') ? 'base'
       : Avatar.formFor ? Avatar.formFor(ctx)
         : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
           : ctx.resting ? 'descanso'
@@ -860,7 +861,7 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
-    if (S.screen === 'onboarding' || S.screen === 'profile') {
+    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods') {
       syncForm();
       return;
     }
@@ -1282,11 +1283,22 @@
     var list = cards();
     var errors = S.showErrors ? (validationErrors || build().errors) : [];
     var isNext = w.session && w.session === S.catalog.next;
-    var head = h('div', { class: 'view-head' },
-      h('h1', { class: 'view-title', text: w.session || 'Treino' }),
-      h('p', { class: 'view-sub', text: w.session
-        ? (isNext ? 'Próxima da rotação. ' : '') + plural(S.catalog.plan.filter(function (r) { return r.s === w.session; }).length, 'exercício na ficha', 'exercícios na ficha')
-        : 'Escolha a sessão.' }));
+    var headAction = hasFeature('plan')
+      ? h('button', {
+        type: 'button',
+        id: 'btn-edit-plan',
+        class: 'btn-soft p5-inline-btn',
+        text: 'Editar ficha',
+        onclick: function () { if (phase5) phase5.openPlanEditor(); },
+      })
+      : null;
+    var head = h('div', { class: 'view-head' + (headAction ? ' view-head-row' : '') },
+      h('div', {},
+        h('h1', { class: 'view-title', text: w.session || 'Treino' }),
+        h('p', { class: 'view-sub', text: w.session
+          ? (isNext ? 'Próxima da rotação. ' : '') + plural(S.catalog.plan.filter(function (r) { return r.s === w.session; }).length, 'exercício na ficha', 'exercícios na ficha')
+          : 'Escolha a sessão.' })),
+      headAction);
 
     var chips = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Sessão' }, S.catalog.sessions.map(function (s) {
       return h('button', {
@@ -1309,8 +1321,20 @@
     var cardsBox = h('div', { class: 'cards' });
     cardEls = [];
     if (!list.length) {
-      cardsBox.appendChild(h('div', { class: 'empty-plan' }, mascot('idle', w.session ? 'Ficha vazia nesta sessão' : 'Nenhuma sessão na ficha',
-        w.session ? 'Adicione exercícios do catálogo logo abaixo.' : 'Cadastre a ficha na planilha e mande /app de novo.', 'base')));
+      if (!w.session && hasFeature('plan')) {
+        cardsBox.appendChild(h('div', { class: 'empty-plan' },
+          mascot('idle', 'Nenhuma sessão na ficha', 'Monte sua primeira ficha direto por aqui para começar a treinar.', 'base'),
+          h('button', {
+            type: 'button',
+            id: 'btn-build-plan',
+            class: 'btn-primary mt-12',
+            text: 'Montar minha ficha',
+            onclick: function () { if (phase5) phase5.openPlanEditor(); },
+          })));
+      } else {
+        cardsBox.appendChild(h('div', { class: 'empty-plan' }, mascot('idle', w.session ? 'Ficha vazia nesta sessão' : 'Nenhuma sessão na ficha',
+          w.session ? 'Adicione exercícios do catálogo logo abaixo.' : 'Cadastre a ficha na planilha e mande /app de novo.', 'base')));
+      }
     }
     list.forEach(function (card, i) {
       var el = renderCard(card, i, errors);
@@ -2141,9 +2165,20 @@
       return;
     }
     if (!f.compose) f.compose = freshCompose();
-    var head = h('div', { class: 'view-head' },
-      h('h1', { class: 'view-title', text: f.meal || 'Refeição' }),
-      h('p', { class: 'view-sub', text: f.items.length ? plural(f.items.length, 'item', 'itens') + ' no prato' : 'Escolha a refeição e monte o prato.' }));
+    var foodHeadAction = hasFeature('customFoods')
+      ? h('button', {
+        type: 'button',
+        id: 'btn-custom-foods',
+        class: 'btn-soft p5-inline-btn',
+        text: 'Meus alimentos',
+        onclick: function () { if (phase5) phase5.openCustomFoodsScreen(); },
+      })
+      : null;
+    var head = h('div', { class: 'view-head' + (foodHeadAction ? ' view-head-row' : '') },
+      h('div', {},
+        h('h1', { class: 'view-title', text: f.meal || 'Refeição' }),
+        h('p', { class: 'view-sub', text: f.items.length ? plural(f.items.length, 'item', 'itens') + ' no prato' : 'Escolha a refeição e monte o prato.' })),
+      foodHeadAction);
     var savedStatus = standalone && nutritionStatusNotice
       ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: nutritionStatusNotice })
       : null;
@@ -2858,7 +2893,8 @@
   }
 
   function showForm() {
-    var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding';
+    var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
+      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods';
     clearCopyTimer();
     endSend();
     S.screen = 'form';
@@ -4187,6 +4223,20 @@
     }
     var actions = [];
     if (!S.catalog || !S.catalog.view) {
+      if (hasFeature('progress')) {
+        actions.push(h('button', {
+          type: 'button',
+          class: 'btn-profile-chip' + (S.screen === 'progress' ? ' is-active' : ''),
+          id: 'btn-progress',
+          'aria-pressed': String(S.screen === 'progress'),
+          text: 'Progresso',
+          onclick: function () {
+            if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            if (S.screen === 'progress') showForm();
+            else if (phase5) phase5.openProgressScreen();
+          },
+        }));
+      }
       actions.push(h('button', {
         type: 'button',
         class: 'btn-profile-chip' + (S.screen === 'profile' ? ' is-active' : ''),
@@ -5678,6 +5728,84 @@
     try { localStorage.setItem(lastUserKey, slug); } catch (e) { /* storage unavailable */ }
   }
 
+  function hasFeature(name) {
+    return !!(standalone && phase5 && standaloneCapabilities &&
+      standaloneCapabilities.features && standaloneCapabilities.features[name] === true);
+  }
+
+  function prepareSubScreen(screenName) {
+    if (!standalone || !account || !S.catalog || S.catalog.view) return;
+    userInteractedSinceBoot = true;
+    stopRest(true);
+    strollStop(true);
+    cancelReview();
+    if (S.sheetOpen) closeSheet();
+    S.screen = screenName;
+    els.tabBar.hidden = true;
+    els.dates.hidden = true;
+    els.review.hidden = true;
+    els.dock.hidden = true;
+    els.view.hidden = false;
+    renderSessionControls();
+    syncForm();
+    window.scrollTo(0, 0);
+  }
+
+  function reloadCatalogAfterPlanSave(owner) {
+    var includeNut = nutritionState === 'ready' || (nutritionCache.owner === owner && !!nutritionCache.raw);
+    var path = includeNut ? 'catalog?include=nutrition' : 'catalog';
+    return standaloneRequest(path, 'GET', undefined, owner).then(function (response) {
+      if (owner !== account || !response || !response.catalog) return;
+      var snapshot = { account: response.account || owner, catalog: standCatalog(response.catalog) };
+      localWrite(sessionKey, snapshot);
+      if (includeNut) {
+        nutritionCache.owner = owner;
+        nutritionCache.raw = response.catalog;
+        applyNutritionCatalog(response.catalog);
+        nutritionState = 'ready';
+      } else {
+        var normalized = C.normalizeCatalog(snapshot.catalog);
+        normalized.view = '';
+        S.catalog = normalized;
+        syncCatalogGoalFromProfile();
+      }
+      S.workout.forms = {};
+      if (S.catalog.sessions.indexOf(S.workout.session) < 0) {
+        S.workout.session = S.catalog.next || S.catalog.sessions[0] || '';
+      }
+      S.view = 'workout';
+    }).catch(function () { /* best-effort; form will still render */ });
+  }
+
+  function invalidateNutritionCatalog() {
+    nutritionCache = { owner: '', raw: null };
+    if (standalone && account && navigator.onLine !== false) {
+      ensureStandaloneNutrition(true, true);
+    } else if (nutritionState === 'ready') {
+      nutritionState = 'idle';
+    }
+  }
+
+  var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
+    ? window.ShapePhase5UI.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      standaloneRequest: standaloneRequest,
+      standAuthFailure: standAuthFailure,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      showForm: showForm,
+      say: say,
+      reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
+      invalidateNutritionCatalog: invalidateNutritionCatalog,
+    })
+    : null;
+
   function fetchStandaloneCapabilities() {
     if (capabilitiesPromise) return capabilitiesPromise;
     capabilitiesPromise = standaloneRequest('capabilities', 'GET').then(function (res) {
@@ -5687,15 +5815,18 @@
           authMode: res.authMode,
           features: (res.features && typeof res.features === 'object') ? res.features : {},
         };
+        S.capabilities = standaloneCapabilities;
         return standaloneCapabilities;
       }
       standaloneCapabilities = DEFAULT_CAPABILITIES;
+      S.capabilities = standaloneCapabilities;
       return standaloneCapabilities;
     }).catch(function (err) {
       capabilitiesPromise = null;
       if (err && (err.status === 404 || err.status === 405)) {
         standaloneCapabilities = DEFAULT_CAPABILITIES;
       }
+      S.capabilities = standaloneCapabilities || DEFAULT_CAPABILITIES;
       return standaloneCapabilities || DEFAULT_CAPABILITIES;
     });
     return capabilitiesPromise;
@@ -5746,6 +5877,7 @@
     clearExerciseHistoryCache();
     clearStandaloneNutrition();
     clearStandaloneProfile();
+    if (phase5) phase5.resetState();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -5914,6 +6046,7 @@
       clearExerciseHistoryCache();
       clearStandaloneNutrition();
       clearStandaloneProfile();
+      if (phase5) phase5.resetState();
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
       lastSaved = null;
@@ -5933,8 +6066,20 @@
       resumeQueue(offline);
     } else restoreRest();
     if (!offline && navigator.onLine !== false && !catalog.view) {
-      flushPendingOnboardingDismiss(account);
-      fetchStandaloneProfile(account, true);
+      var bootOwner = account;
+      flushPendingOnboardingDismiss(bootOwner);
+      fetchStandaloneProfile(bootOwner, true);
+      if (!standaloneCapabilities) {
+        fetchStandaloneCapabilities().then(function (caps) {
+          if (bootOwner !== account || !S.catalog || S.catalog.view) return;
+          S.capabilities = caps;
+          renderSessionControls();
+          if (S.screen === 'form') {
+            if (S.view === 'workout') renderWorkout();
+            else if (S.view === 'food') renderFood();
+          }
+        });
+      }
     }
   }
 

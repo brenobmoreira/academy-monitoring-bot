@@ -1,0 +1,710 @@
+'use strict';
+/** Phase 5 ("Zero Planilha") standalone UI tests: capabilities, plan editor, progress, custom foods, XSS & isolation. */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const { boot, storageWith, SAMPLE, C } = require('./app_harness');
+
+const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
+const PHASE5 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase5-ui.js'), 'utf8');
+
+const SQLITE_CAPS = {
+  authMode: 'multi',
+  features: { plan: true, progress: true, checkins: true, customFoods: true },
+};
+const SHEET_CAPS = {
+  authMode: 'single',
+  features: { plan: false, progress: false, checkins: false, customFoods: false },
+};
+
+function jsonRes(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  };
+}
+
+function flush(turns = 10) {
+  return (async () => {
+    for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+  })();
+}
+
+function baseCatalog(overrides = {}) {
+  return Object.assign({}, SAMPLE, overrides);
+}
+
+const findBtn = (root, text) => root.querySelectorAll('button').find((b) => b.textContent.trim() === text);
+const findBtnByAria = (root, label) => root.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === label);
+
+async function bootPhase5(opts = {}) {
+  const calls = [];
+  const storage = opts.storage || storageWith();
+  const sessionStorage = opts.sessionStorage || storageWith();
+  let now = opts.now ?? 1000;
+  let nextTimer = 1;
+  const timers = new Map();
+
+  class FakeNode {
+    constructor(doc) { this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    insertBefore(next, ref) {
+      if (!ref) return this.appendChild(next);
+      if (next === ref) return next;
+      if (next.parentNode) next.parentNode.removeChild(next);
+      const i = this.childNodes.indexOf(ref);
+      if (i < 0) return this.appendChild(next);
+      next.parentNode = this;
+      this.childNodes.splice(i, 0, next);
+      return next;
+    }
+    removeChild(c) {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    }
+    replaceChild(next, old) {
+      const i = this.childNodes.indexOf(old);
+      if (i < 0) return this.appendChild(next);
+      if (next.parentNode) next.parentNode.removeChild(next);
+      old.parentNode = null;
+      next.parentNode = this;
+      this.childNodes[i] = next;
+      return old;
+    }
+    get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) {
+      this.childNodes.forEach((c) => { c.parentNode = null; });
+      this.childNodes = [];
+      if (v !== '' && v !== null && v !== undefined) this.appendChild(new FakeText(this.ownerDocument, String(v)));
+    }
+  }
+  class FakeText extends FakeNode {
+    constructor(doc, text) { super(doc); this.data = text; }
+    get textContent() { return this.data; }
+    set textContent(v) { this.data = String(v); }
+  }
+  function matchesSimple(el, part) {
+    const attrRe = /\[([a-z0-9_-]+)="([^"]*)"\]/gi;
+    const attrs = [];
+    const stripped = part.replace(attrRe, (_, k, v) => { attrs.push([k, v]); return ''; });
+    const m = /^([a-z0-9-]*)((?:\.[\w-]+)*)(?:#([\w-]+))?$/i.exec(stripped);
+    if (!m) return false;
+    if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+    const classes = (el.getAttribute('class') || '').split(/\s+/);
+    if (m[2] && !m[2].split('.').filter(Boolean).every((c) => classes.includes(c))) return false;
+    if (m[3] && el.getAttribute('id') !== m[3]) return false;
+    for (const [k, v] of attrs) {
+      if (el.getAttribute(k) !== v) return false;
+    }
+    return true;
+  }
+  function matches(el, selector) {
+    if (selector.includes(',')) return selector.split(',').some((s) => matches(el, s.trim()));
+    const parts = selector.trim().split(/\s+/);
+    if (!matchesSimple(el, parts[parts.length - 1])) return false;
+    let i = parts.length - 2;
+    for (let p = el.parentNode; p && i >= 0; p = p.parentNode) {
+      if (p instanceof FakeElement && matchesSimple(p, parts[i])) i--;
+    }
+    return i < 0;
+  }
+  class FakeElement extends FakeNode {
+    constructor(doc, tag, ns) {
+      super(doc);
+      this.tagName = tag.toUpperCase();
+      this.namespaceURI = ns || null;
+      this.attrs = {};
+      this.listeners = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.hidden = false;
+      this.value = '';
+      this.disabled = false;
+      this.checked = false;
+      this.selected = false;
+      const cls = () => (this.attrs.class || '').split(/\s+/).filter(Boolean);
+      const set = (list) => { this.attrs.class = list.join(' '); };
+      this.classList = {
+        add: (...c) => set([...new Set([...cls(), ...c])]),
+        remove: (...c) => set(cls().filter((x) => !c.includes(x))),
+        toggle: (c, force) => {
+          const on = force === undefined ? !cls().includes(c) : !!force;
+          if (on) set([...new Set([...cls(), c])]); else set(cls().filter((x) => x !== c));
+          return on;
+        },
+        contains: (c) => cls().includes(c),
+      };
+    }
+    get className() { return this.attrs.class || ''; }
+    set className(v) { this.attrs.class = String(v); }
+    get id() { return this.attrs.id || ''; }
+    set id(v) { this.attrs.id = String(v); }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'hidden') this.hidden = true; if (k === 'disabled') this.disabled = true; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+    set innerHTML(v) {
+      this.textContent = '';
+      if (typeof v === 'string' && v.trim().startsWith('<svg')) {
+        this.appendChild(new FakeElement(this.ownerDocument, 'svg'));
+      }
+    }
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
+    dispatchEvent(ev) {
+      ev.currentTarget = this;
+      if (ev.type === 'click' && typeof this.onclick === 'function') this.onclick.call(this, ev);
+      (this.listeners[ev.type] || []).slice().forEach((fn) => fn.call(this, ev));
+      if (ev.bubbles && this.parentNode) this.parentNode.dispatchEvent(ev);
+      return true;
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({ type: 'click', bubbles: true, target: this, preventDefault() {}, stopPropagation() { this.bubbles = false; } });
+    }
+    input(val) {
+      this.value = String(val);
+      this.dispatchEvent({ type: 'input', bubbles: true, target: this });
+    }
+    change(val) {
+      if (val !== undefined) this.value = String(val);
+      this.dispatchEvent({ type: 'change', bubbles: true, target: this });
+    }
+    submit() { this.dispatchEvent({ type: 'submit', bubbles: true, target: this, preventDefault() {} }); }
+    focus() { this.ownerDocument.activeElement = this; }
+    blur() {}
+    scrollIntoView() {}
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (n) => n.children.forEach((c) => { if (matches(c, selector)) out.push(c); walk(c); });
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    replaceChildren(...nodes) {
+      this.textContent = '';
+      nodes.forEach((n) => this.appendChild(typeof n === 'string' ? new FakeText(this.ownerDocument, n) : n));
+    }
+  }
+  class FakeDocument extends FakeElement {
+    constructor() {
+      super(null, '#document');
+      this.ownerDocument = this;
+      this.activeElement = null;
+      this.documentElement = this.appendChild(new FakeElement(this, 'html'));
+      this.head = this.documentElement.appendChild(new FakeElement(this, 'head'));
+      this.body = this.documentElement.appendChild(new FakeElement(this, 'body'));
+    }
+    createElement(tag) { return new FakeElement(this, tag); }
+    createElementNS(ns, tag) { return new FakeElement(this, tag, ns); }
+    createTextNode(text) { return new FakeText(this, String(text)); }
+    getElementById(id) { return this.querySelectorAll(`#${id}`)[0] || null; }
+  }
+
+  const doc = new FakeDocument();
+  const el = (tag, attrs, parent) => {
+    const e = doc.createElement(tag);
+    Object.keys(attrs).forEach((k) => e.setAttribute(k, attrs[k]));
+    (parent || doc.body).appendChild(e);
+    return e;
+  };
+  el('meta', { name: 'shape-mode', content: 'standalone' }, doc.head);
+  el('p', { id: 'preview-banner' }).hidden = true;
+  const coach = el('header', { class: 'coach' });
+  el('button', { id: 'shape', class: 'shape', type: 'button' }, coach);
+  const bubble = el('div', { class: 'bubble' }, coach);
+  el('span', { class: 'bubble-name' }, bubble).textContent = 'Shaping';
+  el('p', { class: 'bubble-text', id: 'say' }, bubble);
+  const nav = el('nav', { class: 'tabs' });
+  el('button', { class: 'tab', id: 'tab-workout', 'data-view': 'workout' }, nav);
+  el('button', { class: 'tab', id: 'tab-food', 'data-view': 'food' }, nav);
+  el('div', { id: 'dates' });
+  el('main', { id: 'view' });
+  el('section', { id: 'review' }).hidden = true;
+  const dock = el('div', { id: 'dock' });
+  dock.hidden = true;
+  el('button', { id: 'dock-secondary' }, dock).hidden = true;
+  el('button', { id: 'dock-primary' }, dock);
+  el('div', { id: 'sheet-backdrop' }).hidden = true;
+  el('div', { id: 'sheet' }).hidden = true;
+
+  const fetchImpl = async (url, init) => {
+    calls.push({
+      url,
+      method: (init && init.method) || 'GET',
+      body: init && init.body,
+      headers: (init && init.headers) || {},
+    });
+    return opts.fetch(url, init);
+  };
+
+  let confirmCalled = false;
+  const ctx = {
+    document: doc,
+    Element: FakeElement,
+    URLSearchParams,
+    AbortController,
+    location: { hash: '', search: '' },
+    localStorage: storage,
+    sessionStorage,
+    navigator: { onLine: opts.online !== false },
+    fetch: fetchImpl,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { at: now + (ms || 0), fn }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    scrollTo() {},
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    confirm: () => { confirmCalled = true; return true; },
+    console,
+    ShapeCore: C,
+    __shapeNow: () => now,
+    addEventListener() {},
+  };
+  doc.defaultView = ctx;
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(PHASE5, ctx, { filename: 'phase5-ui.js' });
+  vm.runInContext(APP, ctx, { filename: 'app.js' });
+  await flush(16);
+
+  return {
+    doc,
+    ctx,
+    calls,
+    view: doc.getElementById('view'),
+    say: () => doc.getElementById('say').textContent,
+    confirmCalled: () => confirmCalled,
+  };
+}
+
+test('1. Feature gating & bootstrap: hidden in Telegram and sheet mode, visible in sqlite active session', async () => {
+  // Telegram Mini App mode
+  const tg = await boot();
+  assert.equal(tg.doc.getElementById('btn-edit-plan'), null);
+  assert.equal(tg.doc.getElementById('btn-progress'), null);
+  assert.equal(tg.doc.getElementById('btn-custom-foods'), null);
+
+  // Standalone sheet mode (features.* = false)
+  const sheet = await bootPhase5({
+    fetch: async (url) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/capabilities') return jsonRes(200, SHEET_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.equal(sheet.doc.getElementById('btn-progress'), null);
+  assert.equal(sheet.doc.getElementById('btn-edit-plan'), null);
+  sheet.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(sheet.doc.getElementById('btn-custom-foods'), null);
+
+  // Standalone sqlite mode with active session (no login screen) + empty plan CTA
+  const sqlite = await bootPhase5({
+    fetch: async (url) => {
+      if (url === '/api/catalog') {
+        return jsonRes(200, { account: 'breno', catalog: baseCatalog({ sessions: [], plan: [], next: '' }) });
+      }
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'breno', catalog: baseCatalog({ sessions: [], plan: [], next: '' }) });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  assert.ok(sqlite.calls.some((c) => c.url === '/api/capabilities'), 'capabilities fetched on active session bootstrap');
+  assert.ok(sqlite.doc.getElementById('btn-progress'), 'Progresso chip visible');
+  assert.ok(sqlite.doc.getElementById('btn-edit-plan'), 'Editar ficha button visible');
+  assert.ok(sqlite.doc.getElementById('btn-build-plan'), 'Montar minha ficha CTA visible on empty plan');
+  sqlite.doc.getElementById('tab-food').click();
+  await flush();
+  assert.ok(sqlite.doc.getElementById('btn-custom-foods'), 'Meus alimentos button visible on Food tab');
+});
+
+test('2. Plan Editor: round-trips legacy prescription, adds session/exercise, creates custom exercise, saves & reloads catalog', async () => {
+  let savedPlanBody = null;
+  let catalogVersion = 1;
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') {
+        const cat = catalogVersion === 1
+          ? baseCatalog()
+          : baseCatalog({ sessions: ['Upper A', 'Treino A'], next: 'Upper A', plan: [{ s: 'Upper A', e: 'Supino reto', g: 'Peito', p: '3x8-10' }] });
+        return jsonRes(200, { account: 'luan', catalog: cat });
+      }
+      if (url === '/api/plan' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          plan: {
+            id: 1,
+            name: 'Ficha Atual',
+            sessions: [
+              {
+                id: 10,
+                name: 'Upper A',
+                sortOrder: 0,
+                exercises: [
+                  {
+                    id: 100,
+                    name: 'Supino reto',
+                    muscleGroup: 'Peito',
+                    sortOrder: 0,
+                    setsTarget: null,
+                    repsMin: null,
+                    repsMax: null,
+                    rirTarget: null,
+                    restSeconds: null,
+                    prescription: '3x8-10 RIR 1 (importada)',
+                    alternative: null,
+                    active: true,
+                  },
+                ],
+              },
+            ],
+          },
+          exercisesCatalog: [
+            { id: 1, name: 'Remada curvada', muscleGroup: 'Costas', custom: false },
+          ],
+          muscleGroups: ['Peito', 'Costas', 'Ombro'],
+        });
+      }
+      if (url === '/api/exercises' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        assert.equal(body.name, 'Elevação lateral cabo');
+        assert.equal(body.muscleGroup, 'Ombro');
+        return jsonRes(201, {
+          exercise: { id: 99, name: body.name, muscleGroup: body.muscleGroup, custom: true },
+          created: true,
+        });
+      }
+      if (url === '/api/plan' && init.method === 'PUT') {
+        savedPlanBody = JSON.parse(init.body);
+        catalogVersion = 2;
+        return jsonRes(200, { status: 'saved', plan: savedPlanBody });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  assert.match(p.view.textContent, /Prescrição importada:/);
+  assert.match(p.view.textContent, /3x8-10 RIR 1 \(importada\)/);
+
+  // Add a new session
+  findBtn(p.view, '+ Nova sessão').click();
+  const addExBtns = p.view.querySelectorAll('button').filter((b) => b.textContent.trim() === '+ Adicionar exercício');
+  assert.equal(addExBtns.length, 2);
+
+  // Open picker on 2nd session and add from catalog
+  addExBtns[1].click();
+  findBtn(p.view, 'Remada curvadaCostas').click();
+
+  // Open picker again on 2nd session and create custom exercise
+  p.view.querySelectorAll('button').filter((b) => b.textContent.trim() === '+ Adicionar exercício')[1].click();
+  findBtn(p.view, '+ Novo exercício').click();
+  p.doc.getElementById('p5-new-ex-name').input('Elevação lateral cabo');
+  p.doc.getElementById('p5-new-ex-group').change('Ombro');
+  findBtn(p.view, 'Criar e adicionar').click();
+  await flush();
+
+  // Save plan
+  p.doc.getElementById('p5-save-plan').click();
+  await flush();
+
+  assert.ok(savedPlanBody, 'PUT /api/plan was sent');
+  assert.match(savedPlanBody.id, /^[0-9a-f]{32}$/);
+  assert.equal(savedPlanBody.sessions.length, 2);
+  // Legacy exercise preserved prescription without structured fields
+  const legacyEx = savedPlanBody.sessions[0].exercises[0];
+  assert.equal(legacyEx.setsTarget, null);
+  assert.equal(legacyEx.prescription, '3x8-10 RIR 1 (importada)');
+  assert.equal('id' in legacyEx, false, 'no unknown id field sent');
+  // Second session has both catalog and custom exercises
+  assert.deepEqual(savedPlanBody.sessions[1].exercises.map((e) => e.name), ['Remada curvada', 'Elevação lateral cabo']);
+  // Returned to workout screen and reloaded catalog
+  assert.equal(p.calls.filter((c) => c.url === '/api/catalog').length, 2);
+  assert.match(p.say(), /Ficha salva/);
+});
+
+test('3. Progress & Check-in: renders empty-state, full metrics + SVG charts, switches period and posts check-in', async () => {
+  let progressMode = 'empty';
+  let checkinPayload = null;
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url.startsWith('/api/progress?weeks=')) {
+        const weeks = Number(url.split('weeks=')[1]);
+        if (progressMode === 'empty') {
+          return jsonRes(200, {
+            today: '2026-04-15',
+            weeks,
+            streak: { currentDays: 0, bestDays: 0, activeToday: false },
+            heatmap: [],
+            weightSeries: [],
+            measuresSeries: [],
+            weeklyConsistency: [],
+            prs: [],
+          });
+        }
+        return jsonRes(200, {
+          today: '2026-04-15',
+          weeks,
+          streak: { currentDays: 5, bestDays: 14, activeToday: true },
+          heatmap: [
+            { date: '2026-04-14', level: 2 },
+            { date: '2026-04-15', level: 3 },
+          ],
+          weightSeries: [
+            { date: '2026-04-01', weightKg: 76.0 },
+            { date: '2026-04-15', weightKg: 74.8 },
+          ],
+          measuresSeries: [
+            { date: '2026-04-01', waistCm: 84.0 },
+            { date: '2026-04-15', waistCm: 82.5 },
+          ],
+          weeklyConsistency: [
+            { weekStart: '2026-04-13', workouts: 3, strengthTarget: 4, kcalAvg: 2150, proteinAvg: 165, waterAvgL: 3.1, activeDays: 5 },
+          ],
+          prs: [
+            { exercise: 'Supino reto', muscleGroup: 'Peito', bestKg: 80, bestReps: 8, bestE1rm: 101.33, date: '2026-04-14' },
+          ],
+        });
+      }
+      if (url === '/api/checkins' && init.method === 'POST') {
+        checkinPayload = JSON.parse(init.body);
+        progressMode = 'full';
+        return jsonRes(200, { status: 'saved' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open Progress in empty state
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  assert.match(p.view.textContent, /Falta registrar hoje/);
+  assert.match(p.view.textContent, /pelo menos 2 pesos/);
+  assert.match(p.view.textContent, /Registre seus treinos/);
+
+  // Switch to 4s period (with full data)
+  progressMode = 'full';
+  findBtn(p.view, '4s').click();
+  await flush();
+  assert.ok(p.calls.some((c) => c.url === '/api/progress?weeks=4'));
+  assert.match(p.view.textContent, /5 dias/);
+  assert.match(p.view.textContent, /14 dias/);
+  assert.match(p.view.textContent, /Hoje ativo/);
+  assert.equal(p.view.querySelectorAll('.p5-hm-cell').length, 2);
+  const svgs = p.view.querySelectorAll('svg.p5-chart-svg');
+  assert.equal(svgs.length, 2, 'renders both weight and waist SVG charts');
+  assert.match(p.view.textContent, /Supino reto/);
+  assert.match(p.view.textContent, /3\/4 treinos/);
+
+  // Submit quick check-in
+  p.doc.getElementById('checkin-weight').input('74,5');
+  p.doc.getElementById('checkin-waist').input('82');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.ok(checkinPayload);
+  assert.match(checkinPayload.id, /^[0-9a-f]{32}$/);
+  assert.equal(checkinPayload.weightKg, 74.5);
+  assert.equal(checkinPayload.waistCm, 82);
+  assert.equal(p.calls.filter((c) => c.url === '/api/progress?weeks=4').length, 2, 'reloaded progress after check-in');
+});
+
+test('4. Custom Foods & Favorites: create, 2-step delete, 422 error display and nutrition catalog reload', async () => {
+  let foods = [];
+  let favorites = [];
+  let nutCatalogCalls = 0;
+
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        nutCatalogCalls++;
+        return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      }
+      if (url === '/api/foods/custom' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { foods, favorites });
+      }
+      if (url === '/api/foods/custom' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        const created = Object.assign({ id: 7, fiber: 0, altUnit: null, altUnitQty: null }, body);
+        foods = [created];
+        return jsonRes(201, { food: created, created: true });
+      }
+      if (url === '/api/foods/custom/7' && init.method === 'DELETE') {
+        foods = [];
+        return jsonRes(200, { ok: true, deleted: true });
+      }
+      if (url === '/api/foods/favorites' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        if (body.items[0].food === 'Inexistente') {
+          return jsonRes(422, { status: 'rejected', code: 'invalid_favorite', errors: [{ path: 'items[0].food', message: "unknown food: 'Inexistente'" }] });
+        }
+        const created = { id: 12, name: body.name, items: body.items };
+        favorites = [created];
+        return jsonRes(201, { favorite: created, created: true });
+      }
+      if (url === '/api/foods/favorites/12' && init.method === 'DELETE') {
+        favorites = [];
+        return jsonRes(200, { ok: true, deleted: true });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Switch to Food tab and open Meus alimentos
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  p.doc.getElementById('btn-custom-foods').click();
+  await flush();
+
+  const beforeNutCalls = nutCatalogCalls;
+
+  // Create custom food
+  p.doc.getElementById('p5-open-food-form').click();
+  p.doc.getElementById('p5-food-name').input('Whey isolado');
+  p.doc.getElementById('p5-food-kcal').input('120');
+  p.doc.getElementById('p5-food-protein').input('25');
+  p.doc.getElementById('p5-food-carbs').input('2');
+  p.doc.getElementById('p5-food-fat').input('1');
+  p.doc.getElementById('p5-submit-food').click();
+  await flush();
+  assert.match(p.view.textContent, /Whey isolado/);
+  assert.ok(nutCatalogCalls > beforeNutCalls, 'nutrition catalog invalidated & reloaded');
+
+  // 2-step delete custom food (no window.confirm)
+  findBtn(p.view, 'Excluir').click();
+  assert.equal(p.confirmCalled(), false, 'never uses window.confirm');
+  findBtn(p.view, 'Confirmar').click();
+  await flush();
+  assert.doesNotMatch(p.view.textContent, /Whey isolado/);
+
+  // Create favorite with 422 error first, then succeed
+  p.doc.getElementById('p5-open-fav-form').click();
+  p.doc.getElementById('p5-fav-name').input('Shake pós');
+  p.view.querySelector('.p5-fav-food').input('Inexistente');
+  p.doc.getElementById('p5-submit-fav').click();
+  await flush();
+  assert.match(p.view.textContent, /unknown food/);
+
+  p.view.querySelector('.p5-fav-food').input('Banana prata');
+  p.doc.getElementById('p5-submit-fav').click();
+  await flush();
+  assert.match(p.view.textContent, /Shake pós/);
+
+  // Delete favorite in 2 steps
+  findBtn(p.view, 'Excluir').click();
+  findBtn(p.view, 'Confirmar').click();
+  await flush();
+  assert.doesNotMatch(p.view.textContent, /Shake pós/);
+});
+
+test('5. Account isolation & XSS: logout clears Phase 5 state and HTML payloads render strictly as text', async () => {
+  const xss = '<img src=x onerror=alert(1)>';
+  let currentAccount = 'luan';
+
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: currentAccount, catalog: baseCatalog() });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
+      if (url === '/api/session' && init.method === 'POST') {
+        currentAccount = 'breno';
+        return jsonRes(200, { ok: true });
+      }
+      if (url === '/api/plan') {
+        return jsonRes(200, {
+          plan: {
+            id: 1,
+            name: xss,
+            sessions: currentAccount === 'luan'
+              ? [{ id: 1, name: xss, sortOrder: 0, exercises: [{ id: 2, name: xss, muscleGroup: 'Peito', setsTarget: 3, repsMin: 8, repsMax: 12, active: true }] }]
+              : [],
+          },
+          exercisesCatalog: [],
+          muscleGroups: ['Peito'],
+        });
+      }
+      if (url.startsWith('/api/progress')) {
+        return jsonRes(200, {
+          today: '2026-04-15',
+          weeks: 12,
+          streak: { currentDays: 1, bestDays: 1, activeToday: true },
+          heatmap: [{ date: '2026-04-15', level: 3 }],
+          weightSeries: [],
+          measuresSeries: [],
+          weeklyConsistency: [],
+          prs: [{ exercise: xss, muscleGroup: xss, bestKg: 50, bestReps: 10, bestE1rm: 66.7, date: '2026-04-15' }],
+        });
+      }
+      if (url === '/api/foods/custom') {
+        return jsonRes(200, {
+          foods: [{ id: 1, name: xss, baseUnit: 'g', baseQty: 100, kcal: 100, protein: 10, carbs: 10, fat: 1, fiber: 0 }],
+          favorites: [{ id: 2, name: xss, items: [{ food: xss, qty: 100, unit: 'g' }] }],
+        });
+      }
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: currentAccount, catalog: baseCatalog() });
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Check XSS across all 3 screens
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  assert.equal(p.view.querySelectorAll('img').length, 0, 'no img injected in plan editor');
+  assert.ok(p.view.textContent.includes(xss));
+
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  assert.equal(p.view.querySelectorAll('img').length, 0, 'no img injected in progress');
+  assert.ok(p.view.textContent.includes(xss));
+
+  // Check XSS on custom foods too
+  findBtn(p.view, 'Voltar').click();
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  p.doc.getElementById('btn-custom-foods').click();
+  await flush();
+  assert.equal(p.view.querySelectorAll('img').length, 0, 'no img injected in custom foods');
+  assert.ok(p.view.textContent.includes(xss));
+
+  // Logout & sign in as breno -> verify old state (luan's plan & checkin draft) is completely wiped
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  p.doc.getElementById('checkin-weight').input('88');
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.getElementById('standalone-user').input('breno');
+  p.doc.getElementById('standalone-code').input('breno-code');
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  assert.equal(p.doc.getElementById('checkin-weight').value, '', 'old account checkin draft wiped on logout');
+
+  findBtn(p.view, 'Voltar').click();
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  assert.equal(p.view.querySelectorAll('.p5-session-card').length, 0, 'new account has clean empty plan state');
+});

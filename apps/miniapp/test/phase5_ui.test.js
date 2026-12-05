@@ -1002,3 +1002,70 @@ test('9. Quick check-in rejects invalid or out-of-range weight/waist client-side
   assert.equal(p.calls.filter((c) => c.url === '/api/checkins').length, 0, 'no POST for waist="5"');
   assert.match(p.view.textContent, /Cintura inválida.*10.*250/);
 });
+
+test('10. Custom food mutation followed by 503 on nutrition catalog shows warning and retries GET only', async () => {
+  let foods = [];
+  let nutritionStatus = 200;
+  let postCount = 0;
+  let nutGetCount = 0;
+
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/catalog?include=nutrition') {
+        nutGetCount += 1;
+        if (nutritionStatus !== 200) return jsonRes(nutritionStatus, { error: 'unavailable' });
+        return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      }
+      if (url === '/api/foods/custom' && method === 'GET') {
+        return jsonRes(200, { foods, favorites: [] });
+      }
+      if (url === '/api/foods/custom' && method === 'POST') {
+        postCount += 1;
+        const body = JSON.parse(init.body);
+        const created = { id: 101, ...body };
+        foods = [created];
+        return jsonRes(201, { food: created });
+      }
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+
+  // Switch to Refeição tab and open Meus alimentos
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  p.doc.getElementById('btn-custom-foods').click();
+  await flush();
+
+  // Fail nutrition catalog reload with 503 after POST succeeds
+  nutritionStatus = 503;
+  p.doc.getElementById('p5-open-food-form').click();
+  p.doc.getElementById('p5-food-name').input('Pasta de amendoim');
+  p.doc.getElementById('p5-food-kcal').input('588');
+  p.doc.getElementById('p5-food-protein').input('25');
+  p.doc.getElementById('p5-food-carbs').input('20');
+  p.doc.getElementById('p5-food-fat').input('50');
+  p.doc.getElementById('p5-submit-food').click();
+  await flush();
+
+  assert.equal(postCount, 1, 'POST executed once');
+  assert.match(p.view.textContent, /Pasta de amendoim/, 'saved food appears in list');
+  assert.match(p.view.textContent, /não foi possível atualizar o catálogo de alimentos agora/i);
+  assert.doesNotMatch(p.view.textContent, /Alimento salvo!/, 'optimistic notice suppressed while catalog reload failed');
+  const retryBtn = p.doc.getElementById('p5-retry-nutrition-reload');
+  assert.ok(retryBtn, 'retry nutrition catalog button is visible');
+
+  // Click retry -> only GET /api/catalog?include=nutrition runs, POST does NOT repeat
+  const nutGetsBeforeRetry = nutGetCount;
+  nutritionStatus = 200;
+  retryBtn.click();
+  await flush();
+
+  assert.equal(postCount, 1, 'POST was NOT repeated on catalog reload retry');
+  assert.equal(nutGetCount, nutGetsBeforeRetry + 1, 'only nutrition catalog GET was retried');
+  assert.equal(p.doc.getElementById('p5-retry-nutrition-reload'), null, 'warning cleared after reload succeeds');
+  assert.match(p.view.textContent, /Catálogo de alimentos atualizado!/);
+});

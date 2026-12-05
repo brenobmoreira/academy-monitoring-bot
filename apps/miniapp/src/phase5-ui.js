@@ -101,6 +101,8 @@
         favBusy: false,
         favError: '',
         favNotice: '',
+        catalogReloadWarning: '',
+        catalogReloadBusy: false,
       };
     }
 
@@ -1308,6 +1310,54 @@
       });
     }
 
+    function syncNutritionCatalogAfterMutation(owner, gen) {
+      foodsState.catalogReloadWarning = '';
+      foodsState.catalogReloadBusy = true;
+      var p = ctx.invalidateNutritionCatalog(owner, gen);
+      if (!p || typeof p.then !== 'function') {
+        foodsState.catalogReloadBusy = false;
+        return;
+      }
+      p.then(function (reloadRes) {
+        if (!reloadRes || reloadRes.stale || reloadRes.handledAuth || !isCurrentSession(gen, owner)) return;
+        foodsState.catalogReloadBusy = false;
+        if (reloadRes.ok) {
+          foodsState.catalogReloadWarning = '';
+        } else {
+          foodsState.foodNotice = '';
+          foodsState.favNotice = '';
+          foodsState.catalogReloadWarning = 'Alteração salva, mas não foi possível atualizar o catálogo de alimentos agora.';
+        }
+        if (S.screen === 'custom_foods') renderCustomFoods();
+      });
+    }
+
+    function retryNutritionCatalogReload() {
+      if (foodsState.catalogReloadBusy) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      foodsState.catalogReloadBusy = true;
+      renderCustomFoods();
+      var p = ctx.invalidateNutritionCatalog(owner, gen);
+      if (!p || typeof p.then !== 'function') {
+        foodsState.catalogReloadBusy = false;
+        if (S.screen === 'custom_foods') renderCustomFoods();
+        return;
+      }
+      p.then(function (reloadRes) {
+        if (!reloadRes || reloadRes.stale || reloadRes.handledAuth || !isCurrentSession(gen, owner)) return;
+        foodsState.catalogReloadBusy = false;
+        if (reloadRes.ok) {
+          foodsState.catalogReloadWarning = '';
+          foodsState.foodNotice = 'Catálogo de alimentos atualizado!';
+        } else {
+          foodsState.catalogReloadWarning = 'Ainda não foi possível atualizar o catálogo de alimentos. Tente novamente.';
+        }
+        if (S.screen === 'custom_foods') renderCustomFoods();
+      });
+    }
+
     function submitCustomFood() {
       if (foodsState.foodBusy) return;
       var owner = ctx.getAccount();
@@ -1361,7 +1411,7 @@
         foodsState.foodFormOpen = false;
         foodsState.foodDraft = freshFoodDraft();
         foodsState.foodNotice = 'Alimento salvo!';
-        ctx.invalidateNutritionCatalog(owner, gen);
+        syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
     }
@@ -1383,7 +1433,7 @@
           return;
         }
         foodsState.foodNotice = 'Alimento removido.';
-        ctx.invalidateNutritionCatalog(owner, gen);
+        syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
     }
@@ -1423,7 +1473,7 @@
         foodsState.favFormOpen = false;
         foodsState.favDraft = freshFavDraft();
         foodsState.favNotice = 'Combo favorito salvo!';
-        ctx.invalidateNutritionCatalog(owner, gen);
+        syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
     }
@@ -1445,7 +1495,7 @@
           return;
         }
         foodsState.favNotice = 'Favorito removido.';
-        ctx.invalidateNutritionCatalog(owner, gen);
+        syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
     }
@@ -1686,7 +1736,18 @@
         favsList,
         favForm);
 
-      els.view.replaceChildren(header, datalist, customFoodsCard, favsCard);
+      var catalogReloadBanner = foodsState.catalogReloadWarning
+        ? h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+          h('p', { class: 'p5-error-text', text: foodsState.catalogReloadWarning }),
+          h('button', {
+            type: 'button', id: 'p5-retry-nutrition-reload', class: 'btn-soft mt-8',
+            disabled: foodsState.catalogReloadBusy,
+            text: foodsState.catalogReloadBusy ? 'Recarregando…' : 'Recarregar catálogo',
+            onclick: retryNutritionCatalogReload,
+          }))
+        : null;
+
+      els.view.replaceChildren.apply(els.view, [header, catalogReloadBanner, datalist, customFoodsCard, favsCard].filter(Boolean));
     }
 
     return {

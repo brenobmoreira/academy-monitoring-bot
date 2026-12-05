@@ -218,7 +218,7 @@ sudo journalctl -u shape-pilot-backup.service -n 20
 # Conferir integridade e schema esperado (user_version e tabelas principais) no snapshot mais recente
 sudo -u shape sh -eu -c '
   LATEST_SNAP=$(find /var/lib/shape-sqlite-backup -maxdepth 1 -type f -name "*.sqlite3" -printf "%T@ %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
-  test -n "$LATEST_SNAP" && test -f "$LATEST_SNAP"
+  test -f "$LATEST_SNAP" || exit 1
   sqlite3 "$LATEST_SNAP" "
     PRAGMA integrity_check;
     PRAGMA user_version;

@@ -3650,6 +3650,13 @@
   /* standalone pilot ------------------------------------------------------------------------ */
 
   var sessionKey = 'shape-standalone:session:v1';
+  var lastUserKey = 'shape.lastUser';
+  var standaloneCapabilities = null;
+  var capabilitiesPromise = null;
+  var DEFAULT_CAPABILITIES = {
+    authMode: 'single',
+    features: { plan: false, progress: false, checkins: false, customFoods: false },
+  };
   var account = '';
   var pending = null;
   var lastSaved = null;
@@ -5659,6 +5666,76 @@
     say('idle', message);
   }
 
+  function readLastUser() {
+    try {
+      var raw = localStorage.getItem(lastUserKey);
+      return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    } catch (e) { return ''; }
+  }
+
+  function writeLastUser(slug) {
+    if (!slug) return;
+    try { localStorage.setItem(lastUserKey, slug); } catch (e) { /* storage unavailable */ }
+  }
+
+  function fetchStandaloneCapabilities() {
+    if (capabilitiesPromise) return capabilitiesPromise;
+    capabilitiesPromise = standaloneRequest('capabilities', 'GET').then(function (res) {
+      capabilitiesPromise = null;
+      if (res && (res.authMode === 'multi' || res.authMode === 'single')) {
+        standaloneCapabilities = {
+          authMode: res.authMode,
+          features: (res.features && typeof res.features === 'object') ? res.features : {},
+        };
+        return standaloneCapabilities;
+      }
+      standaloneCapabilities = DEFAULT_CAPABILITIES;
+      return standaloneCapabilities;
+    }).catch(function (err) {
+      capabilitiesPromise = null;
+      if (err && (err.status === 404 || err.status === 405)) {
+        standaloneCapabilities = DEFAULT_CAPABILITIES;
+      }
+      return standaloneCapabilities || DEFAULT_CAPABILITIES;
+    });
+    return capabilitiesPromise;
+  }
+
+  function buildUserField() {
+    var userLabel = h('label', { for: 'standalone-user', text: 'Usuário' });
+    var userInput = h('input', {
+      id: 'standalone-user',
+      name: 'username',
+      type: 'text',
+      autocomplete: 'username',
+      autocapitalize: 'none',
+      spellcheck: 'false',
+      required: true,
+      maxlength: '64',
+      class: 'standalone-user',
+      'aria-label': 'Usuário',
+    });
+    userInput.value = readLastUser();
+    return { label: userLabel, input: userInput };
+  }
+
+  function syncLoginUserField(login, codeLabel, authMode) {
+    var existingInput = login.querySelector('#standalone-user');
+    var existingLabel = login.querySelector('label[for="standalone-user"]');
+    if (authMode === 'multi') {
+      if (!existingInput) {
+        var uf = buildUserField();
+        login.insertBefore(uf.label, codeLabel);
+        login.insertBefore(uf.input, codeLabel);
+        return uf.input;
+      }
+      return existingInput;
+    }
+    if (existingLabel && existingLabel.parentNode) existingLabel.parentNode.removeChild(existingLabel);
+    if (existingInput && existingInput.parentNode) existingInput.parentNode.removeChild(existingInput);
+    return null;
+  }
+
   function lockStandalone(message, writeLock) {
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
@@ -5689,32 +5766,88 @@
     setStandaloneBusy(false);
     standaloneOffline = false;
     sessionControls.replaceChildren();
+    var codeLabel = h('label', { for: 'standalone-code', text: 'Código de acesso' });
     var input = h('input', {
       id: 'standalone-code', type: 'password', autocomplete: 'off', required: true,
       maxlength: '256', class: 'standalone-code',
     });
     var button = h('button', { type: 'submit', class: 'btn-primary', text: 'Entrar' });
+    var formChildren = [];
+    if (standaloneCapabilities && standaloneCapabilities.authMode === 'multi') {
+      var uf = buildUserField();
+      formChildren.push(uf.label, uf.input);
+    }
+    formChildren.push(codeLabel, input, button);
     var login = h('form', { class: 'standalone-login', onsubmit: function (e) {
       e.preventDefault();
       var code = input.value.trim();
       if (!code || standaloneBusy) return;
+      function submitWithCaps(caps) {
+        if (account || !login.parentNode) {
+          setStandaloneBusy(false);
+          button.disabled = false;
+          return;
+        }
+        var isMulti = !!(caps && caps.authMode === 'multi');
+        var activeUserInput = syncLoginUserField(login, codeLabel, isMulti ? 'multi' : 'single');
+        var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
+        if (isMulti && !userSlug) {
+          setStandaloneBusy(false);
+          button.disabled = false;
+          var sub = els.view.querySelector('.standalone-panel .view-sub');
+          var promptMsg = 'Informe seu usuário para entrar.';
+          if (sub) sub.textContent = promptMsg;
+          say('idle', promptMsg);
+          if (activeUserInput && typeof activeUserInput.focus === 'function') activeUserInput.focus();
+          return;
+        }
+        input.value = '';
+        say('thinking', 'Conectando à sua ficha…');
+        var body = isMulti
+          ? JSON.stringify({ user: userSlug, code: code })
+          : JSON.stringify({ code: code });
+        standaloneRequest('session', 'POST', body).then(function () {
+          if (userSlug) writeLastUser(userSlug);
+          return loadStandalone(true);
+        }).catch(function (err) {
+          var isAuth = standAuthFailure(err);
+          var msg = isAuth
+            ? (isMulti
+              ? 'Usuário ou código inválido, ou sessão expirada.'
+              : 'Código inválido ou sessão expirada. Confira seu código.')
+            : (err && err.status === 429)
+              ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
+              : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
+          lockStandalone(msg, isAuth);
+        });
+      }
+      if (capabilitiesPromise) {
+        setStandaloneBusy(true);
+        button.disabled = true;
+        say('thinking', 'Verificando modo de acesso…');
+        capabilitiesPromise.then(submitWithCaps);
+        return;
+      }
+      var currentMulti = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
+      var currentUserInput = login.querySelector('#standalone-user');
+      var currentUserSlug = currentUserInput ? currentUserInput.value.trim().toLowerCase() : '';
+      if (currentMulti && !currentUserSlug) {
+        var subNow = els.view.querySelector('.standalone-panel .view-sub');
+        var promptNow = 'Informe seu usuário para entrar.';
+        if (subNow) subNow.textContent = promptNow;
+        say('idle', promptNow);
+        if (currentUserInput && typeof currentUserInput.focus === 'function') currentUserInput.focus();
+        return;
+      }
       setStandaloneBusy(true);
       button.disabled = true;
-      input.value = '';
-      say('thinking', 'Conectando à sua ficha…');
-      standaloneRequest('session', 'POST', JSON.stringify({ code: code })).then(function () {
-        return loadStandalone(true);
-      }).catch(function (err) {
-        var isAuth = standAuthFailure(err);
-        var msg = isAuth
-          ? 'Código inválido ou sessão expirada. Confira seu código.'
-          : (err && err.status === 429)
-            ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
-            : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
-        lockStandalone(msg, isAuth);
-      });
-    } }, h('label', { for: 'standalone-code', text: 'Código de acesso' }), input, button);
+      submitWithCaps(standaloneCapabilities || DEFAULT_CAPABILITIES);
+    } }, formChildren);
     standalonePanel('Entrar no Shape', message, login);
+    fetchStandaloneCapabilities().then(function (caps) {
+      if (account || !login.parentNode) return;
+      syncLoginUserField(login, codeLabel, caps && caps.authMode === 'multi' ? 'multi' : 'single');
+    });
   }
 
   function logoutStandalone() {
@@ -5781,6 +5914,9 @@
       clearExerciseHistoryCache();
       clearStandaloneNutrition();
       clearStandaloneProfile();
+      S.workout = { date: '', session: '', forms: {} };
+      S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
+      lastSaved = null;
     }
     account = snapshot.account;
     pending = readPending();

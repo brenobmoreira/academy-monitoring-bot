@@ -1238,7 +1238,8 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-weight: 700;
   color: var(--hint);
 }
-#standalone-code {
+#standalone-code,
+#standalone-user {
   width: 100%;
   min-height: 48px;
   padding: 12px 14px;
@@ -1248,12 +1249,14 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   color: var(--text);
   font-size: 16px;
 }
-#standalone-code:focus {
+#standalone-code:focus,
+#standalone-user:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
-#standalone-code:focus-visible {
+#standalone-code:focus-visible,
+#standalone-user:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

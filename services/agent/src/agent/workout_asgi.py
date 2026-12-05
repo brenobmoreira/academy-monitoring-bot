@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -35,13 +35,29 @@ from starlette.routing import Route
 from agent.logs import describe, install, register_secrets
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
-from agent.storage.sqlite_store import SessionUser, SqliteShapeStore
+from agent.storage.sqlite_store import (
+    FoodValidationError,
+    SessionUser,
+    SqliteShapeStore,
+    exercise_norm,
+    normalize_muscle_group,
+)
 
 log = logging.getLogger(__name__)
 COOKIE_NAME = "__Secure-shape_pilot_session"
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
+MAX_PLAN_PAYLOAD_BYTES = 32768
+_SQLITE_INT64_MAX = 9223372036854775807
+ALLOWED_CUSTOM_FOOD_UNITS = frozenset({"g", "ml", "kg", "l", "un"})
+CHECKIN_MEASURE_RANGES: dict[str, tuple[float, float]] = {
+    "waistCm": (10.0, 250.0),
+    "hipCm": (10.0, 250.0),
+    "chestCm": (10.0, 250.0),
+    "armCm": (10.0, 250.0),
+    "thighCm": (10.0, 250.0),
+}
 SUBMISSION_ID = re.compile(r"[0-9a-f]{32}")
 PROFILE_WRITE_ID = re.compile(r"[A-Za-z0-9_-]{8,120}")
 ALLOWED_ANALYSIS_TYPES = frozenset(
@@ -431,14 +447,14 @@ def _mutation(request: Request, config: PilotConfig) -> None:
         raise RequestError(403, "origin")
 
 
-async def _body(request: Request) -> dict:
+async def _body(request: Request, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> dict:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
         raise RequestError(415, "content_type")
     body = bytearray()
     try:
         async for chunk in request.stream():
-            if len(chunk) + len(body) > MAX_PAYLOAD_BYTES:
+            if len(chunk) + len(body) > max_bytes:
                 raise RequestError(413, "body_size")
             body.extend(chunk)
         data = json.loads(body.decode("utf-8"))
@@ -621,6 +637,21 @@ async def sign_out(request: Request) -> JSONResponse:
 
 async def healthz(_request: Request) -> JSONResponse:
     return _json({"ok": True})
+
+
+async def capabilities(request: Request) -> JSONResponse:
+    is_sqlite = _is_sqlite(request)
+    return _json(
+        {
+            "authMode": "multi" if is_sqlite else "single",
+            "features": {
+                "plan": is_sqlite,
+                "progress": is_sqlite,
+                "checkins": is_sqlite,
+                "customFoods": is_sqlite,
+            },
+        }
+    )
 
 
 async def catalog(request: Request) -> JSONResponse:
@@ -870,9 +901,12 @@ async def submit_nutrition(request: Request) -> JSONResponse:
         args = payload.args.model_dump(mode="json", exclude_none=True, warnings=False)
         digest = _canonical_digest(args)
         if isinstance(payload, FoodPayload):
-            receipt = await run_in_threadpool(
-                store.add_meal, user.user_id, payload.id, digest, args, now=int(time.time())
-            )
+            try:
+                receipt = await run_in_threadpool(
+                    store.add_meal, user.user_id, payload.id, digest, args, now=int(time.time())
+                )
+            except FoodValidationError:
+                return _reject(422, "nutrition")
         else:
             receipt = await run_in_threadpool(
                 store.upsert_water, user.user_id, payload.id, digest, args, now=int(time.time())
@@ -929,7 +963,7 @@ async def workout_status(request: Request) -> JSONResponse:
     return _json({"status": await run_in_threadpool(journal.status, submission)})
 
 
-def _is_finite_number(value: Any) -> bool:
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     if type(value) not in (int, float):
         return False
     try:
@@ -1499,6 +1533,610 @@ async def dismiss_onboarding(request: Request) -> JSONResponse:
     )
 
 
+def _unsupported_sqlite_only() -> JSONResponse:
+    return _json({"status": "unsupported", "code": "sqlite_only"}, 501)
+
+
+def _parse_int_strict(val: Any, low: int, high: int) -> int | None:
+    if type(val) is bool or not _is_finite_number(val):
+        return None
+    if isinstance(val, float):
+        if not val.is_integer():
+            return None
+        val = int(val)
+    if not low <= val <= high:
+        return None
+    return val
+
+
+def _parse_text_strict(val: Any, max_len: int) -> str | None:
+    if not isinstance(val, str):
+        return None
+    trimmed = val.strip()
+    if not trimmed or len(trimmed) > max_len or not trimmed.isprintable():
+        return None
+    return trimmed
+
+
+def _validate_plan_put(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None, list[dict[str, str]]]:
+    errors: list[dict[str, str]] = []
+
+    def add_err(path: str, message: str) -> None:
+        errors.append({"path": path, "message": message})
+
+    for key in data:
+        if key not in {"id", "name", "sessions"}:
+            add_err(key, "unknown field")
+
+    submission_id: str | None = None
+    if "id" in data and data["id"] is not None:
+        raw_id = data["id"]
+        if not isinstance(raw_id, str) or not SUBMISSION_ID.fullmatch(raw_id):
+            add_err("id", "expected 32 hex characters")
+        else:
+            submission_id = raw_id
+
+    plan_name = "Minha Ficha"
+    if "name" in data and data["name"] is not None:
+        checked_name = _parse_text_strict(data["name"], 80)
+        if checked_name is None:
+            add_err("name", "expected 1-80 printable characters")
+        else:
+            plan_name = checked_name
+
+    raw_sessions = data.get("sessions")
+    sessions_out: list[dict[str, Any]] = []
+    if not isinstance(raw_sessions, list):
+        add_err("sessions", "expected array")
+    elif len(raw_sessions) > 12:
+        add_err("sessions", "at most 12 sessions allowed")
+    else:
+        seen_session_norms: set[str] = set()
+        for s_idx, raw_sess in enumerate(raw_sessions):
+            s_path = f"sessions[{s_idx}]"
+            if not isinstance(raw_sess, dict):
+                add_err(s_path, "expected object")
+                continue
+            for sk in raw_sess:
+                if sk not in {"name", "exercises"}:
+                    add_err(f"{s_path}.{sk}", "unknown field")
+            s_name = _parse_text_strict(raw_sess.get("name"), 80)
+            if s_name is None:
+                add_err(f"{s_path}.name", "expected 1-80 printable characters")
+            else:
+                s_norm = exercise_norm(s_name)
+                if s_norm in seen_session_norms:
+                    add_err(f"{s_path}.name", "duplicate session name")
+                else:
+                    seen_session_norms.add(s_norm)
+
+            raw_exercises = raw_sess.get("exercises")
+            ex_out: list[dict[str, Any]] = []
+            if not isinstance(raw_exercises, list):
+                add_err(f"{s_path}.exercises", "expected array")
+            elif len(raw_exercises) > 30:
+                add_err(f"{s_path}.exercises", "at most 30 exercises per session")
+            else:
+                allowed_ex = {
+                    "name",
+                    "muscleGroup",
+                    "setsTarget",
+                    "repsMin",
+                    "repsMax",
+                    "rirTarget",
+                    "restSeconds",
+                    "prescription",
+                    "alternative",
+                    "active",
+                }
+                for e_idx, raw_ex in enumerate(raw_exercises):
+                    e_path = f"{s_path}.exercises[{e_idx}]"
+                    if not isinstance(raw_ex, dict):
+                        add_err(e_path, "expected object")
+                        continue
+                    for ek in raw_ex:
+                        if ek not in allowed_ex:
+                            add_err(f"{e_path}.{ek}", "unknown field")
+                    ex_name = _parse_text_strict(raw_ex.get("name"), 80)
+                    if ex_name is None:
+                        add_err(f"{e_path}.name", "expected 1-80 printable characters")
+                    mgroup = normalize_muscle_group(raw_ex.get("muscleGroup"))
+                    if mgroup is None:
+                        add_err(f"{e_path}.muscleGroup", "invalid muscleGroup")
+                    presc: str | None = None
+                    if (
+                        "prescription" in raw_ex
+                        and raw_ex["prescription"] is not None
+                        and raw_ex["prescription"] != ""
+                    ):
+                        parsed_presc = _parse_text_strict(raw_ex["prescription"], 160)
+                        if parsed_presc is None:
+                            add_err(f"{e_path}.prescription", "expected 1-160 printable characters")
+                        else:
+                            presc = parsed_presc
+
+                    raw_sets = raw_ex.get("setsTarget")
+                    raw_reps_min = raw_ex.get("repsMin")
+                    raw_reps_max = raw_ex.get("repsMax")
+
+                    sets_target: int | None = None
+                    if raw_sets is not None:
+                        sets_target = _parse_int_strict(raw_sets, 1, 20)
+                        if sets_target is None:
+                            add_err(f"{e_path}.setsTarget", "expected integer 1..20")
+
+                    reps_min: int | None = None
+                    if raw_reps_min is not None:
+                        reps_min = _parse_int_strict(raw_reps_min, 1, 100)
+                        if reps_min is None:
+                            add_err(f"{e_path}.repsMin", "expected integer 1..100")
+
+                    reps_max: int | None = None
+                    if raw_reps_max is not None:
+                        reps_max = _parse_int_strict(raw_reps_max, 1, 200)
+                        if reps_max is None or (reps_min is not None and reps_max < reps_min):
+                            add_err(f"{e_path}.repsMax", "expected integer >= repsMin and <= 200")
+
+                    has_all_structured = (
+                        sets_target is not None and reps_min is not None and reps_max is not None
+                    )
+                    if not has_all_structured and presc is None:
+                        if raw_sets is None:
+                            add_err(f"{e_path}.setsTarget", "expected integer 1..20 or prescription")
+                        if raw_reps_min is None:
+                            add_err(f"{e_path}.repsMin", "expected integer 1..100 or prescription")
+                        if raw_reps_max is None:
+                            add_err(
+                                f"{e_path}.repsMax", "expected integer >= repsMin and <= 200 or prescription"
+                            )
+
+                    rir_target: float | None = None
+                    if "rirTarget" in raw_ex and raw_ex["rirTarget"] is not None:
+                        raw_rir = raw_ex["rirTarget"]
+                        if not _is_finite_number(raw_rir) or not 0.0 <= float(raw_rir) <= 10.0:
+                            add_err(f"{e_path}.rirTarget", "expected number 0..10 or null")
+                        else:
+                            rir_target = float(raw_rir)
+
+                    rest_s: int | None = None
+                    if "restSeconds" in raw_ex and raw_ex["restSeconds"] is not None:
+                        parsed_rest = _parse_int_strict(raw_ex["restSeconds"], 15, 600)
+                        if parsed_rest is None:
+                            add_err(f"{e_path}.restSeconds", "expected integer 15..600 or null")
+                        else:
+                            rest_s = parsed_rest
+
+                    alt: str | None = None
+                    if (
+                        "alternative" in raw_ex
+                        and raw_ex["alternative"] is not None
+                        and raw_ex["alternative"] != ""
+                    ):
+                        parsed_alt = _parse_text_strict(raw_ex["alternative"], 80)
+                        if parsed_alt is None:
+                            add_err(f"{e_path}.alternative", "expected 1-80 printable characters")
+                        else:
+                            alt = parsed_alt
+
+                    active = True
+                    if "active" in raw_ex:
+                        if type(raw_ex["active"]) is not bool:
+                            add_err(f"{e_path}.active", "expected boolean")
+                        else:
+                            active = raw_ex["active"]
+
+                    if (
+                        ex_name is not None
+                        and mgroup is not None
+                        and (has_all_structured or presc is not None)
+                    ):
+                        ex_out.append(
+                            {
+                                "name": ex_name,
+                                "muscleGroup": mgroup,
+                                "setsTarget": sets_target,
+                                "repsMin": reps_min,
+                                "repsMax": reps_max,
+                                "rirTarget": rir_target,
+                                "restSeconds": rest_s,
+                                "prescription": presc,
+                                "alternative": alt,
+                                "active": active,
+                            }
+                        )
+            if s_name is not None:
+                sessions_out.append({"name": s_name, "exercises": ex_out})
+
+    if errors:
+        return None, submission_id, errors
+    return {"name": plan_name, "sessions": sessions_out}, submission_id, []
+
+
+def _validate_exercise_create(data: dict[str, Any]) -> tuple[tuple[str, str] | None, list[dict[str, str]]]:
+    errors: list[dict[str, str]] = []
+    for key in data:
+        if key not in {"name", "muscleGroup"}:
+            errors.append({"path": key, "message": "unknown field"})
+    name = _parse_text_strict(data.get("name"), 80)
+    if name is None:
+        errors.append({"path": "name", "message": "expected 1-80 printable characters"})
+    mgroup = normalize_muscle_group(data.get("muscleGroup"))
+    if mgroup is None:
+        errors.append({"path": "muscleGroup", "message": "invalid muscleGroup"})
+    if errors or name is None or mgroup is None:
+        return None, errors
+    return (name, mgroup), []
+
+
+def _validate_checkin_post(
+    data: dict[str, Any], today: date
+) -> tuple[dict[str, Any] | None, str | None, list[dict[str, str]]]:
+    errors: list[dict[str, str]] = []
+    allowed = {"id", "date", "weightKg", "waistCm", "hipCm", "chestCm", "armCm", "thighCm"}
+    for key in data:
+        if key not in allowed:
+            errors.append({"path": key, "message": "unknown field"})
+
+    submission_id: str | None = None
+    if "id" in data and data["id"] is not None:
+        raw_id = data["id"]
+        if not isinstance(raw_id, str) or not SUBMISSION_ID.fullmatch(raw_id):
+            errors.append({"path": "id", "message": "expected 32 hex characters"})
+        else:
+            submission_id = raw_id
+
+    out: dict[str, Any] = {}
+    if "date" in data and data["date"] is not None:
+        raw_date = data["date"]
+        ok_date = False
+        if isinstance(raw_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+            try:
+                parsed = date.fromisoformat(raw_date)
+                ok_date = parsed.isoformat() == raw_date and raw_date >= "2000-01-01" and parsed <= today
+            except ValueError:
+                ok_date = False
+        if not ok_date:
+            errors.append({"path": "date", "message": "invalid or future date"})
+        else:
+            out["date"] = raw_date
+
+    metric_count = 0
+    if "weightKg" in data and data["weightKg"] is not None:
+        val = data["weightKg"]
+        if not _is_finite_number(val) or not 20.0 <= float(val) <= 350.0:
+            errors.append({"path": "weightKg", "message": "must be between 20 and 350"})
+        else:
+            out["weightKg"] = float(val)
+            metric_count += 1
+
+    for field_name, (low, high) in CHECKIN_MEASURE_RANGES.items():
+        if field_name in data and data[field_name] is not None:
+            val = data[field_name]
+            if not _is_finite_number(val) or not low <= float(val) <= high:
+                errors.append({"path": field_name, "message": f"must be between {low:g} and {high:g}"})
+            else:
+                out[field_name] = float(val)
+                metric_count += 1
+
+    if metric_count == 0 and not errors:
+        errors.append({"path": "body", "message": "at least one numeric metric is required"})
+
+    if errors:
+        return None, submission_id, errors
+    return out, submission_id, []
+
+
+def _validate_custom_food_post(data: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    errors: list[dict[str, str]] = []
+    allowed = {
+        "name",
+        "baseUnit",
+        "baseQty",
+        "kcal",
+        "protein",
+        "carbs",
+        "fat",
+        "fiber",
+        "altUnit",
+        "altUnitQty",
+    }
+    for key in data:
+        if key not in allowed:
+            errors.append({"path": key, "message": "unknown field"})
+
+    name = _parse_text_strict(data.get("name"), 80)
+    if name is None:
+        errors.append({"path": "name", "message": "expected 1-80 printable characters"})
+
+    raw_unit = data.get("baseUnit")
+    base_unit = raw_unit.strip().lower() if isinstance(raw_unit, str) else ""
+    if base_unit not in ALLOWED_CUSTOM_FOOD_UNITS:
+        errors.append({"path": "baseUnit", "message": "unsupported baseUnit"})
+
+    base_qty = data.get("baseQty")
+    base_qty_num: float | None = None
+    if not _is_finite_number(base_qty) or not 0.01 <= float(base_qty) <= 100000.0:
+        errors.append({"path": "baseQty", "message": "expected finite number between 0.01 and 100000"})
+    else:
+        base_qty_num = float(base_qty)
+
+    macros: dict[str, float] = {}
+    for mk in ("kcal", "protein", "carbs", "fat"):
+        mv = data.get(mk)
+        if not _is_finite_number(mv) or not 0.0 <= float(mv) <= 100000.0:
+            errors.append({"path": mk, "message": "expected finite number >= 0"})
+        else:
+            macros[mk] = float(mv)
+
+    fiber = 0.0
+    if "fiber" in data and data["fiber"] is not None:
+        fv = data["fiber"]
+        if not _is_finite_number(fv) or not 0.0 <= float(fv) <= 100000.0:
+            errors.append({"path": "fiber", "message": "expected finite number >= 0"})
+        else:
+            fiber = float(fv)
+
+    raw_alt_unit = data.get("altUnit")
+    raw_alt_qty = data.get("altUnitQty")
+    has_alt_unit = raw_alt_unit is not None and raw_alt_unit != ""
+    has_alt_qty = raw_alt_qty is not None
+    alt_unit: str | None = None
+    alt_qty: float | None = None
+    if has_alt_unit or has_alt_qty:
+        alt_unit = _parse_text_strict(raw_alt_unit, 20)
+        if alt_unit is None:
+            errors.append({"path": "altUnit", "message": "expected 1-20 printable characters"})
+        if not _is_finite_number(raw_alt_qty) or not 0.01 <= float(raw_alt_qty) <= 100000.0:
+            errors.append({"path": "altUnitQty", "message": "expected finite number between 0.01 and 100000"})
+        else:
+            alt_qty = float(raw_alt_qty)
+
+    if errors or name is None or base_qty_num is None:
+        return None, errors
+    return (
+        {
+            "name": name,
+            "baseUnit": base_unit,
+            "baseQty": base_qty_num,
+            "kcal": macros["kcal"],
+            "protein": macros["protein"],
+            "carbs": macros["carbs"],
+            "fat": macros["fat"],
+            "fiber": fiber,
+            "altUnit": alt_unit,
+            "altUnitQty": alt_qty,
+        },
+        [],
+    )
+
+
+def _validate_favorite_post(data: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    errors: list[dict[str, str]] = []
+    for key in data:
+        if key not in {"name", "items"}:
+            errors.append({"path": key, "message": "unknown field"})
+
+    name = _parse_text_strict(data.get("name"), 80)
+    if name is None:
+        errors.append({"path": "name", "message": "expected 1-80 printable characters"})
+
+    raw_items = data.get("items")
+    items_out: list[dict[str, Any]] = []
+    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 25:
+        errors.append({"path": "items", "message": "expected array with 1-25 items"})
+    else:
+        for idx, raw_item in enumerate(raw_items):
+            ip = f"items[{idx}]"
+            if not isinstance(raw_item, dict):
+                errors.append({"path": ip, "message": "expected object"})
+                continue
+            for ik in raw_item:
+                if ik not in {"food", "qty", "unit"}:
+                    errors.append({"path": f"{ip}.{ik}", "message": "unknown field"})
+            food_name = _parse_text_strict(raw_item.get("food"), 120)
+            if food_name is None:
+                errors.append({"path": f"{ip}.food", "message": "expected 1-120 printable characters"})
+            qty = raw_item.get("qty")
+            if not _is_finite_number(qty) or not 0.0 < float(qty) <= 100000.0:
+                errors.append({"path": f"{ip}.qty", "message": "expected finite number > 0"})
+            unit: str | None = None
+            if "unit" in raw_item and raw_item["unit"] is not None and raw_item["unit"] != "":
+                unit = _parse_text_strict(raw_item["unit"], 20)
+                if unit is None:
+                    errors.append({"path": f"{ip}.unit", "message": "expected 1-20 printable characters"})
+            if food_name is not None and _is_finite_number(qty) and float(qty) > 0:
+                item_clean: dict[str, Any] = {"food": food_name, "qty": float(qty)}
+                if unit is not None:
+                    item_clean["unit"] = unit
+                items_out.append(item_clean)
+
+    if errors or name is None:
+        return None, errors
+    return {"name": name, "items": items_out}, []
+
+
+async def get_plan(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    body = await run_in_threadpool(store.get_plan, user.user_id)
+    return _json(body)
+
+
+async def put_plan(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request, max_bytes=MAX_PLAN_PAYLOAD_BYTES)
+    plan_payload, submission_id, errors = _validate_plan_put(data)
+    if plan_payload is None:
+        return _json({"status": "rejected", "code": "invalid_plan", "errors": errors}, 422)
+    digest = _canonical_digest(plan_payload) if submission_id is not None else None
+    receipt = await run_in_threadpool(
+        store.put_plan,
+        user.user_id,
+        submission_id,
+        digest,
+        plan_payload,
+        now=int(time.time()),
+    )
+    if receipt.status == "conflict":
+        return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+    if receipt.body is None:
+        return _json({"status": "uncertain", "code": "plan_uncertain"}, 503)
+    return _json(receipt.body)
+
+
+async def create_exercise(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request)
+    parsed, errors = _validate_exercise_create(data)
+    if parsed is None:
+        return _json({"status": "rejected", "code": "invalid_exercise", "errors": errors}, 422)
+    name, mgroup = parsed
+    outcome, ex_obj = await run_in_threadpool(store.create_custom_exercise, user.user_id, name, mgroup)
+    if outcome == "conflict":
+        return _reject(409, "exercise_conflict")
+    status = 201 if outcome == "created" else 200
+    return _json({"exercise": ex_obj, "created": outcome == "created"}, status)
+
+
+async def get_progress(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    query = request.query_params
+    if set(query) - {"weeks"} or len(query.getlist("weeks")) > 1:
+        return _reject(422, "invalid_weeks")
+    raw_weeks = query.get("weeks", "12")
+    if not re.fullmatch(r"[1-9]\d*", raw_weeks):
+        return _reject(422, "invalid_weeks")
+    weeks = int(raw_weeks)
+    if not 1 <= weeks <= 52:
+        return _reject(422, "invalid_weeks")
+    body = await run_in_threadpool(store.get_progress, user.user_id, weeks=weeks)
+    return _json(body)
+
+
+async def post_checkin(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request)
+    tz = _user_timezone(user, config.timezone)
+    today = datetime.now(tz).date()
+    checkin_payload, submission_id, errors = _validate_checkin_post(data, today)
+    if checkin_payload is None:
+        return _json({"status": "rejected", "code": "invalid_checkin", "errors": errors}, 422)
+    digest = _canonical_digest(checkin_payload) if submission_id is not None else None
+    receipt = await run_in_threadpool(
+        store.upsert_checkin,
+        user.user_id,
+        submission_id,
+        digest,
+        checkin_payload,
+        today=today,
+        now=int(time.time()),
+    )
+    if receipt.status == "conflict":
+        return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+    if receipt.body is None:
+        return _json({"status": "uncertain", "code": "checkin_uncertain"}, 503)
+    return _json(receipt.body)
+
+
+async def get_custom_foods(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    body = await run_in_threadpool(store.list_custom_foods_and_favorites, user.user_id)
+    return _json(body)
+
+
+async def post_custom_food(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request)
+    food_payload, errors = _validate_custom_food_post(data)
+    if food_payload is None:
+        return _json({"status": "rejected", "code": "invalid_food", "errors": errors}, 422)
+    created, food_obj = await run_in_threadpool(
+        store.save_custom_food, user.user_id, food_payload, now=int(time.time())
+    )
+    return _json({"food": food_obj, "created": created}, 201 if created else 200)
+
+
+def _parse_sqlite_rowid(raw_id: str) -> int | None:
+    if not raw_id or len(raw_id) > 19 or not re.fullmatch(r"[1-9]\d*", raw_id):
+        return None
+    val = int(raw_id)
+    if not 1 <= val <= _SQLITE_INT64_MAX:
+        return None
+    return val
+
+
+async def delete_custom_food(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    food_id = _parse_sqlite_rowid(request.path_params.get("food_id", ""))
+    if food_id is None:
+        return _reject(404, "not_found")
+    deleted = await run_in_threadpool(store.delete_custom_food, user.user_id, food_id)
+    if not deleted:
+        return _reject(404, "not_found")
+    return _json({"ok": True, "deleted": True})
+
+
+async def post_food_favorite(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request)
+    fav_payload, errors = _validate_favorite_post(data)
+    if fav_payload is None:
+        return _json({"status": "rejected", "code": "invalid_favorite", "errors": errors}, 422)
+    try:
+        created, fav_obj = await run_in_threadpool(
+            store.save_food_favorite, user.user_id, fav_payload, now=int(time.time())
+        )
+    except FoodValidationError as exc:
+        return _json({"status": "rejected", "code": "invalid_favorite", "errors": exc.errors}, 422)
+    return _json({"favorite": fav_obj, "created": created}, 201 if created else 200)
+
+
+async def delete_food_favorite(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    fav_id = _parse_sqlite_rowid(request.path_params.get("favorite_id", ""))
+    if fav_id is None:
+        return _reject(404, "not_found")
+    deleted = await run_in_threadpool(store.delete_food_favorite, user.user_id, fav_id)
+    if not deleted:
+        return _reject(404, "not_found")
+    return _json({"ok": True, "deleted": True})
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -1544,9 +2182,20 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
 app = Starlette(
     routes=[
         Route("/api/healthz", healthz, methods=["GET"]),
+        Route("/api/capabilities", capabilities, methods=["GET"]),
         Route("/api/session", sign_in, methods=["POST"]),
         Route("/api/session", sign_out, methods=["DELETE"]),
         Route("/api/catalog", catalog, methods=["GET"]),
+        Route("/api/plan", get_plan, methods=["GET"]),
+        Route("/api/plan", put_plan, methods=["PUT"]),
+        Route("/api/exercises", create_exercise, methods=["POST"]),
+        Route("/api/progress", get_progress, methods=["GET"]),
+        Route("/api/checkins", post_checkin, methods=["POST"]),
+        Route("/api/foods/custom", get_custom_foods, methods=["GET"]),
+        Route("/api/foods/custom", post_custom_food, methods=["POST"]),
+        Route("/api/foods/custom/{food_id}", delete_custom_food, methods=["DELETE"]),
+        Route("/api/foods/favorites", post_food_favorite, methods=["POST"]),
+        Route("/api/foods/favorites/{favorite_id}", delete_food_favorite, methods=["DELETE"]),
         Route("/api/profile", get_profile, methods=["GET"]),
         Route("/api/profile", put_profile, methods=["PUT"]),
         Route("/api/profile/onboarding-dismiss", dismiss_onboarding, methods=["POST"]),

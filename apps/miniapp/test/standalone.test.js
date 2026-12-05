@@ -2632,3 +2632,171 @@ test('standalone login falls back gracefully to single mode on 404 or single cap
     assert.deepEqual(loginBodies[0], { code: 'legacy-code' });
   }
 });
+
+test('standalone login revalidates /api/capabilities across single -> multi -> single transitions without reload', async () => {
+  const storage = storageWith();
+  let serverAuthMode = 'single';
+  let currentAccount = '';
+  let capCalls = 0;
+  const loginBodies = [];
+  const cat = workoutCatalog({ next: 'A', sessions: ['A'] });
+
+  const p = await bootStandalone({
+    storage,
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') {
+        capCalls += 1;
+        return jsonRes(200, {
+          authMode: serverAuthMode,
+          features: {
+            plan: serverAuthMode === 'multi',
+            progress: serverAuthMode === 'multi',
+            checkins: serverAuthMode === 'multi',
+            customFoods: serverAuthMode === 'multi',
+          },
+        });
+      }
+      if (url === '/api/session' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        loginBodies.push(body);
+        currentAccount = body.user || 'legacy';
+        return jsonRes(200, { status: 'signed_in' });
+      }
+      if (url === '/api/session' && init.method === 'DELETE') {
+        currentAccount = '';
+        return jsonRes(200, { status: 'signed_out' });
+      }
+      if (url === '/api/catalog') {
+        if (!currentAccount) return jsonRes(401, { status: 'rejected', code: 'session' });
+        return jsonRes(200, { account: currentAccount, catalog: cat });
+      }
+      if (url === '/api/profile') {
+        return jsonRes(200, {
+          today: today(),
+          profile: { name: currentAccount },
+          objective: { analysisType: 'manutencao', name: 'Manutenção' },
+          routine: { strengthPerWeek: 4 },
+          goals: { kcal: 2200, protein: 160, waterL: 3 },
+          onboarding: { needsOnboarding: false, completed: true, dismissed: false, missingFields: [] },
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Initial mode: single -> no #standalone-user
+  assert.equal(capCalls, 1);
+  assert.equal(p.doc.getElementById('standalone-user'), null);
+  p.doc.getElementById('standalone-code').value = 'single-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(8);
+  assert.deepEqual(loginBodies[0], { code: 'single-code' });
+
+  // Server switches to multi before user logs out (no tab reload)
+  serverAuthMode = 'multi';
+  button(p.doc.body, 'Sair').click();
+  await flush(8);
+  assert.equal(capCalls, 2);
+  const userInput = p.doc.getElementById('standalone-user');
+  assert.ok(userInput, 'single -> multi transition renders #standalone-user on reopen');
+  userInput.value = 'luan';
+  p.doc.getElementById('standalone-code').value = 'multi-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(8);
+  assert.deepEqual(loginBodies[1], { user: 'luan', code: 'multi-code' });
+
+  // Server rolls back to single before user logs out again (no tab reload)
+  serverAuthMode = 'single';
+  button(p.doc.body, 'Sair').click();
+  await flush(8);
+  assert.equal(capCalls, 3);
+  assert.equal(p.doc.getElementById('standalone-user'), null, 'multi -> single transition removes #standalone-user on reopen');
+  assert.equal(p.view.querySelector('label[for="standalone-user"]'), null);
+  p.doc.getElementById('standalone-code').value = 'rollback-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(8);
+  assert.deepEqual(loginBodies[2], { code: 'rollback-code' });
+});
+
+test('standalone login awaits in-flight /api/capabilities before submitting POST /api/session', async () => {
+  const storage = storageWith();
+  let resolveCaps;
+  let capCalls = 0;
+  const loginBodies = [];
+  let currentAccount = '';
+  const cat = workoutCatalog({ next: 'A', sessions: ['A'] });
+
+  const p = await bootStandalone({
+    storage,
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') {
+        capCalls += 1;
+        if (capCalls === 1) {
+          return new Promise((resolve) => {
+            resolveCaps = resolve;
+          });
+        }
+        return jsonRes(200, {
+          authMode: 'multi',
+          features: { plan: true, progress: true, checkins: true, customFoods: true },
+        });
+      }
+      if (url === '/api/session' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        loginBodies.push(body);
+        currentAccount = body.user || 'legacy';
+        return jsonRes(200, { status: 'signed_in' });
+      }
+      if (url === '/api/catalog') {
+        if (!currentAccount) return jsonRes(401, { status: 'rejected', code: 'session' });
+        return jsonRes(200, { account: currentAccount, catalog: cat });
+      }
+      if (url === '/api/profile') {
+        return jsonRes(200, {
+          today: today(),
+          profile: { name: currentAccount },
+          objective: { analysisType: 'manutencao', name: 'Manutenção' },
+          routine: { strengthPerWeek: 4 },
+          goals: { kcal: 2200, protein: 160, waterL: 3 },
+          onboarding: { needsOnboarding: false, completed: true, dismissed: false, missingFields: [] },
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Capabilities is still in-flight; #standalone-user is not rendered yet
+  assert.equal(capCalls, 1);
+  assert.equal(p.doc.getElementById('standalone-user'), null);
+
+  // User types code and submits while capabilities is still in-flight
+  const codeInput = p.doc.getElementById('standalone-code');
+  codeInput.value = 'secret-luan';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(4);
+
+  // Must NOT have sent POST /api/session yet
+  assert.equal(loginBodies.length, 0);
+
+  // Resolve capabilities to multi -> must reveal #standalone-user and NOT send {code} without user
+  resolveCaps(
+    jsonRes(200, {
+      authMode: 'multi',
+      features: { plan: true, progress: true, checkins: true, customFoods: true },
+    }),
+  );
+  await flush(6);
+
+  assert.equal(loginBodies.length, 0, 'must not send {code} when in-flight discovery resolves to multi');
+  const userInput = p.doc.getElementById('standalone-user');
+  assert.ok(userInput, '#standalone-user rendered after in-flight capabilities resolves to multi');
+  assert.equal(codeInput.value, 'secret-luan', 'code preserved so user only needs to enter username');
+
+  // Now user fills username and submits -> sends {user, code}
+  userInput.value = 'luan';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(8);
+  assert.deepEqual(loginBodies[0], { user: 'luan', code: 'secret-luan' });
+});

@@ -36,6 +36,7 @@ from agent.logs import describe, install, register_secrets
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.sqlite_store import (
+    FoodValidationError,
     SessionUser,
     SqliteShapeStore,
     exercise_norm,
@@ -48,6 +49,7 @@ SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 MAX_PLAN_PAYLOAD_BYTES = 32768
+_SQLITE_INT64_MAX = 9223372036854775807
 ALLOWED_CUSTOM_FOOD_UNITS = frozenset({"g", "ml", "kg", "l", "un"})
 CHECKIN_MEASURE_RANGES: dict[str, tuple[float, float]] = {
     "waistCm": (10.0, 250.0),
@@ -899,9 +901,12 @@ async def submit_nutrition(request: Request) -> JSONResponse:
         args = payload.args.model_dump(mode="json", exclude_none=True, warnings=False)
         digest = _canonical_digest(args)
         if isinstance(payload, FoodPayload):
-            receipt = await run_in_threadpool(
-                store.add_meal, user.user_id, payload.id, digest, args, now=int(time.time())
-            )
+            try:
+                receipt = await run_in_threadpool(
+                    store.add_meal, user.user_id, payload.id, digest, args, now=int(time.time())
+                )
+            except FoodValidationError:
+                return _reject(422, "nutrition")
         else:
             receipt = await run_in_threadpool(
                 store.upsert_water, user.user_id, payload.id, digest, args, now=int(time.time())
@@ -1640,15 +1645,52 @@ def _validate_plan_put(
                     mgroup = normalize_muscle_group(raw_ex.get("muscleGroup"))
                     if mgroup is None:
                         add_err(f"{e_path}.muscleGroup", "invalid muscleGroup")
-                    sets_target = _parse_int_strict(raw_ex.get("setsTarget"), 1, 20)
-                    if sets_target is None:
-                        add_err(f"{e_path}.setsTarget", "expected integer 1..20")
-                    reps_min = _parse_int_strict(raw_ex.get("repsMin"), 1, 100)
-                    if reps_min is None:
-                        add_err(f"{e_path}.repsMin", "expected integer 1..100")
-                    reps_max = _parse_int_strict(raw_ex.get("repsMax"), 1, 200)
-                    if reps_max is None or (reps_min is not None and reps_max < reps_min):
-                        add_err(f"{e_path}.repsMax", "expected integer >= repsMin and <= 200")
+                    presc: str | None = None
+                    if (
+                        "prescription" in raw_ex
+                        and raw_ex["prescription"] is not None
+                        and raw_ex["prescription"] != ""
+                    ):
+                        parsed_presc = _parse_text_strict(raw_ex["prescription"], 160)
+                        if parsed_presc is None:
+                            add_err(f"{e_path}.prescription", "expected 1-160 printable characters")
+                        else:
+                            presc = parsed_presc
+
+                    raw_sets = raw_ex.get("setsTarget")
+                    raw_reps_min = raw_ex.get("repsMin")
+                    raw_reps_max = raw_ex.get("repsMax")
+
+                    sets_target: int | None = None
+                    if raw_sets is not None:
+                        sets_target = _parse_int_strict(raw_sets, 1, 20)
+                        if sets_target is None:
+                            add_err(f"{e_path}.setsTarget", "expected integer 1..20")
+
+                    reps_min: int | None = None
+                    if raw_reps_min is not None:
+                        reps_min = _parse_int_strict(raw_reps_min, 1, 100)
+                        if reps_min is None:
+                            add_err(f"{e_path}.repsMin", "expected integer 1..100")
+
+                    reps_max: int | None = None
+                    if raw_reps_max is not None:
+                        reps_max = _parse_int_strict(raw_reps_max, 1, 200)
+                        if reps_max is None or (reps_min is not None and reps_max < reps_min):
+                            add_err(f"{e_path}.repsMax", "expected integer >= repsMin and <= 200")
+
+                    has_all_structured = (
+                        sets_target is not None and reps_min is not None and reps_max is not None
+                    )
+                    if not has_all_structured and presc is None:
+                        if raw_sets is None:
+                            add_err(f"{e_path}.setsTarget", "expected integer 1..20 or prescription")
+                        if raw_reps_min is None:
+                            add_err(f"{e_path}.repsMin", "expected integer 1..100 or prescription")
+                        if raw_reps_max is None:
+                            add_err(
+                                f"{e_path}.repsMax", "expected integer >= repsMin and <= 200 or prescription"
+                            )
 
                     rir_target: float | None = None
                     if "rirTarget" in raw_ex and raw_ex["rirTarget"] is not None:
@@ -1665,18 +1707,6 @@ def _validate_plan_put(
                             add_err(f"{e_path}.restSeconds", "expected integer 15..600 or null")
                         else:
                             rest_s = parsed_rest
-
-                    presc: str | None = None
-                    if (
-                        "prescription" in raw_ex
-                        and raw_ex["prescription"] is not None
-                        and raw_ex["prescription"] != ""
-                    ):
-                        parsed_presc = _parse_text_strict(raw_ex["prescription"], 160)
-                        if parsed_presc is None:
-                            add_err(f"{e_path}.prescription", "expected 1-160 printable characters")
-                        else:
-                            presc = parsed_presc
 
                     alt: str | None = None
                     if (
@@ -1700,9 +1730,7 @@ def _validate_plan_put(
                     if (
                         ex_name is not None
                         and mgroup is not None
-                        and sets_target is not None
-                        and reps_min is not None
-                        and reps_max is not None
+                        and (has_all_structured or presc is not None)
                     ):
                         ex_out.append(
                             {
@@ -1829,8 +1857,8 @@ def _validate_custom_food_post(data: dict[str, Any]) -> tuple[dict[str, Any] | N
 
     base_qty = data.get("baseQty")
     base_qty_num: float | None = None
-    if not _is_finite_number(base_qty) or not 0.0 < float(base_qty) <= 100000.0:
-        errors.append({"path": "baseQty", "message": "expected finite number > 0"})
+    if not _is_finite_number(base_qty) or not 0.01 <= float(base_qty) <= 100000.0:
+        errors.append({"path": "baseQty", "message": "expected finite number between 0.01 and 100000"})
     else:
         base_qty_num = float(base_qty)
 
@@ -1860,8 +1888,8 @@ def _validate_custom_food_post(data: dict[str, Any]) -> tuple[dict[str, Any] | N
         alt_unit = _parse_text_strict(raw_alt_unit, 20)
         if alt_unit is None:
             errors.append({"path": "altUnit", "message": "expected 1-20 printable characters"})
-        if not _is_finite_number(raw_alt_qty) or not 0.0 < float(raw_alt_qty) <= 100000.0:
-            errors.append({"path": "altUnitQty", "message": "expected finite number > 0"})
+        if not _is_finite_number(raw_alt_qty) or not 0.01 <= float(raw_alt_qty) <= 100000.0:
+            errors.append({"path": "altUnitQty", "message": "expected finite number between 0.01 and 100000"})
         else:
             alt_qty = float(raw_alt_qty)
 
@@ -2051,16 +2079,25 @@ async def post_custom_food(request: Request) -> JSONResponse:
     return _json({"food": food_obj, "created": created}, 201 if created else 200)
 
 
+def _parse_sqlite_rowid(raw_id: str) -> int | None:
+    if not raw_id or len(raw_id) > 19 or not re.fullmatch(r"[1-9]\d*", raw_id):
+        return None
+    val = int(raw_id)
+    if not 1 <= val <= _SQLITE_INT64_MAX:
+        return None
+    return val
+
+
 async def delete_custom_food(request: Request) -> JSONResponse:
     if not _is_sqlite(request):
         return _unsupported_sqlite_only()
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
     store, user = await _authorize_sqlite(request, check_account=True)
-    raw_id = request.path_params.get("food_id", "")
-    if not re.fullmatch(r"[1-9]\d*", raw_id):
+    food_id = _parse_sqlite_rowid(request.path_params.get("food_id", ""))
+    if food_id is None:
         return _reject(404, "not_found")
-    deleted = await run_in_threadpool(store.delete_custom_food, user.user_id, int(raw_id))
+    deleted = await run_in_threadpool(store.delete_custom_food, user.user_id, food_id)
     if not deleted:
         return _reject(404, "not_found")
     return _json({"ok": True, "deleted": True})
@@ -2076,9 +2113,12 @@ async def post_food_favorite(request: Request) -> JSONResponse:
     fav_payload, errors = _validate_favorite_post(data)
     if fav_payload is None:
         return _json({"status": "rejected", "code": "invalid_favorite", "errors": errors}, 422)
-    created, fav_obj = await run_in_threadpool(
-        store.save_food_favorite, user.user_id, fav_payload, now=int(time.time())
-    )
+    try:
+        created, fav_obj = await run_in_threadpool(
+            store.save_food_favorite, user.user_id, fav_payload, now=int(time.time())
+        )
+    except FoodValidationError as exc:
+        return _json({"status": "rejected", "code": "invalid_favorite", "errors": exc.errors}, 422)
     return _json({"favorite": fav_obj, "created": created}, 201 if created else 200)
 
 
@@ -2088,10 +2128,10 @@ async def delete_food_favorite(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
     store, user = await _authorize_sqlite(request, check_account=True)
-    raw_id = request.path_params.get("favorite_id", "")
-    if not re.fullmatch(r"[1-9]\d*", raw_id):
+    fav_id = _parse_sqlite_rowid(request.path_params.get("favorite_id", ""))
+    if fav_id is None:
         return _reject(404, "not_found")
-    deleted = await run_in_threadpool(store.delete_food_favorite, user.user_id, int(raw_id))
+    deleted = await run_in_threadpool(store.delete_food_favorite, user.user_id, fav_id)
     if not deleted:
         return _reject(404, "not_found")
     return _json({"ok": True, "deleted": True})

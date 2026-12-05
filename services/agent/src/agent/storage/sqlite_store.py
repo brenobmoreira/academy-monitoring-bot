@@ -440,6 +440,22 @@ class _IncompatibleFoodUnitError(Exception):
     """Raised when a food exists in user_foods or taco_foods but the given unit is incompatible."""
 
 
+class FoodValidationError(ValueError):
+    """Raised when food, favorite, or meal nutrition calculations fail validation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "body",
+        errors: list[dict[str, str]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.errors: list[dict[str, str]] = (
+            list(errors) if errors is not None else [{"path": path, "message": message}]
+        )
+
+
 def exercise_norm(name: str) -> str:
     """Normalize exercise name matching sheet4 Exercises.normalize."""
     plain = re.sub(r"[\u0300-\u036f]", "", unicodedata.normalize("NFD", name))
@@ -728,8 +744,11 @@ class SqliteShapeStore:
                         "Configure a dedicated SHAPE_SQLITE_DB path."
                     )
             db.execute("PRAGMA journal_mode = WAL")
-        with self.connect(write=True) as db:
+            # Run idempotent base DDL outside the migration transaction because
+            # executescript() issues an implicit COMMIT.
             db.executescript(_SCHEMA_SQL)
+        # Dedicated BEGIN IMMEDIATE transaction for atomic schema migration and seed.
+        with self.connect(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version < 2:
                 pe_cols = {row["name"] for row in db.execute("PRAGMA table_info(plan_exercises)").fetchall()}
@@ -1590,11 +1609,12 @@ class SqliteShapeStore:
 
     def _resolve_food_macros(
         self, db: sqlite3.Connection, user_id: str, name: str, qty: float, unit: str | None
-    ) -> tuple[float, float, float, float] | None:
+    ) -> tuple[float, float, float, float, float] | None:
         fn = food_norm(name)
         uf = db.execute(
             """
-            SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, household_unit, per_household
+            SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g,
+                   household_unit, per_household
             FROM user_foods
             WHERE user_id = ? AND name_norm = ?
             """,
@@ -1609,15 +1629,20 @@ class SqliteShapeStore:
                     f"unit {unit!r} incompatible with base_unit {uf['base_unit']!r} for food {name!r}"
                 )
             factor = converted / float(uf["base_qty"])
-            return (
+            result = (
                 float(uf["kcal"]) * factor,
                 float(uf["protein_g"]) * factor,
                 float(uf["carbs_g"]) * factor,
                 float(uf["fat_g"]) * factor,
+                float(uf["fiber_g"]) * factor,
             )
+            if not all(math.isfinite(v) for v in result):
+                raise FoodValidationError("calculated nutrition totals must be finite", path="items")
+            return result
 
         tf = db.execute(
-            "SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g FROM taco_foods WHERE name_norm = ?",
+            "SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g "
+            "FROM taco_foods WHERE name_norm = ?",
             (fn,),
         ).fetchone()
         if tf is not None and tf["base_qty"] > 0:
@@ -1627,17 +1652,21 @@ class SqliteShapeStore:
                     f"unit {unit!r} incompatible with base_unit {tf['base_unit']!r} for food {name!r}"
                 )
             factor = converted / float(tf["base_qty"])
-            return (
+            result = (
                 float(tf["kcal"]) * factor,
                 float(tf["protein_g"]) * factor,
                 float(tf["carbs_g"]) * factor,
                 float(tf["fat_g"]) * factor,
+                float(tf["fiber_g"]) * factor,
             )
+            if not all(math.isfinite(v) for v in result):
+                raise FoodValidationError("calculated nutrition totals must be finite", path="items")
+            return result
         return None
 
     def _resolve_favorite_macros(
         self, db: sqlite3.Connection, user_id: str, name: str, portions: float
-    ) -> tuple[float, float, float, float] | None:
+    ) -> tuple[float, float, float, float, float] | None:
         fn = food_norm(name)
         fav = db.execute(
             """
@@ -1650,14 +1679,18 @@ class SqliteShapeStore:
         if fav is None:
             return None
         if any(float(fav[k]) > 0 for k in ("kcal", "protein_g", "carbs_g", "fat_g")):
-            return (
+            result = (
                 float(fav["kcal"]) * portions,
                 float(fav["protein_g"]) * portions,
                 float(fav["carbs_g"]) * portions,
                 float(fav["fat_g"]) * portions,
+                0.0,
             )
+            if not all(math.isfinite(v) for v in result):
+                raise FoodValidationError("calculated nutrition totals must be finite", path="items")
+            return result
         # Fallback: compute from favorite's ingredient list
-        k = p = c = f = 0.0
+        k = p = c = f = fib = 0.0
         for ing in json.loads(fav["items_json"]):
             if isinstance(ing, dict) and ing.get("food") and isinstance(ing.get("qty"), (int, float)):
                 try:
@@ -1671,7 +1704,11 @@ class SqliteShapeStore:
                     p += m[1]
                     c += m[2]
                     f += m[3]
-        return (k * portions, p * portions, c * portions, f * portions)
+                    fib += m[4]
+        result = (k * portions, p * portions, c * portions, f * portions, fib * portions)
+        if not all(math.isfinite(v) for v in result):
+            raise FoodValidationError("calculated nutrition totals must be finite", path="items")
+        return result
 
     def add_meal(
         self,
@@ -1700,11 +1737,13 @@ class SqliteShapeStore:
             items = payload.get("items") or []
             if precomputed_macros is not None:
                 total_kcal, total_protein, total_carbs, total_fat = precomputed_macros
+                total_fiber = 0.0
             else:
                 total_kcal = 0.0
                 total_protein = 0.0
                 total_carbs = 0.0
                 total_fat = 0.0
+                total_fiber = 0.0
                 for item in items:
                     if not isinstance(item, dict):
                         continue
@@ -1727,6 +1766,7 @@ class SqliteShapeStore:
                             total_protein += macros[1]
                             total_carbs += macros[2]
                             total_fat += macros[3]
+                            total_fiber += macros[4]
                     elif "favorite" in item:
                         portions = float(item.get("portions") if item.get("portions") is not None else 1.0)
                         macros = self._resolve_favorite_macros(db, user_id, str(item["favorite"]), portions)
@@ -1735,7 +1775,13 @@ class SqliteShapeStore:
                             total_protein += macros[1]
                             total_carbs += macros[2]
                             total_fat += macros[3]
+                            total_fiber += macros[4]
                     # "description" items contribute 0 macros and are preserved in items_json
+
+            if not all(
+                math.isfinite(v) for v in (total_kcal, total_protein, total_carbs, total_fat, total_fiber)
+            ):
+                raise FoodValidationError("calculated meal totals must be finite", path="items")
 
             db.execute(
                 """
@@ -2470,9 +2516,9 @@ class SqliteShapeStore:
                     ex_name = str(ex["name"]).strip()
                     ex_norm = exercise_norm(ex_name)
                     mgroup = str(ex["muscleGroup"]).strip()
-                    sets_target = int(ex["setsTarget"])
-                    reps_min = int(ex["repsMin"])
-                    reps_max = int(ex["repsMax"])
+                    sets_target = int(ex["setsTarget"]) if ex.get("setsTarget") is not None else None
+                    reps_min = int(ex["repsMin"]) if ex.get("repsMin") is not None else None
+                    reps_max = int(ex["repsMax"]) if ex.get("repsMax") is not None else None
                     rir_target = ex.get("rirTarget")
                     rest_s = ex.get("restSeconds")
                     alternative = ex.get("alternative")
@@ -3096,19 +3142,33 @@ class SqliteShapeStore:
                 (user_id, fn),
             ).fetchone()
             created = existing is None
-            k = p = c = f = 0.0
-            for ing in items:
+            k = p = c = f = fib = 0.0
+            ingredient_errors: list[dict[str, str]] = []
+            for idx, ing in enumerate(items):
+                food_name = str(ing["food"])
+                ing_unit = ing.get("unit")
                 try:
-                    m = self._resolve_food_macros(
-                        db, user_id, str(ing["food"]), float(ing["qty"]), ing.get("unit")
+                    m = self._resolve_food_macros(db, user_id, food_name, float(ing["qty"]), ing_unit)
+                except _IncompatibleFoodUnitError as exc:
+                    ingredient_errors.append({"path": f"items[{idx}].unit", "message": str(exc)})
+                    continue
+                except FoodValidationError as exc:
+                    ingredient_errors.append({"path": f"items[{idx}]", "message": str(exc)})
+                    continue
+                if m is None:
+                    ingredient_errors.append(
+                        {"path": f"items[{idx}].food", "message": f"unknown food: {food_name!r}"}
                     )
-                except _IncompatibleFoodUnitError:
-                    m = None
-                if m is not None:
-                    k += m[0]
-                    p += m[1]
-                    c += m[2]
-                    f += m[3]
+                    continue
+                k += m[0]
+                p += m[1]
+                c += m[2]
+                f += m[3]
+                fib += m[4]
+            if ingredient_errors:
+                raise FoodValidationError("invalid favorite ingredients", errors=ingredient_errors)
+            if not all(math.isfinite(v) for v in (k, p, c, f, fib)):
+                raise FoodValidationError("calculated favorite totals must be finite", path="items")
             db.execute(
                 """
                 INSERT INTO food_favorites

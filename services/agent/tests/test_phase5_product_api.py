@@ -12,7 +12,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from agent import workout_asgi
-from agent.storage.sqlite_store import SqliteShapeStore
+from agent.storage.sqlite_store import FoodValidationError, SqliteShapeStore
 
 ORIGIN = "https://shape.example.test"
 PEPPER = "phase5-product-api-test-pepper-0123456789"
@@ -769,3 +769,341 @@ def test_sqlite_v1_to_v2_schema_migration_preserves_data(tmp_path: Path) -> None
     assert len(foods["foods"]) == 1
     assert foods["foods"][0]["name"] == "Aveia v1"
     assert foods["foods"][0]["fiber"] == 0
+
+
+def test_sqlite_v1_to_v2_migration_runs_inside_atomic_transaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "legacy_v1_tx.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE users (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            secret_hash TEXT NOT NULL,
+            timezone TEXT NOT NULL DEFAULT 'America/Sao_Paulo',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE training_plans (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE plan_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id TEXT NOT NULL REFERENCES training_plans(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(plan_id, name)
+        );
+        CREATE TABLE plan_exercises (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id TEXT NOT NULL REFERENCES training_plans(id) ON DELETE CASCADE,
+            session_name TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            exercise_name TEXT NOT NULL,
+            muscle_group TEXT NOT NULL DEFAULT '',
+            work_sets INTEGER,
+            reps_min INTEGER,
+            reps_max INTEGER,
+            rir_max REAL,
+            rest_s INTEGER,
+            alternative TEXT,
+            prescription TEXT
+        );
+        CREATE TABLE user_foods (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            name_norm TEXT NOT NULL,
+            base_unit TEXT NOT NULL DEFAULT 'g',
+            base_qty REAL NOT NULL DEFAULT 100,
+            kcal REAL NOT NULL,
+            protein_g REAL NOT NULL,
+            carbs_g REAL NOT NULL,
+            fat_g REAL NOT NULL,
+            household_unit TEXT,
+            per_household REAL,
+            created_at INTEGER NOT NULL,
+            UNIQUE(user_id, name_norm)
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    from contextlib import contextmanager
+
+    observed: list[tuple[str, bool]] = []
+    orig_connect = SqliteShapeStore.connect
+
+    class _TxSpy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            observed.append((sql.strip(), bool(self._inner.in_transaction)))
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def _wrapped_connect(self: SqliteShapeStore, *, write: bool = False):  # type: ignore[no-untyped-def]
+        with orig_connect(self, write=write) as inner:
+            yield _TxSpy(inner) if write else inner
+
+    monkeypatch.setattr(SqliteShapeStore, "connect", _wrapped_connect)
+    store = SqliteShapeStore(db_path, PEPPER)
+    assert any(sql.startswith("ALTER TABLE plan_exercises") and in_tx for sql, in_tx in observed)
+    assert any(sql.startswith("ALTER TABLE user_foods") and in_tx for sql, in_tx in observed)
+    assert any(sql == "PRAGMA user_version = 2" and in_tx for sql, in_tx in observed)
+    with store.connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_plan_roundtrip_preserves_imported_textual_prescription(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    assert luan is not None
+
+    # Seed an imported plan with NULL structured fields and textual prescription only
+    with store.connect(write=True) as db:
+        db.execute(
+            "INSERT INTO training_plans (id, user_id, name, is_active, created_at) "
+            "VALUES ('PIMP', ?, 'Ficha Importada', 1, 100)",
+            (luan.id,),
+        )
+        db.execute("INSERT INTO plan_sessions (plan_id, name, position) VALUES ('PIMP', 'A', 0)")
+        db.execute(
+            """
+            INSERT INTO plan_exercises (
+                plan_id, session_name, position, exercise_name, muscle_group,
+                work_sets, reps_min, reps_max, rir_max, rest_s, alternative, prescription, active
+            ) VALUES (
+                'PIMP', 'A', 0, 'Barra Fixa', 'Costas',
+                NULL, NULL, NULL, NULL, NULL, NULL, '3x até a falha', 1
+            )
+            """
+        )
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = _login(client, "luan", LUAN_CODE)
+        got = client.get("/api/plan", headers=headers)
+        assert got.status_code == 200
+        plan_data = got.json()["plan"]
+        ex = plan_data["sessions"][0]["exercises"][0]
+        assert ex["setsTarget"] is None
+        assert ex["repsMin"] is None
+        assert ex["repsMax"] is None
+        assert ex["prescription"] == "3x até a falha"
+
+        # Round-trip: change only the plan name and PUT /api/plan
+        put_payload = {
+            "name": "Ficha Importada Editada",
+            "sessions": [
+                {
+                    "name": s["name"],
+                    "exercises": [
+                        {
+                            "name": e["name"],
+                            "muscleGroup": e["muscleGroup"],
+                            "setsTarget": e["setsTarget"],
+                            "repsMin": e["repsMin"],
+                            "repsMax": e["repsMax"],
+                            "rirTarget": e["rirTarget"],
+                            "restSeconds": e["restSeconds"],
+                            "prescription": e["prescription"],
+                            "alternative": e["alternative"],
+                            "active": e["active"],
+                        }
+                        for e in s["exercises"]
+                    ],
+                }
+                for s in plan_data["sessions"]
+            ],
+        }
+        updated = client.put("/api/plan", json=put_payload, headers=headers)
+        assert updated.status_code == 200
+        saved_ex = updated.json()["plan"]["sessions"][0]["exercises"][0]
+        assert updated.json()["plan"]["name"] == "Ficha Importada Editada"
+        assert saved_ex["setsTarget"] is None
+        assert saved_ex["repsMin"] is None
+        assert saved_ex["repsMax"] is None
+        assert saved_ex["prescription"] == "3x até a falha"
+
+        # Verify GET /api/catalog also preserves the textual prescription
+        cat = client.get("/api/catalog", headers=headers).json()["catalog"]
+        assert cat["plan"][0]["p"] == "3x até a falha"
+
+        # Reject when neither structured fields nor textual prescription are present
+        bad_empty = {
+            "name": "Inválida",
+            "sessions": [
+                {
+                    "name": "A",
+                    "exercises": [
+                        {
+                            "name": "Barra Fixa",
+                            "muscleGroup": "Costas",
+                            "setsTarget": None,
+                            "repsMin": None,
+                            "repsMax": None,
+                            "prescription": "",
+                        }
+                    ],
+                }
+            ],
+        }
+        assert client.put("/api/plan", json=bad_empty, headers=headers).status_code == 422
+
+        # Keep strict validation when structured fields ARE sent (repsMax < repsMin)
+        bad_range = {
+            "name": "Inválida",
+            "sessions": [
+                {
+                    "name": "A",
+                    "exercises": [
+                        {
+                            "name": "Barra Fixa",
+                            "muscleGroup": "Costas",
+                            "setsTarget": 3,
+                            "repsMin": 12,
+                            "repsMax": 8,
+                            "prescription": "3x12-8",
+                        }
+                    ],
+                }
+            ],
+        }
+        assert client.put("/api/plan", json=bad_range, headers=headers).status_code == 422
+
+
+def test_favorites_reject_unknown_food_and_incompatible_unit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _make_sqlite_env(monkeypatch, tmp_path)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = _login(client, "luan", LUAN_CODE)
+        # Create a custom food with baseUnit='g'
+        res_food = client.post(
+            "/api/foods/custom",
+            json={
+                "name": "Aveia Luan",
+                "baseUnit": "g",
+                "baseQty": 100,
+                "kcal": 389,
+                "protein": 17,
+                "carbs": 66,
+                "fat": 7,
+            },
+            headers=headers,
+        )
+        assert res_food.status_code == 201
+
+        # 1) Unknown food -> 422 and nothing persisted
+        bad_unknown = client.post(
+            "/api/foods/favorites",
+            json={
+                "name": "Fav Desconhecido",
+                "items": [
+                    {"food": "Aveia Luan", "qty": 50, "unit": "g"},
+                    {"food": "Alimento Inexistente XYZ", "qty": 100, "unit": "g"},
+                ],
+            },
+            headers=headers,
+        )
+        assert bad_unknown.status_code == 422
+        assert bad_unknown.json()["code"] == "invalid_favorite"
+
+        # 2) Incompatible unit (ml for g-based food) -> 422 and nothing persisted
+        bad_unit = client.post(
+            "/api/foods/favorites",
+            json={
+                "name": "Fav Unidade Incompativel",
+                "items": [{"food": "Aveia Luan", "qty": 100, "unit": "ml"}],
+            },
+            headers=headers,
+        )
+        assert bad_unit.status_code == 422
+        assert bad_unit.json()["code"] == "invalid_favorite"
+
+        # Verify zero favorites were persisted
+        listing = client.get("/api/foods/custom", headers=headers).json()
+        assert listing["favorites"] == []
+
+
+def test_custom_food_rejects_tiny_base_qty_and_overflow_delete_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    assert luan is not None
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = _login(client, "luan", LUAN_CODE)
+
+        # baseQty: 1e-310 must be rejected with 422
+        tiny_base = client.post(
+            "/api/foods/custom",
+            json={
+                "name": "Alimento Minúsculo",
+                "baseUnit": "g",
+                "baseQty": 1e-310,
+                "kcal": 100,
+                "protein": 10,
+                "carbs": 10,
+                "fat": 2,
+            },
+            headers=headers,
+        )
+        assert tiny_base.status_code == 422
+
+        # altUnitQty: 1e-310 must also be rejected with 422
+        tiny_alt = client.post(
+            "/api/foods/custom",
+            json={
+                "name": "Alimento Alt Minúsculo",
+                "baseUnit": "g",
+                "baseQty": 100,
+                "kcal": 100,
+                "protein": 10,
+                "carbs": 10,
+                "fat": 2,
+                "altUnit": "scoop",
+                "altUnitQty": 1e-310,
+            },
+            headers=headers,
+        )
+        assert tiny_alt.status_code == 422
+
+        # Overflow int64 IDs on DELETE must return 404 cleanly (never 500/OverflowError)
+        overflow_id = "9223372036854775808"
+        assert client.delete(f"/api/foods/custom/{overflow_id}", headers=headers).status_code == 404
+        assert client.delete(f"/api/foods/favorites/{overflow_id}", headers=headers).status_code == 404
+
+    # Non-finite totals in add_meal raise FoodValidationError
+    with pytest.raises(FoodValidationError):
+        store.add_meal(
+            luan.id,
+            "f" * 32,
+            "digest-inf",
+            {"date": date.today().isoformat(), "meal": "Almoço", "items": []},
+            precomputed_macros=(float("inf"), 0.0, 0.0, 0.0),
+        )

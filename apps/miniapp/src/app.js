@@ -5679,7 +5679,6 @@
   }
 
   function fetchStandaloneCapabilities() {
-    if (standaloneCapabilities) return Promise.resolve(standaloneCapabilities);
     if (capabilitiesPromise) return capabilitiesPromise;
     capabilitiesPromise = standaloneRequest('capabilities', 'GET').then(function (res) {
       capabilitiesPromise = null;
@@ -5718,6 +5717,23 @@
     });
     userInput.value = readLastUser();
     return { label: userLabel, input: userInput };
+  }
+
+  function syncLoginUserField(login, codeLabel, authMode) {
+    var existingInput = login.querySelector('#standalone-user');
+    var existingLabel = login.querySelector('label[for="standalone-user"]');
+    if (authMode === 'multi') {
+      if (!existingInput) {
+        var uf = buildUserField();
+        login.insertBefore(uf.label, codeLabel);
+        login.insertBefore(uf.input, codeLabel);
+        return uf.input;
+      }
+      return existingInput;
+    }
+    if (existingLabel && existingLabel.parentNode) existingLabel.parentNode.removeChild(existingLabel);
+    if (existingInput && existingInput.parentNode) existingInput.parentNode.removeChild(existingInput);
+    return null;
   }
 
   function lockStandalone(message, writeLock) {
@@ -5765,43 +5781,73 @@
     var login = h('form', { class: 'standalone-login', onsubmit: function (e) {
       e.preventDefault();
       var code = input.value.trim();
-      var activeUserInput = login.querySelector('#standalone-user');
-      var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
       if (!code || standaloneBusy) return;
-      if (activeUserInput && !userSlug) return;
+      function submitWithCaps(caps) {
+        if (account || !login.parentNode) {
+          setStandaloneBusy(false);
+          button.disabled = false;
+          return;
+        }
+        var isMulti = !!(caps && caps.authMode === 'multi');
+        var activeUserInput = syncLoginUserField(login, codeLabel, isMulti ? 'multi' : 'single');
+        var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
+        if (isMulti && !userSlug) {
+          setStandaloneBusy(false);
+          button.disabled = false;
+          var sub = els.view.querySelector('.standalone-panel .view-sub');
+          var promptMsg = 'Informe seu usuário para entrar.';
+          if (sub) sub.textContent = promptMsg;
+          say('idle', promptMsg);
+          if (activeUserInput && typeof activeUserInput.focus === 'function') activeUserInput.focus();
+          return;
+        }
+        input.value = '';
+        say('thinking', 'Conectando à sua ficha…');
+        var body = isMulti
+          ? JSON.stringify({ user: userSlug, code: code })
+          : JSON.stringify({ code: code });
+        standaloneRequest('session', 'POST', body).then(function () {
+          if (userSlug) writeLastUser(userSlug);
+          return loadStandalone(true);
+        }).catch(function (err) {
+          var isAuth = standAuthFailure(err);
+          var msg = isAuth
+            ? (isMulti
+              ? 'Usuário ou código inválido, ou sessão expirada.'
+              : 'Código inválido ou sessão expirada. Confira seu código.')
+            : (err && err.status === 429)
+              ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
+              : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
+          lockStandalone(msg, isAuth);
+        });
+      }
+      if (capabilitiesPromise) {
+        setStandaloneBusy(true);
+        button.disabled = true;
+        say('thinking', 'Verificando modo de acesso…');
+        capabilitiesPromise.then(submitWithCaps);
+        return;
+      }
+      var currentMulti = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
+      var currentUserInput = login.querySelector('#standalone-user');
+      var currentUserSlug = currentUserInput ? currentUserInput.value.trim().toLowerCase() : '';
+      if (currentMulti && !currentUserSlug) {
+        var subNow = els.view.querySelector('.standalone-panel .view-sub');
+        var promptNow = 'Informe seu usuário para entrar.';
+        if (subNow) subNow.textContent = promptNow;
+        say('idle', promptNow);
+        if (currentUserInput && typeof currentUserInput.focus === 'function') currentUserInput.focus();
+        return;
+      }
       setStandaloneBusy(true);
       button.disabled = true;
-      input.value = '';
-      say('thinking', 'Conectando à sua ficha…');
-      var body = activeUserInput
-        ? JSON.stringify({ user: userSlug, code: code })
-        : JSON.stringify({ code: code });
-      standaloneRequest('session', 'POST', body).then(function () {
-        if (userSlug) writeLastUser(userSlug);
-        return loadStandalone(true);
-      }).catch(function (err) {
-        var isAuth = standAuthFailure(err);
-        var msg = isAuth
-          ? (activeUserInput
-            ? 'Usuário ou código inválido, ou sessão expirada.'
-            : 'Código inválido ou sessão expirada. Confira seu código.')
-          : (err && err.status === 429)
-            ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
-            : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
-        lockStandalone(msg, isAuth);
-      });
+      submitWithCaps(standaloneCapabilities || DEFAULT_CAPABILITIES);
     } }, formChildren);
     standalonePanel('Entrar no Shape', message, login);
-    if (!standaloneCapabilities) {
-      fetchStandaloneCapabilities().then(function (caps) {
-        if (!caps || caps.authMode !== 'multi') return;
-        if (account || !login.parentNode) return;
-        if (login.querySelector('#standalone-user')) return;
-        var uf = buildUserField();
-        login.insertBefore(uf.label, codeLabel);
-        login.insertBefore(uf.input, codeLabel);
-      });
-    }
+    fetchStandaloneCapabilities().then(function (caps) {
+      if (account || !login.parentNode) return;
+      syncLoginUserField(login, codeLabel, caps && caps.authMode === 'multi' ? 'multi' : 'single');
+    });
   }
 
   function logoutStandalone() {

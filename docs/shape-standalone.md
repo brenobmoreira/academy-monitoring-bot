@@ -126,11 +126,17 @@ sudo -u shape /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/shape_admin
 
 Repita `create-user` para cada conta adicional (ex.: `breno`). Entregue o código gerado por canal seguro e remova o arquivo `.code` temporário após a entrega.
 
-### 2. Validar e importar histórico da planilha (opcional e idempotente)
+### 2. Janela sem gravações, validação e importação final da planilha (opcional e idempotente)
 
-Sempre valide primeiro com `--dry-run` antes de gravar no banco:
+Sempre valide primeiro com `--dry-run` antes de gravar no banco. Para garantir que nenhum registro seja gravado na planilha entre a leitura do `import_from_sheet.py` e a ativação do modo SQLite, abra uma **janela sem gravações** antes da importação final:
+
+1. Pare o serviço legado (`shape-pilot.service`) e pause quaisquer escritas manuais ou do bot na planilha Google Sheets durante a janela.
+2. Execute a validação `--dry-run` e, em seguida, a importação real (idempotente):
 
 ```sh
+# 0) Abrir janela sem gravações (parar serviço legado e pausar escritas na planilha)
+sudo systemctl stop shape-pilot.service
+
 # 1) Validação somente leitura (não altera o banco)
 sudo -u shape SHEET_API_KEY="$SHEET_API_KEY" \
   /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/import_from_sheet.py \
@@ -148,6 +154,22 @@ sudo -u shape SHEET_API_KEY="$SHEET_API_KEY" \
   --sheet-url "$SHEET_API_URL" \
   --days 365
 ```
+
+3. Antes de religar o serviço em `SHAPE_BACKEND=sqlite`, confira no banco os últimos registros importados (data e total de treinos, refeições/diário e água) contra a planilha:
+
+```sh
+sudo -u shape sqlite3 /var/lib/shape-pilot/shape.sqlite3 "
+  SELECT 'workouts', COUNT(*), MAX(workout_date) FROM workout_logs WHERE undone_at IS NULL
+  UNION ALL
+  SELECT 'meals',    COUNT(*), MAX(meal_date)    FROM meal_logs
+  UNION ALL
+  SELECT 'water',    COUNT(*), MAX(log_date)     FROM water_logs
+  UNION ALL
+  SELECT 'checkins', COUNT(*), MAX(checkin_date) FROM body_checkins;
+"
+```
+
+Só prossiga para o passo 3 após confirmar que as contagens e datas mais recentes batem com a planilha.
 
 ### 3. Configurar `/etc/shape/pilot.env` e reiniciar o serviço
 
@@ -168,30 +190,59 @@ SHAPE_SESSION_PEPPER=<segredo-gerado>
 SHAPE_TRUST_PROXY_HEADERS=1
 ```
 
-Mantenha `--no-proxy-headers` no `ExecStart` do `uvicorn` (o app só confia em `X-Forwarded-For` / `X-Real-IP` vindos de `127.0.0.1` / `::1` quando `SHAPE_TRUST_PROXY_HEADERS=1`). Reinicie e verifique a saúde e as capabilities:
+Mantenha `--no-proxy-headers` no `ExecStart` do `uvicorn` (o app só confia em `X-Forwarded-For` / `X-Real-IP` vindos de `127.0.0.1` / `::1` quando `SHAPE_TRUST_PROXY_HEADERS=1`). Religue o serviço e verifique a saúde e as capabilities:
 
 ```sh
-sudo systemctl restart shape-pilot.service
+sudo systemctl start shape-pilot.service
 curl -sf https://<hostname-da-api>/api/healthz
 curl -sf https://<hostname-da-api>/api/capabilities
 ```
 
 O endpoint `/api/capabilities` deve responder `{"authMode":"multi","features":{"plan":true,"progress":true,"checkins":true,"customFoods":true}}`.
 
-### 4. Validar backup WAL do novo banco
+### 4. Validar backup WAL do novo banco (em diretório separado)
 
-Aponte o `shape-pilot-backup.service` para `/var/lib/shape-pilot/shape.sqlite3`, execute uma rodada manual e confirme integridade:
+Use um diretório de destino **separado** do backup do journal legado (por exemplo, `/var/lib/shape-sqlite-backup` em vez de reutilizar `/var/lib/shape-pilot-backup`), preservando intactas as 7 gerações do `journal.sqlite3` legado:
+
+```sh
+sudo install -d -o shape -g shape -m 0700 /var/lib/shape-sqlite-backup
+```
+
+Atualize no `shape-pilot-backup.service` (ou em uma unidade dedicada) o `StateDirectory=shape-sqlite-backup` e os argumentos posicionais de origem e destino do `ExecStart=` (`/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py /var/lib/shape-pilot/shape.sqlite3 /var/lib/shape-sqlite-backup`), execute uma rodada manual e valide integridade + schema esperado no snapshot gerado:
 
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl start shape-pilot-backup.service
 sudo journalctl -u shape-pilot-backup.service -n 20
+
+# Conferir integridade e schema esperado (user_version e tabelas principais) no snapshot mais recente
+LATEST_SNAP=$(sudo -u shape ls -1t /var/lib/shape-sqlite-backup/*.sqlite3 | head -n 1)
+sudo -u shape sqlite3 "$LATEST_SNAP" "
+  PRAGMA integrity_check;
+  PRAGMA user_version;
+  SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','training_plans','workout_logs','meal_logs','water_logs','body_checkins') ORDER BY name;
+"
 ```
 
-### 5. Rollback instantâneo para `SHAPE_BACKEND=sheet`
+### 5. Rollback seguro para `SHAPE_BACKEND=sheet` (com preservação e reconciliação)
 
-Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilha não é modificada pela importação:
+Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilha não é modificada pela importação, o retorno ao backend legado é direto — mas **qualquer gravação feita no SQLite após a virada** precisa ser preservada antes de reabrir o backend `sheet`:
 
-1. Em `/etc/shape/pilot.env`, troque `SHAPE_BACKEND=sheet` (mantendo `SHAPE_PILOT_ACCESS_CODE`, `SHAPE_PILOT_DB`, `SHEET_API_URL` e `SHEET_API_KEY`).
-2. Execute `sudo systemctl restart shape-pilot.service`.
-3. Confirme `GET /api/capabilities` retornando `{"authMode":"single",...}` — o PWA `/shape/` volta automaticamente ao fluxo legado de código único.
+1. Pare o serviço para encerrar novas gravações no SQLite:
+   ```sh
+   sudo systemctl stop shape-pilot.service
+   ```
+2. Gere um snapshot final do banco e exporte os dados de cada usuário com `shape_admin.py export-user` para preservar e reconciliar posteriormente na planilha quaisquer treinos, refeições, água ou check-ins registrados após a virada:
+   ```sh
+   sudo systemctl start shape-pilot-backup.service
+   sudo -u shape /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/shape_admin.py \
+     --db /var/lib/shape-pilot/shape.sqlite3 \
+     export-user --slug luan \
+     --output /var/lib/shape-sqlite-backup/export-luan-rollback.json
+   ```
+   (Repita `export-user` para cada conta ativa que tenha gravado dados após a virada.)
+3. Em `/etc/shape/pilot.env`, troque `SHAPE_BACKEND=sheet` (mantendo `SHAPE_PILOT_ACCESS_CODE`, `SHAPE_PILOT_DB`, `SHEET_API_URL` e `SHEET_API_KEY`).
+4. Restaure **tanto a origem quanto o destino** no `shape-pilot-backup.service` de volta para o journal legado (`StateDirectory=shape-pilot-backup` e `ExecStart=/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py /var/lib/shape-pilot/journal.sqlite3 /var/lib/shape-pilot-backup`) e recarregue o systemd (`sudo systemctl daemon-reload`).
+5. Execute `sudo systemctl start shape-pilot.service`.
+6. Confirme `GET /api/capabilities` retornando `{"authMode":"single",...}` — o PWA `/shape/` revalida `/api/capabilities` ao abrir o login e volta automaticamente ao fluxo legado de código único.
+7. Reconcilie manualmente (ou via importação controlada) na planilha Google Sheets os registros posteriores à virada salvos em `export-<slug>-rollback.json` antes de descartar o arquivo de exportação.

@@ -2508,3 +2508,127 @@ test('standalone nutrition: shows clear feedback when standaloneBusy is active a
   assert.match(errEl.textContent, /pode já ter sido gravado/i);
   assert.match(errEl.textContent, /duplicidade/i);
 });
+
+test('standalone multi-user login: discovers capabilities, remembers lastUser, sends {user, code} and isolates accounts', async () => {
+  const storage = storageWith();
+  let currentAccount = '';
+  const loginBodies = [];
+  const luanCatalog = workoutCatalog({ next: 'A', sessions: ['A'] });
+  const brenoCatalog = workoutCatalog({ next: 'B', sessions: ['B'] });
+
+  const p = await bootStandalone({
+    storage,
+    online: true,
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') {
+        return jsonRes(200, {
+          authMode: 'multi',
+          features: { plan: true, progress: true, checkins: true, customFoods: true },
+        });
+      }
+      if (url === '/api/session' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        loginBodies.push(body);
+        currentAccount = body.user;
+        return jsonRes(200, { status: 'signed_in' });
+      }
+      if (url === '/api/session' && init.method === 'DELETE') {
+        currentAccount = '';
+        return jsonRes(200, { status: 'signed_out' });
+      }
+      if (url === '/api/catalog') {
+        if (!currentAccount) return jsonRes(401, { status: 'rejected', code: 'session' });
+        return jsonRes(200, {
+          account: currentAccount,
+          catalog: currentAccount === 'luan' ? luanCatalog : brenoCatalog,
+        });
+      }
+      if (url === '/api/profile') {
+        return jsonRes(200, {
+          today: today(),
+          profile: { name: currentAccount },
+          objective: { analysisType: 'manutencao', name: 'Manutenção' },
+          routine: { strengthPerWeek: 4 },
+          goals: { kcal: 2200, protein: 160, waterL: 3 },
+          onboarding: { needsOnboarding: false, completed: true, dismissed: false, missingFields: [] },
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Capabilities resolved to multi -> #standalone-user rendered above #standalone-code
+  const userInput = p.doc.getElementById('standalone-user');
+  const codeInput = p.doc.getElementById('standalone-code');
+  assert.ok(userInput, 'multi-user login renders #standalone-user');
+  assert.ok(codeInput, 'multi-user login renders #standalone-code');
+  assert.equal(userInput.getAttribute('autocomplete'), 'username');
+  assert.equal(userInput.getAttribute('autocapitalize'), 'none');
+  assert.equal(userInput.getAttribute('spellcheck'), 'false');
+  assert.equal(userInput.getAttribute('aria-label'), 'Usuário');
+
+  // Sign in as Luan (with uppercase + spaces to verify normalization)
+  userInput.value = '  Luan  ';
+  codeInput.value = '  secret-luan  ';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(8);
+
+  assert.deepEqual(loginBodies[0], { user: 'luan', code: 'secret-luan' });
+  assert.equal(storage.getItem('shape.lastUser'), 'luan');
+
+  // Pre-seed a non-empty workout draft for Luan on another session key so saveDraft() preserves it
+  const luanDraftKey = `shape-miniapp:v2:w:${encodeURIComponent('standalone:luan')}:${today()}:Outro`;
+  storage.setItem(
+    luanDraftKey,
+    JSON.stringify({ v: 1, savedAt: 1, date: today(), session: 'Outro', complete: false, cards: [{ name: 'Supino', work: [{ kg: '80', reps: '8' }] }] }),
+  );
+  button(p.doc.body, 'Sair').click();
+  await flush(6);
+
+  // Last user should be pre-filled on the login screen
+  const userInput2 = p.doc.getElementById('standalone-user');
+  assert.ok(userInput2);
+  assert.equal(userInput2.value, 'luan');
+
+  // Switch to Breno
+  userInput2.value = 'breno';
+  p.doc.getElementById('standalone-code').value = 'secret-breno';
+  p.view.querySelector('.standalone-login').submit();
+  await flush(8);
+
+  assert.deepEqual(loginBodies[1], { user: 'breno', code: 'secret-breno' });
+  assert.equal(storage.getItem('shape.lastUser'), 'breno');
+  // Luan's draft remains preserved in localStorage under standalone:luan
+  assert.ok(storage.getItem(luanDraftKey), 'Luan draft preserved in isolated storage key');
+  // Active session snapshot belongs to Breno
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'breno');
+});
+
+test('standalone login falls back gracefully to single mode on 404 or single capabilities', async () => {
+  for (const mode of ['404', 'single']) {
+    const loginBodies = [];
+    const p = await bootStandalone({
+      online: true,
+      fetch: async (url, init) => {
+        if (url === '/api/capabilities') {
+          if (mode === '404') return jsonRes(404, { error: 'not_found' });
+          return jsonRes(200, {
+            authMode: 'single',
+            features: { plan: false, progress: false, checkins: false, customFoods: false },
+          });
+        }
+        if (url === '/api/catalog') return jsonRes(401, { status: 'rejected', code: 'session' });
+        if (url === '/api/session' && init.method === 'POST') {
+          loginBodies.push(JSON.parse(init.body));
+          return jsonRes(401, { status: 'rejected', code: 'code' });
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+    assert.equal(p.doc.getElementById('standalone-user'), null, `mode=${mode} must not render #standalone-user`);
+    p.doc.getElementById('standalone-code').value = 'legacy-code';
+    p.view.querySelector('.standalone-login').submit();
+    await flush(6);
+    assert.deepEqual(loginBodies[0], { code: 'legacy-code' });
+  }
+});

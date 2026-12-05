@@ -31,13 +31,78 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
 LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
+
+MUSCLE_GROUPS: tuple[str, ...] = (
+    "Peito",
+    "Costas",
+    "Ombros",
+    "Bíceps",
+    "Tríceps",
+    "Antebraços",
+    "Abdômen",
+    "Trapézio",
+    "Lombar",
+    "Quadríceps",
+    "Posteriores",
+    "Glúteos",
+    "Adutores",
+    "Panturrilhas",
+)
+
+_MUSCLE_GROUP_ALIASES: dict[str, str] = {
+    "peito": "Peito",
+    "peitos": "Peito",
+    "peitoral": "Peito",
+    "peitorais": "Peito",
+    "costa": "Costas",
+    "costas": "Costas",
+    "dorsal": "Costas",
+    "dorsais": "Costas",
+    "ombro": "Ombros",
+    "ombros": "Ombros",
+    "deltoide": "Ombros",
+    "deltoides": "Ombros",
+    "bicep": "Bíceps",
+    "biceps": "Bíceps",
+    "tricep": "Tríceps",
+    "triceps": "Tríceps",
+    "antebraco": "Antebraços",
+    "antebracos": "Antebraços",
+    "abdomen": "Abdômen",
+    "abdomens": "Abdômen",
+    "abdominal": "Abdômen",
+    "abdominais": "Abdômen",
+    "core": "Abdômen",
+    "trapezio": "Trapézio",
+    "trapezios": "Trapézio",
+    "lombar": "Lombar",
+    "lombares": "Lombar",
+    "quadricep": "Quadríceps",
+    "quadriceps": "Quadríceps",
+    "posterior": "Posteriores",
+    "posteriores": "Posteriores",
+    "posterior de coxa": "Posteriores",
+    "posterior de coxas": "Posteriores",
+    "posteriores de coxa": "Posteriores",
+    "posteriores de coxas": "Posteriores",
+    "isquiotibial": "Posteriores",
+    "isquiotibiais": "Posteriores",
+    "gluteo": "Glúteos",
+    "gluteos": "Glúteos",
+    "adutor": "Adutores",
+    "adutores": "Adutores",
+    "panturrilha": "Panturrilhas",
+    "panturrilhas": "Panturrilhas",
+    "gemeo": "Panturrilhas",
+    "gemeos": "Panturrilhas",
+}
 
 DEFAULT_MEALS: tuple[str, ...] = (
     "Café da manhã",
@@ -185,7 +250,8 @@ CREATE TABLE IF NOT EXISTS plan_exercises (
     rir_max REAL,
     rest_s INTEGER,
     alternative TEXT,
-    prescription TEXT
+    prescription TEXT,
+    active INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_plan_exercises_plan ON plan_exercises(plan_id, position, id);
 
@@ -247,6 +313,7 @@ CREATE TABLE IF NOT EXISTS user_foods (
     protein_g REAL NOT NULL,
     carbs_g REAL NOT NULL,
     fat_g REAL NOT NULL,
+    fiber_g REAL NOT NULL DEFAULT 0,
     household_unit TEXT,
     per_household REAL,
     created_at INTEGER NOT NULL,
@@ -377,6 +444,13 @@ def exercise_norm(name: str) -> str:
     """Normalize exercise name matching sheet4 Exercises.normalize."""
     plain = re.sub(r"[\u0300-\u036f]", "", unicodedata.normalize("NFD", name))
     return " ".join(plain.lower().split())
+
+
+def normalize_muscle_group(name: Any) -> str | None:
+    """Resolve a muscle group label/alias to its canonical Portuguese name, or None if invalid."""
+    if not isinstance(name, str):
+        return None
+    return _MUSCLE_GROUP_ALIASES.get(exercise_norm(name))
 
 
 def food_norm(name: str) -> str:
@@ -657,6 +731,13 @@ class SqliteShapeStore:
         with self.connect(write=True) as db:
             db.executescript(_SCHEMA_SQL)
             version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version < 2:
+                pe_cols = {row["name"] for row in db.execute("PRAGMA table_info(plan_exercises)").fetchall()}
+                if "active" not in pe_cols:
+                    db.execute("ALTER TABLE plan_exercises ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+                uf_cols = {row["name"] for row in db.execute("PRAGMA table_info(user_foods)").fetchall()}
+                if "fiber_g" not in uf_cols:
+                    db.execute("ALTER TABLE user_foods ADD COLUMN fiber_g REAL NOT NULL DEFAULT 0")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -975,7 +1056,7 @@ class SqliteShapeStore:
                     SELECT session_name, exercise_name, muscle_group,
                            work_sets, reps_min, reps_max, rir_max, rest_s, alternative, prescription
                     FROM plan_exercises
-                    WHERE plan_id = ?
+                    WHERE plan_id = ? AND active = 1
                     ORDER BY position ASC, id ASC
                     """,
                     (plan_row["id"],),
@@ -2206,6 +2287,871 @@ class SqliteShapeStore:
                     "dismissedAt": dismissed_at,
                 },
             }
+
+    # ---- Phase 5 Product API (Plan, Progress, Check-ins, Custom Foods & Favorites) -------------
+
+    def _build_plan_snapshot(self, db: sqlite3.Connection, user_id: str) -> dict[str, Any]:
+        plan_row = db.execute(
+            """
+            SELECT id, name FROM training_plans
+            WHERE user_id = ? AND is_active = 1
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (user_id,),
+        ).fetchone()
+
+        if plan_row is None:
+            plan_obj: dict[str, Any] = {"id": None, "name": "Minha Ficha", "sessions": []}
+        else:
+            pid = plan_row["id"]
+            sess_rows = db.execute(
+                "SELECT id, name, position FROM plan_sessions "
+                "WHERE plan_id = ? ORDER BY position ASC, id ASC",
+                (pid,),
+            ).fetchall()
+            ex_rows = db.execute(
+                """
+                SELECT id, session_name, position, exercise_name, muscle_group,
+                       work_sets, reps_min, reps_max, rir_max, rest_s,
+                       alternative, prescription, active
+                FROM plan_exercises
+                WHERE plan_id = ?
+                ORDER BY position ASC, id ASC
+                """,
+                (pid,),
+            ).fetchall()
+            ex_by_session: dict[str, list[dict[str, Any]]] = {}
+            for r in ex_rows:
+                sname = r["session_name"]
+                bucket = ex_by_session.setdefault(sname, [])
+                presc = r["prescription"]
+                if presc is None:
+                    presc = (
+                        format_prescription(
+                            r["work_sets"],
+                            r["reps_min"],
+                            r["reps_max"],
+                            r["rir_max"],
+                            r["rest_s"],
+                            r["alternative"],
+                        )
+                        or None
+                    )
+                bucket.append(
+                    {
+                        "id": int(r["id"]),
+                        "name": r["exercise_name"],
+                        "muscleGroup": r["muscle_group"] or "",
+                        "sortOrder": len(bucket),
+                        "setsTarget": int(r["work_sets"]) if r["work_sets"] is not None else None,
+                        "repsMin": int(r["reps_min"]) if r["reps_min"] is not None else None,
+                        "repsMax": int(r["reps_max"]) if r["reps_max"] is not None else None,
+                        "rirTarget": _clean_num(r["rir_max"]),
+                        "restSeconds": int(r["rest_s"]) if r["rest_s"] is not None else None,
+                        "prescription": presc,
+                        "alternative": r["alternative"],
+                        "active": bool(r["active"]),
+                    }
+                )
+
+            sessions_out: list[dict[str, Any]] = []
+            for idx, sr in enumerate(sess_rows):
+                sessions_out.append(
+                    {
+                        "id": int(sr["id"]),
+                        "name": sr["name"],
+                        "sortOrder": idx,
+                        "exercises": ex_by_session.get(sr["name"], []),
+                    }
+                )
+            plan_obj = {"id": pid, "name": plan_row["name"], "sessions": sessions_out}
+
+        cat_rows = db.execute(
+            """
+            SELECT id, user_id, name, name_norm, muscle_group
+            FROM exercises_catalog
+            WHERE user_id IS NULL OR user_id = ?
+            ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        cat_by_norm: dict[str, dict[str, Any]] = {}
+        for r in cat_rows:
+            cat_by_norm[r["name_norm"]] = {
+                "id": int(r["id"]),
+                "name": r["name"],
+                "muscleGroup": r["muscle_group"] or "",
+                "custom": r["user_id"] is not None,
+            }
+
+        return {
+            "plan": plan_obj,
+            "exercisesCatalog": list(cat_by_norm.values()),
+            "muscleGroups": list(MUSCLE_GROUPS),
+        }
+
+    def get_plan(self, user_id: str) -> dict[str, Any]:
+        with self.connect() as db:
+            user = db.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            return self._build_plan_snapshot(db, user_id)
+
+    def put_plan(
+        self,
+        user_id: str,
+        submission_id: str | None,
+        digest: str | None,
+        payload: dict[str, Any],
+        *,
+        now: int | None = None,
+    ) -> ProfileWriteReceipt:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            if submission_id is not None and digest is not None:
+                existing = db.execute(
+                    """
+                    SELECT digest, status, response_json FROM idempotency_receipts
+                    WHERE user_id = ? AND kind = 'plan' AND submission_id = ?
+                    """,
+                    (user_id, submission_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["digest"] != digest:
+                        return ProfileWriteReceipt(status="conflict", body=None, replayed=False)
+                    saved = (
+                        json.loads(existing["response_json"])
+                        if isinstance(existing["response_json"], str) and existing["response_json"]
+                        else None
+                    )
+                    return ProfileWriteReceipt(status=existing["status"], body=saved, replayed=True)
+
+            user = db.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+
+            plan_name = str(payload.get("name") or "Minha Ficha").strip() or "Minha Ficha"
+            active_row = db.execute(
+                """
+                SELECT id FROM training_plans
+                WHERE user_id = ? AND is_active = 1
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+            if active_row is not None:
+                pid = str(active_row["id"])
+                db.execute("UPDATE training_plans SET name = ? WHERE id = ?", (plan_name, pid))
+                db.execute("DELETE FROM plan_sessions WHERE plan_id = ?", (pid,))
+                db.execute("DELETE FROM plan_exercises WHERE plan_id = ?", (pid,))
+            else:
+                pid = f"P{uuid.uuid4().hex[:8].upper()}"
+                db.execute(
+                    "INSERT INTO training_plans (id, user_id, name, is_active, created_at) "
+                    "VALUES (?, ?, ?, 1, ?)",
+                    (pid, user_id, plan_name, ts),
+                )
+
+            global_norms = {
+                r["name_norm"]
+                for r in db.execute(
+                    "SELECT name_norm FROM exercises_catalog WHERE user_id IS NULL"
+                ).fetchall()
+            }
+
+            ex_pos = 0
+            for s_idx, sess in enumerate(payload.get("sessions") or []):
+                sname = str(sess["name"]).strip()
+                db.execute(
+                    "INSERT INTO plan_sessions (plan_id, name, position) VALUES (?, ?, ?)",
+                    (pid, sname, s_idx),
+                )
+                for ex in sess.get("exercises") or []:
+                    ex_name = str(ex["name"]).strip()
+                    ex_norm = exercise_norm(ex_name)
+                    mgroup = str(ex["muscleGroup"]).strip()
+                    sets_target = int(ex["setsTarget"])
+                    reps_min = int(ex["repsMin"])
+                    reps_max = int(ex["repsMax"])
+                    rir_target = ex.get("rirTarget")
+                    rest_s = ex.get("restSeconds")
+                    alternative = ex.get("alternative")
+                    active_flag = 1 if ex.get("active", True) else 0
+                    presc = ex.get("prescription")
+                    if not presc:
+                        presc = (
+                            format_prescription(
+                                sets_target,
+                                reps_min,
+                                reps_max,
+                                rir_target,
+                                rest_s,
+                                alternative,
+                            )
+                            or None
+                        )
+                    db.execute(
+                        """
+                        INSERT INTO plan_exercises (
+                            plan_id, session_name, position, exercise_name, muscle_group,
+                            work_sets, reps_min, reps_max, rir_max, rest_s,
+                            alternative, prescription, active
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pid,
+                            sname,
+                            ex_pos,
+                            ex_name,
+                            mgroup,
+                            sets_target,
+                            reps_min,
+                            reps_max,
+                            rir_target,
+                            rest_s,
+                            alternative,
+                            presc,
+                            active_flag,
+                        ),
+                    )
+                    ex_pos += 1
+
+                    # Ensure new exercises are registered in the user's catalog
+                    if ex_norm not in global_norms:
+                        db.execute(
+                            """
+                            INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(user_id, name_norm) DO UPDATE SET
+                                muscle_group = CASE
+                                    WHEN exercises_catalog.muscle_group = '' THEN excluded.muscle_group
+                                    ELSE exercises_catalog.muscle_group
+                                END
+                            """,
+                            (user_id, ex_name, ex_norm, mgroup),
+                        )
+
+            snapshot = self._build_plan_snapshot(db, user_id)
+            body = {"ok": True, "status": "saved", **snapshot}
+            if submission_id is not None and digest is not None:
+                db.execute(
+                    """
+                    INSERT INTO idempotency_receipts
+                        (user_id, kind, submission_id, digest, status, response_json, created_at)
+                    VALUES (?, 'plan', ?, ?, 'saved', ?, ?)
+                    """,
+                    (
+                        user_id,
+                        submission_id,
+                        digest,
+                        json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                        ts,
+                    ),
+                )
+            return ProfileWriteReceipt(status="saved", body=body, replayed=False)
+
+    def create_custom_exercise(
+        self, user_id: str, name: str, muscle_group: str
+    ) -> tuple[str, dict[str, Any]]:
+        clean_name = name.strip()
+        norm = exercise_norm(clean_name)
+        with self.connect(write=True) as db:
+            existing = db.execute(
+                """
+                SELECT id, name, muscle_group FROM exercises_catalog
+                WHERE user_id = ? AND name_norm = ?
+                """,
+                (user_id, norm),
+            ).fetchone()
+            if existing is not None:
+                existing_grp = normalize_muscle_group(existing["muscle_group"]) or existing["muscle_group"]
+                if existing_grp == muscle_group:
+                    return (
+                        "exists",
+                        {
+                            "id": int(existing["id"]),
+                            "name": existing["name"],
+                            "muscleGroup": existing["muscle_group"],
+                            "custom": True,
+                        },
+                    )
+                return ("conflict", {})
+            cur = db.execute(
+                """
+                INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, clean_name, norm, muscle_group),
+            )
+            return (
+                "created",
+                {
+                    "id": int(cur.lastrowid or 0),
+                    "name": clean_name,
+                    "muscleGroup": muscle_group,
+                    "custom": True,
+                },
+            )
+
+    def get_progress(
+        self,
+        user_id: str,
+        *,
+        weeks: int = 12,
+        today: date | None = None,
+    ) -> dict[str, Any]:
+        with self.connect() as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            today_date = _today_for_tz(user["timezone"], today)
+            today_str = today_date.isoformat()
+
+            prof = db.execute(
+                "SELECT strength_per_week FROM profiles WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            strength_target = (
+                int(prof["strength_per_week"])
+                if prof is not None and prof["strength_per_week"] is not None
+                else None
+            )
+
+            # 1. Active dates across workouts, meals, and water
+            workout_counts_by_date: dict[str, int] = {}
+            for r in db.execute(
+                """
+                SELECT workout_date, COUNT(*) AS cnt
+                FROM workout_logs
+                WHERE user_id = ? AND undone_at IS NULL AND workout_date <= ?
+                GROUP BY workout_date
+                """,
+                (user_id, today_str),
+            ).fetchall():
+                workout_counts_by_date[r["workout_date"]] = int(r["cnt"])
+            workout_dates = set(workout_counts_by_date)
+
+            meal_totals_by_date: dict[str, tuple[float, float]] = {}
+            for r in db.execute(
+                """
+                SELECT meal_date, COALESCE(SUM(kcal), 0) AS kcal, COALESCE(SUM(protein_g), 0) AS protein
+                FROM meal_logs
+                WHERE user_id = ? AND meal_date <= ?
+                GROUP BY meal_date
+                """,
+                (user_id, today_str),
+            ).fetchall():
+                meal_totals_by_date[r["meal_date"]] = (float(r["kcal"]), float(r["protein"]))
+            meal_dates = set(meal_totals_by_date)
+
+            water_by_date: dict[str, float] = {}
+            for r in db.execute(
+                """
+                SELECT log_date, mode, amount_l
+                FROM water_logs
+                WHERE user_id = ? AND log_date <= ?
+                ORDER BY log_date ASC, created_at ASC, rowid ASC
+                """,
+                (user_id, today_str),
+            ).fetchall():
+                d_str = r["log_date"]
+                if r["mode"] == "set":
+                    water_by_date[d_str] = float(r["amount_l"])
+                else:
+                    water_by_date[d_str] = water_by_date.get(d_str, 0.0) + float(r["amount_l"])
+            water_dates = set(water_by_date)
+
+            active_dates = workout_dates | meal_dates | water_dates
+            active_today = today_str in active_dates
+
+            # Current streak (consecutive active days ending today, or yesterday if today not logged)
+            current_days = 0
+            cursor = today_date if active_today else (today_date - timedelta(days=1))
+            while cursor.isoformat() in active_dates:
+                current_days += 1
+                cursor -= timedelta(days=1)
+
+            # Best streak across all history
+            best_days = 0
+            if active_dates:
+                sorted_ordinals = sorted(date.fromisoformat(d).toordinal() for d in active_dates)
+                run = 1
+                best_days = 1
+                for i in range(1, len(sorted_ordinals)):
+                    if sorted_ordinals[i] == sorted_ordinals[i - 1] + 1:
+                        run += 1
+                        if run > best_days:
+                            best_days = run
+                    else:
+                        run = 1
+
+            # Heatmap for last weeks * 7 days
+            heatmap_days = weeks * 7
+            heatmap_start = today_date - timedelta(days=heatmap_days - 1)
+            heatmap: list[dict[str, Any]] = []
+            for offset in range(heatmap_days):
+                d_str = (heatmap_start + timedelta(days=offset)).isoformat()
+                has_w = d_str in workout_dates
+                has_m = d_str in meal_dates
+                has_wa = d_str in water_dates
+                if not (has_w or has_m or has_wa):
+                    level = 0
+                elif has_w and (has_m or has_wa):
+                    level = 3
+                elif has_w or has_m:
+                    level = 2
+                else:
+                    level = 1
+                heatmap.append({"date": d_str, "level": level})
+
+            # 2. Body check-ins: weightSeries and measuresSeries
+            weight_series: list[dict[str, Any]] = []
+            measures_series: list[dict[str, Any]] = []
+            for r in db.execute(
+                """
+                SELECT checkin_date, weight_kg, waist_cm, hip_cm, chest_cm, arm_cm, thigh_cm
+                FROM body_checkins
+                WHERE user_id = ?
+                ORDER BY checkin_date ASC
+                """,
+                (user_id,),
+            ).fetchall():
+                if r["weight_kg"] is not None:
+                    weight_series.append({"date": r["checkin_date"], "weightKg": _clean_num(r["weight_kg"])})
+                if any(
+                    r[col] is not None for col in ("waist_cm", "hip_cm", "chest_cm", "arm_cm", "thigh_cm")
+                ):
+                    measures_series.append(
+                        {
+                            "date": r["checkin_date"],
+                            "waistCm": _clean_num(r["waist_cm"]),
+                            "hipCm": _clean_num(r["hip_cm"]),
+                            "chestCm": _clean_num(r["chest_cm"]),
+                            "armCm": _clean_num(r["arm_cm"]),
+                            "thighCm": _clean_num(r["thigh_cm"]),
+                        }
+                    )
+
+            # 3. Weekly consistency for the last `weeks` ISO weeks (Monday..Sunday)
+            current_monday = today_date - timedelta(days=today_date.weekday())
+            first_monday = current_monday - timedelta(days=(weeks - 1) * 7)
+            weekly_consistency: list[dict[str, Any]] = []
+            for w_idx in range(weeks):
+                wk_start = first_monday + timedelta(days=w_idx * 7)
+                workouts_cnt = 0
+                kcal_sum = 0.0
+                prot_sum = 0.0
+                meal_day_cnt = 0
+                water_sum = 0.0
+                water_day_cnt = 0
+                active_day_cnt = 0
+                for d_off in range(7):
+                    d_str = (wk_start + timedelta(days=d_off)).isoformat()
+                    if d_str > today_str:
+                        break
+                    if d_str in active_dates:
+                        active_day_cnt += 1
+                    if d_str in workout_counts_by_date:
+                        workouts_cnt += workout_counts_by_date[d_str]
+                    if d_str in meal_totals_by_date:
+                        kcal_sum += meal_totals_by_date[d_str][0]
+                        prot_sum += meal_totals_by_date[d_str][1]
+                        meal_day_cnt += 1
+                    if d_str in water_by_date:
+                        water_sum += round(water_by_date[d_str], 2)
+                        water_day_cnt += 1
+                weekly_consistency.append(
+                    {
+                        "weekStart": wk_start.isoformat(),
+                        "workouts": workouts_cnt,
+                        "strengthTarget": strength_target,
+                        "kcalAvg": round(kcal_sum / meal_day_cnt, 1) if meal_day_cnt else 0.0,
+                        "proteinAvg": round(prot_sum / meal_day_cnt, 1) if meal_day_cnt else 0.0,
+                        "waterAvgL": round(water_sum / water_day_cnt, 2) if water_day_cnt else 0.0,
+                        "activeDays": active_day_cnt,
+                    }
+                )
+
+            # 4. PRs per exercise_norm (excluding undone workouts)
+            cat_group_by_norm: dict[str, str] = {}
+            for r in db.execute(
+                """
+                SELECT name_norm, muscle_group FROM exercises_catalog
+                WHERE user_id IS NULL OR user_id = ?
+                ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC
+                """,
+                (user_id,),
+            ).fetchall():
+                if r["muscle_group"]:
+                    cat_group_by_norm[r["name_norm"]] = r["muscle_group"]
+
+            pr_by_norm: dict[str, dict[str, Any]] = {}
+            for r in db.execute(
+                """
+                SELECT we.exercise_norm, we.exercise_name, we.muscle_group,
+                       we.work_json, wl.workout_date
+                FROM workout_exercises we
+                JOIN workout_logs wl ON wl.id = we.workout_log_id
+                WHERE wl.user_id = ? AND wl.undone_at IS NULL
+                ORDER BY wl.workout_date DESC, wl.id DESC
+                """,
+                (user_id,),
+            ).fetchall():
+                work = json.loads(r["work_json"])
+                if not work:
+                    continue
+                best_set_kg = -1.0
+                best_set_reps = 0
+                best_set_e1rm = -1.0
+                for s in work:
+                    kg = float(s.get("kg") or 0)
+                    reps = int(s.get("reps") or 0)
+                    e1rm = kg if reps <= 1 else round(kg * (1.0 + reps / 30.0), 2)
+                    if (e1rm, kg, reps) > (best_set_e1rm, best_set_kg, best_set_reps):
+                        best_set_e1rm = e1rm
+                        best_set_kg = round(kg, 2)
+                        best_set_reps = reps
+                if best_set_e1rm < 0:
+                    continue
+                norm = r["exercise_norm"]
+                wdate = r["workout_date"]
+                grp = r["muscle_group"] or cat_group_by_norm.get(norm, "")
+                prev = pr_by_norm.get(norm)
+                if prev is None or (best_set_e1rm, best_set_kg, wdate) > (
+                    prev["bestE1rm"],
+                    prev["bestKg"],
+                    prev["date"],
+                ):
+                    pr_by_norm[norm] = {
+                        "exercise": r["exercise_name"],
+                        "muscleGroup": grp,
+                        "bestKg": _clean_num(best_set_kg),
+                        "bestReps": best_set_reps,
+                        "bestE1rm": _clean_num(best_set_e1rm),
+                        "date": wdate,
+                    }
+
+            prs = sorted(
+                pr_by_norm.values(),
+                key=lambda x: (-float(x["bestE1rm"]), -int(str(x["date"]).replace("-", "")), x["exercise"]),
+            )
+
+            return {
+                "today": today_str,
+                "weeks": weeks,
+                "streak": {
+                    "currentDays": current_days,
+                    "bestDays": best_days,
+                    "activeToday": active_today,
+                },
+                "heatmap": heatmap,
+                "weightSeries": weight_series,
+                "measuresSeries": measures_series,
+                "weeklyConsistency": weekly_consistency,
+                "prs": prs,
+            }
+
+    def upsert_checkin(
+        self,
+        user_id: str,
+        submission_id: str | None,
+        digest: str | None,
+        payload: dict[str, Any],
+        *,
+        today: date | None = None,
+        now: int | None = None,
+    ) -> ProfileWriteReceipt:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            if submission_id is not None and digest is not None:
+                existing = db.execute(
+                    """
+                    SELECT digest, status, response_json FROM idempotency_receipts
+                    WHERE user_id = ? AND kind = 'checkin' AND submission_id = ?
+                    """,
+                    (user_id, submission_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["digest"] != digest:
+                        return ProfileWriteReceipt(status="conflict", body=None, replayed=False)
+                    saved = (
+                        json.loads(existing["response_json"])
+                        if isinstance(existing["response_json"], str) and existing["response_json"]
+                        else None
+                    )
+                    return ProfileWriteReceipt(status=existing["status"], body=saved, replayed=True)
+
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            checkin_date = payload.get("date") or _today_for_tz(user["timezone"], today).isoformat()
+
+            db.execute(
+                """
+                INSERT INTO body_checkins (
+                    user_id, checkin_date, weight_kg, waist_cm, hip_cm,
+                    chest_cm, arm_cm, thigh_cm, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, checkin_date) DO UPDATE SET
+                    weight_kg = COALESCE(excluded.weight_kg, body_checkins.weight_kg),
+                    waist_cm = COALESCE(excluded.waist_cm, body_checkins.waist_cm),
+                    hip_cm = COALESCE(excluded.hip_cm, body_checkins.hip_cm),
+                    chest_cm = COALESCE(excluded.chest_cm, body_checkins.chest_cm),
+                    arm_cm = COALESCE(excluded.arm_cm, body_checkins.arm_cm),
+                    thigh_cm = COALESCE(excluded.thigh_cm, body_checkins.thigh_cm),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    checkin_date,
+                    payload.get("weightKg"),
+                    payload.get("waistCm"),
+                    payload.get("hipCm"),
+                    payload.get("chestCm"),
+                    payload.get("armCm"),
+                    payload.get("thighCm"),
+                    ts,
+                ),
+            )
+            row = db.execute(
+                """
+                SELECT checkin_date, weight_kg, waist_cm, hip_cm, chest_cm, arm_cm, thigh_cm
+                FROM body_checkins
+                WHERE user_id = ? AND checkin_date = ?
+                """,
+                (user_id, checkin_date),
+            ).fetchone()
+            body = {
+                "ok": True,
+                "status": "saved",
+                "checkin": {
+                    "date": row["checkin_date"],
+                    "weightKg": _clean_num(row["weight_kg"]),
+                    "waistCm": _clean_num(row["waist_cm"]),
+                    "hipCm": _clean_num(row["hip_cm"]),
+                    "chestCm": _clean_num(row["chest_cm"]),
+                    "armCm": _clean_num(row["arm_cm"]),
+                    "thighCm": _clean_num(row["thigh_cm"]),
+                },
+            }
+            if submission_id is not None and digest is not None:
+                db.execute(
+                    """
+                    INSERT INTO idempotency_receipts
+                        (user_id, kind, submission_id, digest, status, response_json, created_at)
+                    VALUES (?, 'checkin', ?, ?, 'saved', ?, ?)
+                    """,
+                    (
+                        user_id,
+                        submission_id,
+                        digest,
+                        json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                        ts,
+                    ),
+                )
+            return ProfileWriteReceipt(status="saved", body=body, replayed=False)
+
+    def list_custom_foods_and_favorites(self, user_id: str) -> dict[str, Any]:
+        with self.connect() as db:
+            foods = [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "baseUnit": r["base_unit"],
+                    "baseQty": _clean_num(r["base_qty"]),
+                    "kcal": _clean_num(r["kcal"]),
+                    "protein": _clean_num(r["protein_g"]),
+                    "carbs": _clean_num(r["carbs_g"]),
+                    "fat": _clean_num(r["fat_g"]),
+                    "fiber": _clean_num(r["fiber_g"]),
+                    "altUnit": r["household_unit"],
+                    "altUnitQty": _clean_num(r["per_household"]),
+                }
+                for r in db.execute(
+                    """
+                    SELECT id, name, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g,
+                           fiber_g, household_unit, per_household
+                    FROM user_foods
+                    WHERE user_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+            favorites = [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "items": json.loads(r["items_json"]),
+                }
+                for r in db.execute(
+                    """
+                    SELECT id, name, items_json
+                    FROM food_favorites
+                    WHERE user_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+            return {"foods": foods, "favorites": favorites}
+
+    def save_custom_food(
+        self,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        now: int | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        ts = int(time.time()) if now is None else now
+        clean_name = str(payload["name"]).strip()
+        fn = food_norm(clean_name)
+        with self.connect(write=True) as db:
+            existing = db.execute(
+                "SELECT id FROM user_foods WHERE user_id = ? AND name_norm = ?",
+                (user_id, fn),
+            ).fetchone()
+            created = existing is None
+            db.execute(
+                """
+                INSERT INTO user_foods (
+                    user_id, name, name_norm, base_unit, base_qty,
+                    kcal, protein_g, carbs_g, fat_g, fiber_g,
+                    household_unit, per_household, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, name_norm) DO UPDATE SET
+                    name = excluded.name,
+                    base_unit = excluded.base_unit,
+                    base_qty = excluded.base_qty,
+                    kcal = excluded.kcal,
+                    protein_g = excluded.protein_g,
+                    carbs_g = excluded.carbs_g,
+                    fat_g = excluded.fat_g,
+                    fiber_g = excluded.fiber_g,
+                    household_unit = excluded.household_unit,
+                    per_household = excluded.per_household
+                """,
+                (
+                    user_id,
+                    clean_name,
+                    fn,
+                    payload["baseUnit"],
+                    float(payload["baseQty"]),
+                    float(payload["kcal"]),
+                    float(payload["protein"]),
+                    float(payload["carbs"]),
+                    float(payload["fat"]),
+                    float(payload.get("fiber", 0.0)),
+                    payload.get("altUnit"),
+                    payload.get("altUnitQty"),
+                    ts,
+                ),
+            )
+            row = db.execute(
+                """
+                SELECT id, name, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g,
+                       fiber_g, household_unit, per_household
+                FROM user_foods
+                WHERE user_id = ? AND name_norm = ?
+                """,
+                (user_id, fn),
+            ).fetchone()
+            food_obj = {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "baseUnit": row["base_unit"],
+                "baseQty": _clean_num(row["base_qty"]),
+                "kcal": _clean_num(row["kcal"]),
+                "protein": _clean_num(row["protein_g"]),
+                "carbs": _clean_num(row["carbs_g"]),
+                "fat": _clean_num(row["fat_g"]),
+                "fiber": _clean_num(row["fiber_g"]),
+                "altUnit": row["household_unit"],
+                "altUnitQty": _clean_num(row["per_household"]),
+            }
+            return created, food_obj
+
+    def delete_custom_food(self, user_id: str, food_id: int) -> bool:
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                "DELETE FROM user_foods WHERE id = ? AND user_id = ?",
+                (food_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def save_food_favorite(
+        self,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        now: int | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        ts = int(time.time()) if now is None else now
+        clean_name = str(payload["name"]).strip()
+        fn = food_norm(clean_name)
+        items = payload["items"]
+        with self.connect(write=True) as db:
+            existing = db.execute(
+                "SELECT id FROM food_favorites WHERE user_id = ? AND name_norm = ?",
+                (user_id, fn),
+            ).fetchone()
+            created = existing is None
+            k = p = c = f = 0.0
+            for ing in items:
+                try:
+                    m = self._resolve_food_macros(
+                        db, user_id, str(ing["food"]), float(ing["qty"]), ing.get("unit")
+                    )
+                except _IncompatibleFoodUnitError:
+                    m = None
+                if m is not None:
+                    k += m[0]
+                    p += m[1]
+                    c += m[2]
+                    f += m[3]
+            db.execute(
+                """
+                INSERT INTO food_favorites
+                    (user_id, name, name_norm, items_json, kcal, protein_g, carbs_g, fat_g, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, name_norm) DO UPDATE SET
+                    name = excluded.name,
+                    items_json = excluded.items_json,
+                    kcal = excluded.kcal,
+                    protein_g = excluded.protein_g,
+                    carbs_g = excluded.carbs_g,
+                    fat_g = excluded.fat_g
+                """,
+                (
+                    user_id,
+                    clean_name,
+                    fn,
+                    json.dumps(items, ensure_ascii=False),
+                    round(k, 2),
+                    round(p, 2),
+                    round(c, 2),
+                    round(f, 2),
+                    ts,
+                ),
+            )
+            row = db.execute(
+                "SELECT id, name, items_json FROM food_favorites WHERE user_id = ? AND name_norm = ?",
+                (user_id, fn),
+            ).fetchone()
+            fav_obj = {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "items": json.loads(row["items_json"]),
+            }
+            return created, fav_obj
+
+    def delete_food_favorite(self, user_id: str, favorite_id: int) -> bool:
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                "DELETE FROM food_favorites WHERE id = ? AND user_id = ?",
+                (favorite_id, user_id),
+            )
+            return cur.rowcount > 0
 
     # ---- Catalog / Plan / Food / Check-in helpers (used by import CLI & tests) -----------------
 

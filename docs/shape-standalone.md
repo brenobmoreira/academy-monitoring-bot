@@ -107,3 +107,91 @@ Para ativar uma release nova ou voltar para a anterior sem janela sem arquivos, 
 ln -sfn /srv/shape/releases/piloto-01 /srv/shape/.current.next
 mv -Tf /srv/shape/.current.next /srv/shape/current
 ```
+
+## Virada segura para o modo multi-usuário SQLite (OVH)
+
+O modo `SHAPE_BACKEND=sqlite` elimina a dependência operacional da planilha Google Sheets, isola os dados por conta (`user_id`) em SQLite WAL e habilita login multi-usuário (`Usuário` + `Código`) e as APIs de produto (`/api/capabilities`, `/api/plan`, `/api/exercises`, `/api/progress`, `/api/checkins`, `/api/foods/custom`, `/api/foods/favorites`).
+
+### 1. Preparar banco e criar usuários
+
+Use um caminho dedicado para `SHAPE_SQLITE_DB` (nunca reutilize o arquivo `journal.sqlite3` do modo legado `sheet`):
+
+```sh
+sudo install -d -o shape -g shape -m 0700 /var/lib/shape-pilot
+sudo -u shape /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/shape_admin.py \
+  --db /var/lib/shape-pilot/shape.sqlite3 \
+  create-user --slug luan --name "Luan" --timezone America/Sao_Paulo \
+  --code-file /var/lib/shape-pilot/luan.code
+```
+
+Repita `create-user` para cada conta adicional (ex.: `breno`). Entregue o código gerado por canal seguro e remova o arquivo `.code` temporário após a entrega.
+
+### 2. Validar e importar histórico da planilha (opcional e idempotente)
+
+Sempre valide primeiro com `--dry-run` antes de gravar no banco:
+
+```sh
+# 1) Validação somente leitura (não altera o banco)
+sudo -u shape SHEET_API_KEY="$SHEET_API_KEY" \
+  /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/import_from_sheet.py \
+  --db /var/lib/shape-pilot/shape.sqlite3 \
+  --slug luan \
+  --sheet-url "$SHEET_API_URL" \
+  --days 365 \
+  --dry-run
+
+# 2) Importação real (idempotente; retorna exit 1 se houver conflito)
+sudo -u shape SHEET_API_KEY="$SHEET_API_KEY" \
+  /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/import_from_sheet.py \
+  --db /var/lib/shape-pilot/shape.sqlite3 \
+  --slug luan \
+  --sheet-url "$SHEET_API_URL" \
+  --days 365
+```
+
+### 3. Configurar `/etc/shape/pilot.env` e reiniciar o serviço
+
+Gere um `SHAPE_SESSION_PEPPER` forte (`>= 16` caracteres, recomendado 48+) e mantenha `/etc/shape/pilot.env` com permissão `0600`:
+
+```sh
+python3 -c "import secrets; print(secrets.token_urlsafe(36))"
+```
+
+Variáveis em `/etc/shape/pilot.env`:
+
+```dotenv
+SHAPE_BACKEND=sqlite
+SHAPE_PILOT_ORIGIN=https://<hostname-da-api>
+SHAPE_PILOT_TIMEZONE=America/Sao_Paulo
+SHAPE_SQLITE_DB=/var/lib/shape-pilot/shape.sqlite3
+SHAPE_SESSION_PEPPER=<segredo-gerado>
+SHAPE_TRUST_PROXY_HEADERS=1
+```
+
+Mantenha `--no-proxy-headers` no `ExecStart` do `uvicorn` (o app só confia em `X-Forwarded-For` / `X-Real-IP` vindos de `127.0.0.1` / `::1` quando `SHAPE_TRUST_PROXY_HEADERS=1`). Reinicie e verifique a saúde e as capabilities:
+
+```sh
+sudo systemctl restart shape-pilot.service
+curl -sf https://<hostname-da-api>/api/healthz
+curl -sf https://<hostname-da-api>/api/capabilities
+```
+
+O endpoint `/api/capabilities` deve responder `{"authMode":"multi","features":{"plan":true,"progress":true,"checkins":true,"customFoods":true}}`.
+
+### 4. Validar backup WAL do novo banco
+
+Aponte o `shape-pilot-backup.service` para `/var/lib/shape-pilot/shape.sqlite3`, execute uma rodada manual e confirme integridade:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start shape-pilot-backup.service
+sudo journalctl -u shape-pilot-backup.service -n 20
+```
+
+### 5. Rollback instantâneo para `SHAPE_BACKEND=sheet`
+
+Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilha não é modificada pela importação:
+
+1. Em `/etc/shape/pilot.env`, troque `SHAPE_BACKEND=sheet` (mantendo `SHAPE_PILOT_ACCESS_CODE`, `SHAPE_PILOT_DB`, `SHEET_API_URL` e `SHEET_API_KEY`).
+2. Execute `sudo systemctl restart shape-pilot.service`.
+3. Confirme `GET /api/capabilities` retornando `{"authMode":"single",...}` — o PWA `/shape/` volta automaticamente ao fluxo legado de código único.

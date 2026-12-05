@@ -35,6 +35,7 @@ from starlette.routing import Route
 from agent.logs import describe, install, register_secrets
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
+from agent.storage.sqlite_store import SessionUser, SqliteShapeStore
 
 log = logging.getLogger(__name__)
 COOKIE_NAME = "__Secure-shape_pilot_session"
@@ -79,17 +80,20 @@ class PilotConfig:
     sheet_url: str = field(repr=False)
     sheet_key: str = field(repr=False)
     timezone: ZoneInfo
+    backend: str = "sheet"
+    session_pepper: str = field(default="", repr=False)
+    default_user: str | None = None
+    trust_proxy_headers: bool = False
 
     @classmethod
     def from_env(cls) -> PilotConfig:
+        backend = (os.getenv("SHAPE_BACKEND", "sheet").strip().lower()) or "sheet"
+        if backend not in ("sheet", "sqlite"):
+            raise RuntimeError("Invalid SHAPE_BACKEND; expected 'sheet' or 'sqlite'")
+
         origin = os.getenv("SHAPE_PILOT_ORIGIN", "").strip()
-        raw_code = os.getenv("SHAPE_PILOT_ACCESS_CODE", "")
-        code = raw_code.encode()
-        db = os.getenv("SHAPE_PILOT_DB", "").strip()
-        sheet_url = os.getenv("SHEET_API_URL", "").strip()
-        sheet_key = os.getenv("SHEET_API_KEY", "").strip()
         try:
-            site, sheet = urlsplit(origin), urlsplit(sheet_url)
+            site = urlsplit(origin)
             timezone = ZoneInfo(os.getenv("SHAPE_PILOT_TIMEZONE", "America/Sao_Paulo"))
             valid_origin = (
                 site.scheme == "https"
@@ -99,20 +103,61 @@ class PilotConfig:
                 and site.port != 443
                 and not any(char.isspace() for char in origin)
             )
-            valid_sheet = sheet.scheme == "https" and bool(sheet.hostname) and sheet.username is None
         except (ValueError, ZoneInfoNotFoundError):
+            raise RuntimeError("Invalid Shape pilot URL or timezone configuration") from None
+
+        trust_proxy_headers = os.getenv("SHAPE_TRUST_PROXY_HEADERS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+        if backend == "sqlite":
+            db = os.getenv("SHAPE_SQLITE_DB", "").strip()
+            pepper = os.getenv("SHAPE_SESSION_PEPPER", "")
+            default_user = os.getenv("SHAPE_DEFAULT_USER", "").strip().lower() or None
+            valid_pepper = pepper == pepper.strip() and len(pepper) >= 16
+            if not valid_origin or not db or not valid_pepper:
+                raise RuntimeError(
+                    "Shape pilot sqlite backend requires explicit origin, SHAPE_SQLITE_DB "
+                    "and SHAPE_SESSION_PEPPER (>= 16 chars)"
+                )
+            register_secrets((pepper,))
+            return cls(
+                origin=origin,
+                access_digest=b"",
+                db=Path(db).resolve(),
+                sheet_url="",
+                sheet_key="",
+                timezone=timezone,
+                backend="sqlite",
+                session_pepper=pepper,
+                default_user=default_user,
+                trust_proxy_headers=trust_proxy_headers,
+            )
+
+        raw_code = os.getenv("SHAPE_PILOT_ACCESS_CODE", "")
+        code = raw_code.encode()
+        db = os.getenv("SHAPE_PILOT_DB", "").strip()
+        sheet_url = os.getenv("SHEET_API_URL", "").strip()
+        sheet_key = os.getenv("SHEET_API_KEY", "").strip()
+        try:
+            sheet = urlsplit(sheet_url)
+            valid_sheet = sheet.scheme == "https" and bool(sheet.hostname) and sheet.username is None
+        except ValueError:
             raise RuntimeError("Invalid Shape pilot URL or timezone configuration") from None
         valid_code = raw_code == raw_code.strip() and 32 <= len(code) <= 256
         if not valid_origin or not valid_sheet or not valid_code or not db or not sheet_key:
             raise RuntimeError("Shape pilot requires explicit origin, access code, journal and Sheet API")
         register_secrets((raw_code, sheet_key))
         return cls(
-            origin,
-            hashlib.sha256(code).digest(),
-            Path(db).resolve(),
-            sheet_url,
-            sheet_key,
-            timezone,
+            origin=origin,
+            access_digest=hashlib.sha256(code).digest(),
+            db=Path(db).resolve(),
+            sheet_url=sheet_url,
+            sheet_key=sheet_key,
+            timezone=timezone,
+            backend="sheet",
         )
 
 
@@ -408,28 +453,129 @@ def _token_digest(config: PilotConfig, token: str) -> str:
     return hmac.new(config.access_digest, token.encode(), "sha256").hexdigest()
 
 
-def _session(request: Request, config: PilotConfig) -> str | None:
+def _raw_session_token(request: Request) -> str | None:
     token = request.cookies.get(COOKIE_NAME, "")
     if re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        return token
+    return None
+
+
+def _session(request: Request, config: PilotConfig) -> str | None:
+    token = _raw_session_token(request)
+    if token is not None:
         return _token_digest(config, token)
     return None
 
 
-async def _authorize(request: Request, *, check_account: bool = False) -> Journal:
+_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+def _client_ip(request: Request, *, trust_proxy_headers: bool = False) -> str | None:
+    direct_host = request.client.host if (request.client and request.client.host) else None
+    if trust_proxy_headers and direct_host in _TRUSTED_PROXY_HOSTS:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            hops = [part.strip() for part in xff.split(",") if part.strip()]
+            if hops:
+                return hops[-1]
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+    return direct_host
+
+
+def _is_sqlite(request: Request) -> bool:
+    return request.app.state.config.backend == "sqlite"
+
+
+def _user_timezone(user: SessionUser, fallback: ZoneInfo) -> ZoneInfo:
+    try:
+        return ZoneInfo(user.timezone)
+    except ZoneInfoNotFoundError:
+        return fallback
+
+
+async def _authorize(
+    request: Request, *, check_account: bool = False, check_account_if_present: bool = False
+) -> Journal:
     journal: Journal = request.app.state.journal
     token = _session(request, request.app.state.config)
     if token is None or not await run_in_threadpool(journal.active, token, int(time.time())):
         raise RequestError(401, "session")
-    if check_account and request.headers.getlist("x-shape-account") != [journal.account]:
+    account_headers = request.headers.getlist("x-shape-account")
+    if check_account and account_headers != [journal.account]:
+        raise RequestError(409, "account")
+    if check_account_if_present and account_headers and account_headers != [journal.account]:
         raise RequestError(409, "account")
     return journal
 
 
+async def _authorize_sqlite(
+    request: Request, *, check_account: bool = False, check_account_if_present: bool = False
+) -> tuple[SqliteShapeStore, SessionUser]:
+    store: SqliteShapeStore = request.app.state.store
+    token = _raw_session_token(request)
+    if token is None:
+        raise RequestError(401, "session")
+    user = await run_in_threadpool(store.active_session, token, now=int(time.time()))
+    if user is None:
+        raise RequestError(401, "session")
+    account_headers = request.headers.getlist("x-shape-account")
+    if check_account and account_headers != [user.user_id]:
+        raise RequestError(409, "account")
+    if check_account_if_present and account_headers and account_headers != [user.user_id]:
+        raise RequestError(409, "account")
+    return store, user
+
+
 async def sign_in(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
-    journal: Journal = request.app.state.journal
     _mutation(request, config)
     data = await _body(request)
+
+    if config.backend == "sqlite":
+        store: SqliteShapeStore = request.app.state.store
+        keys = set(data)
+        raw_slug: Any = None
+        if keys == {"user", "code"}:
+            raw_slug = data.get("user")
+        elif keys == {"slug", "code"}:
+            raw_slug = data.get("slug")
+        elif keys == {"code"} and config.default_user is not None:
+            raw_slug = config.default_user
+        else:
+            return _reject(401, "code")
+
+        code = data.get("code")
+        if not isinstance(raw_slug, str) or not isinstance(code, str):
+            return _reject(401, "code")
+
+        result = await run_in_threadpool(
+            store.login,
+            raw_slug,
+            code,
+            _client_ip(request, trust_proxy_headers=config.trust_proxy_headers),
+            now=int(time.time()),
+        )
+        if result.rate_limited:
+            response = _reject(429, "attempt_limit")
+            response.headers["Retry-After"] = str(LOGIN_WINDOW)
+            return response
+        if not result.ok or result.token is None:
+            return _reject(401, "code")
+        response = _json({"status": "signed_in"})
+        response.set_cookie(
+            COOKIE_NAME,
+            result.token,
+            max_age=SESSION_SECONDS,
+            secure=True,
+            httponly=True,
+            samesite="strict",
+            path="/api",
+        )
+        return response
+
+    journal: Journal = request.app.state.journal
     code = data.get("code")
     try:
         candidate = code.encode() if isinstance(code, str) else b""
@@ -460,9 +606,14 @@ async def sign_in(request: Request) -> JSONResponse:
 async def sign_out(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
-    token = _session(request, config)
-    if token is not None:
-        await run_in_threadpool(request.app.state.journal.logout, token)
+    if config.backend == "sqlite":
+        raw_token = _raw_session_token(request)
+        if raw_token is not None:
+            await run_in_threadpool(request.app.state.store.logout, raw_token)
+    else:
+        token = _session(request, config)
+        if token is not None:
+            await run_in_threadpool(request.app.state.journal.logout, token)
     response = _json({"status": "signed_out"})
     response.delete_cookie(COOKIE_NAME, path="/api", secure=True, httponly=True, samesite="strict")
     return response
@@ -473,14 +624,19 @@ async def healthz(_request: Request) -> JSONResponse:
 
 
 async def catalog(request: Request) -> JSONResponse:
-    journal = await _authorize(request)
+    nutrition = request.query_params.getlist("include") == ["nutrition"]
+    if _is_sqlite(request):
+        store, user = await _authorize_sqlite(request, check_account_if_present=True)
+        data = await run_in_threadpool(store.get_catalog, user.user_id, include_nutrition=nutrition)
+        return _json({"catalog": data, "account": user.user_id})
+
+    journal = await _authorize(request, check_account_if_present=True)
     sheet: SheetClient = request.app.state.sheet
     response = await sheet.catalog()
     result = response.get("result")
     if response.get("ok") is not True or not isinstance(result, dict):
         return _reject(502, "catalog_unavailable")
     keys = WORKOUT_CATALOG_KEYS
-    nutrition = request.query_params.getlist("include") == ["nutrition"]
     if nutrition:
         keys = keys | {"foods", "ft", "fh", "fu", "fv", "fav", "meals", "units", "goal", "day"}
     filtered = {k: v for k, v in catalog_v1(result, inline_foods=nutrition).items() if k in keys}
@@ -494,7 +650,12 @@ def _exercise_key(name: str) -> str:
 
 
 async def exercise_history(request: Request) -> JSONResponse:
-    await _authorize(request, check_account=True)
+    sqlite_auth: tuple[SqliteShapeStore, SessionUser] | None = None
+    if _is_sqlite(request):
+        sqlite_auth = await _authorize_sqlite(request, check_account=True)
+    else:
+        await _authorize(request, check_account=True)
+
     query = request.query_params
     raw_name = query.get("name", "")
     name = "".join(" " if unicodedata.category(c) == "Zs" else c for c in raw_name).strip(" ")
@@ -508,6 +669,13 @@ async def exercise_history(request: Request) -> JSONResponse:
         or not re.fullmatch(r"[1-9]|10", limit)
     ):
         return _reject(400, "invalid_query")
+
+    if sqlite_auth is not None:
+        store, user = sqlite_auth
+        hist = await run_in_threadpool(store.exercise_history, user.user_id, name, int(limit))
+        if hist is None:
+            return _reject(404, "unknown_exercise")
+        return _json(hist)
 
     sheet: SheetClient = request.app.state.sheet
     response = await sheet.exercise_history(name, int(limit))
@@ -586,6 +754,23 @@ def _canonical_digest(args: dict[str, Any]) -> str:
 async def workouts(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
+    if config.backend == "sqlite":
+        store, user = await _authorize_sqlite(request, check_account=True)
+        data = await _body(request)
+        tz = _user_timezone(user, config.timezone)
+        try:
+            payload = WorkoutPayload.model_validate(data, context={"today": datetime.now(tz).date()})
+            args = payload.args.model_dump(mode="json", exclude_none=True)
+            digest = _canonical_digest(args)
+        except (ValidationError, ValueError):
+            return _reject(422, "workout")
+        receipt = await run_in_threadpool(
+            store.upsert_workout, user.user_id, payload.id, digest, args, now=int(time.time())
+        )
+        if not receipt.matches:
+            return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+        return _outcome(receipt.status)
+
     journal = await _authorize(request, check_account=True)
     data = await _body(request)
     try:
@@ -628,6 +813,18 @@ async def workouts(request: Request) -> JSONResponse:
 
 async def undo_workout(request: Request) -> JSONResponse:
     _mutation(request, request.app.state.config)
+    if _is_sqlite(request):
+        store, user = await _authorize_sqlite(request, check_account=True)
+        submission = request.path_params["submission"]
+        if not SUBMISSION_ID.fullmatch(submission):
+            return _reject(400, "submission_id")
+        if await _body(request):
+            return _reject(422, "undo_payload")
+        state = await run_in_threadpool(store.undo_workout, user.user_id, submission, now=int(time.time()))
+        if state == "undone":
+            return _json({"status": "undone"})
+        return _reject(409, state)
+
     journal = await _authorize(request, check_account=True)
     submission = request.path_params["submission"]
     if not SUBMISSION_ID.fullmatch(submission):
@@ -661,6 +858,29 @@ async def undo_workout(request: Request) -> JSONResponse:
 async def submit_nutrition(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
+    if config.backend == "sqlite":
+        store, user = await _authorize_sqlite(request, check_account=True)
+        body = await _body(request)
+        model = FoodPayload if request.url.path == "/api/meals" else WaterPayload
+        tz = _user_timezone(user, config.timezone)
+        try:
+            payload = model.model_validate(body, context={"today": datetime.now(tz).date()})
+        except ValidationError:
+            return _reject(422, "nutrition")
+        args = payload.args.model_dump(mode="json", exclude_none=True, warnings=False)
+        digest = _canonical_digest(args)
+        if isinstance(payload, FoodPayload):
+            receipt = await run_in_threadpool(
+                store.add_meal, user.user_id, payload.id, digest, args, now=int(time.time())
+            )
+        else:
+            receipt = await run_in_threadpool(
+                store.upsert_water, user.user_id, payload.id, digest, args, now=int(time.time())
+            )
+        if not receipt.matches:
+            return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+        return _outcome(receipt.status)
+
     journal = await _authorize(request, check_account=True)
     body = await _body(request)
     model = FoodPayload if request.url.path == "/api/meals" else WaterPayload
@@ -695,6 +915,13 @@ async def submit_nutrition(request: Request) -> JSONResponse:
 
 
 async def workout_status(request: Request) -> JSONResponse:
+    if _is_sqlite(request):
+        store, user = await _authorize_sqlite(request, check_account=True)
+        submission = request.path_params["submission"]
+        if not SUBMISSION_ID.fullmatch(submission):
+            return _reject(400, "submission_id")
+        return _json({"status": await run_in_threadpool(store.get_workout_status, user.user_id, submission)})
+
     journal = await _authorize(request, check_account=True)
     submission = request.path_params["submission"]
     if not SUBMISSION_ID.fullmatch(submission):
@@ -1091,6 +1318,11 @@ def _validate_profile_put(
 
 async def get_profile(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
+    if config.backend == "sqlite":
+        store, user = await _authorize_sqlite(request, check_account=True)
+        body = await run_in_threadpool(store.get_profile, user.user_id)
+        return _json(body)
+
     journal = await _authorize(request, check_account=True)
     sheet: SheetClient = request.app.state.sheet
     today_str = datetime.now(config.timezone).date().isoformat()
@@ -1134,6 +1366,35 @@ async def get_profile(request: Request) -> JSONResponse:
 async def put_profile(request: Request) -> JSONResponse:
     config: PilotConfig = request.app.state.config
     _mutation(request, config)
+    if config.backend == "sqlite":
+        store, user = await _authorize_sqlite(request, check_account=True)
+        data = await _body(request)
+        tz = _user_timezone(user, config.timezone)
+        today = datetime.now(tz).date()
+        sheet_payload, submission_id, complete_onboarding, errors = _validate_profile_put(data, today)
+        if sheet_payload is None:
+            return _json({"status": "rejected", "code": "invalid_profile", "errors": errors}, 400)
+        digest = (
+            _canonical_digest({"payload": sheet_payload, "completeOnboarding": complete_onboarding})
+            if submission_id is not None
+            else None
+        )
+        receipt = await run_in_threadpool(
+            store.upsert_profile,
+            user.user_id,
+            submission_id,
+            digest,
+            sheet_payload,
+            complete_onboarding=complete_onboarding,
+            today=today,
+            now=int(time.time()),
+        )
+        if receipt.status == "conflict":
+            return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+        if receipt.body is None:
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+        return _json(receipt.body)
+
     journal = await _authorize(request, check_account=True)
     data = await _body(request)
     today = datetime.now(config.timezone).date()
@@ -1217,6 +1478,11 @@ async def put_profile(request: Request) -> JSONResponse:
 
 async def dismiss_onboarding(request: Request) -> JSONResponse:
     _mutation(request, request.app.state.config)
+    if _is_sqlite(request):
+        store, user = await _authorize_sqlite(request, check_account=True)
+        body = await run_in_threadpool(store.dismiss_onboarding, user.user_id, now=int(time.time()))
+        return _json(body)
+
     journal = await _authorize(request, check_account=True)
     completed_at, dismissed_at = await run_in_threadpool(journal.mark_onboarding_dismissed, int(time.time()))
     return _json(
@@ -1258,10 +1524,17 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
     install()
     logging.getLogger("httpx").setLevel(logging.WARNING)
     config = PilotConfig.from_env()
+    app.state.config = config
+    if config.backend == "sqlite":
+        app.state.store = await run_in_threadpool(SqliteShapeStore, config.db, config.session_pepper)
+        app.state.journal = None
+        app.state.sheet = None
+        yield
+        return
     journal = await run_in_threadpool(Journal, config.db, config.sheet_url)
     async with httpx.AsyncClient() as http:
-        app.state.config = config
         app.state.journal = journal
+        app.state.store = None
         app.state.sheet = SheetClient(
             config.sheet_url, config.sheet_key, http, prevent_write_redirect_replay=True
         )

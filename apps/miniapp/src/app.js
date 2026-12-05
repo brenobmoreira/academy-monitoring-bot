@@ -67,6 +67,7 @@
     sheetOpen: false,
     bodyOpen: false, // the week's muscle map on the workout form
     profile: null,
+    capabilities: null,
   };
 
   /* helpers ---------------------------------------------------------------------------------- */
@@ -198,7 +199,7 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile') ? 'base'
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods') ? 'base'
       : Avatar.formFor ? Avatar.formFor(ctx)
         : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
           : ctx.resting ? 'descanso'
@@ -860,7 +861,7 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
-    if (S.screen === 'onboarding' || S.screen === 'profile') {
+    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods') {
       syncForm();
       return;
     }
@@ -1282,11 +1283,22 @@
     var list = cards();
     var errors = S.showErrors ? (validationErrors || build().errors) : [];
     var isNext = w.session && w.session === S.catalog.next;
-    var head = h('div', { class: 'view-head' },
-      h('h1', { class: 'view-title', text: w.session || 'Treino' }),
-      h('p', { class: 'view-sub', text: w.session
-        ? (isNext ? 'Próxima da rotação. ' : '') + plural(S.catalog.plan.filter(function (r) { return r.s === w.session; }).length, 'exercício na ficha', 'exercícios na ficha')
-        : 'Escolha a sessão.' }));
+    var headAction = hasFeature('plan')
+      ? h('button', {
+        type: 'button',
+        id: 'btn-edit-plan',
+        class: 'btn-soft p5-inline-btn',
+        text: 'Editar ficha',
+        onclick: function () { if (phase5) phase5.openPlanEditor(); },
+      })
+      : null;
+    var head = h('div', { class: 'view-head' + (headAction ? ' view-head-row' : '') },
+      h('div', {},
+        h('h1', { class: 'view-title', text: w.session || 'Treino' }),
+        h('p', { class: 'view-sub', text: w.session
+          ? (isNext ? 'Próxima da rotação. ' : '') + plural(S.catalog.plan.filter(function (r) { return r.s === w.session; }).length, 'exercício na ficha', 'exercícios na ficha')
+          : 'Escolha a sessão.' })),
+      headAction);
 
     var chips = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Sessão' }, S.catalog.sessions.map(function (s) {
       return h('button', {
@@ -1309,8 +1321,20 @@
     var cardsBox = h('div', { class: 'cards' });
     cardEls = [];
     if (!list.length) {
-      cardsBox.appendChild(h('div', { class: 'empty-plan' }, mascot('idle', w.session ? 'Ficha vazia nesta sessão' : 'Nenhuma sessão na ficha',
-        w.session ? 'Adicione exercícios do catálogo logo abaixo.' : 'Cadastre a ficha na planilha e mande /app de novo.', 'base')));
+      if (!w.session && hasFeature('plan')) {
+        cardsBox.appendChild(h('div', { class: 'empty-plan' },
+          mascot('idle', 'Nenhuma sessão na ficha', 'Monte sua primeira ficha direto por aqui para começar a treinar.', 'base'),
+          h('button', {
+            type: 'button',
+            id: 'btn-build-plan',
+            class: 'btn-primary mt-12',
+            text: 'Montar minha ficha',
+            onclick: function () { if (phase5) phase5.openPlanEditor(); },
+          })));
+      } else {
+        cardsBox.appendChild(h('div', { class: 'empty-plan' }, mascot('idle', w.session ? 'Ficha vazia nesta sessão' : 'Nenhuma sessão na ficha',
+          w.session ? 'Adicione exercícios do catálogo logo abaixo.' : 'Cadastre a ficha na planilha e mande /app de novo.', 'base')));
+      }
     }
     list.forEach(function (card, i) {
       var el = renderCard(card, i, errors);
@@ -2141,9 +2165,20 @@
       return;
     }
     if (!f.compose) f.compose = freshCompose();
-    var head = h('div', { class: 'view-head' },
-      h('h1', { class: 'view-title', text: f.meal || 'Refeição' }),
-      h('p', { class: 'view-sub', text: f.items.length ? plural(f.items.length, 'item', 'itens') + ' no prato' : 'Escolha a refeição e monte o prato.' }));
+    var foodHeadAction = hasFeature('customFoods')
+      ? h('button', {
+        type: 'button',
+        id: 'btn-custom-foods',
+        class: 'btn-soft p5-inline-btn',
+        text: 'Meus alimentos',
+        onclick: function () { if (phase5) phase5.openCustomFoodsScreen(); },
+      })
+      : null;
+    var head = h('div', { class: 'view-head' + (foodHeadAction ? ' view-head-row' : '') },
+      h('div', {},
+        h('h1', { class: 'view-title', text: f.meal || 'Refeição' }),
+        h('p', { class: 'view-sub', text: f.items.length ? plural(f.items.length, 'item', 'itens') + ' no prato' : 'Escolha a refeição e monte o prato.' })),
+      foodHeadAction);
     var savedStatus = standalone && nutritionStatusNotice
       ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: nutritionStatusNotice })
       : null;
@@ -2858,7 +2893,8 @@
   }
 
   function showForm() {
-    var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding';
+    var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
+      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods';
     clearCopyTimer();
     endSend();
     S.screen = 'form';
@@ -3658,6 +3694,7 @@
     features: { plan: false, progress: false, checkins: false, customFoods: false },
   };
   var account = '';
+  var sessionGen = 0;
   var pending = null;
   var lastSaved = null;
   var queueRetryTimer = null;
@@ -4187,6 +4224,20 @@
     }
     var actions = [];
     if (!S.catalog || !S.catalog.view) {
+      if (hasFeature('progress')) {
+        actions.push(h('button', {
+          type: 'button',
+          class: 'btn-profile-chip' + (S.screen === 'progress' ? ' is-active' : ''),
+          id: 'btn-progress',
+          'aria-pressed': String(S.screen === 'progress'),
+          text: 'Progresso',
+          onclick: function () {
+            if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            if (S.screen === 'progress') showForm();
+            else if (phase5) phase5.openProgressScreen();
+          },
+        }));
+      }
       actions.push(h('button', {
         type: 'button',
         class: 'btn-profile-chip' + (S.screen === 'profile' ? ' is-active' : ''),
@@ -4971,16 +5022,17 @@
   }
 
   function ensureStandaloneNutrition(force, silent) {
-    if (!standalone || !account) return;
+    if (!standalone || !account) return Promise.resolve({ ok: false, stale: true });
     var owner = account;
+    var sGen = sessionGen;
     if (!force && nutritionCache.owner === owner && nutritionCache.raw) {
       applyNutritionCatalog(nutritionCache.raw);
       nutritionState = 'ready';
       nutritionError = null;
-      return;
+      return Promise.resolve({ ok: true, stale: false });
     }
     if (navigator.onLine === false) {
-      if (silent) return;
+      if (silent) return Promise.resolve({ ok: false, stale: false, status: 0, code: 'offline', message: 'offline' });
       nutritionState = 'error';
       nutritionError = {
         message: 'Sem conexão para carregar os alimentos e o saldo do dia. Verifique sua internet e tente novamente.',
@@ -4991,7 +5043,7 @@
         updateMainForForm();
         updateMood();
       }
-      return;
+      return Promise.resolve({ ok: false, stale: false, status: 0, code: 'offline', message: 'offline' });
     }
     var reqId = ++nutritionReqSeq;
     var gen = nutritionGen;
@@ -5004,15 +5056,19 @@
         updateMood();
       }
     }
-    standaloneRequest('catalog?include=nutrition', 'GET', undefined, owner).then(function (response) {
-      if (reqId !== nutritionReqSeq || owner !== account) return;
+    return standaloneRequest('catalog?include=nutrition', 'GET', undefined, owner).then(function (response) {
+      if (sGen !== sessionGen || owner !== account) return { ok: false, stale: true };
+      if (reqId !== nutritionReqSeq) return { ok: false, stale: true };
       if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
         saveDraft();
         lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return;
+        return { ok: false, stale: false, handledAuth: true, status: 409, code: 'account', message: 'account mismatch' };
       }
       if (!response || !response.catalog) {
-        if (silent) return;
+        if (silent) {
+          if (nutritionState === 'ready') nutritionState = 'idle';
+          return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
+        }
         nutritionState = 'error';
         nutritionError = {
           message: 'Não foi possível carregar os alimentos agora. Tente novamente.',
@@ -5023,12 +5079,11 @@
           updateMainForForm();
           updateMood();
         }
-        return;
+        return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
       }
       if (gen !== nutritionGen) {
         // A meal or water save settled while this GET was in flight: refetch fresh totals.
-        ensureStandaloneNutrition(true, silent);
-        return;
+        return ensureStandaloneNutrition(true, silent);
       }
       nutritionCache = { owner: owner, raw: response.catalog };
       nutritionState = 'ready';
@@ -5044,20 +5099,31 @@
           updateMood();
         }
       }
+      return { ok: true, stale: false };
     }).catch(function (err) {
-      if (reqId !== nutritionReqSeq || owner !== account) return;
+      if (sGen !== sessionGen || owner !== account) return { ok: false, stale: true };
       if (standAuthFailure(err)) {
         saveDraft();
         var snapshot = localRead(sessionKey);
         lockStandalone('A sessão expirou. Entre novamente para continuar.', !snapshot || snapshot.account === owner);
-        return;
+        return { ok: false, stale: false, handledAuth: true, status: err.status, code: err.code || '', message: err.message || 'auth' };
       }
       if (err && err.status === 409 && err.code === 'account') {
         saveDraft();
         lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return;
+        return { ok: false, stale: false, handledAuth: true, status: 409, code: 'account', message: err.message || 'account' };
       }
-      if (silent) return;
+      if (reqId !== nutritionReqSeq) return { ok: false, stale: true };
+      if (silent) {
+        if (nutritionState === 'ready') nutritionState = 'idle';
+        return {
+          ok: false,
+          stale: false,
+          status: (err && typeof err.status === 'number') ? err.status : 0,
+          code: (err && typeof err.code === 'string') ? err.code : '',
+          message: (err && err.message) ? String(err.message) : 'nutrition_reload_failed',
+        };
+      }
       nutritionState = 'error';
       if (navigator.onLine === false) {
         nutritionError = {
@@ -5080,6 +5146,13 @@
         updateMainForForm();
         updateMood();
       }
+      return {
+        ok: false,
+        stale: false,
+        status: (err && typeof err.status === 'number') ? err.status : 0,
+        code: (err && typeof err.code === 'string') ? err.code : '',
+        message: (err && err.message) ? String(err.message) : 'nutrition_reload_failed',
+      };
     });
   }
 
@@ -5678,6 +5751,118 @@
     try { localStorage.setItem(lastUserKey, slug); } catch (e) { /* storage unavailable */ }
   }
 
+  function hasFeature(name) {
+    return !!(standalone && phase5 && standaloneCapabilities &&
+      standaloneCapabilities.features && standaloneCapabilities.features[name] === true);
+  }
+
+  function prepareSubScreen(screenName) {
+    if (!standalone || !account || !S.catalog || S.catalog.view) return;
+    userInteractedSinceBoot = true;
+    stopRest(true);
+    strollStop(true);
+    cancelReview();
+    if (S.sheetOpen) closeSheet();
+    S.screen = screenName;
+    els.tabBar.hidden = true;
+    els.dates.hidden = true;
+    els.review.hidden = true;
+    els.dock.hidden = true;
+    els.view.hidden = false;
+    renderSessionControls();
+    syncForm();
+    window.scrollTo(0, 0);
+  }
+
+  function reloadCatalogAfterPlanSave(owner, gen) {
+    var expectedGen = typeof gen === 'number' ? gen : sessionGen;
+    if (!owner || owner !== account || expectedGen !== sessionGen) {
+      return Promise.resolve({ ok: false, stale: true });
+    }
+    var includeNut = nutritionState === 'ready' || (nutritionCache.owner === owner && !!nutritionCache.raw);
+    var path = includeNut ? 'catalog?include=nutrition' : 'catalog';
+    return standaloneRequest(path, 'GET', undefined, owner).then(function (response) {
+      if (owner !== account || expectedGen !== sessionGen) {
+        return { ok: false, stale: true };
+      }
+      if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
+        return { ok: false, stale: false, status: 409, code: 'account', message: 'account mismatch' };
+      }
+      if (!response || !response.catalog) {
+        return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
+      }
+      var snapshot = { account: response.account || owner, catalog: standCatalog(response.catalog) };
+      localWrite(sessionKey, snapshot);
+      if (includeNut) {
+        nutritionCache.owner = owner;
+        nutritionCache.raw = response.catalog;
+        applyNutritionCatalog(response.catalog);
+        nutritionState = 'ready';
+      } else {
+        var normalized = C.normalizeCatalog(snapshot.catalog);
+        normalized.view = '';
+        S.catalog = normalized;
+        syncCatalogGoalFromProfile();
+      }
+      S.workout.forms = {};
+      if (S.catalog.sessions.indexOf(S.workout.session) < 0) {
+        S.workout.session = S.catalog.next || S.catalog.sessions[0] || '';
+      }
+      S.view = 'workout';
+      return { ok: true, stale: false };
+    }).catch(function (err) {
+      if (owner !== account || expectedGen !== sessionGen) {
+        return { ok: false, stale: true };
+      }
+      return {
+        ok: false,
+        stale: false,
+        status: (err && typeof err.status === 'number') ? err.status : 0,
+        code: (err && typeof err.code === 'string') ? err.code : '',
+        message: (err && err.message) ? String(err.message) : 'catalog_reload_failed',
+        err: err,
+      };
+    });
+  }
+
+  function invalidateNutritionCatalog(owner, gen) {
+    if (owner && (owner !== account || (typeof gen === 'number' && gen !== sessionGen))) {
+      return Promise.resolve({ ok: false, stale: true });
+    }
+    nutritionCache = { owner: '', raw: null };
+    if (standalone && account && navigator.onLine !== false) {
+      return ensureStandaloneNutrition(true, true);
+    }
+    if (nutritionState === 'ready') {
+      nutritionState = 'idle';
+    }
+    if (standalone && account && navigator.onLine === false) {
+      return Promise.resolve({ ok: false, stale: false, status: 0, code: 'offline', message: 'offline' });
+    }
+    return Promise.resolve({ ok: true, stale: false });
+  }
+
+  var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
+    ? window.ShapePhase5UI.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      standAuthFailure: standAuthFailure,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      showForm: showForm,
+      say: say,
+      reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
+      invalidateNutritionCatalog: invalidateNutritionCatalog,
+    })
+    : null;
+
   function fetchStandaloneCapabilities() {
     if (capabilitiesPromise) return capabilitiesPromise;
     capabilitiesPromise = standaloneRequest('capabilities', 'GET').then(function (res) {
@@ -5687,15 +5872,18 @@
           authMode: res.authMode,
           features: (res.features && typeof res.features === 'object') ? res.features : {},
         };
+        S.capabilities = standaloneCapabilities;
         return standaloneCapabilities;
       }
       standaloneCapabilities = DEFAULT_CAPABILITIES;
+      S.capabilities = standaloneCapabilities;
       return standaloneCapabilities;
     }).catch(function (err) {
       capabilitiesPromise = null;
       if (err && (err.status === 404 || err.status === 405)) {
         standaloneCapabilities = DEFAULT_CAPABILITIES;
       }
+      S.capabilities = standaloneCapabilities || DEFAULT_CAPABILITIES;
       return standaloneCapabilities || DEFAULT_CAPABILITIES;
     });
     return capabilitiesPromise;
@@ -5737,6 +5925,7 @@
   }
 
   function lockStandalone(message, writeLock) {
+    sessionGen++;
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
     if (writeLock) localWrite(sessionKey, { locked: true });
@@ -5746,6 +5935,7 @@
     clearExerciseHistoryCache();
     clearStandaloneNutrition();
     clearStandaloneProfile();
+    if (phase5) phase5.resetState();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -5906,6 +6096,7 @@
   }
 
   function openStandalone(snapshot, offline) {
+    sessionGen++;
     if (!document.hidden) restPageSuspended = false;
     var catalog = C.normalizeCatalog(snapshot.catalog);
     catalog.view = '';
@@ -5914,6 +6105,7 @@
       clearExerciseHistoryCache();
       clearStandaloneNutrition();
       clearStandaloneProfile();
+      if (phase5) phase5.resetState();
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
       lastSaved = null;
@@ -5933,8 +6125,20 @@
       resumeQueue(offline);
     } else restoreRest();
     if (!offline && navigator.onLine !== false && !catalog.view) {
-      flushPendingOnboardingDismiss(account);
-      fetchStandaloneProfile(account, true);
+      var bootOwner = account;
+      flushPendingOnboardingDismiss(bootOwner);
+      fetchStandaloneProfile(bootOwner, true);
+      if (!standaloneCapabilities) {
+        fetchStandaloneCapabilities().then(function (caps) {
+          if (bootOwner !== account || !S.catalog || S.catalog.view) return;
+          S.capabilities = caps;
+          renderSessionControls();
+          if (S.screen === 'form') {
+            if (S.view === 'workout') renderWorkout();
+            else if (S.view === 'food') renderFood();
+          }
+        });
+      }
     }
   }
 

@@ -318,10 +318,12 @@ test('standalone mode activates via <meta name="shape-mode" content="standalone"
     search: '',
     fetch: async (url) => {
       if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
       throw new Error('unexpected ' + url);
     },
   });
-  assert.equal(p.calls.length, 1, `say=${p.say()} view=${p.view.textContent}`);
+  const catalogCalls = p.calls.filter((c) => c.url === '/api/catalog');
+  assert.equal(catalogCalls.length, 1, `say=${p.say()} view=${p.view.textContent}`);
   assert.equal(p.calls[0].url, '/api/catalog');
   assert.equal(p.doc.getElementById('preview-banner').hidden, true);
   assert.ok(p.doc.querySelector('.standalone-controls'));
@@ -1996,6 +1998,7 @@ test('standalone nutrition: lazy-loads GET /api/catalog?include=nutrition on Ref
   const p = await bootStandalone({
     fetch: async (url) => {
       if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
       if (url === '/api/catalog?include=nutrition') {
         nutFetches++;
         return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
@@ -2004,8 +2007,8 @@ test('standalone nutrition: lazy-loads GET /api/catalog?include=nutrition on Ref
     },
   });
 
-  // Boot stays fast: only workout catalog fetched, tabs are visible.
-  assert.equal(p.calls.length, 1);
+  // Boot stays fast: only workout catalog (and non-blocking profile check) fetched, tabs are visible.
+  assert.equal(p.calls.filter((c) => c.url === '/api/catalog').length, 1);
   assert.equal(p.calls[0].url, '/api/catalog');
   assert.equal(nutFetches, 0);
   assert.equal(p.doc.querySelector('.tabs').hidden, false);

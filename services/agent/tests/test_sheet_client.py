@@ -76,10 +76,18 @@ async def test_food_phase_and_week_ops():
     await c.add_food("2026-09-21", "Almoço", [{"food": "Arroz", "qty": 100}])
     await c.phase("2026-08-01")
     await c.week("2026-09-21")
-    assert [(b["op"], b["args"]) for b in seen] == [
-        ("food.add", {"date": "2026-09-21", "meal": "Almoço", "items": [{"food": "Arroz", "qty": 100}]}),
-        ("phase.get", {"date": "2026-08-01"}),
-        ("week.get", {"date": "2026-09-21"}),
+    await c.profile_get()
+    await c.profile_upsert({"goals": {"waterL": 3.0}}, request_id="prof-1")
+    assert [(b["op"], b["args"], b.get("requestId")) for b in seen] == [
+        (
+            "food.add",
+            {"date": "2026-09-21", "meal": "Almoço", "items": [{"food": "Arroz", "qty": 100}]},
+            None,
+        ),
+        ("phase.get", {"date": "2026-08-01"}, None),
+        ("week.get", {"date": "2026-09-21"}, None),
+        ("profile.get", {}, None),
+        ("profile.upsert", {"goals": {"waterL": 3.0}}, "prof-1"),
     ]
 
 

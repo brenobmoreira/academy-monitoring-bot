@@ -239,6 +239,163 @@ const ApiValidator = {
     return c.result({ foods: out });
   },
 
+  /* profile.upsert ------------------------------------------------------------------------- */
+
+  PROFILE_MEASURE_KEYS: ['waistCm', 'hipCm', 'chestCm', 'armCm', 'thighCm'],
+
+  profileUpsert(args) {
+    const c = new ApiChecker_();
+    if (!c.object(args, 'args')) return c.result(null);
+    c.onlyKeys(args, 'args', ['date', 'profile', 'objective', 'routine', 'goals']);
+    let dateKey = Dates.todayKey();
+    if (args.date !== undefined) {
+      if (c.date(args.date, 'args.date')) dateKey = args.date;
+    }
+
+    let hasAny = false;
+    let profileOut = null;
+    if (args.profile !== undefined) {
+      if (c.object(args.profile, 'args.profile')) {
+        c.onlyKeys(args.profile, 'args.profile', ['name', 'heightCm', 'weightKg', 'startWeightKg', 'measures']);
+        const p = {};
+        if (args.profile.name !== undefined) {
+          if (c.value(args.profile.name, 'args.profile.name', { type: 'text', maxLength: 100 })) p.name = args.profile.name.trim();
+          hasAny = true;
+        }
+        if (args.profile.heightCm !== undefined) {
+          if (c.value(args.profile.heightCm, 'args.profile.heightCm', { type: 'number', min: 100, max: 250 })) p.heightCm = args.profile.heightCm;
+          hasAny = true;
+        }
+        if (args.profile.weightKg !== undefined) {
+          if (c.value(args.profile.weightKg, 'args.profile.weightKg', { type: 'number', min: 25, max: 300 })) p.weightKg = args.profile.weightKg;
+          hasAny = true;
+        }
+        if (args.profile.startWeightKg !== undefined) {
+          if (c.value(args.profile.startWeightKg, 'args.profile.startWeightKg', { type: 'number', min: 25, max: 300 })) p.startWeightKg = args.profile.startWeightKg;
+          hasAny = true;
+        }
+        if (args.profile.measures !== undefined) {
+          if (c.object(args.profile.measures, 'args.profile.measures')) {
+            c.onlyKeys(args.profile.measures, 'args.profile.measures', ApiValidator.PROFILE_MEASURE_KEYS);
+            const mKeys = Object.keys(args.profile.measures);
+            if (!mKeys.length) {
+              c.add('args.profile.measures', 'empty', `informe ao menos uma medida: ${ApiValidator.PROFILE_MEASURE_KEYS.join(', ')}`);
+            } else {
+              const m = {};
+              mKeys.forEach((k) => {
+                if (!ApiValidator.PROFILE_MEASURE_KEYS.includes(k)) return;
+                const spec = Measures.FIELDS[k];
+                const path = `args.profile.measures.${k}`;
+                if (c.value(args.profile.measures[k], path, { type: spec.type, min: spec.min, max: spec.max })) {
+                  m[k] = args.profile.measures[k];
+                }
+              });
+              p.measures = m;
+              hasAny = true;
+            }
+          }
+        }
+        if (!Object.keys(args.profile).length) {
+          c.add('args.profile', 'empty', 'informe ao menos um campo de profile');
+        } else if (Object.keys(p).length) {
+          profileOut = p;
+        }
+      }
+    }
+
+    let objectiveOut = null;
+    if (args.objective !== undefined) {
+      if (c.object(args.objective, 'args.objective')) {
+        c.onlyKeys(args.objective, 'args.objective', ['analysisType', 'name', 'reason']);
+        const o = {};
+        const analysisType = c.oneOf(
+          args.objective.analysisType,
+          'args.objective.analysisType',
+          Tabs.ENUMS.ANALYSIS_TYPES,
+          'em Tipo de análise',
+          { exact: true },
+        );
+        if (typeof analysisType === 'string') o.analysisType = analysisType;
+        if (args.objective.name !== undefined) {
+          if (c.value(args.objective.name, 'args.objective.name', { type: 'text', maxLength: 120 })) o.name = args.objective.name.trim();
+        }
+        if (args.objective.reason !== undefined) {
+          if (c.value(args.objective.reason, 'args.objective.reason', { type: 'text', maxLength: 200 })) o.reason = args.objective.reason.trim();
+        }
+        objectiveOut = o;
+        hasAny = true;
+      }
+    }
+
+    let routineOut = null;
+    if (args.routine !== undefined) {
+      if (c.object(args.routine, 'args.routine')) {
+        c.onlyKeys(args.routine, 'args.routine', ['strengthPerWeek', 'cardioPerWeek']);
+        const r = {};
+        if (args.routine.strengthPerWeek !== undefined) {
+          if (c.value(args.routine.strengthPerWeek, 'args.routine.strengthPerWeek', { type: 'integer', min: 0, max: 14 })) {
+            r.strengthPerWeek = args.routine.strengthPerWeek;
+          }
+          hasAny = true;
+        }
+        if (args.routine.cardioPerWeek !== undefined) {
+          if (c.value(args.routine.cardioPerWeek, 'args.routine.cardioPerWeek', { type: 'integer', min: 0, max: 14 })) {
+            r.cardioPerWeek = args.routine.cardioPerWeek;
+          }
+          hasAny = true;
+        }
+        if (!Object.keys(args.routine).length) c.add('args.routine', 'empty', 'informe strengthPerWeek e/ou cardioPerWeek');
+        else if (Object.keys(r).length) routineOut = r;
+      }
+    }
+
+    let goalsOut = null;
+    if (args.goals !== undefined) {
+      if (c.object(args.goals, 'args.goals')) {
+        c.onlyKeys(args.goals, 'args.goals', ['kcal', 'protein', 'carbs', 'fat', 'waterL']);
+        const g = {};
+        if (args.goals.kcal !== undefined) {
+          if (c.value(args.goals.kcal, 'args.goals.kcal', { type: 'number', min: 500, max: 10000 })) g.kcal = args.goals.kcal;
+          hasAny = true;
+        }
+        if (args.goals.protein !== undefined) {
+          if (c.value(args.goals.protein, 'args.goals.protein', { type: 'number', min: 20, max: 500 })) g.protein = args.goals.protein;
+          hasAny = true;
+        }
+        if (args.goals.carbs !== undefined) {
+          if (args.goals.carbs === null) g.carbs = null;
+          else if (c.value(args.goals.carbs, 'args.goals.carbs', { type: 'number', min: 0, max: 1500 })) g.carbs = args.goals.carbs;
+          hasAny = true;
+        }
+        if (args.goals.fat !== undefined) {
+          if (args.goals.fat === null) g.fat = null;
+          else if (c.value(args.goals.fat, 'args.goals.fat', { type: 'number', min: 0, max: 500 })) g.fat = args.goals.fat;
+          hasAny = true;
+        }
+        if (args.goals.waterL !== undefined) {
+          if (c.value(args.goals.waterL, 'args.goals.waterL', { type: 'number', min: 0.5, max: 15 })) g.waterL = args.goals.waterL;
+          hasAny = true;
+        }
+        if (!Object.keys(args.goals).length) {
+          c.add('args.goals', 'empty', 'informe ao menos uma meta (kcal, protein, carbs, fat ou waterL)');
+        } else if (Object.keys(g).length) {
+          const hasMacroGoal = g.kcal !== undefined || g.protein !== undefined || g.carbs !== undefined || g.fat !== undefined;
+          if (hasMacroGoal) {
+            const curGoal = Tabs.findSheet('goals') ? Goals.on(Dates.fromKey(dateKey)) : null;
+            if (!curGoal && g.kcal === undefined) c.add('args.goals.kcal', 'required', 'kcal é obrigatório ao criar a primeira meta');
+            if (!curGoal && g.protein === undefined) c.add('args.goals.protein', 'required', 'protein é obrigatório ao criar a primeira meta');
+          }
+          goalsOut = g;
+        }
+      }
+    }
+
+    if (!hasAny && !c.errors.length) {
+      c.add('args', 'empty', 'informe ao menos uma seção: profile, objective, routine ou goals');
+    }
+    return c.result({ date: dateKey, profile: profileOut, objective: objectiveOut, routine: routineOut, goals: goalsOut });
+  },
+
   /* reads ---------------------------------------------------------------------------------- */
 
   /** {date}; future dates refused unless allowFuture. */

@@ -38,6 +38,7 @@ const Config = {
     'routine.rotationMode': { section: 'Rotina', label: 'Modo da rotação', type: 'enum', options: ['continuous', 'weekly'], default: 'continuous', unit: '', description: 'continuous = próxima sessão após a última concluída; weekly = recomeça toda semana.' },
     'routine.adaptationWeeks': { section: 'Rotina', label: 'Semanas de adaptação', type: 'integer', default: 0, unit: 'semanas', description: 'Semanas, a partir do início de cada ficha, em que valem as colunas de adaptação (séries e RIR). 0 = sempre regular.' },
     'routine.loadIncrementKg': { section: 'Rotina', label: 'Incremento de carga sugerido', type: 'number', default: 2.5, unit: 'kg', description: 'Aumento proposto pelas sugestões de progressão. Nunca aplicado automaticamente.' },
+    'routine.waterGoalL': { section: 'Rotina', label: 'Meta de água', type: 'number', default: null, unit: 'L/dia', description: 'Meta diária de água em litros.' },
 
     'energy.bmrMethod': { section: 'Energia', label: 'Método da TMB', type: 'enum', options: ['mifflin'], default: 'mifflin', unit: '', description: 'Equação usada para a taxa metabólica basal.' },
     'energy.activityFactor': { section: 'Energia', label: 'Fator de atividade', type: 'number', default: 1.55, unit: '×', description: 'Multiplica a TMB para o gasto estimado. Estimativa: revisar.' },

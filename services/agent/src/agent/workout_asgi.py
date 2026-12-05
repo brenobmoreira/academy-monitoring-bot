@@ -16,7 +16,7 @@ import unicodedata
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -42,6 +42,27 @@ SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 SUBMISSION_ID = re.compile(r"[0-9a-f]{32}")
+PROFILE_WRITE_ID = re.compile(r"[A-Za-z0-9_-]{8,120}")
+ALLOWED_ANALYSIS_TYPES = frozenset(
+    {
+        "adaptacao",
+        "recomposicao",
+        "manutencao",
+        "deficit",
+        "ganho_controlado",
+        "ganho_agressivo",
+        "manutencao_pos_cut",
+        "performance",
+        "personalizado",
+    }
+)
+PROFILE_MEASURE_RANGES: dict[str, tuple[float, float]] = {
+    "waistCm": (30.0, 250.0),
+    "hipCm": (30.0, 250.0),
+    "chestCm": (30.0, 250.0),
+    "armCm": (10.0, 100.0),
+    "thighCm": (20.0, 150.0),
+}
 WORKOUT_CATALOG_KEYS = frozenset({"v", "today", "tz", "next", "sessions", "plan", "ex", "wk", "ws"})
 _SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -127,7 +148,19 @@ class Journal:
                     digest TEXT NOT NULL,
                     status TEXT NOT NULL CHECK (status IN ('saved', 'uncertain', 'rejected'))
                 );
+                CREATE TABLE IF NOT EXISTS profile_onboarding (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    completed_at INTEGER,
+                    dismissed_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS profile_writes (
+                    id TEXT PRIMARY KEY,
+                    digest TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'saved', 'uncertain', 'rejected')),
+                    response_json TEXT
+                );
             """)
+            db.execute("UPDATE profile_writes SET status = 'uncertain' WHERE status = 'pending'")
             db.execute(
                 "INSERT OR IGNORE INTO account (singleton, id, sheet_url_hash) VALUES (1, ?, ?)",
                 (secrets.token_hex(16), sheet_hash),
@@ -244,6 +277,94 @@ class Journal:
                 (submission,),
             ).fetchone()
             return row[0] if row else "missing"
+
+    def onboarding_state(self) -> tuple[int | None, int | None]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT completed_at, dismissed_at FROM profile_onboarding WHERE singleton = 1"
+            ).fetchone()
+            return (row[0], row[1]) if row else (None, None)
+
+    def mark_onboarding_completed(self, now: int) -> tuple[int | None, int | None]:
+        with self.connect() as db:
+            db.execute(
+                """
+                INSERT INTO profile_onboarding (singleton, completed_at, dismissed_at)
+                VALUES (1, ?, NULL)
+                ON CONFLICT(singleton) DO UPDATE SET
+                    completed_at = COALESCE(profile_onboarding.completed_at, excluded.completed_at),
+                    dismissed_at = NULL
+                """,
+                (now,),
+            )
+            row = db.execute(
+                "SELECT completed_at, dismissed_at FROM profile_onboarding WHERE singleton = 1"
+            ).fetchone()
+            return (row[0], row[1]) if row else (now, None)
+
+    def mark_onboarding_dismissed(self, now: int) -> tuple[int | None, int | None]:
+        with self.connect() as db:
+            db.execute(
+                """
+                INSERT INTO profile_onboarding (singleton, completed_at, dismissed_at)
+                VALUES (1, NULL, ?)
+                ON CONFLICT(singleton) DO UPDATE SET
+                    dismissed_at = CASE
+                        WHEN profile_onboarding.completed_at IS NOT NULL THEN NULL
+                        ELSE excluded.dismissed_at
+                    END
+                """,
+                (now,),
+            )
+            row = db.execute(
+                "SELECT completed_at, dismissed_at FROM profile_onboarding WHERE singleton = 1"
+            ).fetchone()
+            return (row[0], row[1]) if row else (None, now)
+
+    def claim_profile_write(
+        self, submission: str, digest: str
+    ) -> tuple[str, bool, dict[str, Any] | None] | None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "INSERT OR IGNORE INTO profile_writes(id, digest, status, response_json) "
+                "VALUES (?, ?, 'pending', NULL)",
+                (submission, digest),
+            ).rowcount:
+                return None
+            recorded, status, raw_resp = db.execute(
+                "SELECT digest, status, response_json FROM profile_writes WHERE id = ?",
+                (submission,),
+            ).fetchone()
+            if recorded != digest:
+                return status, False, None
+            if status == "uncertain":
+                reclaimed = db.execute(
+                    "UPDATE profile_writes SET status = 'pending' WHERE id = ? AND status = 'uncertain'",
+                    (submission,),
+                ).rowcount
+                if reclaimed:
+                    return None
+            saved = json.loads(raw_resp) if isinstance(raw_resp, str) and raw_resp else None
+            return status, True, saved
+
+    def finish_profile_write(
+        self, submission: str, status: str, response: dict[str, Any] | None = None
+    ) -> None:
+        encoded = (
+            json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+            if status == "saved" and response is not None
+            else None
+        )
+        with self.connect() as db:
+            db.execute(
+                "UPDATE profile_writes SET status = ?, response_json = ? WHERE id = ?",
+                (status, encoded, submission),
+            )
+
+    def release_profile_write(self, submission: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM profile_writes WHERE id = ? AND status = 'pending'", (submission,))
 
 
 class RequestError(Exception):
@@ -581,6 +702,537 @@ async def workout_status(request: Request) -> JSONResponse:
     return _json({"status": await run_in_threadpool(journal.status, submission)})
 
 
+def _is_finite_number(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _is_unknown_op_response(response: dict[str, Any]) -> bool:
+    if response.get("ok") is not False:
+        return False
+    errors = response.get("errors")
+    if not isinstance(errors, list):
+        return False
+    return any(isinstance(e, dict) and e.get("code") == "unknown_op" for e in errors)
+
+
+def _response_error_codes(response: dict[str, Any]) -> set[str]:
+    errors = response.get("errors")
+    if not isinstance(errors, list):
+        return set()
+    return {e["code"] for e in errors if isinstance(e, dict) and isinstance(e.get("code"), str)}
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_opt_dict(value: Any) -> dict[str, Any] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _normalize_profile_payload(raw: dict[str, Any], fallback_today: str) -> dict[str, Any]:
+    prof = _as_dict(raw.get("profile"))
+    measures_raw = _as_opt_dict(prof.get("measures"))
+    measures = None
+    if measures_raw is not None:
+        measures = {
+            "date": measures_raw.get("date") if isinstance(measures_raw.get("date"), str) else None,
+            **{
+                k: measures_raw.get(k) if _is_finite_number(measures_raw.get(k)) else None
+                for k in PROFILE_MEASURE_RANGES
+            },
+        }
+    obj_raw = _as_opt_dict(raw.get("objective"))
+    objective = (
+        {
+            "id": obj_raw.get("id") if isinstance(obj_raw.get("id"), str) else None,
+            "name": obj_raw.get("name") if isinstance(obj_raw.get("name"), str) else None,
+            "analysisType": obj_raw.get("analysisType")
+            if isinstance(obj_raw.get("analysisType"), str)
+            else None,
+            "label": obj_raw.get("label") if isinstance(obj_raw.get("label"), str) else None,
+            "start": obj_raw.get("start") if isinstance(obj_raw.get("start"), str) else None,
+            "status": obj_raw.get("status") if isinstance(obj_raw.get("status"), str) else None,
+        }
+        if obj_raw is not None
+        else None
+    )
+    routine_raw = _as_dict(raw.get("routine"))
+    goals_raw = _as_dict(raw.get("goals"))
+    return {
+        "today": raw.get("today") if isinstance(raw.get("today"), str) else fallback_today,
+        "profile": {
+            "name": prof.get("name") if isinstance(prof.get("name"), str) else None,
+            "heightCm": prof.get("heightCm") if _is_finite_number(prof.get("heightCm")) else None,
+            "startWeightKg": prof.get("startWeightKg")
+            if _is_finite_number(prof.get("startWeightKg"))
+            else None,
+            "weightKg": prof.get("weightKg") if _is_finite_number(prof.get("weightKg")) else None,
+            "weightDate": prof.get("weightDate") if isinstance(prof.get("weightDate"), str) else None,
+            "measures": measures,
+        },
+        "objective": objective,
+        "routine": {
+            "strengthPerWeek": routine_raw.get("strengthPerWeek")
+            if _is_finite_number(routine_raw.get("strengthPerWeek"))
+            else None,
+            "cardioPerWeek": routine_raw.get("cardioPerWeek")
+            if _is_finite_number(routine_raw.get("cardioPerWeek"))
+            else None,
+        },
+        "goals": {
+            "id": goals_raw.get("id") if isinstance(goals_raw.get("id"), str) else None,
+            "start": goals_raw.get("start") if isinstance(goals_raw.get("start"), str) else None,
+            "kcal": goals_raw.get("kcal") if _is_finite_number(goals_raw.get("kcal")) else None,
+            "protein": goals_raw.get("protein") if _is_finite_number(goals_raw.get("protein")) else None,
+            "carbs": goals_raw.get("carbs") if _is_finite_number(goals_raw.get("carbs")) else None,
+            "fat": goals_raw.get("fat") if _is_finite_number(goals_raw.get("fat")) else None,
+            "waterL": goals_raw.get("waterL") if _is_finite_number(goals_raw.get("waterL")) else None,
+        },
+    }
+
+
+def _legacy_profile_from_catalog_phase(
+    catalog_result: dict[str, Any], phase_result: dict[str, Any] | None, fallback_today: str
+) -> dict[str, Any]:
+    client = _as_dict(catalog_result.get("client"))
+    phase = phase_result if isinstance(phase_result, dict) else _as_dict(catalog_result.get("phase"))
+    objective = _as_opt_dict(phase.get("objective"))
+    goal = _as_dict(phase.get("goal"))
+    today_diary = _as_dict(catalog_result.get("todayDiary"))
+    start_weight = objective.get("startWeightKg") if objective is not None else None
+    weight_kg = (
+        today_diary.get("weightKg") if _is_finite_number(today_diary.get("weightKg")) else start_weight
+    )
+    return _normalize_profile_payload(
+        {
+            "today": catalog_result.get("today") or fallback_today,
+            "profile": {
+                "name": client.get("name"),
+                "heightCm": None,
+                "startWeightKg": start_weight,
+                "weightKg": weight_kg,
+                "weightDate": catalog_result.get("today")
+                if _is_finite_number(today_diary.get("weightKg"))
+                else None,
+                "measures": None,
+            },
+            "objective": objective,
+            "routine": {
+                "strengthPerWeek": goal.get("strengthPerWeek"),
+                "cardioPerWeek": goal.get("cardioPerWeek"),
+            },
+            "goals": {
+                "id": goal.get("id"),
+                "start": goal.get("start"),
+                "kcal": goal.get("kcal"),
+                "protein": goal.get("protein"),
+                "carbs": goal.get("carbs"),
+                "fat": goal.get("fat"),
+                "waterL": goal.get("waterL"),
+            },
+        },
+        fallback_today,
+    )
+
+
+def _missing_onboarding_fields(data: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    obj = _as_opt_dict(data.get("objective"))
+    if obj is None or not obj.get("analysisType"):
+        missing.append("objective")
+    goals = _as_dict(data.get("goals"))
+    if not _is_finite_number(goals.get("kcal")):
+        missing.append("goals.kcal")
+    if not _is_finite_number(goals.get("protein")):
+        missing.append("goals.protein")
+    return missing
+
+
+def _onboarding_summary(
+    completed_at: int | None, dismissed_at: int | None, missing_fields: list[str]
+) -> dict[str, Any]:
+    completed = completed_at is not None
+    dismissed = dismissed_at is not None
+    return {
+        "needsOnboarding": (not completed) and (not dismissed) and bool(missing_fields),
+        "completed": completed,
+        "dismissed": dismissed,
+        "completedAt": completed_at,
+        "dismissedAt": dismissed_at,
+        "missingFields": missing_fields,
+    }
+
+
+def _validate_profile_put(
+    data: dict[str, Any], today: date
+) -> tuple[dict[str, Any] | None, str | None, bool, list[dict[str, str]]]:
+    errors: list[dict[str, str]] = []
+
+    def add_err(path: str, message: str) -> None:
+        errors.append({"path": path, "message": message})
+
+    allowed_top = {"id", "date", "completeOnboarding", "profile", "objective", "routine", "goals"}
+    for key in data:
+        if key not in allowed_top:
+            add_err(key, "unknown field")
+
+    submission_id: str | None = None
+    if "id" in data:
+        raw_id = data["id"]
+        if not isinstance(raw_id, str) or not PROFILE_WRITE_ID.fullmatch(raw_id):
+            add_err("id", "expected 8-120 alphanumeric/_/- characters")
+        else:
+            submission_id = raw_id
+
+    complete_onboarding = False
+    if "completeOnboarding" in data:
+        if type(data["completeOnboarding"]) is not bool:
+            add_err("completeOnboarding", "expected boolean")
+        else:
+            complete_onboarding = data["completeOnboarding"]
+
+    sheet_payload: dict[str, Any] = {}
+    if "date" in data:
+        raw_date = data["date"]
+        ok_date = False
+        if isinstance(raw_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+            try:
+                parsed = date.fromisoformat(raw_date)
+                ok_date = parsed.isoformat() == raw_date and raw_date >= "2000-01-01" and parsed <= today
+            except ValueError:
+                ok_date = False
+        if not ok_date:
+            add_err("date", "invalid or future date")
+        else:
+            sheet_payload["date"] = raw_date
+
+    def check_number(val: Any, path: str, low: float, high: float) -> int | float | None:
+        if not _is_finite_number(val):
+            add_err(path, "expected finite number")
+            return None
+        if not low <= float(val) <= high:
+            add_err(path, f"must be between {low:g} and {high:g}")
+            return None
+        return val
+
+    def check_int(val: Any, path: str, low: int, high: int) -> int | None:
+        if type(val) is bool or not _is_finite_number(val):
+            add_err(path, "expected integer")
+            return None
+        if isinstance(val, float):
+            if not val.is_integer():
+                add_err(path, "expected integer")
+                return None
+            val = int(val)
+        if not low <= val <= high:
+            add_err(path, f"must be between {low} and {high}")
+            return None
+        return val
+
+    def check_text(val: Any, path: str, max_len: int) -> str | None:
+        if not isinstance(val, str):
+            add_err(path, "expected string")
+            return None
+        trimmed = val.strip()
+        if not trimmed or len(trimmed) > max_len or not trimmed.isprintable():
+            add_err(path, f"expected 1-{max_len} printable characters")
+            return None
+        return trimmed
+
+    if "profile" in data:
+        raw_profile = data["profile"]
+        if not isinstance(raw_profile, dict):
+            add_err("profile", "expected object")
+        elif not raw_profile:
+            add_err("profile", "must not be empty")
+        else:
+            prof_out: dict[str, Any] = {}
+            for k in raw_profile:
+                if k not in {"name", "heightCm", "weightKg", "startWeightKg", "measures"}:
+                    add_err(f"profile.{k}", "unknown field")
+            if "name" in raw_profile:
+                v = check_text(raw_profile["name"], "profile.name", 100)
+                if v is not None:
+                    prof_out["name"] = v
+            if "heightCm" in raw_profile:
+                v = check_number(raw_profile["heightCm"], "profile.heightCm", 100, 250)
+                if v is not None:
+                    prof_out["heightCm"] = v
+            if "weightKg" in raw_profile:
+                v = check_number(raw_profile["weightKg"], "profile.weightKg", 25, 300)
+                if v is not None:
+                    prof_out["weightKg"] = v
+            if "startWeightKg" in raw_profile:
+                v = check_number(raw_profile["startWeightKg"], "profile.startWeightKg", 25, 300)
+                if v is not None:
+                    prof_out["startWeightKg"] = v
+            if "measures" in raw_profile:
+                raw_m = raw_profile["measures"]
+                if not isinstance(raw_m, dict):
+                    add_err("profile.measures", "expected object")
+                elif not raw_m:
+                    add_err("profile.measures", "must not be empty")
+                else:
+                    m_out: dict[str, Any] = {}
+                    for mk, mv in raw_m.items():
+                        if mk not in PROFILE_MEASURE_RANGES:
+                            add_err(f"profile.measures.{mk}", "unknown field")
+                            continue
+                        low, high = PROFILE_MEASURE_RANGES[mk]
+                        checked = check_number(mv, f"profile.measures.{mk}", low, high)
+                        if checked is not None:
+                            m_out[mk] = checked
+                    if m_out:
+                        prof_out["measures"] = m_out
+            if prof_out:
+                sheet_payload["profile"] = prof_out
+
+    if "objective" in data:
+        raw_obj = data["objective"]
+        if not isinstance(raw_obj, dict):
+            add_err("objective", "expected object")
+        else:
+            obj_out: dict[str, Any] = {}
+            for k in raw_obj:
+                if k not in {"analysisType", "name", "reason"}:
+                    add_err(f"objective.{k}", "unknown field")
+            analysis_type = raw_obj.get("analysisType")
+            if not isinstance(analysis_type, str) or analysis_type not in ALLOWED_ANALYSIS_TYPES:
+                add_err("objective.analysisType", "unsupported analysisType")
+            else:
+                obj_out["analysisType"] = analysis_type
+            if "name" in raw_obj:
+                v = check_text(raw_obj["name"], "objective.name", 120)
+                if v is not None:
+                    obj_out["name"] = v
+            if "reason" in raw_obj:
+                v = check_text(raw_obj["reason"], "objective.reason", 200)
+                if v is not None:
+                    obj_out["reason"] = v
+            if obj_out:
+                sheet_payload["objective"] = obj_out
+
+    if "routine" in data:
+        raw_routine = data["routine"]
+        if not isinstance(raw_routine, dict):
+            add_err("routine", "expected object")
+        elif not raw_routine:
+            add_err("routine", "must not be empty")
+        else:
+            r_out: dict[str, Any] = {}
+            for k in raw_routine:
+                if k not in {"strengthPerWeek", "cardioPerWeek"}:
+                    add_err(f"routine.{k}", "unknown field")
+            if "strengthPerWeek" in raw_routine:
+                v = check_int(raw_routine["strengthPerWeek"], "routine.strengthPerWeek", 0, 14)
+                if v is not None:
+                    r_out["strengthPerWeek"] = v
+            if "cardioPerWeek" in raw_routine:
+                v = check_int(raw_routine["cardioPerWeek"], "routine.cardioPerWeek", 0, 14)
+                if v is not None:
+                    r_out["cardioPerWeek"] = v
+            if r_out:
+                sheet_payload["routine"] = r_out
+
+    if "goals" in data:
+        raw_goals = data["goals"]
+        if not isinstance(raw_goals, dict):
+            add_err("goals", "expected object")
+        elif not raw_goals:
+            add_err("goals", "must not be empty")
+        else:
+            g_out: dict[str, Any] = {}
+            for k in raw_goals:
+                if k not in {"kcal", "protein", "carbs", "fat", "waterL"}:
+                    add_err(f"goals.{k}", "unknown field")
+            if "kcal" in raw_goals:
+                v = check_number(raw_goals["kcal"], "goals.kcal", 500, 10000)
+                if v is not None:
+                    g_out["kcal"] = v
+            if "protein" in raw_goals:
+                v = check_number(raw_goals["protein"], "goals.protein", 20, 500)
+                if v is not None:
+                    g_out["protein"] = v
+            if "waterL" in raw_goals:
+                v = check_number(raw_goals["waterL"], "goals.waterL", 0.5, 15)
+                if v is not None:
+                    g_out["waterL"] = v
+            if "carbs" in raw_goals:
+                if raw_goals["carbs"] is None:
+                    g_out["carbs"] = None
+                else:
+                    v = check_number(raw_goals["carbs"], "goals.carbs", 0, 1500)
+                    if v is not None:
+                        g_out["carbs"] = v
+            if "fat" in raw_goals:
+                if raw_goals["fat"] is None:
+                    g_out["fat"] = None
+                else:
+                    v = check_number(raw_goals["fat"], "goals.fat", 0, 500)
+                    if v is not None:
+                        g_out["fat"] = v
+            if g_out:
+                sheet_payload["goals"] = g_out
+
+    has_section = any(k in sheet_payload for k in ("profile", "objective", "routine", "goals"))
+    if not has_section and not errors:
+        add_err("body", "at least one of profile, objective, routine or goals is required")
+
+    if errors:
+        return None, submission_id, complete_onboarding, errors
+    return sheet_payload, submission_id, complete_onboarding, []
+
+
+async def get_profile(request: Request) -> JSONResponse:
+    config: PilotConfig = request.app.state.config
+    journal = await _authorize(request, check_account=True)
+    sheet: SheetClient = request.app.state.sheet
+    today_str = datetime.now(config.timezone).date().isoformat()
+    response = await sheet.profile_get()
+
+    supports_write = True
+    sheet_api_version = "v13"
+    if _is_unknown_op_response(response):
+        supports_write = False
+        sheet_api_version = "legacy"
+        cat_resp = await sheet.catalog()
+        cat_result = cat_resp.get("result")
+        if cat_resp.get("ok") is not True or not isinstance(cat_result, dict):
+            return _reject(502, "profile_unavailable")
+        phase_date = cat_result.get("today") if isinstance(cat_result.get("today"), str) else today_str
+        phase_resp = await sheet.phase(phase_date)
+        phase_result = (
+            phase_resp.get("result")
+            if phase_resp.get("ok") is True and isinstance(phase_resp.get("result"), dict)
+            else None
+        )
+        normalized = _legacy_profile_from_catalog_phase(cat_result, phase_result, today_str)
+    else:
+        result = response.get("result")
+        if response.get("ok") is not True or not isinstance(result, dict):
+            return _reject(502, "profile_unavailable")
+        normalized = _normalize_profile_payload(result, today_str)
+
+    completed_at, dismissed_at = await run_in_threadpool(journal.onboarding_state)
+    missing = _missing_onboarding_fields(normalized)
+    return _json(
+        {
+            **normalized,
+            "onboarding": _onboarding_summary(completed_at, dismissed_at, missing),
+            "supportsProfileWrite": supports_write,
+            "sheetApiVersion": sheet_api_version,
+        }
+    )
+
+
+async def put_profile(request: Request) -> JSONResponse:
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    journal = await _authorize(request, check_account=True)
+    data = await _body(request)
+    today = datetime.now(config.timezone).date()
+    sheet_payload, submission_id, complete_onboarding, errors = _validate_profile_put(data, today)
+    if sheet_payload is None:
+        return _json({"status": "rejected", "code": "invalid_profile", "errors": errors}, 400)
+
+    claimed = False
+    if submission_id is not None:
+        digest = _canonical_digest({"payload": sheet_payload, "completeOnboarding": complete_onboarding})
+        receipt = await run_in_threadpool(journal.claim_profile_write, submission_id, digest)
+        if receipt is not None:
+            status, matches, saved_response = receipt
+            if not matches:
+                return _json({"status": "uncertain", "code": "submission_conflict"}, 409)
+            if status == "saved" and isinstance(saved_response, dict):
+                return _json(saved_response)
+            if status in ("uncertain", "pending"):
+                return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+            return _reject(422, "sheet_rejected")
+        claimed = True
+
+    settled = False
+    sheet: SheetClient = request.app.state.sheet
+    request_id = f"shape:{journal.account}:profile:{submission_id}" if submission_id else None
+    try:
+        try:
+            response = await sheet.profile_upsert(sheet_payload, request_id=request_id)
+        except Exception as exc:
+            log.warning("Shape pilot profile write failed: %s", describe(exc))
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+
+        outcome = write_outcome(response)
+        if outcome == "uncertain":
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+        if outcome == "not_committed":
+            codes = _response_error_codes(response)
+            if codes & {"unknown_op", "unauthorized", "unavailable"}:
+                if claimed and submission_id is not None:
+                    await run_in_threadpool(journal.release_profile_write, submission_id)
+                    settled = True
+                if "unknown_op" in codes:
+                    return _reject(503, "profile_write_unsupported")
+                return _reject(502, "profile_unavailable")
+            if claimed and submission_id is not None:
+                await run_in_threadpool(journal.finish_profile_write, submission_id, "rejected")
+                settled = True
+            return _reject(422, "sheet_rejected")
+
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return _json({"status": "uncertain", "code": "profile_uncertain"}, 503)
+
+        normalized = _normalize_profile_payload(result, today.isoformat())
+        missing = _missing_onboarding_fields(normalized)
+        if complete_onboarding or not missing:
+            completed_at, dismissed_at = await run_in_threadpool(
+                journal.mark_onboarding_completed, int(time.time())
+            )
+        else:
+            completed_at, dismissed_at = await run_in_threadpool(journal.onboarding_state)
+
+        body = {
+            "ok": True,
+            "status": "saved",
+            **normalized,
+            "changed": result.get("changed") if isinstance(result.get("changed"), dict) else {},
+            "onboarding": _onboarding_summary(completed_at, dismissed_at, missing),
+            "supportsProfileWrite": True,
+            "sheetApiVersion": "v13",
+        }
+        if claimed and submission_id is not None:
+            await run_in_threadpool(journal.finish_profile_write, submission_id, "saved", body)
+            settled = True
+        return _json(body)
+    finally:
+        if claimed and not settled and submission_id is not None:
+            with suppress(Exception):
+                journal.finish_profile_write(submission_id, "uncertain")
+
+
+async def dismiss_onboarding(request: Request) -> JSONResponse:
+    _mutation(request, request.app.state.config)
+    journal = await _authorize(request, check_account=True)
+    completed_at, dismissed_at = await run_in_threadpool(journal.mark_onboarding_dismissed, int(time.time()))
+    return _json(
+        {
+            "ok": True,
+            "onboarding": {
+                "needsOnboarding": False,
+                "completed": completed_at is not None,
+                "dismissed": dismissed_at is not None,
+                "completedAt": completed_at,
+                "dismissedAt": dismissed_at,
+            },
+        }
+    )
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -622,6 +1274,9 @@ app = Starlette(
         Route("/api/session", sign_in, methods=["POST"]),
         Route("/api/session", sign_out, methods=["DELETE"]),
         Route("/api/catalog", catalog, methods=["GET"]),
+        Route("/api/profile", get_profile, methods=["GET"]),
+        Route("/api/profile", put_profile, methods=["PUT"]),
+        Route("/api/profile/onboarding-dismiss", dismiss_onboarding, methods=["POST"]),
         Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
         Route("/api/meals", submit_nutrition, methods=["POST"]),

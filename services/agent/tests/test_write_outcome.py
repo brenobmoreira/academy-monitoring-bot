@@ -294,13 +294,14 @@ def test_the_pre_write_list_is_closed():
     assert len(PROVEN_PRE_WRITE) == len(set(PROVEN_PRE_WRITE))
 
 
-def test_the_mutating_ops_are_the_six_of_the_spec():
+def test_the_mutating_ops_are_the_seven_of_the_spec():
     assert {
         "diary.upsert",
         "workout.upsert",
         "food.add",
         "food.copy",
         "measures.upsert",
+        "profile.upsert",
         "write.undo",
     } == MUTATING_OPS
 
@@ -378,6 +379,7 @@ WRITES = {
     "food.add": lambda c: c.add_food("2026-09-21", "Almoço", []),
     "food.copy": lambda c: c.copy_food("2026-09-20", "2026-09-21"),
     "measures.upsert": lambda c: c.upsert_measures("2026-09-21", {"hipCm": 98}),
+    "profile.upsert": lambda c: c.profile_upsert({"goals": {"waterL": 3.0}}),
     "write.undo": lambda c: c.undo("w1"),
 }
 

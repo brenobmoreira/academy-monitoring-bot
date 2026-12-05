@@ -133,7 +133,7 @@ test('rest timer uses Date.now() clock across background jump (visibilitychange/
   assert.ok(alertEl);
   assert.equal(alertEl.hidden, false);
   assert.equal(alertEl.getAttribute('role'), 'status');
-  assert.equal(alertEl.getAttribute('aria-live'), 'assertive');
+  assert.equal(alertEl.getAttribute('aria-live'), 'polite');
   assert.match(alertEl.querySelector('.rest-alert-text').textContent, /^Hora da próxima série!/);
   assert.equal(p.doc.getElementById('shape').classList.contains('is-rest-done'), true);
 
@@ -217,6 +217,7 @@ test('Ember rest-done visual alert clears on dismiss, next set edit, exercise sw
   assert.equal(shape.classList.contains('is-rest-done'), true);
   alertEl.querySelector('.rest-alert-dismiss').click();
   assert.equal(alertEl.hidden, true);
+  assert.equal(alertEl.querySelector('.rest-alert-text').textContent, '');
   assert.equal(shape.classList.contains('is-rest-done'), false);
 
   // 2) Clear when user enters next set
@@ -355,4 +356,113 @@ test('app.js exposes __shapeUpdateGuard reflecting active sends and notifying su
   assert.equal(guard.isBusy(), false);
   assert.equal(states.at(-1), false);
   unsub();
+});
+
+test('Wake Lock handles pending request across hidden -> visible transition and stopRest() cleanly (M3)', async () => {
+  const deferred = [];
+  const state = { requests: 0, releases: 0, sentinels: [] };
+  const wakeLock = {
+    request(type) {
+      state.requests++;
+      assert.equal(type, 'screen');
+      let resolveFn;
+      const promise = new Promise((resolve) => { resolveFn = resolve; });
+      const listeners = {};
+      const sentinel = {
+        released: false,
+        addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+        release() {
+          if (this.released) return Promise.resolve();
+          this.released = true;
+          state.releases++;
+          (listeners.release || []).forEach((fn) => fn());
+          return Promise.resolve();
+        },
+      };
+      state.sentinels.push(sentinel);
+      deferred.push(() => resolveFn(sentinel));
+      return promise;
+    },
+  };
+
+  const storage = storageWith({ 'shape-rest:wakelock:v1': 'on' });
+  const p = await boot({ loadAvatar: true, storage, navigator: { wakeLock } });
+
+  // 1) Start rest -> request #1 pending; hide -> show while still pending
+  p.doc.querySelectorAll('.card .rest-chip').find((b) => b.textContent === '60s').click();
+  assert.equal(state.requests, 1);
+
+  p.doc.hidden = true;
+  p.doc.dispatchEvent({ type: 'visibilitychange' });
+  p.doc.hidden = false;
+  p.doc.dispatchEvent({ type: 'visibilitychange' });
+
+  // Resolve stale request #1 -> must release sentinel #1 AND trigger re-acquire #2
+  deferred[0]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.sentinels[0].released, true, 'stale sentinel released');
+  assert.equal(state.requests, 2, 're-acquired after hidden -> visible');
+
+  // Resolve request #2 -> stays held while resting
+  deferred[1]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.sentinels[1].released, false);
+
+  // 2) Skip rest, start again (request #3 pending), then skip BEFORE request #3 resolves
+  p.doc.querySelector('.rest-skip').click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.sentinels[1].released, true);
+
+  p.doc.querySelectorAll('.card .rest-chip').find((b) => b.textContent === '60s').click();
+  assert.equal(state.requests, 3);
+  p.doc.querySelector('.rest-skip').click();
+
+  // Resolve request #3 after stopRest() -> immediately released, no new request
+  deferred[2]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.sentinels[2].released, true);
+  assert.equal(state.requests, 3);
+});
+
+test('background return suppresses beep/vibration when overdue > 15s, but keeps them when <= 15s (B2)', async () => {
+  // (a) Overdue by 10s (<= 15s): beep + vibrate + visual alert
+  let now = 200000;
+  const audioOnTime = makeFakeAudio();
+  const vibOnTime = [];
+  const p1 = await boot({
+    loadAvatar: true,
+    navigator: { vibrate: (pattern) => vibOnTime.push(Array.from(pattern)) },
+    globals: { AudioContext: audioOnTime.FakeAudioContext, __shapeNow: () => now },
+  });
+  p1.doc.querySelectorAll('.card .rest-chip').find((b) => b.textContent === '60s').click();
+  p1.doc.hidden = true;
+  p1.doc.dispatchEvent({ type: 'visibilitychange' });
+  now += 70000; // 10s overdue
+  p1.doc.hidden = false;
+  p1.doc.dispatchEvent({ type: 'visibilitychange' });
+
+  assert.equal(p1.doc.getElementById('rest-alert').hidden, false);
+  assert.equal(audioOnTime.events.oscillators.length, 2, 'beep plays when overdue <= 15s');
+  assert.equal(vibOnTime.length, 1, 'vibrate fires when overdue <= 15s');
+
+  // (b) Overdue by 20s (> 15s): visual alert stays, beep & vibrate suppressed
+  let nowLate = 300000;
+  const audioLate = makeFakeAudio();
+  const vibLate = [];
+  const p2 = await boot({
+    loadAvatar: true,
+    navigator: { vibrate: (pattern) => vibLate.push(Array.from(pattern)) },
+    globals: { AudioContext: audioLate.FakeAudioContext, __shapeNow: () => nowLate },
+  });
+  p2.doc.querySelectorAll('.card .rest-chip').find((b) => b.textContent === '60s').click();
+  p2.doc.hidden = true;
+  p2.doc.dispatchEvent({ type: 'visibilitychange' });
+  nowLate += 80000; // 20s overdue (> 15s)
+  p2.doc.hidden = false;
+  p2.doc.dispatchEvent({ type: 'visibilitychange' });
+
+  assert.equal(p2.doc.getElementById('rest-alert').hidden, false);
+  assert.equal(p2.doc.getElementById('shape').classList.contains('is-rest-done'), true);
+  assert.equal(audioLate.events.oscillators.length, 0, 'beep suppressed when overdue > 15s');
+  assert.equal(vibLate.length, 0, 'vibrate suppressed when overdue > 15s');
 });

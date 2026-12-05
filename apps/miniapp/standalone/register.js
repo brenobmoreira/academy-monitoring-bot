@@ -39,11 +39,16 @@
 
   var registration = null;
   var dismissedWorker = null;
+  var requestedWorker = null;
   var watchedWorkers = typeof WeakSet === 'function' ? new WeakSet() : null;
   var updateState = 'idle'; // 'idle' | 'waiting_send' | 'updating'
   var updateRequested = false;
+  var pendingReload = false;
   var reloading = false;
   var unsubscribeGuard = null;
+  var hadInitialController = Boolean(
+    window.isSecureContext && 'serviceWorker' in navigator && navigator.serviceWorker && navigator.serviceWorker.controller
+  );
 
   function getGuard() {
     var g = window.__shapeUpdateGuard;
@@ -72,9 +77,24 @@
     return hasActive ? candidate : null;
   }
 
+  function performReloadOnce() {
+    if (reloading) return;
+    if (isAppBusy()) {
+      pendingReload = true;
+      subscribeUntilIdle();
+      render();
+      return;
+    }
+    pendingReload = false;
+    reloading = true;
+    clearGuardSubscription();
+    location.reload();
+  }
+
   function triggerSkipWaiting() {
     var waiting = getWaitingWorker();
     if (!waiting) {
+      requestedWorker = null;
       updateState = 'idle';
       updateRequested = false;
       clearGuardSubscription();
@@ -88,12 +108,15 @@
       return;
     }
     clearGuardSubscription();
+    requestedWorker = waiting;
+    watchInstallingWorker(waiting);
     updateState = 'updating';
     updateRequested = true;
     render();
     try {
       waiting.postMessage({ type: 'SKIP_WAITING' });
     } catch (e) {
+      requestedWorker = null;
       updateState = 'idle';
       updateRequested = false;
       render();
@@ -105,14 +128,20 @@
     var g = getGuard();
     if (!g || typeof g.subscribe !== 'function') return;
     unsubscribeGuard = g.subscribe(function (busy) {
-      if (busy || updateState !== 'waiting_send') return;
+      if (busy) return;
+      if (pendingReload) {
+        clearGuardSubscription();
+        performReloadOnce();
+        return;
+      }
+      if (updateState !== 'waiting_send') return;
       clearGuardSubscription();
       triggerSkipWaiting();
     });
   }
 
   updateBtn.addEventListener('click', function () {
-    if (updateState === 'updating' || updateState === 'waiting_send') return;
+    if (pendingReload || updateState === 'updating' || updateState === 'waiting_send') return;
     if (!getWaitingWorker()) {
       render();
       return;
@@ -127,8 +156,10 @@
   });
 
   dismissBtn.addEventListener('click', function () {
+    if (pendingReload || updateState === 'updating') return;
     var waiting = getWaitingWorker();
     if (waiting) dismissedWorker = waiting;
+    requestedWorker = null;
     updateState = 'idle';
     updateRequested = false;
     clearGuardSubscription();
@@ -136,24 +167,34 @@
   });
 
   function render() {
+    if (updateState === 'updating' && requestedWorker && requestedWorker.state === 'redundant') {
+      requestedWorker = null;
+      updateState = 'idle';
+      updateRequested = false;
+    }
+
     var waiting = getWaitingWorker();
     if (waiting && waiting !== dismissedWorker && waiting.state === 'redundant') {
       waiting = null;
     }
-    if (!waiting) {
-      if (updateState !== 'idle') {
-        updateState = 'idle';
-        updateRequested = false;
-        clearGuardSubscription();
-      }
+    // Never reset an in-progress activation ('updating') when registration.waiting becomes null
+    // as the worker transitions to 'activating'/'activated' before controllerchange arrives.
+    if (!waiting && updateState === 'waiting_send') {
+      updateState = 'idle';
+      updateRequested = false;
+      clearGuardSubscription();
     }
-    var showUpdate = !!(waiting && waiting !== dismissedWorker);
+
+    var isUpdating = updateState === 'updating';
+    var showUpdate = pendingReload || isUpdating || !!(waiting && waiting !== dismissedWorker);
     var messages = [];
     if (navigator.onLine === false) messages.push('Sem conexão.');
-    if (showUpdate) {
+    if (pendingReload) {
+      messages.push('Aguardando envio terminar…');
+    } else if (showUpdate) {
       if (updateState === 'waiting_send') {
         messages.push('Aguardando envio terminar…');
-      } else if (updateState === 'updating') {
+      } else if (isUpdating) {
         messages.push('Atualizando o Shape…');
       } else {
         messages.push('Nova versão disponível.');
@@ -165,12 +206,12 @@
     actionsEl.hidden = !showUpdate;
 
     if (showUpdate) {
-      if (updateState === 'waiting_send') {
+      if (pendingReload || updateState === 'waiting_send') {
         updateBtn.disabled = true;
         updateBtn.textContent = 'Aguardando…';
         updateBtn.setAttribute('aria-busy', 'true');
-        dismissBtn.hidden = false;
-      } else if (updateState === 'updating') {
+        dismissBtn.hidden = pendingReload;
+      } else if (isUpdating) {
         updateBtn.disabled = true;
         updateBtn.textContent = 'Atualizando…';
         updateBtn.setAttribute('aria-busy', 'true');
@@ -191,7 +232,8 @@
       watchedWorkers.add(worker);
     }
     worker.addEventListener('statechange', function () {
-      if (worker.state === 'redundant' && updateState === 'updating') {
+      if (worker === requestedWorker && worker.state === 'redundant' && updateState === 'updating') {
+        requestedWorker = null;
         updateState = 'idle';
         updateRequested = false;
       }
@@ -207,9 +249,9 @@
 
   if (typeof navigator.serviceWorker.addEventListener === 'function') {
     navigator.serviceWorker.addEventListener('controllerchange', function () {
-      if (!updateRequested || reloading) return;
-      reloading = true;
-      location.reload();
+      if (reloading) return;
+      if (!updateRequested && !hadInitialController) return;
+      performReloadOnce();
     });
   }
 

@@ -161,12 +161,15 @@
   var restStorageKey = 'shape-standalone:rest:v1';
   var REST_SOUND_KEY = 'shape-rest:sound:v1';
   var REST_WAKELOCK_KEY = 'shape-rest:wakelock:v1';
+  var REST_STALE_ALERT_MS = 15000;
   var restPageSuspended = false;
   var restCachedAccount = false;
   var restWriteFailed = false;
   var restAudioCtx = null;
   var restWakeLock = null;
   var restWakeLockPending = false;
+  var restWakeLockGen = 0;
+  var restWakeLockReacquire = false;
 
   function readRestPref(key, fallback) {
     if (!storage) return fallback;
@@ -372,7 +375,7 @@
 
   function ensureRestAlert() {
     if (rest.alertEl || !els.tabBar || !els.tabBar.parentNode) return rest.alertEl;
-    var textEl = h('span', { class: 'rest-alert-text', text: 'Hora da próxima série!' });
+    var textEl = h('span', { class: 'rest-alert-text', text: '' });
     var dismissBtn = h('button', {
       type: 'button',
       class: 'rest-alert-dismiss',
@@ -384,7 +387,7 @@
       class: 'rest-alert',
       id: 'rest-alert',
       role: 'status',
-      'aria-live': 'assertive',
+      'aria-live': 'polite',
       hidden: true,
     }, textEl, dismissBtn);
     alertEl.hidden = true;
@@ -402,8 +405,9 @@
       els.shape.parentNode.classList.add('is-rest-done');
     }
     if (alertEl && rest.alertTextEl) {
-      rest.alertTextEl.textContent = 'Hora da próxima série!' + (label ? ' · ' + label : '');
       alertEl.hidden = false;
+      rest.alertTextEl.textContent = '';
+      rest.alertTextEl.textContent = 'Hora da próxima série!' + (label ? ' · ' + label : '');
     }
   }
 
@@ -415,6 +419,7 @@
       els.shape.parentNode.classList.remove('is-rest-done');
     }
     if (rest.alertEl) rest.alertEl.hidden = true;
+    if (rest.alertTextEl) rest.alertTextEl.textContent = '';
   }
 
   function getRestAudioContext() {
@@ -489,6 +494,8 @@
   }
 
   function releaseRestWakeLock() {
+    restWakeLockGen++;
+    restWakeLockReacquire = false;
     var sentinel = restWakeLock;
     restWakeLock = null;
     if (sentinel && typeof sentinel.release === 'function') {
@@ -500,21 +507,32 @@
   }
 
   function acquireRestWakeLock() {
-    if (!rest.active || !restWakeLockEnabled || !supportsWakeLock() || document.hidden || restWakeLock || restWakeLockPending) return;
+    if (!rest.active || !restWakeLockEnabled || !supportsWakeLock() || document.hidden || restWakeLock) return;
+    if (restWakeLockPending) {
+      restWakeLockReacquire = true;
+      return;
+    }
+    var gen = ++restWakeLockGen;
     restWakeLockPending = true;
+    restWakeLockReacquire = false;
     try {
       Promise.resolve(navigator.wakeLock.request('screen')).then(function (sentinel) {
         restWakeLockPending = false;
-        if (!sentinel) return;
-        if (!rest.active || !restWakeLockEnabled || document.hidden) {
-          if (typeof sentinel.release === 'function') {
+        var stale = gen !== restWakeLockGen || !rest.active || !restWakeLockEnabled || document.hidden;
+        if (stale) {
+          if (sentinel && typeof sentinel.release === 'function') {
             try {
               var p = sentinel.release();
               if (p && typeof p.catch === 'function') p.catch(function () {});
             } catch (e) { /* ignore */ }
           }
+          if (restWakeLockReacquire && rest.active && restWakeLockEnabled && !document.hidden && !restWakeLock) {
+            restWakeLockReacquire = false;
+            acquireRestWakeLock();
+          }
           return;
         }
+        if (!sentinel) return;
         restWakeLock = sentinel;
         if (typeof sentinel.addEventListener === 'function') {
           sentinel.addEventListener('release', function () {
@@ -523,6 +541,10 @@
         }
       }).catch(function () {
         restWakeLockPending = false;
+        if (gen !== restWakeLockGen && restWakeLockReacquire && rest.active && restWakeLockEnabled && !document.hidden && !restWakeLock) {
+          restWakeLockReacquire = false;
+          acquireRestWakeLock();
+        }
       });
     } catch (e) {
       restWakeLockPending = false;
@@ -694,9 +716,10 @@
     }
   }
 
-  function finishRest() {
+  function finishRest(overdueMs) {
     if (!rest.active || rest.completed) return;
     var label = rest.label;
+    var lateMs = typeof overdueMs === 'number' ? overdueMs : Math.max(0, nowMs() - rest.endAt);
     rest.completed = true;
     rest.active = false;
     writeRestSnapshot(null);
@@ -706,9 +729,11 @@
     if (els.restBar) els.restBar.hidden = true;
     syncForm();
     syncProgress();
-    playRestBeep();
-    vibrateRestDone();
-    haptic('success');
+    if (lateMs <= REST_STALE_ALERT_MS) {
+      playRestBeep();
+      vibrateRestDone();
+      haptic('success');
+    }
     say('happy', 'Descanso acabou! Próxima série' + (label ? ' de ' + label : '') + '.');
     showRestAlert(label);
     if (Avatar && Avatar.pulse) Avatar.pulse('full');
@@ -795,7 +820,7 @@
     var maxMs = C.REST_LIMITS.MAX * 1000;
     var nextRem = Math.min(maxMs, (rest.endAt - now) + deltaSec * 1000);
     if (nextRem <= 0) {
-      finishRest();
+      finishRest(0);
       return;
     }
     rest.endAt = now + nextRem;

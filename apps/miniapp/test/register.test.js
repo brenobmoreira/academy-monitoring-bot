@@ -144,14 +144,10 @@ test('indica perda de conexão mesmo sem suporte a service worker', async () => 
   assert.equal(env.actionsEl().hidden, true);
 });
 
-test('clicar em Atualizar agora envia SKIP_WAITING e recarrega uma única vez no controllerchange', async () => {
+test('clicar em Atualizar agora sobrevive a activating/statechange/pageshow/online e recarrega uma única vez no controllerchange (A1)', async () => {
   const waiting = makeWorker('installed');
   const registration = Object.assign(new EventTarget(), { active: makeWorker('activated'), waiting });
   const env = await load(registration, { controller: registration.active });
-
-  // Spontaneous controllerchange before user asks must NOT reload.
-  env.swContainer.dispatchEvent(new Event('controllerchange'));
-  assert.equal(env.reloadCount, 0);
 
   env.updateBtn().click();
   assert.deepEqual(waiting.messages, [{ type: 'SKIP_WAITING' }]);
@@ -159,6 +155,16 @@ test('clicar em Atualizar agora envia SKIP_WAITING e recarrega uma única vez no
   assert.equal(env.updateBtn().textContent, 'Atualizando…');
   assert.equal(env.updateBtn().getAttribute('aria-busy'), 'true');
   assert.equal(env.dismissBtn().hidden, true);
+
+  // Ciclo de vida real do SW após SKIP_WAITING: waiting vira null e worker entra em activating.
+  registration.waiting = null;
+  waiting.state = 'activating';
+  waiting.dispatchEvent(new Event('statechange'));
+  env.window.dispatchEvent(new Event('pageshow'));
+  env.window.dispatchEvent(new Event('online'));
+  assert.equal(env.banner.hidden, false);
+  assert.equal(env.updateBtn().textContent, 'Atualizando…');
+  assert.equal(env.reloadCount, 0);
 
   // Clicking again while updating is ignored.
   env.updateBtn().click();
@@ -168,6 +174,76 @@ test('clicar em Atualizar agora envia SKIP_WAITING e recarrega uma única vez no
   env.swContainer.dispatchEvent(new Event('controllerchange'));
   env.swContainer.dispatchEvent(new Event('controllerchange'));
   assert.equal(env.reloadCount, 1);
+});
+
+test('recheca isAppBusy() no controllerchange e adia reload até o envio terminar (M1)', async () => {
+  let busy = false;
+  const listeners = new Set();
+  const guard = {
+    isBusy: () => busy,
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+  const waiting = makeWorker('installed');
+  const registration = Object.assign(new EventTarget(), { active: makeWorker('activated'), waiting });
+  const env = await load(registration, { controller: registration.active, guard });
+
+  env.updateBtn().click();
+  assert.deepEqual(waiting.messages, [{ type: 'SKIP_WAITING' }]);
+
+  // Usuário inicia um envio entre SKIP_WAITING e controllerchange.
+  busy = true;
+  registration.waiting = null;
+  waiting.state = 'activating';
+  waiting.dispatchEvent(new Event('statechange'));
+  env.swContainer.dispatchEvent(new Event('controllerchange'));
+
+  assert.equal(env.reloadCount, 0, 'não recarrega enquanto envio está ativo');
+  assert.match(env.text(), /Aguardando envio terminar/);
+  assert.equal(env.dismissBtn().hidden, true);
+
+  // Assim que fica idle, recarrega uma única vez.
+  busy = false;
+  for (const fn of [...listeners]) fn(false);
+  assert.equal(env.reloadCount, 1);
+  for (const fn of [...listeners]) fn(false);
+  assert.equal(env.reloadCount, 1);
+});
+
+test('primeira instalação sem controller inicial não recarrega no controllerchange; segunda aba controlada recarrega com segurança (M2)', async () => {
+  // (a) Primeira instalação: controller inicial null -> controllerchange NÃO recarrega.
+  const firstReg = Object.assign(new EventTarget(), { active: null, waiting: null });
+  const firstEnv = await load(firstReg, { controller: null });
+  firstEnv.swContainer.dispatchEvent(new Event('controllerchange'));
+  assert.equal(firstEnv.reloadCount, 0);
+
+  // (b1) Segunda aba ociosa (controller inicial presente): recarrega sem clique local.
+  const tabBReg = Object.assign(new EventTarget(), { active: makeWorker('activated'), waiting: null });
+  const tabBIdle = await load(tabBReg, { controller: tabBReg.active });
+  tabBIdle.swContainer.dispatchEvent(new Event('controllerchange'));
+  assert.equal(tabBIdle.reloadCount, 1);
+
+  // (b2) Segunda aba ocupada (busy): adia reload até o envio terminar.
+  let busy = true;
+  const listeners = new Set();
+  const guard = {
+    isBusy: () => busy,
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+  const tabBBusyReg = Object.assign(new EventTarget(), { active: makeWorker('activated'), waiting: null });
+  const tabBBusy = await load(tabBBusyReg, { controller: tabBBusyReg.active, guard });
+  tabBBusy.swContainer.dispatchEvent(new Event('controllerchange'));
+  assert.equal(tabBBusy.reloadCount, 0);
+  assert.match(tabBBusy.text(), /Aguardando envio terminar/);
+
+  busy = false;
+  for (const fn of [...listeners]) fn(false);
+  assert.equal(tabBBusy.reloadCount, 1);
 });
 
 test('proteção contra envio ativo adia SKIP_WAITING até o envio terminar e retoma automaticamente', async () => {

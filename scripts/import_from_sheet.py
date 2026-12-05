@@ -630,12 +630,12 @@ def import_snapshot(
         # deterministic daily summary meal from Sheet4 diary.range totals (kcal/protein/carbs/fat).
         raw_meals = day.get("meals")
         detailed_meals = [
-            meal
-            for meal in (raw_meals if isinstance(raw_meals, list) else [])
+            (idx, meal)
+            for idx, meal in enumerate(raw_meals if isinstance(raw_meals, list) else [])
             if isinstance(meal, dict) and isinstance(meal.get("items"), list) and meal["items"]
         ]
         if detailed_meals:
-            for idx, meal in enumerate(detailed_meals):
+            for idx, meal in detailed_meals:
                 mname = meal.get("meal") or meal.get("name") or "Outro"
                 mitems = meal["items"]
                 m_payload = {"date": dstr, "meal": str(mname), "items": mitems}

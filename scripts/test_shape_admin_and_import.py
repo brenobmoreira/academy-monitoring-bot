@@ -680,3 +680,37 @@ def test_import_real_sheet4_diary_range_daily_totals_without_meals(tmp_path):
     assert conflict["conflicts"] == 1
     assert conflict["conflict_details"][0]["kind"] == "food"
     assert store.export_user_data(user.id)["meals"][0]["kcal"] == 2350.5
+
+
+def test_import_detailed_meals_preserves_original_index(tmp_path: Path) -> None:
+    db_path = tmp_path / "shape.sqlite3"
+    store = SqliteShapeStore(db_path, session_pepper="p" * 32)
+    user = store.create_user("luan", "Luan", "secret-luan-12345")
+
+    snapshot = {
+        "diary": {
+            "days": [
+                {
+                    "date": "2026-10-19",
+                    "meals": [
+                        {"meal": "Café", "items": []},
+                        {
+                            "meal": "Almoço",
+                            "items": [{"description": "Prato feito", "kcal": 650, "protein": 45}],
+                        },
+                    ],
+                }
+            ]
+        },
+        "workouts": {"rows": []},
+    }
+
+    res = import_from_sheet["import_snapshot"](store, "luan", snapshot, dry_run=False)
+    assert res["conflicts"] == 0
+    assert res["counts"]["meals"] == 1
+    assert res["inserted"] == 1
+
+    expected_sub_id = import_from_sheet["_deterministic_id"]("meal", user.id, "2026-10-19:1:Almoço")
+    dump = store.export_user_data(user.id)
+    assert len(dump["meals"]) == 1
+    assert dump["meals"][0]["submission_id"] == expected_sub_id

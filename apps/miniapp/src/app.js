@@ -5836,6 +5836,9 @@
     if (nutritionState === 'ready') {
       nutritionState = 'idle';
     }
+    if (standalone && account && navigator.onLine === false) {
+      return Promise.resolve({ ok: false, stale: false, status: 0, code: 'offline', message: 'offline' });
+    }
     return Promise.resolve({ ok: true, stale: false });
   }
 

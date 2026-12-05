@@ -1058,10 +1058,20 @@ test('10. Custom food mutation followed by 503 on nutrition catalog shows warnin
   const retryBtn = p.doc.getElementById('p5-retry-nutrition-reload');
   assert.ok(retryBtn, 'retry nutrition catalog button is visible');
 
-  // Click retry -> only GET /api/catalog?include=nutrition runs, POST does NOT repeat
+  // If offline when tapping retry, keep warning and retry button available without claiming updated
+  const nutGetsBeforeOfflineRetry = nutGetCount;
+  p.ctx.navigator.onLine = false;
+  retryBtn.click();
+  await flush();
+  assert.equal(nutGetCount, nutGetsBeforeOfflineRetry, 'no network GET while offline');
+  assert.ok(p.doc.getElementById('p5-retry-nutrition-reload'), 'retry button remains available while offline');
+  assert.doesNotMatch(p.view.textContent, /Catálogo de alimentos atualizado!/, 'never claims updated while offline');
+
+  // Back online -> click retry -> only GET /api/catalog?include=nutrition runs, POST does NOT repeat
+  p.ctx.navigator.onLine = true;
   const nutGetsBeforeRetry = nutGetCount;
   nutritionStatus = 200;
-  retryBtn.click();
+  p.doc.getElementById('p5-retry-nutrition-reload').click();
   await flush();
 
   assert.equal(postCount, 1, 'POST was NOT repeated on catalog reload retry');

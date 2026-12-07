@@ -890,3 +890,110 @@ test('Graceful degradation in modal when canvas 2D context is unavailable', () =
   assert.equal(primary.disabled, true, 'export button should be disabled without 2d context');
   env.ctx.ShapeShareCard.closeShareModal();
 });
+
+test('Strict privacy blocks free-text league/session/handle/filename/share metadata leaks', async () => {
+  const leagueModel = ShareCard.buildStreakCardModel({
+    source: 'league',
+    leagueName: 'BF 20% | proteína 150 g',
+    month: '2026-12',
+    rank: 1,
+    points: 300,
+    workoutsCount: 12,
+    handle: 'luan_80kg',
+    displayName: 'Peso 78',
+  });
+  assert.equal(leagueModel.subtitle, 'Liga mensal · Dezembro 2026');
+  assert.equal(leagueModel.footerLeft, '@shape');
+  assert.equal(leagueModel.filename, 'shape-liga-2026-12.png');
+  assert.equal(leagueModel.shareTitle, 'Shape · Card da liga');
+  const leagueCanvas = makeMockCanvas();
+  const lr = ShareCard.renderCardToCanvas(leagueCanvas, leagueModel);
+  assert.equal(lr.ok, true);
+  const leagueRendered = leagueCanvas.texts.join(' | ');
+  for (const leaked of ['BF', '20%', 'proteína', '150', '80kg', '78']) {
+    assert.ok(!leagueRendered.toLowerCase().includes(leaked.toLowerCase()),
+      `League PNG leaked "${leaked}": ${leagueRendered}`);
+  }
+
+  const workoutModel = ShareCard.buildWorkoutCardModel({
+    session: 'Supino 80 kg',
+    validSets: 12,
+    exercisesCount: 4,
+    handle: 'kcal2200',
+  });
+  assert.equal(workoutModel.title, 'Treino feito.');
+  assert.equal(workoutModel.footerLeft, '@shape');
+  assert.equal(workoutModel.filename, 'shape-treino-card.png');
+  assert.equal(workoutModel.shareTitle, 'Shape · Card de treino');
+
+  const shared = [];
+  const blob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+  await ShareCard.shareOrDownloadPng(blob, 'supino-80-kg.png', {
+    title: 'Supino 80 kg',
+    text: 'BF 20% | proteína 150 g',
+    navigator: {
+      canShare: () => true,
+      share: async (d) => { shared.push(d); },
+    },
+  });
+  assert.equal(shared.length, 1);
+  assert.equal(shared[0].files[0].name, 'shape-card.png');
+  assert.equal(shared[0].title, 'Shape');
+  assert.equal(shared[0].text, undefined);
+});
+
+test('Stale Web Share rejection after modal close or logout never triggers fallback download', async () => {
+  let rejectShare;
+  const env = bootShareApp({
+    fetch: async () => jsonRes(404, {}),
+  });
+  const pendingNav = {
+    canShare: () => true,
+    share: () => new Promise((_, reject) => { rejectShare = reject; }),
+  };
+  const model = env.ctx.ShapeShareCard.buildWorkoutCardModel({
+    session: 'Push A',
+    date: '2026-12-06',
+    validSets: 12,
+    exercisesCount: 4,
+    handle: 'luan',
+  });
+  env.ctx.ShapeShareCard.openShareModal(model, { navigator: pendingNav });
+  env.doc.getElementById('sc-share-primary').click();
+  await flush(6);
+  assert.equal(typeof rejectShare, 'function', 'expected pending navigator.share call');
+
+  // Close modal / reset session before Web Share rejects
+  env.ctx.ShapeShareCard.reset();
+  rejectShare(new Error('Network/share failure after close'));
+  await flush(10);
+
+  assert.equal(env.downloads.length, 0, 'fallback download must NOT fire after modal closed/reset');
+  assert.equal(env.revokedUrls.length, 0, 'no object URL should be created for stale export');
+});
+
+test('Invalid, empty, or malformed models (metrics: [null], 0-set workout) are rejected safely before opening modal', () => {
+  const emptyWorkout = ShareCard.buildWorkoutCardModel({});
+  assert.equal(emptyWorkout.exportable, false);
+  assert.ok(!JSON.stringify(emptyWorkout).includes('100%'), '0-set workout must not claim 100% complete');
+
+  const canvas = makeMockCanvas();
+  assert.equal(ShareCard.renderCardToCanvas(canvas, null).ok, false);
+  assert.equal(ShareCard.renderCardToCanvas(canvas, emptyWorkout).ok, false);
+  assert.equal(ShareCard.renderCardToCanvas(canvas, { title: 'Teste', metrics: [null] }).ok, false);
+
+  // Mixed array with null + valid metric safely skips null without throwing
+  const partialRes = ShareCard.renderCardToCanvas(canvas, {
+    title: 'Treino feito.',
+    metrics: [null, { label: 'SÉRIES VÁLIDAS', value: '8', accent: true }],
+  });
+  assert.equal(partialRes.ok, true);
+
+  // openShareModal rejects invalid/incomplete models BEFORE attaching DOM or breaking focus
+  const env = bootShareApp({ fetch: async () => jsonRes(404, {}) });
+  assert.equal(env.ctx.ShapeShareCard.openShareModal(null), null);
+  assert.equal(env.ctx.ShapeShareCard.openShareModal(emptyWorkout), null);
+  assert.equal(env.ctx.ShapeShareCard.openShareModal({ title: 'Teste', metrics: [null] }), null);
+  assert.equal(env.doc.getElementById('share-card-modal'), null, 'no modal attached for invalid model');
+  assert.equal(env.ctx.ShapeShareCard.isOpen(), false);
+});

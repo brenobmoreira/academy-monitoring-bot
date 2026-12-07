@@ -68,8 +68,19 @@
   var SANS_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
   var MONO_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 
-  // Pattern blocking absolute body weight, measurements, calories, macros or absolute kg loads
-  var PRIVATE_METRIC_RE = /\b\d+(?:[.,]\d+)?\s*(?:kg|kgs|quilos?|cm|kcal|calorias?|g\s*(?:prot|carb|gord|fat|fibra)|%\s*(?:bf|gordura))\b/i;
+  // Strip accents for reliable privacy pattern matching (e.g. "proteína" -> "proteina")
+  function foldAscii(str) {
+    var s = String(str || '');
+    if (typeof s.normalize === 'function') {
+      s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    }
+    return s;
+  }
+
+  // Patterns blocking body weight, measurements, body fat %, calories, macros, or absolute loads
+  var PRIVATE_UNIT_RE = /\d+(?:[.,]\d+)?\s*(?:%|kg|kgs|quilos?|lb|lbs|libras?|cm|mm|kcal|cal|calorias?|gr?|gramas?|mg|ml)(?=$|[^a-z])|\d+(?:[.,]\d+)?\s*%/i;
+  var PRIVATE_KEYWORD_RE = /(?:^|[^a-z])(?:bf|body\s*fat|gordura|imc|bmi|peso|massa\s*(?:magra|gorda|corporal|muscular)|cintura|quadril|abdom(?:en|inal)?|torax|kcal|calorias?|proteinas?|carbos?|carboidratos?|macros?|fibras?|kgs?|quilos?|lbs?|libras?|gramas?)(?=$|[^a-z])/i;
+  var LARGE_NUMBER_RE = /(?:^|[^a-z0-9])\d{2,}(?:[.,]\d+)?(?=$|[^a-z0-9])/i;
 
   function cleanStr(raw, maxLen) {
     var s = String(raw === null || raw === undefined ? '' : raw).replace(/\s+/g, ' ').trim();
@@ -80,9 +91,18 @@
     return s;
   }
 
-  function sanitizeSafeText(raw, fallback, maxLen) {
+  function hasPrivateMetricText(raw, opts) {
+    var folded = foldAscii(raw);
+    if (!folded) return false;
+    if (PRIVATE_UNIT_RE.test(folded)) return true;
+    if (PRIVATE_KEYWORD_RE.test(folded)) return true;
+    if (opts && opts.blockLargeNumbers && LARGE_NUMBER_RE.test(folded)) return true;
+    return false;
+  }
+
+  function sanitizeSafeText(raw, fallback, maxLen, opts) {
     var s = cleanStr(raw, maxLen || 90);
-    if (!s || PRIVATE_METRIC_RE.test(s)) return fallback || '';
+    if (!s || hasPrivateMetricText(s, opts)) return fallback || '';
     return s;
   }
 
@@ -112,15 +132,25 @@
   }
 
   function formatHandle(handle, displayName) {
-    var rawHandle = cleanStr(handle, 32);
+    var rawHandle = sanitizeSafeText(handle, '', 32, { blockLargeNumbers: true });
     if (rawHandle) {
       if (rawHandle.charAt(0) === '@') return rawHandle;
       if (!/\s/.test(rawHandle)) return '@' + rawHandle;
       return rawHandle;
     }
-    var rawName = cleanStr(displayName, 32);
+    var rawName = sanitizeSafeText(displayName, '', 32, { blockLargeNumbers: true });
     if (rawName) return rawName;
     return '@shape';
+  }
+
+  function safeIsoDateToken(raw) {
+    var m = /^(\d{4}-\d{2}-\d{2})$/.exec(String(raw || '').trim());
+    return m ? m[1] : '';
+  }
+
+  function safeMonthToken(raw) {
+    var m = /^(\d{4}-\d{2})$/.exec(String(raw || '').trim());
+    return m ? m[1] : '';
   }
 
   function safeFilenameSlug(raw) {
@@ -142,9 +172,10 @@
 
   function buildWorkoutCardModel(input) {
     var src = (input && typeof input === 'object') ? input : {};
-    var sessionRaw = cleanStr(src.session, 28);
+    var sessionRaw = sanitizeSafeText(src.session, '', 28, { blockLargeNumbers: true });
     var title = sessionRaw ? (sessionRaw + ' feito.') : 'Treino feito.';
-    var dateStr = formatCardDate(src.date);
+    var dateToken = safeIsoDateToken(src.date);
+    var dateStr = formatCardDate(dateToken);
 
     // Unique muscle groups preserving order
     var rawGroups = [];
@@ -162,7 +193,7 @@
     var seen = {};
     var groups = [];
     rawGroups.forEach(function (g) {
-      var clean = sanitizeSafeText(g, '', 24);
+      var clean = sanitizeSafeText(g, '', 24, { blockLargeNumbers: true });
       var key = clean.toLowerCase();
       if (clean && !seen[key]) {
         seen[key] = true;
@@ -191,17 +222,20 @@
 
     var prCount = safeInt(src.prCount, 0);
     var streakDays = safeInt(src.streakDays, 0);
-    var complete = src.complete !== false;
+    var hasWorkoutData = validSets > 0 || exercisesCount > 0;
+    var complete = hasWorkoutData && src.complete !== false;
 
     var metric1 = { label: 'SÉRIES VÁLIDAS', value: String(validSets), accent: true };
     var metric2 = prCount > 0
       ? { label: 'NOVOS RECORDES', value: prCount + (prCount === 1 ? ' PR' : ' PRs'), accent: false }
       : { label: 'EXERCÍCIOS', value: String(exercisesCount), accent: false };
-    var metric3 = streakDays > 0
-      ? { label: 'SEQUÊNCIA', value: streakDays + 'd', accent: false }
-      : (complete
-        ? { label: 'CONCLUÍDO', value: '100%', accent: false }
-        : { label: 'BLOCOS', value: String(Math.max(1, groups.length || exercisesCount || 1)), accent: false });
+    var metric3 = !hasWorkoutData
+      ? { label: 'STATUS', value: '—', accent: false }
+      : (streakDays > 0
+        ? { label: 'SEQUÊNCIA', value: streakDays + 'd', accent: false }
+        : (complete
+          ? { label: 'CONCLUÍDO', value: '100%', accent: false }
+          : { label: 'BLOCOS', value: String(Math.max(1, groups.length || exercisesCount || 1)), accent: false }));
 
     var defaultHighlight = prCount > 0
       ? (prCount === 1
@@ -211,12 +245,15 @@
     var highlight = sanitizeSafeText(src.highlight || src.prHighlight, defaultHighlight, 96);
 
     var footerLeft = formatHandle(src.handle || src.account, src.displayName);
-    var progress = src.progress !== undefined
-      ? clamp01(src.progress)
-      : (complete ? 1 : (validSets > 0 ? 0.78 : 0.5));
+    var progress = !hasWorkoutData
+      ? 0
+      : (src.progress !== undefined
+        ? clamp01(src.progress)
+        : (complete ? 1 : (validSets > 0 ? 0.78 : 0.5)));
 
     return {
       kind: 'workout',
+      exportable: hasWorkoutData,
       eyebrowLeft: 'SHAPE · SHAPING',
       eyebrowRight: dateStr,
       title: title,
@@ -226,7 +263,9 @@
       footerLeft: footerLeft,
       footerRight: 'shape.app',
       progress: progress,
-      filename: 'shape-treino-' + safeFilenameSlug(src.date || sessionRaw || 'card') + '.png',
+      filename: 'shape-treino-' + safeFilenameSlug(dateToken || 'card') + '.png',
+      shareTitle: 'Shape · Card de treino',
+      shareText: 'Treino registrado no Shape.',
     };
   }
 
@@ -236,10 +275,12 @@
     var footerLeft = formatHandle(src.handle || src.account, src.displayName);
 
     if (isLeague) {
-      var leagueName = sanitizeSafeText(src.leagueName, 'Liga', 32);
-      var monthUpper = formatSeasonMonth(src.month, false);
-      var monthTitle = formatSeasonMonth(src.month, true);
-      var eyebrowRight = monthUpper || formatCardDate(src.date);
+      var leagueName = sanitizeSafeText(src.leagueName, 'Liga mensal', 32, { blockLargeNumbers: true });
+      var monthToken = safeMonthToken(src.month);
+      var dateToken = safeIsoDateToken(src.date);
+      var monthUpper = formatSeasonMonth(monthToken, false);
+      var monthTitle = formatSeasonMonth(monthToken, true);
+      var eyebrowRight = monthUpper || formatCardDate(dateToken);
       var rank = safeInt(src.rank, 0);
       var points = safeInt(src.points, 0);
       var hasWorkouts = src.workoutsCount !== undefined && src.workoutsCount !== null;
@@ -282,6 +323,7 @@
       return {
         kind: 'streak',
         source: 'league',
+        exportable: true,
         eyebrowLeft: 'SHAPE · SHAPING',
         eyebrowRight: eyebrowRight,
         title: leagueTitle,
@@ -291,7 +333,9 @@
         footerLeft: footerLeft,
         footerRight: 'shape.app',
         progress: leagueProgress,
-        filename: 'shape-liga-' + safeFilenameSlug(src.month || leagueName) + '.png',
+        filename: 'shape-liga-' + safeFilenameSlug(monthToken || 'mensal') + '.png',
+        shareTitle: 'Shape · Card da liga',
+        shareText: monthTitle ? ('Temporada de ' + monthTitle + ' no Shape.') : 'Temporada da liga no Shape.',
       };
     }
 
@@ -327,7 +371,8 @@
     }
 
     var pSetsCount = safeInt(src.validSets, 0);
-    var pDate = formatCardDate(src.date);
+    var pDateToken = safeIsoDateToken(src.date);
+    var pDate = formatCardDate(pDateToken);
     var pEyebrowRight = pDate || (weeks + ' SEMANAS');
 
     var pTitle = pWorkouts > 0
@@ -369,6 +414,7 @@
     return {
       kind: 'streak',
       source: 'progress',
+      exportable: true,
       eyebrowLeft: 'SHAPE · SHAPING',
       eyebrowRight: pEyebrowRight,
       title: pTitle,
@@ -378,7 +424,64 @@
       footerLeft: footerLeft,
       footerRight: 'shape.app',
       progress: pProgress,
-      filename: 'shape-progresso-' + safeFilenameSlug(src.date || (weeks + 's')) + '.png',
+      filename: 'shape-progresso-' + safeFilenameSlug(pDateToken || (weeks + 's')) + '.png',
+      shareTitle: 'Shape · Card de consistência',
+      shareText: 'Consistência registrada no Shape.',
+    };
+  }
+
+  function validateAndNormalizeModel(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return { ok: false, reason: 'invalid_model' };
+    }
+    if (raw.exportable === false) {
+      return { ok: false, reason: 'incomplete_model' };
+    }
+    var title = sanitizeSafeText(raw.title, '', 64);
+    if (!title) {
+      return { ok: false, reason: 'missing_title' };
+    }
+    if (!Array.isArray(raw.metrics)) {
+      return { ok: false, reason: 'missing_metrics' };
+    }
+    var safeMetrics = [];
+    for (var i = 0; i < raw.metrics.length && safeMetrics.length < 3; i++) {
+      var item = raw.metrics[i];
+      if (!item || typeof item !== 'object') continue;
+      var label = sanitizeSafeText(item.label, '', 24);
+      var rawVal = cleanStr(item.value, 24);
+      var value = rawVal === '100%' ? '100%' : sanitizeSafeText(rawVal, '', 24);
+      if (!label || !value) continue;
+      safeMetrics.push({ label: label, value: value, accent: !!item.accent });
+    }
+    if (!safeMetrics.length) {
+      return { ok: false, reason: 'missing_metrics' };
+    }
+    var safeFile = 'shape-card.png';
+    if (typeof raw.filename === 'string' && !hasPrivateMetricText(raw.filename)) {
+      var stripped = raw.filename.replace(/\.png$/i, '');
+      var slug = safeFilenameSlug(stripped);
+      if (slug) safeFile = slug + '.png';
+    }
+    return {
+      ok: true,
+      model: {
+        kind: raw.kind === 'streak' ? 'streak' : 'workout',
+        source: raw.source || '',
+        exportable: true,
+        eyebrowLeft: sanitizeSafeText(raw.eyebrowLeft, 'SHAPE · SHAPING', 32) || 'SHAPE · SHAPING',
+        eyebrowRight: sanitizeSafeText(raw.eyebrowRight, '', 32),
+        title: title,
+        subtitle: sanitizeSafeText(raw.subtitle, '', 64),
+        metrics: safeMetrics,
+        highlight: sanitizeSafeText(raw.highlight, 'Mais um tijolo na constância.', 96) || 'Mais um tijolo na constância.',
+        footerLeft: sanitizeSafeText(raw.footerLeft, '@shape', 32, { blockLargeNumbers: true }) || '@shape',
+        footerRight: 'shape.app',
+        progress: clamp01(raw.progress),
+        filename: safeFile,
+        shareTitle: sanitizeSafeText(raw.shareTitle, 'Shape', 60) || 'Shape',
+        shareText: sanitizeSafeText(raw.shareText, '', 120),
+      },
     };
   }
 
@@ -539,10 +642,15 @@
       return { ok: false, reason: 'no_2d_context' };
     }
 
+    var checked = validateAndNormalizeModel(model);
+    if (!checked.ok) {
+      return { ok: false, reason: checked.reason };
+    }
+
     var o = opts || {};
     var fmt = FORMATS[o.format] || FORMATS.story;
     var theme = THEMES[o.theme] || THEMES.dark;
-    var m = model && typeof model === 'object' ? model : buildWorkoutCardModel({});
+    var m = checked.model;
     var isStory = fmt.id === 'story';
 
     var W = fmt.width;
@@ -758,11 +866,17 @@
   }
 
   function shareOrDownloadPng(blob, filename, meta) {
-    var safeName = cleanStr(filename, 80) || 'shape-card.png';
-    if (!/\.png$/i.test(safeName)) safeName += '.png';
+    var rawName = typeof filename === 'string' && !hasPrivateMetricText(filename) ? filename : '';
+    var safeBase = safeFilenameSlug(rawName.replace(/\.png$/i, ''));
+    var safeName = (safeBase && safeBase !== 'card' ? safeBase : 'shape-card') + '.png';
     var m = meta || {};
     var forceDownload = !!m.forceDownload;
+    var isStale = typeof m.isStale === 'function' ? m.isStale : null;
     var nav = m.navigator || (typeof root.navigator !== 'undefined' ? root.navigator : null);
+
+    if (isStale && isStale()) {
+      return Promise.resolve({ status: 'stale', filename: safeName });
+    }
 
     if (!forceDownload && nav && typeof nav.share === 'function' && typeof nav.canShare === 'function' && typeof File === 'function') {
       try {
@@ -770,14 +884,21 @@
         if (nav.canShare({ files: [file] })) {
           var shareData = {
             files: [file],
-            title: cleanStr(m.title, 80) || 'Shape',
+            title: sanitizeSafeText(m.title, 'Shape', 80) || 'Shape',
           };
-          if (m.text) shareData.text = cleanStr(m.text, 140);
+          var safeText = sanitizeSafeText(m.text, '', 140);
+          if (safeText) shareData.text = safeText;
           return Promise.resolve(nav.share(shareData)).then(function () {
+            if (isStale && isStale()) {
+              return { status: 'stale', filename: safeName };
+            }
             return { status: 'shared', filename: safeName };
           }, function (err) {
             if (err && err.name === 'AbortError') {
               return { status: 'cancelled', filename: safeName };
+            }
+            if (isStale && isStale()) {
+              return { status: 'stale', filename: safeName };
             }
             return downloadBlob(blob, safeName);
           });
@@ -788,6 +909,9 @@
         }
         // Fallback to download
       }
+    }
+    if (isStale && isStale()) {
+      return Promise.resolve({ status: 'stale', filename: safeName });
     }
     return downloadBlob(blob, safeName);
   }
@@ -895,12 +1019,15 @@
     var doc = root.document;
     if (!doc || !doc.body) return null;
 
+    var checked = validateAndNormalizeModel(model);
+    if (!checked.ok) return null;
+
     // Close any previous instance cleanly without stealing focus
     if (modalState.open) teardownModal(false);
 
     var o = opts || {};
     var gen = ++modalState.gen;
-    var activeModel = model && typeof model === 'object' ? model : buildWorkoutCardModel({});
+    var activeModel = checked.model;
     var fmtId = FORMATS[o.format] ? o.format : 'story';
     var themeId = THEMES[o.theme] ? o.theme : detectAppTheme(doc);
     var supportsShare = canNativeShareFile(o.navigator);
@@ -1040,12 +1167,13 @@
         if (!modalState.open || modalState.gen !== gen) return null;
         return shareOrDownloadPng(blob, modalState.model.filename, {
           forceDownload: forceDownload,
-          title: modalState.model.title,
-          text: modalState.model.subtitle,
+          title: modalState.model.shareTitle || 'Shape',
+          text: modalState.model.shareText || '',
           navigator: o.navigator,
+          isStale: function () { return !modalState.open || modalState.gen !== gen; },
         });
       }).then(function (res) {
-        if (!res || !modalState.open || modalState.gen !== gen) return;
+        if (!res || res.status === 'stale' || !modalState.open || modalState.gen !== gen) return;
         modalState.busy = false;
         primaryBtn.disabled = false;
         if (downloadBtn) downloadBtn.disabled = false;

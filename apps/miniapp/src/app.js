@@ -1805,6 +1805,7 @@
       f.complete = false;
       f.id = C.newSubmissionId(); // a new draft: sending it again on purpose is a new write
       S.showErrors = false;
+      if (voiceBanner && voiceBanner.view === 'workout') voiceBanner = null;
       renderWorkout();
       changed(true);
     };
@@ -2240,7 +2241,7 @@
 
     var reset = h('div', { class: 'foot-actions' }, restoreButton(['food', 'water']), f.items.length ? h('button', {
       type: 'button', class: 'btn-text', text: 'Limpar prato',
-      onclick: function () { confirmDialog('Tirar todos os itens do prato?', function () { f.items = []; f.id = C.newSubmissionId(); S.showErrors = false; renderFood(); changed(true); }); },
+      onclick: function () { confirmDialog('Tirar todos os itens do prato?', function () { f.items = []; f.id = C.newSubmissionId(); S.showErrors = false; if (voiceBanner && voiceBanner.view === 'food') voiceBanner = null; renderFood(); changed(true); }); },
     }) : null);
 
     var status = S.catalog.tableStatus;
@@ -3100,6 +3101,7 @@
         S.food.items = src.items || [];
       }
       S.showErrors = false;
+      voiceBanner = null;
       haptic('success');
       render();
       saveDraft();
@@ -3537,6 +3539,26 @@
     return String(Math.round(n));
   }
 
+  function isVoiceSetFilled(s) {
+    if (!s || typeof s !== 'object') return false;
+    return !!(String(s.kg || '').trim() || String(s.reps || '').trim() || String(s.rir || '').trim());
+  }
+
+  function isVoiceWarmupFilled(w) {
+    if (!w || typeof w !== 'object') return false;
+    return !!(String(w.kg || '').trim() || String(w.reps || '').trim());
+  }
+
+  function pushVoiceWarningUnique(warnings, message, mentionName) {
+    if (mentionName) {
+      var needle = C.fold(mentionName);
+      if (needle && warnings.some(function (w) { return C.fold(w).indexOf(needle) >= 0; })) {
+        return;
+      }
+    }
+    if (warnings.indexOf(message) < 0) warnings.push(message);
+  }
+
   function applyVoiceWorkoutResult(result) {
     var warnings = Array.isArray(result && result.warnings)
       ? result.warnings.filter(function (w) { return typeof w === 'string' && w.trim(); })
@@ -3553,13 +3575,17 @@
     if (list.length && !f) {
       warnings.push('Escolha uma sessão na ficha para preencher os exercícios.');
     }
-    var maxSets = (C.LIMITS && C.LIMITS.MAX_SETS) || 20;
+    var maxSets = (C.LIMITS && C.LIMITS.MAX_WORK_SETS) || 2;
     list.forEach(function (ex) {
       if (!ex || typeof ex !== 'object') return;
       var rawName = typeof ex.name === 'string' ? ex.name.trim() : '';
       if (!ex.matched || !rawName) {
         if (rawName) {
-          warnings.push('Exercício não encontrado na ficha/catálogo: "' + rawName + '". Adicione manualmente se desejar.');
+          pushVoiceWarningUnique(
+            warnings,
+            'Exercício não encontrado na ficha/catálogo: "' + rawName + '". Adicione manualmente se desejar.',
+            rawName
+          );
         }
         return;
       }
@@ -3575,7 +3601,7 @@
         f.cards.push(card);
       }
       if (Array.isArray(ex.work) && ex.work.length > 0) {
-        var mappedSets = ex.work.slice(0, maxSets).map(function (s) {
+        var incomingSets = ex.work.map(function (s) {
           var item = s && typeof s === 'object' ? s : {};
           return {
             kg: fmtVoiceNum(item.kg),
@@ -3583,16 +3609,39 @@
             rir: fmtVoiceNum(item.rir),
           };
         });
-        if (mappedSets.length) card.sets = mappedSets;
+        var existingFilled = (card.sets || []).filter(isVoiceSetFilled);
+        var freeSlots = Math.max(0, maxSets - existingFilled.length);
+        var toAdd = incomingSets.slice(0, freeSlots);
+        var dropped = incomingSets.length - toAdd.length;
+        if (toAdd.length > 0) {
+          card.sets = existingFilled.concat(toAdd);
+        }
+        if (dropped > 0) {
+          if (existingFilled.length > 0) {
+            warnings.push(
+              card.name + ': mantive ' + existingFilled.length + ' série(s) já preenchida(s); ' +
+              dropped + ' série(s) da voz ficaram de fora (limite de ' + maxSets + ').'
+            );
+          } else {
+            warnings.push(
+              card.name + ': só cabem ' + maxSets + ' séries de trabalho; ' +
+              dropped + ' série(s) ficaram de fora.'
+            );
+          }
+        }
       }
       if (Array.isArray(ex.warmup) && ex.warmup.length > 0) {
-        var w0 = ex.warmup[0] && typeof ex.warmup[0] === 'object' ? ex.warmup[0] : {};
-        card.warmup = {
-          kg: fmtVoiceNum(w0.kg),
-          reps: fmtVoiceReps(w0.reps),
-        };
-        if (ex.warmup.length > 1) {
-          warnings.push('Aquecimento de ' + card.name + ': preenchida apenas a 1ª série (ajuste se precisar).');
+        if (isVoiceWarmupFilled(card.warmup)) {
+          warnings.push('Aquecimento de ' + card.name + ' já estava preenchido e foi mantido.');
+        } else {
+          var w0 = ex.warmup[0] && typeof ex.warmup[0] === 'object' ? ex.warmup[0] : {};
+          card.warmup = {
+            kg: fmtVoiceNum(w0.kg),
+            reps: fmtVoiceReps(w0.reps),
+          };
+          if (ex.warmup.length > 1) {
+            warnings.push('Aquecimento de ' + card.name + ': preenchida apenas a 1ª série (ajuste se precisar).');
+          }
         }
       }
       card.open = true;
@@ -3608,6 +3657,8 @@
     }
     voiceBanner = {
       view: 'workout',
+      date: S.workout.date,
+      session: S.workout.session,
       title: 'Rascunho de treino preenchido por voz. Confira antes de salvar.',
       warnings: warnings,
       waterMl: null,
@@ -3632,19 +3683,29 @@
       }
     }
     var list = result && Array.isArray(result.items) ? result.items : [];
-    var maxItems = (C.LIMITS && C.LIMITS.MAX_FOOD_ITEMS) || 30;
+    var maxItems = (C.LIMITS && C.LIMITS.MAX_FOOD_ITEMS) || 20;
+    var nutMap = (S.catalog && S.catalog.nutrition) || {};
+    var knownFoods = (S.catalog && Array.isArray(S.catalog.foods)) ? S.catalog.foods : [];
     list.forEach(function (it) {
       if (!it || typeof it !== 'object') return;
       var rawName = typeof it.name === 'string' ? it.name.trim() : '';
       if (!it.matched || it.foodId === null || it.foodId === undefined || !rawName) {
         if (rawName) {
-          warnings.push('Alimento não encontrado no catálogo: "' + rawName + '". Adicione manualmente.');
+          pushVoiceWarningUnique(
+            warnings,
+            'Alimento não encontrado no catálogo: "' + rawName + '". Adicione manualmente.',
+            rawName
+          );
         }
         return;
       }
       var grams = it.grams === null || it.grams === undefined ? NaN : Number(it.grams);
       if (!Number.isFinite(grams) || grams <= 0) {
-        warnings.push('Faltou a quantidade em gramas para "' + rawName + '". Adicione manualmente com o peso.');
+        pushVoiceWarningUnique(
+          warnings,
+          'Faltou a quantidade em gramas para "' + rawName + '". Adicione manualmente com o peso.',
+          rawName
+        );
         return;
       }
       if (S.food.items.length >= maxItems) {
@@ -3652,14 +3713,41 @@
         return;
       }
       var foodName = C.canonicalFood(rawName, S.catalog);
-      if (Array.isArray(S.catalog.foods) && S.catalog.foods.indexOf(foodName) < 0) {
-        S.catalog.foods.push(foodName);
+      var nut = nutMap[C.foodKey(foodName)];
+      var hasNutMap = Object.keys(nutMap).length > 0;
+      var inKnown = knownFoods.some(function (n) { return C.sameName(n, foodName); });
+      if (!nut && !inKnown) {
+        pushVoiceWarningUnique(
+          warnings,
+          'Alimento "' + rawName + '" não está carregado no seu catálogo local; adicione manualmente.',
+          rawName
+        );
+        return;
+      }
+      var itemUnit = 'g';
+      if (nut && nut.baseUnit) {
+        var baseUnit = String(nut.baseUnit).trim().toLowerCase();
+        if (baseUnit === 'g' || baseUnit === 'kg' || baseUnit === 'mg') {
+          itemUnit = 'g';
+        } else if (baseUnit === 'ml' || baseUnit === 'l') {
+          itemUnit = 'ml';
+        } else {
+          warnings.push(
+            'Alimento "' + foodName + '" é medido em "' + nut.baseUnit + '"; adicione manualmente na unidade correta.'
+          );
+          return;
+        }
+      } else if (!nut && hasNutMap) {
+        warnings.push(
+          'Alimento "' + foodName + '" não usa gramas ou ml na tabela; adicione manualmente na unidade correta.'
+        );
+        return;
       }
       S.food.items.push({
         kind: 'food',
         food: foodName,
         qty: C.formatBR(grams),
-        unit: 'g',
+        unit: itemUnit,
         measure: '',
         foodId: it.foodId,
         source: it.source === 'taco' || it.source === 'custom' ? it.source : null,
@@ -3678,6 +3766,8 @@
     }
     voiceBanner = {
       view: 'food',
+      date: S.food.date,
+      session: '',
       title: 'Rascunho de refeição preenchido por voz. Confira antes de salvar.',
       warnings: warnings,
       waterMl: validWaterMl,
@@ -3691,6 +3781,8 @@
   function renderVoiceBanner(view) {
     if (!standalone || !voiceBanner || voiceBanner.view !== view) return null;
     var b = voiceBanner;
+    if (view === 'workout' && (b.date !== S.workout.date || b.session !== S.workout.session)) return null;
+    if (view === 'food' && b.date !== S.food.date) return null;
     var nodes = [
       h('div', { class: 'voice-review-head' },
         h('strong', { class: 'voice-review-title', text: b.title }),
@@ -3718,6 +3810,7 @@
           class: 'btn-soft voice-water-apply',
           text: '+ ' + b.waterMl + ' ml de água',
           onclick: function () {
+            if (S.food.date !== b.date) return;
             stepWater(b.waterMl / 1000);
             b.waterApplied = true;
             if (S.view === 'food') renderFood();
@@ -3736,7 +3829,12 @@
 
   function submitStandaloneVoiceParse() {
     if (!standalone || !account || !S.catalog) return;
-    if (voiceParsing || isMutationInFlight()) return;
+    if (voiceParsing) return;
+    if (isMutationInFlight()) {
+      voiceTextError = 'Aguarde o salvamento em andamento terminar para preencher.';
+      syncVoiceUi();
+      return;
+    }
     var taEl = $('voice-textarea');
     var rawText = taEl ? taEl.value : (voiceTextMode ? voiceTextDraft : (voiceCtrl ? voiceCtrl.state().text : ''));
     if (voiceTextMode) voiceTextDraft = rawText;
@@ -3786,7 +3884,7 @@
       return readJson.then(function (body) { return { res: res, body: body }; });
     }).then(function (out) {
       if (voiceParseAbort === controller) voiceParseAbort = null;
-      if (sessionGen !== myGen || account !== myOwner) {
+      if (sessionGen !== myGen || account !== myOwner || S.screen !== 'form') {
         if (voiceParsing) {
           voiceParsing = false;
           notifyUpdateGuard();
@@ -3833,7 +3931,7 @@
       else applyVoiceWorkoutResult(body);
     }, function (err) {
       if (voiceParseAbort === controller) voiceParseAbort = null;
-      if (sessionGen !== myGen || account !== myOwner) {
+      if (sessionGen !== myGen || account !== myOwner || S.screen !== 'form') {
         if (voiceParsing) {
           voiceParsing = false;
           notifyUpdateGuard();
@@ -3912,7 +4010,7 @@
         maxlength: '2000',
         placeholder: S.view === 'food'
           ? 'Ex.: Almoço: 150g de arroz branco, 120g de frango grelhado e 500ml de água'
-          : 'Ex.: Supino reto 3x10 com 60kg, aquecimento 1x12 com 30kg',
+          : 'Ex.: Supino reto 2x10 com 60kg, aquecimento 1x12 com 30kg',
         'aria-label': 'Descreva seu treino ou refeição',
         value: voiceTextDraft,
         oninput: function () {
@@ -4232,6 +4330,9 @@
     if (!V || !S.catalog) return;
 
     if (standalone) {
+      if (voiceCtrl) {
+        try { voiceCtrl.cancel(); } catch (e) { /* ignore */ }
+      }
       if (!account || !hasFeature('voice')) {
         voiceCtrl = null;
         voiceSessionResult = null;
@@ -5960,6 +6061,7 @@
         S.food.items = [];
         S.food.id = C.newSubmissionId();
         if (store) store.clearFood();
+        if (voiceBanner && voiceBanner.view === 'food') voiceBanner = null;
         nutritionStatusNotice = 'Refeição salva na planilha.';
       }
 
@@ -7361,6 +7463,7 @@
   function showPending(status) {
     if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
     stopRest(true);
+    if (standalone) resetStandaloneVoiceState(false);
     S.screen = 'pending';
     var title = status === 'conflict' ? 'Conflito no envio' : 'Confirmação pendente';
     var message = status === 'missing'
@@ -7640,6 +7743,7 @@
     settleDraft(entry, status === 'saved');
     var removed = localWrite(pendingStorageKey(entry), null);
     pending = null;
+    if (standalone) resetStandaloneVoiceState(false);
     S.screen = 'result';
     if (status === 'saved' || status === 'undone') {
       clearExerciseHistoryCache();
@@ -7740,6 +7844,7 @@
       resumeQueue(false);
       return false;
     }
+    if (standalone) resetStandaloneVoiceState(false);
     S.screen = 'pending';
     standalonePanel(write ? 'Salvando treino' : 'Verificando treino', 'Aguarde a resposta do servidor…');
     standaloneRequest(write ? 'workouts' : 'workouts/' + encodeURIComponent(id), write ? 'POST' : 'GET',
@@ -7876,8 +7981,11 @@
         if (standalone) suspendRest();
         else stopRest(true);
         releaseRestWakeLock();
-        if (standalone) abortStandaloneVoiceParse();
-        if (voiceCtrl) voiceCtrl.hide();
+        if (standalone) {
+          resetStandaloneVoiceState(false);
+        } else if (voiceCtrl) {
+          voiceCtrl.hide();
+        }
         mmOnStream(null); // deterministic meter cleanup
       });
       if (standalone) window.addEventListener('pageshow', function () {

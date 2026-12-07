@@ -114,6 +114,15 @@ async function bootStandaloneVoice(opts = {}) {
       c.parentNode = null;
       return c;
     }
+    replaceChild(next, old) {
+      const i = this.childNodes.indexOf(old);
+      if (i < 0) return this.appendChild(next);
+      if (next.parentNode) next.parentNode.removeChild(next);
+      old.parentNode = null;
+      next.parentNode = this;
+      this.childNodes[i] = next;
+      return old;
+    }
     get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
     set textContent(v) {
       this.childNodes.forEach((c) => { c.parentNode = null; });
@@ -701,4 +710,159 @@ test('6. lockStandalone / 401 aborts in-flight parse, stops mic tracks, clears p
 
   assert.equal(app2.doc.getElementById('voice-review-banner'), null, 'stale response must not render banner');
   assert.equal(app2.doc.getElementById('voice-panel').hidden, true, 'stale response must not reopen voice panel');
+});
+
+test('7. workout autofill enforces MAX_WORK_SETS (2), preserves already typed sets/warmup, and avoids duplicate warnings', async () => {
+  const app = await bootStandaloneVoice({
+    voiceFeature: true,
+    media: null,
+    onFetch: async (url) => {
+      if (url === '/api/voice/parse') {
+        return jsonRes(200, {
+          view: 'workout',
+          session: 'Superior A',
+          exercises: [
+            {
+              name: 'Supino reto com barra',
+              matched: true,
+              warmup: [{ kg: 20, reps: 15 }],
+              work: [
+                { kg: 60, reps: 10, rir: 2 },
+                { kg: 65, reps: 8, rir: 1 },
+                { kg: 70, reps: 6, rir: 0 },
+              ],
+            },
+            { name: 'Rosca Desconhecida', matched: false, warmup: [], work: [] },
+          ],
+          warnings: ['"Rosca Desconhecida" não está na sua ficha nem no seu catálogo.'],
+        });
+      }
+      return undefined;
+    },
+  });
+
+  // Pre-fill warmup and set 1 manually on Supino reto before voice autofill
+  const view = app.doc.getElementById('view');
+  // Open warmup section via "+ Aquecimento" button first if not shown
+  const addWarmupBtn = view.querySelectorAll('button').find((b) => b.textContent.includes('Aquecimento'));
+  if (addWarmupBtn) {
+    addWarmupBtn.click();
+    await flush(2);
+  }
+  const firstCardInputs = app.doc.getElementById('view').querySelectorAll('input');
+  const setInput = (labelExact, val) => {
+    const inp = firstCardInputs.find((i) => (i.getAttribute('aria-label') || '') === labelExact);
+    if (inp) {
+      inp.value = val;
+      inp.dispatchEvent({ type: 'input' });
+    }
+    return inp;
+  };
+  const wKg = setInput('kg do aquecimento', '40');
+  const s1Kg = setInput('kg da série 1', '80');
+  const s1Reps = setInput('reps da série 1', '8');
+  assert.ok(wKg && s1Kg && s1Reps, 'located existing Supino reto inputs');
+
+  app.doc.getElementById('dock-mic').click();
+  await flush(4);
+  const ta = app.doc.getElementById('voice-textarea');
+  ta.value = 'Supino reto 3x10';
+  ta.dispatchEvent({ type: 'input' });
+  app.doc.getElementById('dock-primary').click();
+  await flush(8);
+
+  const afterInputs = app.doc.getElementById('view').querySelectorAll('input');
+  const vals = afterInputs.map((i) => i.value);
+  // Existing warmup 40 and set 1 (80 x 8) preserved; only 1 new set (60 x 10) added to respect MAX_WORK_SETS=2
+  assert.ok(vals.includes('40'), 'existing warmup kg preserved (A2)');
+  assert.ok(vals.includes('80'), 'existing set 1 kg preserved (A2)');
+  assert.ok(vals.includes('60'), 'free slot filled with first voice work set');
+  assert.equal(vals.includes('65'), false, 'second voice work set dropped due to MAX_WORK_SETS=2 (A1)');
+  assert.equal(vals.includes('70'), false, 'third voice work set dropped due to MAX_WORK_SETS=2 (A1)');
+
+  const banner = app.doc.getElementById('voice-review-banner');
+  assert.ok(banner, 'review banner shown');
+  assert.match(banner.textContent, /mantive 1 série/i, 'warns about preserved set and dropped voice sets');
+  assert.match(banner.textContent, /Aquecimento.*mantido/i, 'warns that existing warmup was kept');
+  // B2: server warning for Rosca Desconhecida not duplicated
+  const roscaWarnings = banner.querySelectorAll('li').filter((li) => li.textContent.includes('Rosca Desconhecida'));
+  assert.equal(roscaWarnings.length, 1, 'unmatched exercise warning is not duplicated');
+});
+
+test('8. food autofill uses nutrition baseUnit (ml vs g), rejects un/unknown-local foods, scopes banner by date, and pagehide cleans up', async () => {
+  const catalog = makeStandaloneCatalog({
+    foods: ['Arroz branco cozido', 'Leite integral', 'Ovo cozido'],
+    fu: ['g', 'ml'],
+    fv: [
+      [0, 0, 100, 128, 2.5, 28.1, 0.2, null, null],
+      [1, 1, 200, 120, 6, 10, 6, null, null],
+    ],
+  });
+  const app = await bootStandaloneVoice({
+    voiceFeature: true,
+    media: null,
+    catalog,
+    onFetch: async (url) => {
+      if (url === '/api/voice/parse') {
+        return jsonRes(200, {
+          view: 'food',
+          meal: 'Café da manhã',
+          items: [
+            { name: 'Leite integral', foodId: 10, source: 'custom', grams: 200, matched: true },
+            { name: 'Ovo cozido', foodId: 11, source: 'custom', grams: 100, matched: true },
+            { name: 'Alimento Fora Local', foodId: 999, source: 'taco', grams: 100, matched: true },
+          ],
+          waterMl: 300,
+          warnings: [],
+        });
+      }
+      return undefined;
+    },
+  });
+
+  app.doc.getElementById('tab-food').click();
+  await flush(8);
+  app.doc.getElementById('dock-mic').click();
+  await flush(4);
+  const ta = app.doc.getElementById('voice-textarea');
+  ta.value = 'Café: 200ml leite, ovo, 300ml água';
+  ta.dispatchEvent({ type: 'input' });
+  app.doc.getElementById('dock-primary').click();
+  await flush(8);
+
+  const view = app.doc.getElementById('view');
+  // M1: Leite integral inserted with ml (so nutrition calculates 120 kcal), Ovo cozido (un) NOT inserted
+  assert.ok(view.textContent.includes('Leite integral'), 'ml food inserted');
+  const plateItem = view.querySelector('.plate-item');
+  assert.ok(plateItem, 'plate item exists');
+  const qtyInput = plateItem.querySelector('.plate-qty-input');
+  const qtyUnit = plateItem.querySelector('.plate-qty-edit span');
+  assert.equal(qtyInput && qtyInput.value, '200', 'ml food quantity is 200');
+  assert.equal(qtyUnit && qtyUnit.textContent, 'ml', 'ml food uses unit ml, not g');
+  assert.ok(view.textContent.includes('120 kcal'), 'macros calculated for ml food');
+  assert.equal(view.querySelectorAll('.plate-item').length, 1, 'only compatible ml food inserted; un and non-local skipped');
+
+  const banner = app.doc.getElementById('voice-review-banner');
+  assert.ok(banner && banner.textContent.includes('Ovo cozido'), 'warns about non-mass/volume (un) food');
+  assert.ok(banner.textContent.includes('Alimento Fora Local'), 'warns about item missing from local catalog without mutating catalog.foods');
+  assert.equal(catalog.foods.includes('Alimento Fora Local'), false, 'must not mutate S.catalog.foods in memory only');
+
+  // M2: switching date hides the stale voice banner
+  const dateBtns = app.doc.getElementById('dates').querySelectorAll('button');
+  if (dateBtns.length > 1) {
+    dateBtns[1].click();
+    await flush(4);
+    assert.equal(app.doc.getElementById('voice-review-banner'), null, 'banner hidden on another date');
+    dateBtns[0].click();
+    await flush(4);
+    assert.ok(app.doc.getElementById('voice-review-banner'), 'banner visible again on its original date');
+  }
+
+  // B1: pagehide clears voice panel, draft and banner in standalone mode
+  app.doc.getElementById('dock-mic').click();
+  await flush(4);
+  assert.equal(app.doc.getElementById('voice-panel').hidden, false);
+  app.ctx.dispatchWindowEvent('pagehide');
+  await flush(4);
+  assert.equal(app.doc.getElementById('voice-panel').hidden, true, 'pagehide closes and clears voice panel');
 });

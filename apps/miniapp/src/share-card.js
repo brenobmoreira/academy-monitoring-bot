@@ -1,0 +1,1170 @@
+/**
+ * Shape Phase 6 · PR 3: Shareable Ember PNG Cards (100% client-side Canvas 1080px).
+ * Classic browser script exposing global `ShapeShareCard` (and `module.exports` under Node).
+ * Zero external deps, strict privacy (no body weight, measurements, calories, macros, or absolute kg),
+ * and strict DOM/XSS safety (exclusively createElement + textContent; Canvas fillText only).
+ */
+(function (root) {
+  'use strict';
+
+  var FORMATS = {
+    story: { id: 'story', label: 'Stories 9:16', width: 1080, height: 1920 },
+    feed: { id: 'feed', label: 'Feed 4:5', width: 1080, height: 1350 },
+  };
+
+  var THEMES = {
+    dark: {
+      id: 'dark',
+      label: 'Ember Escuro',
+      bg: '#0B0A09',
+      glow: '#EA580C',
+      glowRgbaStart: 'rgba(234, 88, 12, 0.22)',
+      glowRgbaMid: 'rgba(234, 88, 12, 0.08)',
+      glowRgbaEnd: 'rgba(234, 88, 12, 0)',
+      text: '#FAF7F5',
+      secondary: '#A39A93',
+      border: 'rgba(255,255,255,0.09)',
+      accent: '#F97316',
+      highlightBg: 'rgba(249, 115, 22, 0.08)',
+      orbCore: '#FF8A4C',
+      orbMid: '#EA580C',
+      orbEdge: '#7C2D12',
+      orbTrack: 'rgba(255, 255, 255, 0.14)',
+      orbShine: 'rgba(255, 255, 255, 0.28)',
+      faceInk: '#1A0A02',
+    },
+    light: {
+      id: 'light',
+      label: 'Stone Claro',
+      bg: '#F6F3EE',
+      glow: '#EA580C',
+      glowRgbaStart: 'rgba(234, 88, 12, 0.14)',
+      glowRgbaMid: 'rgba(234, 88, 12, 0.05)',
+      glowRgbaEnd: 'rgba(234, 88, 12, 0)',
+      text: '#181412',
+      secondary: '#5F5751',
+      border: 'rgba(24,20,18,0.10)',
+      accent: '#C2410C',
+      highlightBg: 'rgba(194, 65, 12, 0.07)',
+      orbCore: '#FB923C',
+      orbMid: '#EA580C',
+      orbEdge: '#9A3412',
+      orbTrack: 'rgba(24, 20, 18, 0.12)',
+      orbShine: 'rgba(255, 255, 255, 0.35)',
+      faceInk: '#1A0A02',
+    },
+  };
+
+  var MONTH_SHORT = ['JAN', 'FEV', 'MAR', 'ABR', 'MAI', 'JUN', 'JUL', 'AGO', 'SET', 'OUT', 'NOV', 'DEZ'];
+  var MONTH_FULL = [
+    'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
+    'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO',
+  ];
+  var MONTH_TITLE = [
+    'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+    'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+  ];
+
+  var SANS_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  var MONO_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
+
+  // Pattern blocking absolute body weight, measurements, calories, macros or absolute kg loads
+  var PRIVATE_METRIC_RE = /\b\d+(?:[.,]\d+)?\s*(?:kg|kgs|quilos?|cm|kcal|calorias?|g\s*(?:prot|carb|gord|fat|fibra)|%\s*(?:bf|gordura))\b/i;
+
+  function cleanStr(raw, maxLen) {
+    var s = String(raw === null || raw === undefined ? '' : raw).replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    if (maxLen && s.length > maxLen) {
+      return s.slice(0, Math.max(1, maxLen - 1)).trim() + '…';
+    }
+    return s;
+  }
+
+  function sanitizeSafeText(raw, fallback, maxLen) {
+    var s = cleanStr(raw, maxLen || 90);
+    if (!s || PRIVATE_METRIC_RE.test(s)) return fallback || '';
+    return s;
+  }
+
+  function safeInt(raw, fallback) {
+    var n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return fallback === undefined ? 0 : fallback;
+    return Math.floor(n);
+  }
+
+  function formatCardDate(isoDate) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || '').trim());
+    if (!m) return '';
+    var monIdx = Number(m[2]) - 1;
+    var mon = MONTH_SHORT[monIdx];
+    if (!mon) return '';
+    return m[3] + ' ' + mon + ' ' + m[1];
+  }
+
+  function formatSeasonMonth(monthStr, titleCase) {
+    var m = /^(\d{4})-(\d{2})$/.exec(String(monthStr || '').trim());
+    if (!m) return '';
+    var idx = Number(m[2]) - 1;
+    var table = titleCase ? MONTH_TITLE : MONTH_FULL;
+    var name = table[idx];
+    if (!name) return '';
+    return name + ' ' + m[1];
+  }
+
+  function formatHandle(handle, displayName) {
+    var rawHandle = cleanStr(handle, 32);
+    if (rawHandle) {
+      if (rawHandle.charAt(0) === '@') return rawHandle;
+      if (!/\s/.test(rawHandle)) return '@' + rawHandle;
+      return rawHandle;
+    }
+    var rawName = cleanStr(displayName, 32);
+    if (rawName) return rawName;
+    return '@shape';
+  }
+
+  function safeFilenameSlug(raw) {
+    var s = String(raw || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    return s || 'card';
+  }
+
+  function clamp01(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return 0.75;
+    if (n < 0) return 0;
+    if (n > 1) return 1;
+    return n;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pure model builders (strict privacy: whitelist-only fields)
+  // ---------------------------------------------------------------------------
+
+  function buildWorkoutCardModel(input) {
+    var src = (input && typeof input === 'object') ? input : {};
+    var sessionRaw = cleanStr(src.session, 28);
+    var title = sessionRaw ? (sessionRaw + ' feito.') : 'Treino feito.';
+    var dateStr = formatCardDate(src.date);
+
+    // Unique muscle groups preserving order
+    var rawGroups = [];
+    if (Array.isArray(src.muscleGroups)) {
+      src.muscleGroups.forEach(function (g) { rawGroups.push(g); });
+    }
+    if (Array.isArray(src.exercises)) {
+      src.exercises.forEach(function (ex) {
+        if (ex && typeof ex === 'object') {
+          if (ex.muscleGroup) rawGroups.push(ex.muscleGroup);
+          else if (ex.group) rawGroups.push(ex.group);
+        }
+      });
+    }
+    var seen = {};
+    var groups = [];
+    rawGroups.forEach(function (g) {
+      var clean = sanitizeSafeText(g, '', 24);
+      var key = clean.toLowerCase();
+      if (clean && !seen[key]) {
+        seen[key] = true;
+        groups.push(clean);
+      }
+    });
+    var subtitle = groups.length
+      ? groups.slice(0, 4).join(' · ') + (groups.length > 4 ? ' +' + (groups.length - 4) : '')
+      : 'Treino registrado';
+
+    // Valid sets & exercise count (never reading kg / load)
+    var validSets = 0;
+    if (src.validSets !== undefined && src.validSets !== null) {
+      validSets = safeInt(src.validSets, 0);
+    } else if (Array.isArray(src.exercises)) {
+      src.exercises.forEach(function (ex) {
+        if (!ex || typeof ex !== 'object') return;
+        if (Array.isArray(ex.work)) validSets += ex.work.length;
+        else if (Number.isFinite(Number(ex.sets))) validSets += safeInt(ex.sets, 0);
+      });
+    }
+
+    var exercisesCount = (src.exercisesCount !== undefined && src.exercisesCount !== null)
+      ? safeInt(src.exercisesCount, 0)
+      : (Array.isArray(src.exercises) ? src.exercises.length : 0);
+
+    var prCount = safeInt(src.prCount, 0);
+    var streakDays = safeInt(src.streakDays, 0);
+    var complete = src.complete !== false;
+
+    var metric1 = { label: 'SÉRIES VÁLIDAS', value: String(validSets), accent: true };
+    var metric2 = prCount > 0
+      ? { label: 'NOVOS RECORDES', value: prCount + (prCount === 1 ? ' PR' : ' PRs'), accent: false }
+      : { label: 'EXERCÍCIOS', value: String(exercisesCount), accent: false };
+    var metric3 = streakDays > 0
+      ? { label: 'SEQUÊNCIA', value: streakDays + 'd', accent: false }
+      : (complete
+        ? { label: 'CONCLUÍDO', value: '100%', accent: false }
+        : { label: 'BLOCOS', value: String(Math.max(1, groups.length || exercisesCount || 1)), accent: false });
+
+    var defaultHighlight = prCount > 0
+      ? (prCount === 1
+        ? '1 novo recorde pessoal hoje — evolução real.'
+        : prCount + ' novos recordes pessoais hoje — evolução real.')
+      : 'Mais um tijolo na constância.';
+    var highlight = sanitizeSafeText(src.highlight || src.prHighlight, defaultHighlight, 96);
+
+    var footerLeft = formatHandle(src.handle || src.account, src.displayName);
+    var progress = src.progress !== undefined
+      ? clamp01(src.progress)
+      : (complete ? 1 : (validSets > 0 ? 0.78 : 0.5));
+
+    return {
+      kind: 'workout',
+      eyebrowLeft: 'SHAPE · SHAPING',
+      eyebrowRight: dateStr,
+      title: title,
+      subtitle: subtitle,
+      metrics: [metric1, metric2, metric3],
+      highlight: highlight,
+      footerLeft: footerLeft,
+      footerRight: 'shape.app',
+      progress: progress,
+      filename: 'shape-treino-' + safeFilenameSlug(src.date || sessionRaw || 'card') + '.png',
+    };
+  }
+
+  function buildStreakCardModel(input) {
+    var src = (input && typeof input === 'object') ? input : {};
+    var isLeague = src.source === 'league';
+    var footerLeft = formatHandle(src.handle || src.account, src.displayName);
+
+    if (isLeague) {
+      var leagueName = sanitizeSafeText(src.leagueName, 'Liga', 32);
+      var monthUpper = formatSeasonMonth(src.month, false);
+      var monthTitle = formatSeasonMonth(src.month, true);
+      var eyebrowRight = monthUpper || formatCardDate(src.date);
+      var rank = safeInt(src.rank, 0);
+      var points = safeInt(src.points, 0);
+      var hasWorkouts = src.workoutsCount !== undefined && src.workoutsCount !== null;
+      var workoutsCount = safeInt(src.workoutsCount, 0);
+      var activeDays = safeInt(src.activeDays, 0);
+      var pointsToNext = safeInt(src.pointsToNext, 0);
+      var leaderPoints = safeInt(src.leaderPoints, 0);
+
+      var leagueTitle = (rank === 1 && points > 0)
+        ? 'Líder da liga.'
+        : (rank > 0 ? ('#' + rank + ' na Liga.') : 'Na temporada.');
+      var leagueSubtitle = monthTitle ? (leagueName + ' · ' + monthTitle) : leagueName;
+
+      var lm1 = { label: 'POSIÇÃO', value: rank > 0 ? ('#' + rank) : '—', accent: true };
+      var lm2 = { label: 'PONTOS', value: String(points), accent: false };
+      var lm3 = hasWorkouts
+        ? { label: 'TREINOS', value: String(workoutsCount), accent: false }
+        : { label: 'DIAS ATIVOS', value: activeDays + 'd', accent: false };
+
+      var defaultLeagueHighlight;
+      if (rank === 1 && points > 0) {
+        defaultLeagueHighlight = 'Liderando a temporada · mantém o ritmo.';
+      } else if (pointsToNext > 0) {
+        defaultLeagueHighlight = 'Faltam ' + pointsToNext + ' pts pra subir no pódio.';
+      } else if (points > 0) {
+        defaultLeagueHighlight = 'Cada treino conta na temporada.';
+      } else {
+        defaultLeagueHighlight = 'Temporada aberta · bora pontuar.';
+      }
+      var leagueHighlight = sanitizeSafeText(src.highlight, defaultLeagueHighlight, 96);
+
+      var leagueProgress = src.progress !== undefined
+        ? clamp01(src.progress)
+        : (rank === 1 && points > 0
+          ? 1
+          : (points > 0
+            ? clamp01(0.35 + (points / Math.max(points, leaderPoints || 100)) * 0.55)
+            : 0.25));
+
+      return {
+        kind: 'streak',
+        source: 'league',
+        eyebrowLeft: 'SHAPE · SHAPING',
+        eyebrowRight: eyebrowRight,
+        title: leagueTitle,
+        subtitle: leagueSubtitle,
+        metrics: [lm1, lm2, lm3],
+        highlight: leagueHighlight,
+        footerLeft: footerLeft,
+        footerRight: 'shape.app',
+        progress: leagueProgress,
+        filename: 'shape-liga-' + safeFilenameSlug(src.month || leagueName) + '.png',
+      };
+    }
+
+    // Progress mode (strictly ignoring weightSeries, measuresSeries, weightKg, waistCm, kcal, macros)
+    var weeks = safeInt(src.weeks, 0) || (Array.isArray(src.weeklyConsistency) ? src.weeklyConsistency.length : 12);
+    var streakObj = (src.streak && typeof src.streak === 'object') ? src.streak : {};
+    var streakDays = src.streakDays !== undefined ? safeInt(src.streakDays, 0) : safeInt(streakObj.currentDays, 0);
+    var bestStreakDays = src.bestStreakDays !== undefined ? safeInt(src.bestStreakDays, 0) : safeInt(streakObj.bestDays, 0);
+
+    var pWorkouts = 0;
+    if (src.workoutsCount !== undefined && src.workoutsCount !== null) {
+      pWorkouts = safeInt(src.workoutsCount, 0);
+    } else if (Array.isArray(src.weeklyConsistency)) {
+      src.weeklyConsistency.forEach(function (wk) {
+        if (wk && typeof wk === 'object') pWorkouts += safeInt(wk.workouts, 0);
+      });
+    }
+
+    var pActiveDays = 0;
+    if (src.activeDays !== undefined && src.activeDays !== null) {
+      pActiveDays = safeInt(src.activeDays, 0);
+    } else if (Array.isArray(src.heatmap)) {
+      src.heatmap.forEach(function (cell) {
+        if (cell && safeInt(cell.level, 0) > 0) pActiveDays += 1;
+      });
+    }
+
+    var pPrCount = 0;
+    if (src.prCount !== undefined && src.prCount !== null) {
+      pPrCount = safeInt(src.prCount, 0);
+    } else if (Array.isArray(src.prs)) {
+      pPrCount = src.prs.length;
+    }
+
+    var pSetsCount = safeInt(src.validSets, 0);
+    var pDate = formatCardDate(src.date);
+    var pEyebrowRight = pDate || (weeks + ' SEMANAS');
+
+    var pTitle = pWorkouts > 0
+      ? (pWorkouts + (pWorkouts === 1 ? ' treino no ciclo.' : ' treinos no ciclo.'))
+      : (streakDays > 0
+        ? (streakDays + (streakDays === 1 ? ' dia seguido.' : ' dias seguidos.'))
+        : 'Constância em alta.');
+
+    var pSubtitle = streakDays > 0
+      ? ('Sequência de ' + streakDays + (streakDays === 1 ? ' dia' : ' dias') + ' · Ciclo de ' + weeks + ' semanas')
+      : ('Ciclo de ' + weeks + ' semanas · Disciplina em dia');
+
+    var pm1 = { label: 'TREINOS', value: String(pWorkouts), accent: true };
+    var pm2 = pSetsCount > 0
+      ? { label: 'SÉRIES', value: String(pSetsCount), accent: false }
+      : (pActiveDays > 0
+        ? { label: 'ATIVOS', value: pActiveDays + 'd', accent: false }
+        : { label: 'SEQUÊNCIA', value: streakDays + 'd', accent: false });
+    var pm3 = pPrCount > 0
+      ? { label: 'PRs', value: String(pPrCount), accent: false }
+      : { label: 'SEMANAS', value: String(weeks), accent: false };
+
+    var defaultProgressHighlight;
+    if (bestStreakDays > 1 && streakDays >= bestStreakDays) {
+      defaultProgressHighlight = 'Melhor sequência ativa: ' + bestStreakDays + ' dias seguidos.';
+    } else if (pPrCount > 0) {
+      defaultProgressHighlight = pPrCount + (pPrCount === 1
+        ? ' recorde pessoal registrado no ciclo.'
+        : ' recordes pessoais registrados no ciclo.');
+    } else {
+      defaultProgressHighlight = 'Constância silenciosa constrói resultado.';
+    }
+    var pHighlight = sanitizeSafeText(src.highlight, defaultProgressHighlight, 96);
+
+    var pProgress = src.progress !== undefined
+      ? clamp01(src.progress)
+      : clamp01(Math.max(0.22, (pWorkouts || streakDays || 1) / Math.max(1, weeks * 3)));
+
+    return {
+      kind: 'streak',
+      source: 'progress',
+      eyebrowLeft: 'SHAPE · SHAPING',
+      eyebrowRight: pEyebrowRight,
+      title: pTitle,
+      subtitle: pSubtitle,
+      metrics: [pm1, pm2, pm3],
+      highlight: pHighlight,
+      footerLeft: footerLeft,
+      footerRight: 'shape.app',
+      progress: pProgress,
+      filename: 'shape-progresso-' + safeFilenameSlug(src.date || (weeks + 's')) + '.png',
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Canvas 2D rendering (100% native, zero external images / zero CORS taint)
+  // ---------------------------------------------------------------------------
+
+  function measureTextWidth(ctx, text) {
+    if (ctx && typeof ctx.measureText === 'function') {
+      var m = ctx.measureText(text);
+      if (m && Number.isFinite(m.width)) return m.width;
+    }
+    return String(text || '').length * 16;
+  }
+
+  function truncateToWidth(ctx, text, maxWidth) {
+    var str = String(text || '');
+    if (!str || measureTextWidth(ctx, str) <= maxWidth) return str;
+    var ellipsis = '…';
+    var lo = 0;
+    var hi = str.length;
+    while (lo < hi) {
+      var mid = Math.ceil((lo + hi) / 2);
+      if (measureTextWidth(ctx, str.slice(0, mid) + ellipsis) <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    return str.slice(0, Math.max(1, lo)).trim() + ellipsis;
+  }
+
+  function wrapLines(ctx, text, maxWidth, maxLines) {
+    var clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return [];
+    var words = clean.split(' ');
+    var lines = [];
+    var current = '';
+    for (var i = 0; i < words.length; i++) {
+      var word = words[i];
+      var candidate = current ? (current + ' ' + word) : word;
+      if (measureTextWidth(ctx, candidate) <= maxWidth || !current) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = word;
+        if (lines.length === maxLines - 1) {
+          var rest = [current].concat(words.slice(i + 1)).join(' ');
+          lines.push(truncateToWidth(ctx, rest, maxWidth));
+          return lines;
+        }
+      }
+    }
+    if (current) lines.push(truncateToWidth(ctx, current, maxWidth));
+    return lines.slice(0, maxLines);
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    var rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  function drawShapingMascot(ctx, cx, cy, radius, progress, theme) {
+    var prog = clamp01(progress);
+    var ringR = radius * 1.24;
+    var ringW = Math.max(6, Math.round(radius * 0.14));
+
+    ctx.save();
+
+    // Outer progress ring track
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = theme.orbTrack;
+    ctx.lineWidth = ringW;
+    ctx.stroke();
+
+    // Proportional Ember progress arc
+    if (prog > 0) {
+      var startAngle = -Math.PI / 2;
+      var endAngle = startAngle + (Math.PI * 2 * Math.max(0.08, prog));
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, startAngle, endAngle);
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = ringW;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+
+    // Main Ember Orb with radial gradient
+    var grad = ctx.createRadialGradient(
+      cx - radius * 0.32, cy - radius * 0.34, radius * 0.12,
+      cx, cy, radius
+    );
+    grad.addColorStop(0, theme.orbCore);
+    grad.addColorStop(0.62, theme.orbMid);
+    grad.addColorStop(1, theme.orbEdge);
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Soft specular highlight
+    ctx.beginPath();
+    ctx.arc(cx - radius * 0.28, cy - radius * 0.30, radius * 0.24, 0, Math.PI * 2);
+    ctx.fillStyle = theme.orbShine;
+    ctx.fill();
+
+    // Expressive eyes
+    var eyeOffsetX = radius * 0.28;
+    var eyeOffsetY = -radius * 0.06;
+    var eyeR = Math.max(3, radius * 0.12);
+    ctx.fillStyle = theme.faceInk;
+
+    ctx.beginPath();
+    ctx.arc(cx - eyeOffsetX, cy + eyeOffsetY, eyeR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(cx + eyeOffsetX, cy + eyeOffsetY, eyeR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Micro eye glints
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    var glintR = Math.max(1.5, eyeR * 0.36);
+    ctx.beginPath();
+    ctx.arc(cx - eyeOffsetX - eyeR * 0.25, cy + eyeOffsetY - eyeR * 0.28, glintR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx + eyeOffsetX - eyeR * 0.25, cy + eyeOffsetY - eyeR * 0.28, glintR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warm smile
+    ctx.beginPath();
+    ctx.arc(cx, cy + radius * 0.08, radius * 0.26, 0.2 * Math.PI, 0.8 * Math.PI);
+    ctx.strokeStyle = theme.faceInk;
+    ctx.lineWidth = Math.max(3, radius * 0.085);
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function renderCardToCanvas(canvas, model, opts) {
+    if (!canvas || typeof canvas.getContext !== 'function') {
+      return { ok: false, reason: 'no_canvas' };
+    }
+    var ctx = null;
+    try { ctx = canvas.getContext('2d'); } catch (e) { ctx = null; }
+    if (!ctx) {
+      return { ok: false, reason: 'no_2d_context' };
+    }
+
+    var o = opts || {};
+    var fmt = FORMATS[o.format] || FORMATS.story;
+    var theme = THEMES[o.theme] || THEMES.dark;
+    var m = model && typeof model === 'object' ? model : buildWorkoutCardModel({});
+    var isStory = fmt.id === 'story';
+
+    var W = fmt.width;
+    var H = fmt.height;
+    canvas.width = W;
+    canvas.height = H;
+
+    // 1. Background
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Subtle radial Ember glow top-right
+    var glowGrad = ctx.createRadialGradient(
+      W * 0.88, H * 0.11, 20,
+      W * 0.88, H * 0.11, W * 0.72
+    );
+    glowGrad.addColorStop(0, theme.glowRgbaStart);
+    glowGrad.addColorStop(0.45, theme.glowRgbaMid);
+    glowGrad.addColorStop(1, theme.glowRgbaEnd);
+    ctx.fillStyle = glowGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    var padX = isStory ? 92 : 84;
+    var contentW = W - padX * 2;
+    var topY = isStory ? 180 : 108;
+
+    // 3. Header row: Eyebrow left + Shaping Mascot right
+    var mascotRadius = isStory ? 56 : 50;
+    var mascotCx = W - padX - mascotRadius * 1.24;
+    var mascotCy = topY + mascotRadius * 0.6;
+    drawShapingMascot(ctx, mascotCx, mascotCy, mascotRadius, m.progress, theme);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    ctx.font = '700 24px ' + MONO_FONT;
+    ctx.fillStyle = theme.accent;
+    ctx.fillText(String(m.eyebrowLeft || 'SHAPE · SHAPING'), padX, topY + 12);
+
+    if (m.eyebrowRight) {
+      ctx.font = '600 24px ' + MONO_FONT;
+      ctx.fillStyle = theme.secondary;
+      ctx.fillText(String(m.eyebrowRight), padX, topY + 52);
+    }
+
+    // 4. Editorial title & subtitle
+    var titleY = isStory ? 480 : 320;
+    var titleSize = isStory ? 92 : 80;
+    var titleLineH = isStory ? 108 : 94;
+    ctx.font = '800 ' + titleSize + 'px ' + SANS_FONT;
+    ctx.fillStyle = theme.text;
+    var titleLines = wrapLines(ctx, m.title || 'Treino feito.', contentW, 2);
+    titleLines.forEach(function (line, idx) {
+      ctx.fillText(line, padX, titleY + idx * titleLineH);
+    });
+
+    var subY = titleY + titleLines.length * titleLineH + (isStory ? 28 : 20);
+    var subSize = isStory ? 36 : 33;
+    var subLineH = isStory ? 50 : 45;
+    ctx.font = '500 ' + subSize + 'px ' + SANS_FONT;
+    ctx.fillStyle = theme.secondary;
+    var subLines = wrapLines(ctx, m.subtitle || '', contentW, 2);
+    subLines.forEach(function (line, idx) {
+      ctx.fillText(line, padX, subY + idx * subLineH);
+    });
+
+    // 5. Hairline divider above metrics
+    var div1Y = isStory ? 840 : 610;
+    ctx.fillStyle = theme.border;
+    ctx.fillRect(padX, div1Y, contentW, 2);
+
+    // 6. Three tabular metrics
+    var metrics = Array.isArray(m.metrics) ? m.metrics.slice(0, 3) : [];
+    var colW = contentW / 3;
+    var metricLabelY = div1Y + (isStory ? 84 : 68);
+    var metricValY = metricLabelY + (isStory ? 104 : 90);
+
+    metrics.forEach(function (item, idx) {
+      var colX = padX + idx * colW;
+      ctx.font = '600 22px ' + MONO_FONT;
+      ctx.fillStyle = theme.secondary;
+      ctx.fillText(truncateToWidth(ctx, String(item.label || ''), colW - 20), colX, metricLabelY);
+
+      ctx.font = '800 ' + (isStory ? 76 : 68) + 'px ' + MONO_FONT;
+      ctx.fillStyle = item.accent ? theme.accent : theme.text;
+      ctx.fillText(truncateToWidth(ctx, String(item.value || '—'), colW - 20), colX, metricValY);
+    });
+
+    // 7. Highlight callout with vertical Ember bar
+    var calloutY = isStory ? 1190 : 860;
+    ctx.font = '600 ' + (isStory ? 34 : 31) + 'px ' + SANS_FONT;
+    var hlTextMaxW = contentW - 64;
+    var hlLines = wrapLines(ctx, m.highlight || 'Mais um tijolo na constância.', hlTextMaxW, 2);
+    var hlLineH = isStory ? 48 : 44;
+    var calloutH = Math.max(isStory ? 132 : 116, hlLines.length * hlLineH + 56);
+
+    drawRoundedRect(ctx, padX, calloutY, contentW, calloutH, 16);
+    ctx.fillStyle = theme.highlightBg;
+    ctx.fill();
+
+    // 4px (scaled cleanly on 1080px canvas -> 8px crisp bar) vertical Ember accent bar
+    ctx.fillStyle = theme.accent;
+    ctx.fillRect(padX, calloutY + 18, 8, calloutH - 36);
+
+    ctx.fillStyle = theme.text;
+    var hlStartY = calloutY + Math.round((calloutH - (hlLines.length * hlLineH)) / 2) + (isStory ? 34 : 30);
+    hlLines.forEach(function (line, idx) {
+      ctx.fillText(line, padX + 36, hlStartY + idx * hlLineH);
+    });
+
+    // 8. Footer hairline + handle + brand
+    var footerLineY = H - (isStory ? 210 : 148);
+    ctx.fillStyle = theme.border;
+    ctx.fillRect(padX, footerLineY, contentW, 2);
+
+    var footerTextY = footerLineY + (isStory ? 72 : 60);
+    ctx.font = '600 30px ' + SANS_FONT;
+    ctx.fillStyle = theme.text;
+    ctx.textAlign = 'left';
+    ctx.fillText(truncateToWidth(ctx, String(m.footerLeft || '@shape'), contentW * 0.65), padX, footerTextY);
+
+    ctx.font = '600 28px ' + MONO_FONT;
+    ctx.fillStyle = theme.secondary;
+    ctx.textAlign = 'right';
+    ctx.fillText(String(m.footerRight || 'shape.app'), W - padX, footerTextY);
+
+    ctx.textAlign = 'left';
+    return { ok: true, width: W, height: H, format: fmt.id, theme: theme.id };
+  }
+
+  // ---------------------------------------------------------------------------
+  // PNG Blob & native Web Share / download export
+  // ---------------------------------------------------------------------------
+
+  function dataUrlToBlob(dataUrl) {
+    if (typeof dataUrl !== 'string' || dataUrl.indexOf('base64,') < 0) return null;
+    var b64 = dataUrl.split('base64,')[1];
+    var bin = typeof atob === 'function' ? atob(b64) : Buffer.from(b64, 'base64').toString('binary');
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: 'image/png' });
+  }
+
+  function canvasToPngBlob(canvas) {
+    return new Promise(function (resolve, reject) {
+      if (!canvas) {
+        reject(new Error('Canvas indisponível.'));
+        return;
+      }
+      function fallbackDataUrl() {
+        try {
+          if (typeof canvas.toDataURL === 'function') {
+            var blob = dataUrlToBlob(canvas.toDataURL('image/png'));
+            if (blob) { resolve(blob); return; }
+          }
+        } catch (e) { /* fall through */ }
+        reject(new Error('Não foi possível gerar a imagem PNG.'));
+      }
+      if (typeof canvas.toBlob === 'function') {
+        try {
+          canvas.toBlob(function (blob) {
+            if (blob) resolve(blob);
+            else fallbackDataUrl();
+          }, 'image/png');
+        } catch (e) {
+          fallbackDataUrl();
+        }
+      } else {
+        fallbackDataUrl();
+      }
+    });
+  }
+
+  function canNativeShareFile(nav) {
+    var n = nav || (typeof root.navigator !== 'undefined' ? root.navigator : null);
+    if (!n || typeof n.share !== 'function' || typeof n.canShare !== 'function') return false;
+    if (typeof File !== 'function') return false;
+    try {
+      var probe = new File([new Uint8Array([137, 80, 78, 71])], 'shape-probe.png', { type: 'image/png' });
+      return !!n.canShare({ files: [probe] });
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function downloadBlob(blob, filename) {
+    var urlApi = root.URL || (typeof URL !== 'undefined' ? URL : null);
+    if (!urlApi || typeof urlApi.createObjectURL !== 'function') {
+      return Promise.reject(new Error('Download indisponível neste navegador.'));
+    }
+    var objectUrl = urlApi.createObjectURL(blob);
+    try {
+      var doc = root.document;
+      var a = doc.createElement('a');
+      a.setAttribute('download', filename);
+      a.setAttribute('href', objectUrl);
+      a.style.display = 'none';
+      if (doc.body && typeof doc.body.appendChild === 'function') {
+        doc.body.appendChild(a);
+      }
+      if (typeof a.click === 'function') a.click();
+      if (a.parentNode && typeof a.parentNode.removeChild === 'function') {
+        a.parentNode.removeChild(a);
+      }
+    } finally {
+      if (typeof urlApi.revokeObjectURL === 'function') {
+        Promise.resolve().then(function () {
+          try { urlApi.revokeObjectURL(objectUrl); } catch (e) { /* ignore */ }
+        });
+      }
+    }
+    return Promise.resolve({ status: 'downloaded', filename: filename });
+  }
+
+  function shareOrDownloadPng(blob, filename, meta) {
+    var safeName = cleanStr(filename, 80) || 'shape-card.png';
+    if (!/\.png$/i.test(safeName)) safeName += '.png';
+    var m = meta || {};
+    var forceDownload = !!m.forceDownload;
+    var nav = m.navigator || (typeof root.navigator !== 'undefined' ? root.navigator : null);
+
+    if (!forceDownload && nav && typeof nav.share === 'function' && typeof nav.canShare === 'function' && typeof File === 'function') {
+      try {
+        var file = new File([blob], safeName, { type: 'image/png' });
+        if (nav.canShare({ files: [file] })) {
+          var shareData = {
+            files: [file],
+            title: cleanStr(m.title, 80) || 'Shape',
+          };
+          if (m.text) shareData.text = cleanStr(m.text, 140);
+          return Promise.resolve(nav.share(shareData)).then(function () {
+            return { status: 'shared', filename: safeName };
+          }, function (err) {
+            if (err && err.name === 'AbortError') {
+              return { status: 'cancelled', filename: safeName };
+            }
+            return downloadBlob(blob, safeName);
+          });
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') {
+          return Promise.resolve({ status: 'cancelled', filename: safeName });
+        }
+        // Fallback to download
+      }
+    }
+    return downloadBlob(blob, safeName);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Accessible Modal / Sheet Controller
+  // ---------------------------------------------------------------------------
+
+  var modalState = {
+    open: false,
+    gen: 0,
+    backdrop: null,
+    dialog: null,
+    canvas: null,
+    model: null,
+    format: 'story',
+    theme: 'dark',
+    busy: false,
+    canRender: true,
+    previousFocus: null,
+    keydownHandler: null,
+    opts: null,
+  };
+
+  function el(doc, tag, attrs) {
+    var node = doc.createElement(tag);
+    var a = attrs || {};
+    Object.keys(a).forEach(function (k) {
+      var v = a[k];
+      if (v === undefined || v === null || v === false) return;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k.slice(0, 2) === 'on') node.addEventListener(k.slice(2), v);
+      else node.setAttribute(k, v === true ? '' : String(v));
+    });
+    for (var i = 3; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child === null || child === undefined || child === false) continue;
+      if (Array.isArray(child)) {
+        child.forEach(function (c) {
+          if (c) node.appendChild(typeof c === 'string' ? doc.createTextNode(c) : c);
+        });
+      } else {
+        node.appendChild(typeof child === 'string' ? doc.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
+
+  function detectAppTheme(doc) {
+    try {
+      var scheme = doc && doc.documentElement && doc.documentElement.getAttribute('data-scheme');
+      if (scheme === 'light' || scheme === 'dark') return scheme;
+    } catch (e) { /* ignore */ }
+    return 'dark';
+  }
+
+  function getFocusable(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    var nodes = Array.prototype.slice.call(container.querySelectorAll('button, [href], input, select, textarea, [tabindex]'));
+    return nodes.filter(function (n) {
+      if (n.disabled) return false;
+      if (n.getAttribute && n.getAttribute('tabindex') === '-1') return false;
+      return true;
+    });
+  }
+
+  function teardownModal(restoreFocus) {
+    modalState.gen++;
+    var doc = root.document;
+    if (modalState.keydownHandler && doc && typeof doc.removeEventListener === 'function') {
+      doc.removeEventListener('keydown', modalState.keydownHandler);
+    }
+    if (modalState.backdrop && modalState.backdrop.parentNode) {
+      modalState.backdrop.parentNode.removeChild(modalState.backdrop);
+    }
+    if (modalState.dialog && modalState.dialog.parentNode) {
+      modalState.dialog.parentNode.removeChild(modalState.dialog);
+    }
+    var prev = modalState.previousFocus;
+    modalState.open = false;
+    modalState.backdrop = null;
+    modalState.dialog = null;
+    modalState.canvas = null;
+    modalState.model = null;
+    modalState.busy = false;
+    modalState.keydownHandler = null;
+    modalState.previousFocus = null;
+    modalState.opts = null;
+    if (restoreFocus && prev && typeof prev.focus === 'function') {
+      try { prev.focus({ preventScroll: true }); } catch (e) { try { prev.focus(); } catch (_) { /* ignore */ } }
+    }
+  }
+
+  function closeShareModal() {
+    if (!modalState.open) return;
+    teardownModal(true);
+  }
+
+  function reset() {
+    teardownModal(false);
+  }
+
+  function openShareModal(model, opts) {
+    var doc = root.document;
+    if (!doc || !doc.body) return null;
+
+    // Close any previous instance cleanly without stealing focus
+    if (modalState.open) teardownModal(false);
+
+    var o = opts || {};
+    var gen = ++modalState.gen;
+    var activeModel = model && typeof model === 'object' ? model : buildWorkoutCardModel({});
+    var fmtId = FORMATS[o.format] ? o.format : 'story';
+    var themeId = THEMES[o.theme] ? o.theme : detectAppTheme(doc);
+    var supportsShare = canNativeShareFile(o.navigator);
+
+    modalState.open = true;
+    modalState.model = activeModel;
+    modalState.format = fmtId;
+    modalState.theme = themeId;
+    modalState.busy = false;
+    modalState.opts = o;
+    modalState.previousFocus = o.triggerEl || doc.activeElement || null;
+
+    var statusEl = el(doc, 'p', {
+      id: 'sc-status',
+      class: 'sc-status',
+      role: 'status',
+      'aria-live': 'polite',
+      text: '',
+    });
+
+    var canvas = el(doc, 'canvas', {
+      id: 'sc-canvas',
+      class: 'sc-canvas',
+      role: 'img',
+      'aria-label': 'Prévia do card compartilhável: ' + String(activeModel.title || 'Shape'),
+    });
+    modalState.canvas = canvas;
+
+    var fallbackMsg = el(doc, 'p', {
+      id: 'sc-fallback-msg',
+      class: 'sc-fallback-msg',
+      text: 'Prévia de imagem indisponível neste navegador.',
+    });
+    fallbackMsg.hidden = true;
+
+    var previewWrap = el(doc, 'div', { class: 'sc-preview-wrap is-' + fmtId }, canvas, fallbackMsg);
+
+    var btnStory = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-fmt-story',
+      class: 'sc-pill',
+      'aria-pressed': String(fmtId === 'story'),
+      text: 'Stories 9:16',
+      onclick: function () { setFormat('story'); },
+    });
+    var btnFeed = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-fmt-feed',
+      class: 'sc-pill',
+      'aria-pressed': String(fmtId === 'feed'),
+      text: 'Feed 4:5',
+      onclick: function () { setFormat('feed'); },
+    });
+    var btnDark = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-theme-dark',
+      class: 'sc-pill',
+      'aria-pressed': String(themeId === 'dark'),
+      text: 'Ember Escuro',
+      onclick: function () { setTheme('dark'); },
+    });
+    var btnLight = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-theme-light',
+      class: 'sc-pill',
+      'aria-pressed': String(themeId === 'light'),
+      text: 'Stone Claro',
+      onclick: function () { setTheme('light'); },
+    });
+
+    var primaryBtn = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-share-primary',
+      class: 'btn-primary sc-action-btn',
+      text: supportsShare ? 'Compartilhar PNG' : 'Baixar PNG',
+      onclick: function () { runExport(!supportsShare); },
+    });
+
+    var downloadBtn = supportsShare
+      ? el(doc, 'button', {
+        type: 'button',
+        id: 'sc-download-btn',
+        class: 'btn-soft sc-action-btn',
+        text: 'Baixar PNG',
+        onclick: function () { runExport(true); },
+      })
+      : null;
+
+    var closeTopBtn = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-close-btn',
+      class: 'btn-text sc-close-btn',
+      'aria-label': 'Fechar janela de card',
+      text: 'Fechar',
+      onclick: closeShareModal,
+    });
+
+    function redraw() {
+      var res = renderCardToCanvas(canvas, modalState.model, {
+        format: modalState.format,
+        theme: modalState.theme,
+      });
+      modalState.canRender = !!(res && res.ok);
+      previewWrap.className = 'sc-preview-wrap is-' + modalState.format;
+      canvas.hidden = !modalState.canRender;
+      fallbackMsg.hidden = modalState.canRender;
+      primaryBtn.disabled = !modalState.canRender || modalState.busy;
+      if (downloadBtn) downloadBtn.disabled = !modalState.canRender || modalState.busy;
+    }
+
+    function setFormat(next) {
+      if (!FORMATS[next] || modalState.format === next) return;
+      modalState.format = next;
+      btnStory.setAttribute('aria-pressed', String(next === 'story'));
+      btnFeed.setAttribute('aria-pressed', String(next === 'feed'));
+      statusEl.textContent = '';
+      redraw();
+    }
+
+    function setTheme(next) {
+      if (!THEMES[next] || modalState.theme === next) return;
+      modalState.theme = next;
+      btnDark.setAttribute('aria-pressed', String(next === 'dark'));
+      btnLight.setAttribute('aria-pressed', String(next === 'light'));
+      statusEl.textContent = '';
+      redraw();
+    }
+
+    function runExport(forceDownload) {
+      if (modalState.busy || !modalState.canRender) return;
+      modalState.busy = true;
+      primaryBtn.disabled = true;
+      if (downloadBtn) downloadBtn.disabled = true;
+      statusEl.textContent = 'Gerando PNG…';
+
+      canvasToPngBlob(canvas).then(function (blob) {
+        if (!modalState.open || modalState.gen !== gen) return null;
+        return shareOrDownloadPng(blob, modalState.model.filename, {
+          forceDownload: forceDownload,
+          title: modalState.model.title,
+          text: modalState.model.subtitle,
+          navigator: o.navigator,
+        });
+      }).then(function (res) {
+        if (!res || !modalState.open || modalState.gen !== gen) return;
+        modalState.busy = false;
+        primaryBtn.disabled = false;
+        if (downloadBtn) downloadBtn.disabled = false;
+        if (res.status === 'cancelled') {
+          statusEl.textContent = '';
+          return;
+        }
+        statusEl.textContent = res.status === 'shared'
+          ? 'Card compartilhado!'
+          : 'PNG salvo no dispositivo.';
+        if (typeof o.onSuccess === 'function') {
+          try { o.onSuccess(res); } catch (e) { /* ignore */ }
+        }
+        if (typeof o.setMascot === 'function') {
+          try {
+            o.setMascot('celebrate', 'Card pronto! Manda nos Stories e mostra a constância.', { ttl: 4000 });
+          } catch (e) { /* ignore */ }
+        }
+      }).catch(function () {
+        if (!modalState.open || modalState.gen !== gen) return;
+        modalState.busy = false;
+        primaryBtn.disabled = false;
+        if (downloadBtn) downloadBtn.disabled = false;
+        statusEl.textContent = 'Não foi possível exportar o card agora.';
+      });
+    }
+
+    var backdrop = el(doc, 'div', {
+      id: 'sc-backdrop',
+      class: 'sc-backdrop',
+      onclick: closeShareModal,
+    });
+
+    var dialog = el(doc, 'div', {
+      id: 'share-card-modal',
+      class: 'sc-modal',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'sc-modal-title',
+    },
+    el(doc, 'div', { class: 'sc-head' },
+      el(doc, 'h2', { id: 'sc-modal-title', class: 'sc-title', text: 'Compartilhar card' }),
+      closeTopBtn),
+    el(doc, 'div', { class: 'sc-controls' },
+      el(doc, 'div', { class: 'sc-toggle-group', role: 'group', 'aria-label': 'Formato do card' }, btnStory, btnFeed),
+      el(doc, 'div', { class: 'sc-toggle-group', role: 'group', 'aria-label': 'Tema do card' }, btnDark, btnLight)),
+    previewWrap,
+    statusEl,
+    el(doc, 'div', { class: 'sc-actions' }, primaryBtn, downloadBtn));
+
+    modalState.backdrop = backdrop;
+    modalState.dialog = dialog;
+
+    var host = o.container || doc.body;
+    host.appendChild(backdrop);
+    host.appendChild(dialog);
+
+    redraw();
+
+    modalState.keydownHandler = function (ev) {
+      if (!modalState.open || modalState.gen !== gen) return;
+      if (ev.key === 'Escape') {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        closeShareModal();
+        return;
+      }
+      if (ev.key === 'Tab') {
+        var focusables = getFocusable(dialog);
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (ev.shiftKey) {
+          if (doc.activeElement === first || focusables.indexOf(doc.activeElement) < 0) {
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            if (typeof last.focus === 'function') last.focus();
+          }
+        } else if (doc.activeElement === last || focusables.indexOf(doc.activeElement) < 0) {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          if (typeof first.focus === 'function') first.focus();
+        }
+      }
+    };
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('keydown', modalState.keydownHandler);
+    }
+
+    var initialFocus = !primaryBtn.disabled ? primaryBtn : closeTopBtn;
+    if (initialFocus && typeof initialFocus.focus === 'function') {
+      try { initialFocus.focus({ preventScroll: true }); } catch (e) { try { initialFocus.focus(); } catch (_) { /* ignore */ } }
+    }
+
+    return {
+      dialog: dialog,
+      canvas: canvas,
+      close: closeShareModal,
+    };
+  }
+
+  function isOpen() {
+    return !!modalState.open;
+  }
+
+  var api = {
+    FORMATS: FORMATS,
+    THEMES: THEMES,
+    formatCardDate: formatCardDate,
+    formatSeasonMonth: formatSeasonMonth,
+    buildWorkoutCardModel: buildWorkoutCardModel,
+    buildStreakCardModel: buildStreakCardModel,
+    renderCardToCanvas: renderCardToCanvas,
+    canvasToPngBlob: canvasToPngBlob,
+    shareOrDownloadPng: shareOrDownloadPng,
+    openShareModal: openShareModal,
+    closeShareModal: closeShareModal,
+    close: closeShareModal,
+    reset: reset,
+    isOpen: isOpen,
+  };
+
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  root.ShapeShareCard = api;
+})(typeof window !== 'undefined' ? window : globalThis);

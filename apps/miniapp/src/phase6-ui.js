@@ -1323,14 +1323,50 @@
             })));
       }
 
-      var footerActions = h('div', { class: 'p6-footer-actions' },
-        h('button', {
+      var shareLeagueBtn = (typeof ctx.openShareCard === 'function' && root.ShapeShareCard)
+        ? h('button', {
           type: 'button',
-          id: 'p6-copy-code',
-          class: 'btn-soft p6-btn-compact',
-          text: 'Convidar · ' + inviteCode,
-          onclick: function () { copyInviteCode(inviteCode); },
-        }),
+          id: 'p6-share-league-card',
+          class: 'btn-text sc-entry-btn',
+          'aria-label': 'Compartilhar card da liga',
+          text: 'Card',
+          onclick: function (ev) {
+            var myPts = me ? (Number(me.totalPoints) || 0) : 0;
+            var ptsToNext = 0;
+            if (me && me.rank > 1) {
+              var myIdx = leaderboard.indexOf(me);
+              for (var k = myIdx - 1; k >= 0; k--) {
+                var upPts = Number(leaderboard[k].totalPoints) || 0;
+                if (upPts > myPts) { ptsToNext = upPts - myPts; break; }
+              }
+            }
+            var model = root.ShapeShareCard.buildStreakCardModel({
+              source: 'league',
+              leagueName: league.name,
+              month: activeMonth,
+              rank: me ? me.rank : 0,
+              points: myPts,
+              workoutsCount: me ? me.workoutsCount : 0,
+              leaderPoints: leaderPoints,
+              pointsToNext: ptsToNext,
+              handle: (me && me.slug) || ctx.getAccount(),
+              displayName: (me && me.displayName) || (typeof ctx.getDisplayName === 'function' ? ctx.getDisplayName() : ''),
+            });
+            ctx.openShareCard(model, ev && ev.currentTarget);
+          },
+        })
+        : null;
+
+      var footerActions = h('div', { class: 'p6-footer-actions' },
+        h('div', { class: 'p6-footer-left' },
+          h('button', {
+            type: 'button',
+            id: 'p6-copy-code',
+            class: 'btn-soft p6-btn-compact',
+            text: 'Convidar · ' + inviteCode,
+            onclick: function () { copyInviteCode(inviteCode); },
+          }),
+          shareLeagueBtn),
         h('button', {
           type: 'button',
           id: 'p6-league-options',

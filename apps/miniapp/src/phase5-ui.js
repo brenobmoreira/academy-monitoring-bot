@@ -1144,16 +1144,48 @@
         svg);
     }
 
+    function openProgressShareCard(data, triggerEl) {
+      if (typeof ctx.openShareCard !== 'function' || !root.ShapeShareCard) return;
+      var safeData = data && typeof data === 'object' ? data : {};
+      var model = root.ShapeShareCard.buildStreakCardModel({
+        source: 'progress',
+        weeks: progressState.weeks,
+        streak: safeData.streak,
+        heatmap: safeData.heatmap,
+        weeklyConsistency: safeData.weeklyConsistency,
+        prs: safeData.prs,
+        handle: ctx.getAccount(),
+        displayName: typeof ctx.getDisplayName === 'function' ? ctx.getDisplayName() : '',
+        date: (S.catalog && S.catalog.today) || '',
+      });
+      ctx.openShareCard(model, triggerEl);
+    }
+
     function renderProgress() {
       if (S.screen !== 'progress') return;
+      var canShareCard = progressState.status === 'ready'
+        && typeof ctx.openShareCard === 'function'
+        && !!root.ShapeShareCard;
+      var shareBtn = canShareCard
+        ? h('button', {
+          type: 'button',
+          id: 'p5-share-progress-card',
+          class: 'btn-text sc-entry-btn',
+          'aria-label': 'Compartilhar card de progresso',
+          text: 'Card',
+          onclick: function (ev) { openProgressShareCard(progressState.data, ev && ev.currentTarget); },
+        })
+        : null;
       var header = h('div', { class: 'p5-head' },
         h('div', {},
           h('h1', { class: 'view-title', text: 'Progresso' }),
           h('p', { class: 'view-sub', text: 'Constância, medidas e recordes pessoais.' })),
-        h('button', {
-          type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
-          onclick: function () { ctx.showForm(); },
-        }));
+        h('div', { class: 'p5-head-actions' },
+          shareBtn,
+          h('button', {
+            type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
+            onclick: function () { ctx.showForm(); },
+          })));
 
       var periodBar = h('div', { class: 'p5-period-row', role: 'group', 'aria-label': 'Período do progresso' },
         PERIOD_OPTIONS.map(function (opt) {

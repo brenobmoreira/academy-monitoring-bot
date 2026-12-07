@@ -5917,6 +5917,21 @@
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
       say: say,
+      setMascot: function (mood, text, opts) {
+        if (!text) return;
+        if (rest.active || rest.alertActive) return;
+        if (isStrollActive() || isVoiceActive()) return;
+        var expectedScreen = opts && opts.screen ? String(opts.screen) : '';
+        if (expectedScreen && S.screen !== expectedScreen) return;
+        if (S.screen !== 'leagues' && S.screen !== 'plan_editor') return;
+        var alias = { proud: 'happy', focus: 'focused', acknowledge: 'idle' };
+        var mapped = alias[mood] || mood || 'idle';
+        var validStates = (Avatar && Array.isArray(Avatar.STATES))
+          ? Avatar.STATES
+          : ['idle', 'focused', 'happy', 'alert', 'thinking'];
+        var safeMood = validStates.indexOf(mapped) >= 0 ? mapped : 'idle';
+        say(safeMood, text);
+      },
       applyTemplateToPlan: function (tpl) { return phase5 ? phase5.applyTemplate(tpl) : false; },
       hasPlanDraftSessions: function () { return phase5 ? phase5.hasPlanSessions() : false; },
       isPlanBusy: function () { return phase5 ? phase5.isPlanBusy() : false; },

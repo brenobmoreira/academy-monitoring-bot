@@ -62,6 +62,7 @@
         detailNotice: '',
         expandedMemberSlug: '',
         copyFeedback: '',
+        optionsOpen: false,
         confirmAction: '', // '' | 'leave' | 'rotate' | 'delete'
         busyLeagueOps: {},
         actionError: '',
@@ -242,6 +243,66 @@
       return n + ' ' + (n === 1 ? singular : plural);
     }
 
+    function speakMascot(mood, text, screen) {
+      if (!text) return;
+      if (screen && S.screen !== screen) return;
+      if (typeof ctx.setMascot === 'function') {
+        ctx.setMascot(mood, text, { screen: screen });
+      } else if (typeof ctx.say === 'function') {
+        var alias = { proud: 'happy', focus: 'focused', acknowledge: 'idle' };
+        ctx.say(alias[mood] || mood || 'idle', text);
+      }
+    }
+
+    function announceLeagueDetail(detail) {
+      if (!detail || S.screen !== 'leagues') return;
+      var season = detail.season || null;
+      var leaderboard = Array.isArray(detail.leaderboard) ? detail.leaderboard : [];
+      var me = leaderboard.find(function (m) { return !!m.isMe; }) || null;
+      if (!me || !leaderboard.length) return;
+
+      var activeMonth = (season && season.month) || leaguesState.detailMonth || leaguesState.currentMonth || todayIso().slice(0, 7);
+      var currentMonth = leaguesState.currentMonth || todayIso().slice(0, 7);
+      var statusInfo = seasonStatusTag(season || { month: activeMonth }, currentMonth);
+      var myRank = Number(me.rank) || 0;
+      var myPoints = Number(me.totalPoints) || 0;
+      var leaderPoints = Number(leaderboard[0].totalPoints) || 0;
+
+      if (statusInfo.closed) {
+        if (myRank === 1) {
+          speakMascot('proud', 'Campeão da temporada! Bora defender o título neste mês.', 'leagues');
+        } else if (myRank > 1) {
+          speakMascot('idle', 'Temporada encerrada em #' + myRank + '. Mês novo, placar zerado!', 'leagues');
+        }
+        return;
+      }
+
+      if (leaderPoints === 0) {
+        speakMascot('focus', 'Placar zerado! Um treino hoje já te coloca na liderança.', 'leagues');
+        return;
+      }
+
+      if (myRank === 1 && myPoints > 0) {
+        speakMascot('proud', 'Você está liderando! Mantém a constância que ninguém encosta.', 'leagues');
+        return;
+      }
+
+      if (myRank > 1) {
+        var meIdx = leaderboard.indexOf(me);
+        var above = null;
+        for (var i = meIdx - 1; i >= 0; i--) {
+          if ((Number(leaderboard[i].totalPoints) || 0) > myPoints) {
+            above = leaderboard[i];
+            break;
+          }
+        }
+        if (!above) above = meIdx > 0 ? leaderboard[meIdx - 1] : leaderboard[0];
+        var diff = Math.max(0, (Number(above && above.totalPoints) || 0) - myPoints);
+        var aboveName = String((above && (above.displayName || above.slug)) || 'o líder');
+        speakMascot('focus', 'Faltam ' + diff + ' pts pra passar ' + aboveName + '. Um treino hoje já aproxima!', 'leagues');
+      }
+    }
+
     // =========================================================================
     // 1. 1-TAP PLAN TEMPLATES (inside Plan Editor)
     // =========================================================================
@@ -305,7 +366,10 @@
         templatesState.open = false;
         templatesState.confirmReplaceId = '';
         templatesState.expandedId = '';
-        if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+        if (S.screen === 'plan_editor') {
+          ctx.renderPlanEditor();
+          speakMascot('happy', 'Ficha pronta carregada! Agora é só revisar e salvar.', 'plan_editor');
+        }
         return true;
       }
       return false;
@@ -465,6 +529,7 @@
       detailViewSeq++;
       leaguesState.detail = null;
       leaguesState.detailId = '';
+      leaguesState.optionsOpen = false;
       leaguesState.confirmAction = '';
       leaguesState.actionError = '';
       leaguesState.copyFeedback = '';
@@ -482,6 +547,7 @@
       leaguesState.createError = '';
       leaguesState.joinError = '';
       leaguesState.listNotice = notice ? String(notice) : '';
+      leaguesState.optionsOpen = false;
       leaguesState.confirmAction = '';
       leaguesState.actionError = '';
       leaguesState.copyFeedback = '';
@@ -524,6 +590,7 @@
       leaguesState.detailNotice = notice ? String(notice) : '';
       leaguesState.expandedMemberSlug = '';
       leaguesState.copyFeedback = '';
+      leaguesState.optionsOpen = false;
       leaguesState.confirmAction = '';
       leaguesState.actionError = '';
       loadLeagueDetail(leaguesState.detailId, leaguesState.detailMonth);
@@ -556,7 +623,10 @@
           leaguesState.currentMonth = String(res.data.season.month);
         }
         leaguesState.detailStatus = 'ready';
-        if (S.screen === 'leagues') renderLeagues();
+        if (S.screen === 'leagues') {
+          renderLeagues();
+          announceLeagueDetail(res.data);
+        }
       });
     }
 
@@ -645,6 +715,7 @@
           if (!isSameDetailView(gen, owner, lid, viewSeq) || S.screen !== 'leagues') return;
           leaguesState.copyFeedback = '✓ Código copiado';
           renderLeagues();
+          speakMascot('happy', 'Código copiado! Chama a turma pra temporada.', 'leagues');
         }, function () {
           if (!isSameDetailView(gen, owner, lid, viewSeq) || S.screen !== 'leagues') return;
           leaguesState.copyFeedback = 'Código: ' + clean;
@@ -742,6 +813,7 @@
             leaguesState.detail.league.inviteCode = newCode;
           }
           leaguesState.confirmAction = '';
+          leaguesState.optionsOpen = false;
           leaguesState.copyFeedback = '';
           leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
           if (S.screen === 'leagues') renderLeagues();
@@ -750,6 +822,7 @@
             leaguesState.detail.league.inviteCode = newCode;
           }
           leaguesState.confirmAction = '';
+          leaguesState.optionsOpen = false;
           leaguesState.copyFeedback = '';
           leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
           openLeagueDetail(lid, leaguesState.detailNotice, leaguesState.detailMonth || '');
@@ -880,7 +953,8 @@
           h('button', {
             type: 'button',
             id: 'p6-open-create',
-            class: 'btn-soft p6-btn-compact',
+            class: 'btn-text p6-head-action is-primary' + (leaguesState.formMode === 'create' ? ' is-active' : ''),
+            'aria-pressed': String(leaguesState.formMode === 'create'),
             text: '+ Criar',
             onclick: function () {
               leaguesState.formMode = leaguesState.formMode === 'create' ? '' : 'create';
@@ -891,7 +965,8 @@
           h('button', {
             type: 'button',
             id: 'p6-open-join',
-            class: 'btn-soft p6-btn-compact',
+            class: 'btn-text p6-head-action' + (leaguesState.formMode === 'join' ? ' is-active' : ''),
+            'aria-pressed': String(leaguesState.formMode === 'join'),
             text: 'Entrar',
             onclick: function () {
               leaguesState.formMode = leaguesState.formMode === 'join' ? '' : 'join';
@@ -1258,40 +1333,59 @@
         }),
         h('button', {
           type: 'button',
-          id: 'p6-leave-league',
-          class: 'btn-text',
-          disabled: actionBusy,
-          text: 'Sair da liga',
+          id: 'p6-league-options',
+          class: 'btn-text p6-options-toggle',
+          'aria-expanded': String(!!leaguesState.optionsOpen),
+          text: 'Opções',
           onclick: function () {
-            leaguesState.confirmAction = 'leave';
-            leaguesState.actionError = '';
+            leaguesState.optionsOpen = !leaguesState.optionsOpen;
+            if (!leaguesState.optionsOpen && !actionBusy) {
+              leaguesState.confirmAction = '';
+              leaguesState.actionError = '';
+            }
             renderLeagues();
           },
-        }),
-        isOwner ? h('button', {
-          type: 'button',
-          id: 'p6-rotate-code',
-          class: 'btn-text',
-          disabled: actionBusy,
-          text: 'Novo código',
-          onclick: function () {
-            leaguesState.confirmAction = 'rotate';
-            leaguesState.actionError = '';
-            renderLeagues();
-          },
-        }) : null,
-        isOwner ? h('button', {
-          type: 'button',
-          id: 'p6-delete-league',
-          class: 'btn-text p6-danger-btn',
-          disabled: actionBusy,
-          text: 'Excluir liga',
-          onclick: function () {
-            leaguesState.confirmAction = 'delete';
-            leaguesState.actionError = '';
-            renderLeagues();
-          },
-        }) : null);
+        }));
+
+      var footerOptions = leaguesState.optionsOpen
+        ? h('div', { class: 'p6-footer-options', id: 'p6-league-options-menu' },
+          h('button', {
+            type: 'button',
+            id: 'p6-leave-league',
+            class: 'btn-text',
+            disabled: actionBusy,
+            text: 'Sair da liga',
+            onclick: function () {
+              leaguesState.confirmAction = 'leave';
+              leaguesState.actionError = '';
+              renderLeagues();
+            },
+          }),
+          isOwner ? h('button', {
+            type: 'button',
+            id: 'p6-rotate-code',
+            class: 'btn-text',
+            disabled: actionBusy,
+            text: 'Novo código',
+            onclick: function () {
+              leaguesState.confirmAction = 'rotate';
+              leaguesState.actionError = '';
+              renderLeagues();
+            },
+          }) : null,
+          isOwner ? h('button', {
+            type: 'button',
+            id: 'p6-delete-league',
+            class: 'btn-text p6-danger-btn',
+            disabled: actionBusy,
+            text: 'Excluir liga',
+            onclick: function () {
+              leaguesState.confirmAction = 'delete';
+              leaguesState.actionError = '';
+              renderLeagues();
+            },
+          }) : null)
+        : null;
 
       var copyStatusEl = leaguesState.copyFeedback
         ? h('p', { class: 'p6-copy-feedback', role: 'status', text: leaguesState.copyFeedback })
@@ -1314,6 +1408,7 @@
         actionErrEl,
         confirmBox,
         footerActions,
+        footerOptions,
       ].filter(Boolean));
     }
 

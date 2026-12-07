@@ -365,7 +365,7 @@ test('1. Feature gating: Ligas and Fichas prontas hidden in Telegram and sheet m
   // Standalone sheet mode
   const sheet = await bootPhase6({
     fetch: async (url) => {
-      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog({ sessions: [], plan: [], next: '' }) });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog({ sessions: [], plan: [], next: '', today: '2026-04-15' }) });
       if (url === '/api/capabilities') return jsonRes(200, SHEET_CAPS);
       if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
       throw new Error('unexpected ' + url);
@@ -377,7 +377,7 @@ test('1. Feature gating: Ligas and Fichas prontas hidden in Telegram and sheet m
   // Standalone sqlite mode
   const sqlite = await bootPhase6({
     fetch: async (url) => {
-      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog({ sessions: [], plan: [], next: '' }) });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog({ sessions: [], plan: [], next: '', today: '2026-04-15' }) });
       if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
       if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
       throw new Error('unexpected ' + url);
@@ -593,14 +593,19 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   await flush();
   assert.ok(p.calls.some((c) => c.url === '/api/leagues/lg-1?month=2026-04'));
 
-  // 6. Owner rotates invite code (2-step inline confirm)
+  // 6. Owner rotates invite code (open Opções -> 2-step inline confirm)
+  assert.equal(p.doc.getElementById('p6-rotate-code'), null, 'secondary actions hidden before opening Opções');
+  assert.equal(p.doc.getElementById('p6-league-options').getAttribute('aria-expanded'), 'false');
+  p.doc.getElementById('p6-league-options').click();
+  assert.equal(p.doc.getElementById('p6-league-options').getAttribute('aria-expanded'), 'true');
   p.doc.getElementById('p6-rotate-code').click();
   assert.equal(p.confirmCalled(), false);
   p.doc.getElementById('p6-confirm-rotate').click();
   await flush();
   assert.match(p.doc.getElementById('p6-copy-code').textContent, /WXYZ9876/);
 
-  // 7. Leave league (2-step inline confirm) -> returns to list
+  // 7. Leave league (open Opções -> 2-step inline confirm) -> returns to list
+  p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-leave-league').click();
   assert.equal(p.confirmCalled(), false);
   p.doc.getElementById('p6-confirm-leave').click();
@@ -616,7 +621,9 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   assert.match(p.view.textContent, /Você · #7/);
   assert.match(p.view.textContent, /300 pts/);
 
-  // Delete league (owner, 2-step inline confirm)
+  // Delete league (owner, open Opções -> 2-step inline confirm)
+  assert.equal(p.doc.getElementById('p6-delete-league'), null, 'optionsOpen resets when opening another league');
+  p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
   assert.equal(p.confirmCalled(), false);
   p.doc.getElementById('p6-confirm-delete').click();
@@ -732,6 +739,7 @@ test('5. 403 forbidden on rotate-code and DELETE shows permission error without 
   await flush();
 
   // 403 forbidden on rotate-code -> shows error in league detail, keeps session active
+  p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-rotate-code').click();
   p.doc.getElementById('p6-confirm-rotate').click();
   await flush();
@@ -799,6 +807,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.view.querySelectorAll('.p6-league-row-btn')[0].click();
   await flush();
+  p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-rotate-code').click();
   p.doc.getElementById('p6-confirm-rotate').click();
   await flush();
@@ -824,6 +833,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.view.querySelectorAll('.p6-league-row-btn')[0].click();
   await flush();
+  p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-leave-league').click();
   p.doc.getElementById('p6-confirm-leave').click();
   await flush();
@@ -846,6 +856,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.view.querySelectorAll('.p6-league-row-btn')[0].click();
   await flush();
+  p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
   p.doc.getElementById('p6-confirm-delete').click();
   await flush();
@@ -1019,6 +1030,7 @@ test('9. 404 on leave, rotate-code, and DELETE clears stale detail, reloads list
     p.view.querySelector('.p6-league-row-btn').click();
     await flush();
 
+    p.doc.getElementById('p6-league-options').click();
     p.doc.getElementById(scenario.triggerId).click();
     p.doc.getElementById(scenario.confirmId).click();
     await flush();
@@ -1070,6 +1082,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   pRot.view.querySelector('.p6-league-row-btn').click();
   await flush();
+  pRot.doc.getElementById('p6-league-options').click();
   pRot.doc.getElementById('p6-rotate-code').click();
   pRot.doc.getElementById('p6-confirm-rotate').click();
   await flush();
@@ -1123,6 +1136,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   pGone.view.querySelector('.p6-league-row-btn').click();
   await flush();
+  pGone.doc.getElementById('p6-league-options').click();
   pGone.doc.getElementById('p6-rotate-code').click();
   pGone.doc.getElementById('p6-confirm-rotate').click();
   await flush();
@@ -1134,4 +1148,151 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   assert.equal(pGone.doc.getElementById('p6-copy-code'), null, 'reopened detail cleared after 404');
   assert.match(pGone.view.textContent, /Esta liga não está mais disponível\./);
+});
+
+test('11. Footer Opções menu, light hub header actions, and Shaping mascot contextual lines', async () => {
+  const details = {
+    'lg-lead': {
+      '2026-04': {
+        league: { id: 'lg-lead', name: 'Liga Líder', inviteCode: 'LEAD1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+        season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+        leaderboard: [
+          { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 240, breakdown: { workouts: 200, nutrition: 40, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+          { rank: 2, displayName: 'Breno', slug: 'breno', isMe: false, role: 'member', totalPoints: 180, breakdown: { workouts: 180, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 3, activeDays: 3, prCount: 0 },
+        ],
+      },
+      '2026-03': {
+        league: { id: 'lg-lead', name: 'Liga Líder', inviteCode: 'LEAD1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+        season: { month: '2026-03', startDate: '2026-03-01', endDate: '2026-03-31', rules: {} },
+        leaderboard: [
+          { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 300, breakdown: { workouts: 300, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 6, activeDays: 6, prCount: 0 },
+          { rank: 2, displayName: 'Breno', slug: 'breno', isMe: false, role: 'member', totalPoints: 250, breakdown: { workouts: 250, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 5, activeDays: 5, prCount: 0 },
+        ],
+      },
+    },
+    'lg-chase': {
+      '2026-04': {
+        league: { id: 'lg-chase', name: 'Liga Perseguição', inviteCode: 'CHAS1234', role: 'member', memberCount: 3, createdAt: 1700000000 },
+        season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+        leaderboard: [
+          { rank: 1, displayName: 'Ana', slug: 'ana', isMe: false, role: 'owner', totalPoints: 400, breakdown: { workouts: 400, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 8, activeDays: 8, prCount: 0 },
+          { rank: 2, displayName: 'Fabi', slug: 'fabi', isMe: false, role: 'member', totalPoints: 330, breakdown: { workouts: 330, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 6, activeDays: 6, prCount: 0 },
+          { rank: 3, displayName: 'Luan', slug: 'luan', isMe: true, role: 'member', totalPoints: 300, breakdown: { workouts: 300, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 6, activeDays: 6, prCount: 0 },
+        ],
+      },
+      '2026-03': {
+        league: { id: 'lg-chase', name: 'Liga Perseguição', inviteCode: 'CHAS1234', role: 'member', memberCount: 3, createdAt: 1700000000 },
+        season: { month: '2026-03', startDate: '2026-03-01', endDate: '2026-03-31', rules: {} },
+        leaderboard: [
+          { rank: 1, displayName: 'Ana', slug: 'ana', isMe: false, role: 'owner', totalPoints: 350, breakdown: { workouts: 350, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 7, activeDays: 7, prCount: 0 },
+          { rank: 2, displayName: 'Luan', slug: 'luan', isMe: true, role: 'member', totalPoints: 280, breakdown: { workouts: 280, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 5, activeDays: 5, prCount: 0 },
+        ],
+      },
+    },
+    'lg-zero': {
+      '2026-04': {
+        league: { id: 'lg-zero', name: 'Liga Zerada', inviteCode: 'ZERO1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+        season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+        leaderboard: [
+          { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 0, breakdown: { workouts: 0, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 0, activeDays: 0, prCount: 0 },
+          { rank: 2, displayName: 'Breno', slug: 'breno', isMe: false, role: 'member', totalPoints: 0, breakdown: { workouts: 0, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 0, activeDays: 0, prCount: 0 },
+        ],
+      },
+    },
+  };
+
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog({ sessions: [], plan: [], next: '', today: '2026-04-15' }) });
+      if (url === '/api/plan' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { plan: { id: 1, name: 'Minha Ficha', sessions: [] }, exercisesCatalog: [], muscleGroups: ['Peito'] });
+      }
+      if (url === '/api/plan/templates') return jsonRes(200, { templates: SAMPLE_TEMPLATES });
+      if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          leagues: [
+            { id: 'lg-lead', name: 'Liga Líder', inviteCode: 'LEAD1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 240, leaderPoints: 240 },
+            { id: 'lg-chase', name: 'Liga Perseguição', inviteCode: 'CHAS1234', role: 'member', memberCount: 3, month: '2026-04', myRank: 3, myPoints: 300, leaderPoints: 400 },
+            { id: 'lg-zero', name: 'Liga Zerada', inviteCode: 'ZERO1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 0, leaderPoints: 0 },
+          ],
+        });
+      }
+      const m = /^\/api\/leagues\/([^?]+)(?:\?month=(\d{4}-\d{2}))?$/.exec(url);
+      if (m && details[m[1]]) {
+        const month = m[2] || '2026-04';
+        return jsonRes(200, details[m[1]][month]);
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Hub header with 1+ leagues uses light text/ghost buttons
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  const createBtn = p.doc.getElementById('p6-open-create');
+  const joinBtn = p.doc.getElementById('p6-open-join');
+  assert.ok(createBtn.classList.contains('btn-text'), '+ Criar uses light btn-text');
+  assert.ok(createBtn.classList.contains('p6-head-action'), '+ Criar has p6-head-action');
+  assert.ok(joinBtn.classList.contains('btn-text'), 'Entrar uses light btn-text');
+  assert.equal(createBtn.classList.contains('btn-soft'), false, '+ Criar is no longer heavy btn-soft');
+
+  // 1. Current season, 1st place -> Shaping proud line + Opções toggles owner actions
+  p.view.querySelectorAll('.p6-league-row-btn')[0].click();
+  await flush();
+  assert.equal(p.say(), 'Você está liderando! Mantém a constância que ninguém encosta.');
+  assert.ok(p.doc.getElementById('p6-copy-code'), 'Convidar visible');
+  assert.equal(p.doc.getElementById('p6-leave-league'), null, 'Sair hidden by default');
+  assert.equal(p.doc.getElementById('p6-rotate-code'), null, 'Novo código hidden by default');
+  assert.equal(p.doc.getElementById('p6-delete-league'), null, 'Excluir hidden by default');
+  p.doc.getElementById('p6-league-options').click();
+  assert.ok(p.doc.getElementById('p6-leave-league'), 'Sair revealed');
+  assert.ok(p.doc.getElementById('p6-rotate-code'), 'Novo código revealed for owner');
+  assert.ok(p.doc.getElementById('p6-delete-league'), 'Excluir revealed for owner');
+
+  // Copy invite code -> Shaping celebrates
+  p.doc.getElementById('p6-copy-code').click();
+  await flush();
+  assert.equal(p.say(), 'Código copiado! Chama a turma pra temporada.');
+
+  // Closed season in 1st place
+  p.doc.getElementById('p6-month-prev').click();
+  await flush();
+  assert.equal(p.say(), 'Campeão da temporada! Bora defender o título neste mês.');
+
+  // 2. Behind leader (member role) -> Shaping encouraging line + Opções resets & shows only Sair
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[1].click();
+  await flush();
+  assert.equal(p.say(), 'Faltam 30 pts pra passar Fabi. Um treino hoje já aproxima!');
+  assert.equal(p.doc.getElementById('p6-leave-league'), null, 'optionsOpen reset on switching league');
+  p.doc.getElementById('p6-league-options').click();
+  assert.ok(p.doc.getElementById('p6-leave-league'), 'Sair visible for member');
+  assert.equal(p.doc.getElementById('p6-rotate-code'), null, 'Novo código hidden for member');
+  assert.equal(p.doc.getElementById('p6-delete-league'), null, 'Excluir hidden for member');
+
+  // Closed season not in 1st place
+  p.doc.getElementById('p6-month-prev').click();
+  await flush();
+  assert.equal(p.say(), 'Temporada encerrada em #2. Mês novo, placar zerado!');
+
+  // 3. Current season all-zero -> Shaping opening line
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[2].click();
+  await flush();
+  assert.equal(p.say(), 'Placar zerado! Um treino hoje já te coloca na liderança.');
+
+  // 4. Applying a 1-tap plan template -> Shaping announces template loaded
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.doc.getElementById('btn-pick-template').click();
+  await flush();
+  p.view.querySelectorAll('.p6-tpl-toggle')[0].click();
+  findBtn(p.view, 'Usar esta ficha').click();
+  assert.equal(p.say(), 'Ficha pronta carregada! Agora é só revisar e salvar.');
 });

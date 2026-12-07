@@ -26,12 +26,12 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     const html = await readFile(join(dest, 'index.html'), 'utf8');
     assert.match(html, /<meta name="shape-mode" content="standalone">/);
     assert.doesNotMatch(html, /dev\/voice-stub\.js/);
-    assert.doesNotMatch(html, /src\/voice\.js/);
+    assert.match(html, /<script src="src\/voice\.js"><\/script>/);
     assert.doesNotMatch(html, /telegram-web-app\.js/);
 
     assert.equal(await exists(join(dest, 'dev/voice-stub.js')), false);
     assert.equal(await exists(join(dest, 'data/foods.taco.json')), false);
-    assert.equal(await exists(join(dest, 'src/voice.js')), false);
+    assert.equal(await exists(join(dest, 'src/voice.js')), true, 'src/voice.js must be staged');
 
     for (const required of [
       'manifest.webmanifest',
@@ -51,8 +51,8 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
 
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
     assert.match(sw, /src\/stroll\.js/);
+    assert.match(sw, /src\/voice\.js/);
     assert.doesNotMatch(sw, /foods\.taco\.json/);
-    assert.doesNotMatch(sw, /src\/voice\.js/);
     assert.doesNotMatch(sw, /voice-stub\.js/);
   } finally {
     await rm(baseDir, { recursive: true, force: true });

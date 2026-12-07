@@ -746,7 +746,6 @@ def test_signup_session_is_created_in_the_same_transaction(
 FUNNEL_KEYS = {
     "invite_id",
     "code_prefix",
-    "note",
     "signups",
     "eligible_7d",
     "activated_7d",
@@ -803,7 +802,6 @@ def test_beta_funnel_counts_signups_activation_and_week3(tmp_path: Path) -> None
         {
             "invite_id": info["id"],
             "code_prefix": info["codePrefix"],
-            "note": "Turma A",
             "signups": 3,
             "eligible_7d": 2,
             "activated_7d": 1,

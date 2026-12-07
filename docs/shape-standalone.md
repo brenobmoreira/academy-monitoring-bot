@@ -320,7 +320,7 @@ A saída é `{"generated_at": "<ISO-8601 UTC>", "invites": [...]}` e traz **apen
 
 | Campo | Significado |
 | --- | --- |
-| `invite_id`, `code_prefix`, `note` | Identificação do convite (a mesma de `list-invites`) |
+| `invite_id`, `code_prefix` | Identificação do convite (a mesma de `list-invites`). O `note` **não** é exportado, porque é texto livre e pode conter dado pessoal; quem precisa saber o canal de cada convite guarda essa relação fora do repositório |
 | `signups` | Contas criadas com o convite, inclusive as desativadas depois |
 | `eligible_7d` | Cadastros com 7 dias completos (7 × 24 h) |
 | `activated_7d` | Dos elegíveis, quem registrou treino ou refeição em **3 datas locais distintas** entre o dia do cadastro e o 6º dia seguinte |
@@ -329,15 +329,17 @@ A saída é `{"generated_at": "<ISO-8601 UTC>", "invites": [...]}` e traz **apen
 
 Datas são as do fuso do usuário. Treinos desfeitos não contam, nem contas criadas sem convite (`create-user`, demonstração).
 
-**Atenção:** o `note` do convite vai junto para o `funnel.json`, que qualquer usuário do servidor pode ler. Use só rótulos de canal ou turma (ex.: `tiktok-luan`), nunca nome, e-mail ou telefone de alguém.
+O comando só lê: se o banco não existir ou não estiver no schema atual, ele sai com erro (código 1) e não cria nem migra nada.
 
 #### Exportação diária na VPS (timer `systemd`)
 
 O `shape-funnel-export.timer` atualiza `/srv/shape/metrics/funnel.json` (0644, somente agregados) todos os dias às **23:30 America/Sao_Paulo**, para leitura pelos agentes de operação.
 
-> **A instalação na VPS exige o OK explícito do Luan.** O `shape_admin.py` aplica as migrações pendentes ao abrir o banco: faça um backup manual antes do primeiro `start` com o schema v6.
+> **A instalação na VPS exige o OK explícito do Luan.** Faça um backup manual do banco antes de reiniciar o app nesta versão: a migração para o schema v6 roda no primeiro start.
 
-Confira que `/srv/shape/app` já está nesta versão e que o caminho do banco em `ExecStart=` é o mesmo `SHAPE_SQLITE_DB` de `/etc/shape/pilot.env`. Depois:
+> **Voltar para a versão anterior (v5):** o app antigo continua funcionando com o banco v6, mas não registra o convite de quem se cadastrar. Durante um rollback, pause os cadastros por convite (não divulgue convites novos) para não perder a atribuição.
+
+O `ExecStart=` lê o caminho do banco de `SHAPE_SQLITE_DB` em `/etc/shape/pilot.env`. Confira que `/srv/shape/app` já está nesta versão e que o app já reiniciou (banco no v6). Depois:
 
 ```sh
 sudo install -d -o shape -g shape -m 0755 /srv/shape/metrics

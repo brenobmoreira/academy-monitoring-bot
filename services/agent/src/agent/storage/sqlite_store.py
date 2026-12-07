@@ -1472,6 +1472,9 @@ class SqliteShapeStore:
     def beta_funnel(self, *, now: int | None = None) -> list[dict[str, object]]:
         """Per-invite signup/activation/retention counts (aggregates only, no user data).
 
+        The invite's free-text ``note`` is deliberately left out: it is admin-written and
+        may contain personal data, while this report is published world-readable.
+
         Lists invites with at least one signup, plus unused ones that are still active.
         """
         ts = int(time.time()) if now is None else now
@@ -1533,7 +1536,6 @@ class SqliteShapeStore:
                 {
                     "invite_id": invite["id"],
                     "code_prefix": invite["codePrefix"],
-                    "note": invite["note"],
                     **(counts or dict.fromkeys(counters, 0)),
                 }
             )

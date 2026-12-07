@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import secrets
+import sqlite3
 import sys
 import tempfile
 from contextlib import suppress
@@ -17,7 +18,7 @@ _AGENT_SRC = _REPO_ROOT / "services" / "agent" / "src"
 if str(_AGENT_SRC) not in sys.path:
     sys.path.insert(0, str(_AGENT_SRC))
 
-from agent.storage.sqlite_store import SqliteShapeStore  # noqa: E402
+from agent.storage.sqlite_store import SCHEMA_VERSION, SqliteShapeStore  # noqa: E402
 
 _ADMIN_FALLBACK_PEPPER = "shape-admin-cli-non-session-pepper"
 
@@ -216,7 +217,25 @@ def _publish_file(path: Path, text: str) -> None:
             os.unlink(tmp)
 
 
+def _funnel_source_error(db_path: Path) -> str | None:
+    """Refuse to report on a missing or non-current database instead of creating/migrating one."""
+    if not db_path.is_file():
+        return f"database not found: {db_path}"
+    try:
+        with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error as exc:
+        return f"cannot read database {db_path}: {exc}"
+    if version != SCHEMA_VERSION:
+        return f"database schema is v{version}, expected v{SCHEMA_VERSION}; restart the app to migrate first"
+    return None
+
+
 def cmd_funnel(args: argparse.Namespace) -> int:
+    source_error = _funnel_source_error(args.db)
+    if source_error:
+        print(json.dumps({"error": source_error}, ensure_ascii=False), file=sys.stderr)
+        return 1
     store = _open_store(args.db, args.pepper_env)
     report = {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),

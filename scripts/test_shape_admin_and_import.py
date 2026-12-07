@@ -7,6 +7,7 @@ import io
 import json
 import os
 import runpy
+import sqlite3
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -720,7 +721,7 @@ def test_cli_funnel_prints_json(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
     db_path = tmp_path / "funnel.sqlite3"
     store = SqliteShapeStore(db_path, PEPPER)
-    code, info = store.create_beta_invite(max_uses=5, note="Turma A")
+    code, info = store.create_beta_invite(max_uses=5, note="contato pessoa@exemplo.com")
     user, _token = store.redeem_beta_invite_and_create_user(
         code, "pessoa-secreta", "Nome Secreto", "senha-segura-123"
     )
@@ -732,7 +733,15 @@ def test_cli_funnel_prints_json(tmp_path, capsys, monkeypatch):
     assert set(payload) == {"generated_at", "invites"}
     assert datetime.fromisoformat(payload["generated_at"]).utcoffset() == timedelta(0)
     assert [(i["invite_id"], i["signups"]) for i in payload["invites"]] == [(info["id"], 1)]
-    for private in ("pessoa-secreta", "Nome Secreto", user.id, code, "code_hash"):
+    for private in (
+        "pessoa-secreta",
+        "Nome Secreto",
+        user.id,
+        code,
+        "code_hash",
+        "pessoa@exemplo.com",
+        '"note"',
+    ):
         assert private not in out
 
 
@@ -776,3 +785,29 @@ def test_cli_funnel_missing_output_dir_fails_cleanly(tmp_path, capsys):
     assert out == ""
     assert "output directory does not exist" in json.loads(err)["error"]
     assert not target.parent.exists()
+
+
+def test_cli_funnel_refuses_missing_database(tmp_path, capsys):
+    db_path = tmp_path / "typo.sqlite3"
+
+    rc, out, err = _run_cli(shape_admin, ["--db", str(db_path), "funnel"], capsys)
+
+    assert rc != 0
+    assert out == ""
+    assert "database not found" in json.loads(err)["error"]
+    assert not db_path.exists()
+
+
+def test_cli_funnel_refuses_old_schema(tmp_path, capsys):
+    db_path = tmp_path / "old.sqlite3"
+    SqliteShapeStore(db_path, PEPPER)
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA user_version = 5")
+
+    rc, out, err = _run_cli(shape_admin, ["--db", str(db_path), "funnel"], capsys)
+
+    assert rc != 0
+    assert out == ""
+    assert "schema is v5" in json.loads(err)["error"]
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5

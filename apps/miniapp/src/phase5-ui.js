@@ -64,6 +64,7 @@
         newExGroup: '',
         newExBusy: false,
         newExError: '',
+        templateNotice: '',
       };
     }
 
@@ -281,12 +282,46 @@
       planState.saveError = '';
       planState.catalogReloadPending = false;
       planState.catalogReloadError = '';
+      planState.templateNotice = '';
     }
 
-    function openPlanEditor() {
+    function openPlanEditor(opts) {
       if (!ctx.hasFeature('plan') || !ctx.getAccount()) return;
       enterScreen('plan_editor');
+      var p6 = typeof ctx.getPhase6 === 'function' ? ctx.getPhase6() : null;
+      if (opts && opts.openTemplates && p6 && ctx.hasFeature('planTemplates')) {
+        p6.openTemplatesPanel();
+      }
       loadPlan();
+    }
+
+    function hasPlanSessions() {
+      return planState.sessions.length > 0;
+    }
+
+    function isPlanBusy() {
+      return Boolean(planState.saving || planState.catalogReloadBusy);
+    }
+
+    function applyTemplate(tpl) {
+      if (isPlanBusy()) return false;
+      if (!tpl || typeof tpl !== 'object') return false;
+      planState.name = (typeof tpl.name === 'string' && tpl.name.trim()) ? tpl.name.trim() : 'Minha Ficha';
+      planState.sessions = Array.isArray(tpl.sessions) ? tpl.sessions.map(function (sess) {
+        return {
+          name: (sess && sess.name) ? String(sess.name) : 'Sessão',
+          exercises: Array.isArray(sess && sess.exercises) ? sess.exercises.map(clonePlanExercise) : [],
+        };
+      }) : [];
+      planState.pickerSessionIdx = -1;
+      planState.pickerQuery = '';
+      planState.newExOpen = false;
+      planState.newExError = '';
+      markPlanDirty();
+      planState.submitId = C.newSubmissionId();
+      planState.templateNotice = 'Ficha pronta carregada — revise ou toque em Salvar ficha.';
+      if (S.screen === 'plan_editor') renderPlanEditor();
+      return true;
     }
 
     function loadPlan() {
@@ -302,6 +337,7 @@
       planState.catalogReloadError = '';
       planState.pickerSessionIdx = -1;
       planState.newExOpen = false;
+      planState.templateNotice = '';
       renderPlanEditor();
       apiRequest('plan', 'GET', undefined, owner, gen).then(function (res) {
         if (res.stale || res.handledAuth || reqId !== planReqSeq || !isCurrentSession(gen, owner)) return;
@@ -764,14 +800,27 @@
 
     function renderPlanEditor() {
       if (S.screen !== 'plan_editor') return;
+      var p6 = typeof ctx.getPhase6 === 'function' ? ctx.getPhase6() : null;
+      var tplBtn = (p6 && ctx.hasFeature('planTemplates'))
+        ? h('button', {
+          type: 'button',
+          id: 'btn-plan-templates',
+          class: 'btn-soft p5-btn-compact',
+          'aria-expanded': String(p6.isTemplatesOpen()),
+          disabled: isPlanBusy(),
+          text: 'Fichas prontas',
+          onclick: function () { if (!isPlanBusy()) p6.toggleTemplatesPanel(); },
+        })
+        : null;
+      var backBtn = h('button', {
+        type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
+        onclick: function () { if (!planState.saving && !planState.catalogReloadBusy) ctx.showForm(); },
+      });
       var header = h('div', { class: 'p5-head' },
         h('div', {},
           h('h1', { class: 'view-title', text: 'Editar ficha' }),
           h('p', { class: 'view-sub', text: 'Monte suas sessões e exercícios sem sair do app.' })),
-        h('button', {
-          type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
-          onclick: function () { if (!planState.saving && !planState.catalogReloadBusy) ctx.showForm(); },
-        }));
+        tplBtn ? h('div', { class: 'p6-head-actions' }, tplBtn, backBtn) : backBtn);
 
       if (planState.status === 'loading') {
         els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state', role: 'status', 'aria-busy': 'true' },
@@ -898,7 +947,12 @@
           onclick: function () { ctx.showForm(); },
         }));
 
-      els.view.replaceChildren.apply(els.view, [header, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
+      var templatesPanel = (p6 && p6.isTemplatesOpen()) ? p6.renderTemplatesPanel() : null;
+      var templateNotice = planState.templateNotice
+        ? h('p', { class: 'p6-notice', role: 'status', text: planState.templateNotice })
+        : null;
+
+      els.view.replaceChildren.apply(els.view, [header, templatesPanel, templateNotice, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
     }
 
     // =========================================================================
@@ -1753,6 +1807,9 @@
     return {
       resetState: resetState,
       openPlanEditor: openPlanEditor,
+      hasPlanSessions: hasPlanSessions,
+      isPlanBusy: isPlanBusy,
+      applyTemplate: applyTemplate,
       openProgressScreen: openProgressScreen,
       openCustomFoodsScreen: openCustomFoodsScreen,
       renderPlanEditor: renderPlanEditor,

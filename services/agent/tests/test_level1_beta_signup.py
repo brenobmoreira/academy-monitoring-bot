@@ -104,7 +104,7 @@ def test_atomic_migration_v4_to_v5_preserves_users_leagues_and_tokens(tmp_path: 
 
     store = SqliteShapeStore(db_path, PEPPER)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         tables = {
             r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
@@ -122,6 +122,55 @@ def test_atomic_migration_v4_to_v5_preserves_users_leagues_and_tokens(tmp_path: 
     # Idempotent re-open.
     store2 = SqliteShapeStore(db_path, PEPPER)
     assert store2.get_user_by_slug("luan") is not None
+
+
+def test_migration_v5_to_v6_adds_signup_invite_id_and_preserves_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "v5_upgrade.sqlite3"
+    store_initial = SqliteShapeStore(db_path, PEPPER)
+    user = store_initial.create_user("luan", "Luan", LUAN_PASS)
+    _code, invite_info = store_initial.create_beta_invite(max_uses=5, note="Turma v5")
+
+    # Simulate a v5 database: users without signup_invite_id, user_version = 5.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_users_signup_invite")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "signup_invite_id" in cols:
+            conn.execute("ALTER TABLE users DROP COLUMN signup_invite_id")
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+
+    store = SqliteShapeStore(db_path, PEPPER)
+    with store.connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        user_cols = {r["name"] for r in db.execute("PRAGMA table_info(users)").fetchall()}
+        assert "signup_invite_id" in user_cols
+        indexes = {
+            r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+        assert "idx_users_signup_invite" in indexes
+        row = db.execute("SELECT slug, signup_invite_id FROM users WHERE id = ?", (user.id,)).fetchone()
+        assert row["slug"] == "luan"
+        assert row["signup_invite_id"] is None
+        invite_ids = {r["id"] for r in db.execute("SELECT id FROM beta_invites").fetchall()}
+        assert invite_info["id"] in invite_ids
+
+    # Existing login still works and re-open is idempotent.
+    assert store.login("luan", LUAN_PASS).ok
+    store2 = SqliteShapeStore(db_path, PEPPER)
+    assert store2.get_user_by_slug("luan") is not None
+
+
+def test_signup_records_invite_id(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "signup_invite.sqlite3", PEPPER)
+    code, info = store.create_beta_invite(max_uses=5, note="Turma Academia")
+    joao, _token = store.redeem_beta_invite_and_create_user(code, "joao", "João", "senha-segura-123")
+    plain = store.create_user("luan", "Luan", LUAN_PASS)
+
+    with store.connect() as db:
+        invited = db.execute("SELECT signup_invite_id FROM users WHERE slug = ?", (joao.slug,)).fetchone()
+        assert invited["signup_invite_id"] == info["id"]
+        direct = db.execute("SELECT signup_invite_id FROM users WHERE id = ?", (plain.id,)).fetchone()
+        assert direct["signup_invite_id"] is None
 
 
 def test_beta_invite_store_and_cli_lifecycle(

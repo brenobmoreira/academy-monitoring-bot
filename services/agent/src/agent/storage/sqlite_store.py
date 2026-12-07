@@ -32,7 +32,7 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
@@ -915,6 +915,13 @@ class SqliteShapeStore:
                         ON beta_invites(created_at DESC)
                     """
                 )
+            if version < 6:
+                # Which beta invite (if any) a user signed up with; NULL for users
+                # created directly (create_user / demo). No FK: invites may be pruned.
+                user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+                if "signup_invite_id" not in user_cols:
+                    db.execute("ALTER TABLE users ADD COLUMN signup_invite_id TEXT")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_users_signup_invite ON users(signup_invite_id)")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -1557,11 +1564,12 @@ class SqliteShapeStore:
             db.execute(
                 """
                 INSERT INTO users (
-                    id, slug, display_name, secret_hash, timezone, is_active, created_at, updated_at
+                    id, slug, display_name, secret_hash, timezone, is_active, created_at, updated_at,
+                    signup_invite_id
                 )
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
-                (user_id, norm_slug, clean_name, secret_hash, tz, ts, ts),
+                (user_id, norm_slug, clean_name, secret_hash, tz, ts, ts, invite["id"]),
             )
             db.execute(
                 "INSERT INTO profiles (user_id, updated_at) VALUES (?, ?)",

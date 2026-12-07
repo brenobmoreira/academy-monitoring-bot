@@ -68,11 +68,12 @@
   var SANS_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
   var MONO_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 
-  // Strip accents for reliable privacy pattern matching (e.g. "proteína" -> "proteina")
+  // Fold fullwidth/compatibility Unicode (NFKC: "８０ｋｇ" -> "80kg", "㎏" -> "kg")
+  // and strip accents (NFD: "proteína" -> "proteina") for reliable privacy matching
   function foldAscii(str) {
     var s = String(str || '');
     if (typeof s.normalize === 'function') {
-      s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      s = s.normalize('NFKC').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     }
     return s;
   }

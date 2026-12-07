@@ -940,6 +940,46 @@ test('Strict privacy blocks free-text league/session/handle/filename/share metad
   assert.equal(shared[0].files[0].name, 'shape-card.png');
   assert.equal(shared[0].title, 'Shape');
   assert.equal(shared[0].text, undefined);
+
+  // Fullwidth & compatibility Unicode variants (NFKC folding)
+  const fwWorkout = ShareCard.buildWorkoutCardModel({
+    session: 'Supino ８０ｋｇ',
+    validSets: 10,
+    exercisesCount: 3,
+    handle: '@atleta_８０ｋｇ',
+  });
+  assert.equal(fwWorkout.title, 'Treino feito.');
+  assert.equal(fwWorkout.footerLeft, '@shape');
+  const fwCanvas = makeMockCanvas();
+  assert.equal(ShareCard.renderCardToCanvas(fwCanvas, fwWorkout).ok, true);
+  const fwRendered = fwCanvas.texts.join(' | ');
+  assert.ok(!fwRendered.includes('８０'), `Canvas leaked fullwidth load: ${fwRendered}`);
+  assert.ok(!fwRendered.includes('ｋｇ'), `Canvas leaked fullwidth unit: ${fwRendered}`);
+
+  const fwLeague = ShareCard.buildStreakCardModel({
+    source: 'league',
+    leagueName: 'ＢＦ ２０％ · 2200 ㎉',
+    month: '2026-12',
+    rank: 2,
+    points: 180,
+    workoutsCount: 6,
+    handle: 'luan',
+  });
+  assert.equal(fwLeague.subtitle, 'Liga mensal · Dezembro 2026');
+
+  const fwShared = [];
+  await ShareCard.shareOrDownloadPng(blob, 'supino-８０ｋｇ.png', {
+    title: 'Supino ８０ｋｇ',
+    text: '@atleta_８０ｋｇ',
+    navigator: {
+      canShare: () => true,
+      share: async (d) => { fwShared.push(d); },
+    },
+  });
+  assert.equal(fwShared.length, 1);
+  assert.equal(fwShared[0].files[0].name, 'shape-card.png');
+  assert.equal(fwShared[0].title, 'Shape');
+  assert.equal(fwShared[0].text, undefined);
 });
 
 test('Stale Web Share rejection after modal close or logout never triggers fallback download', async () => {

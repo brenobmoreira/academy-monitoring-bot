@@ -915,9 +915,30 @@ class SqliteShapeStore:
         norm = normalize_slug(slug)
         ts = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
-            row = db.execute("SELECT id FROM users WHERE slug = ?", (norm,)).fetchone()
+            row = db.execute("SELECT id, is_active FROM users WHERE slug = ?", (norm,)).fetchone()
             if row is None:
                 raise KeyError(f"user not found: {norm}")
+            if is_active and not int(row["is_active"]):
+                full_league = db.execute(
+                    """
+                    SELECT lm_self.league_id, COUNT(lm_other.user_id) AS active_count
+                    FROM league_members lm_self
+                    JOIN league_members lm_other ON lm_other.league_id = lm_self.league_id
+                    JOIN users u_other ON u_other.id = lm_other.user_id
+                    WHERE lm_self.user_id = ?
+                      AND u_other.is_active = 1
+                      AND lm_other.user_id != ?
+                    GROUP BY lm_self.league_id
+                    HAVING COUNT(lm_other.user_id) >= ?
+                    LIMIT 1
+                    """,
+                    (row["id"], row["id"], LEAGUE_MAX_MEMBERS),
+                ).fetchone()
+                if full_league is not None:
+                    raise ValueError(
+                        f"cannot reactivate user {norm}: league {full_league['league_id']} "
+                        f"already has {LEAGUE_MAX_MEMBERS} active members"
+                    )
             db.execute(
                 "UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?",
                 (1 if is_active else 0, ts, row["id"]),

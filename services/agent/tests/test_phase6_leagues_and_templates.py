@@ -1102,3 +1102,44 @@ def test_list_and_detail_leagues_use_consistent_read_transaction(
     assert len(detail_selects) >= 5
     assert all(in_tx for _sql, in_tx in detail_selects)
     assert detail_ops[-1][0] in {"ROLLBACK", "COMMIT"}
+
+
+def test_reactivate_user_rejected_when_league_is_full(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "reactivate_cap.sqlite3", PEPPER)
+    owner = store.create_user("owner0", "Owner", "secret-owner0-123456")
+    st, league = store.create_league(owner.id, "Liga Lotada", now=100)
+    assert st == "created" and league is not None
+    lid = league["id"]
+    code = league["inviteCode"]
+
+    # Fill remaining 29 slots -> 30 active members total
+    members = []
+    for i in range(1, 30):
+        u = store.create_user(f"membro{i}", f"Membro {i}", f"secret-membro-{i:02d}-12345")
+        members.append(u)
+        jst, _jleague = store.join_league(u.id, code, now=100 + i)
+        assert jst == "joined"
+
+    # Deactivate membro1 -> frees 1 slot -> membro30 joins -> back to 30 active members
+    store.set_user_active("membro1", False, now=200)
+    m30 = store.create_user("membro30", "Membro 30", "secret-membro-30-12345")
+    jst30, _ = store.join_league(m30.id, code, now=210)
+    assert jst30 == "joined"
+
+    # Attempting to reactivate membro1 must fail so active members cannot exceed 30
+    with pytest.raises(ValueError, match="already has 30 active members"):
+        store.set_user_active("membro1", True, now=220)
+
+    detail = store.get_league_detail(owner.id, lid, month="2026-04")
+    assert detail is not None
+    assert detail["league"]["memberCount"] == 30
+    assert len(detail["leaderboard"]) == 30
+
+    # Once another active member leaves, reactivating membro1 succeeds cleanly
+    lst, _ = store.leave_league(m30.id, lid, now=230)
+    assert lst == "left"
+    reactivated = store.set_user_active("membro1", True, now=240)
+    assert reactivated.is_active is True
+    detail_after = store.get_league_detail(owner.id, lid, month="2026-04")
+    assert detail_after is not None
+    assert detail_after["league"]["memberCount"] == 30

@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const MOTION_SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'motion.js'), 'utf8');
 const SHARE_CARD_SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'share-card.js'), 'utf8');
 const PHASE6_SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase6-ui.js'), 'utf8');
+const APP_SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const CSS_SRC = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
 
 function makeDomEnv(opts) {
@@ -544,4 +545,157 @@ test('6. CSS rules cover Emil Craft tokens, sliding indicators, Family Tray, Son
   assert.match(CSS_SRC, /\.p6-footer-options,[\s\S]*?\.p6-tpl-detail,[\s\S]*?\.p6-ai-form\s*\{[\s\S]*?animation:\s*family-tray-in 200ms var\(--ease-drawer\)/);
   assert.match(CSS_SRC, /\.st-toast-action\s*\{[\s\S]*?min-height:\s*44px/);
   assert.match(CSS_SRC, /\.st-toast-action:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--accent\)/);
+});
+
+test('7. Review fixes: .sc-modal desktop centering, leaving toast cleanup/action guard, inert modal exit, pointer capture & grip/flashCopied', () => {
+  // 1) .sc-modal desktop centering without transform: translate(-50%, -50%)
+  const desktopModalMatch = /@media\s*\(min-width:\s*560px\)\s*\{\s*\.sc-modal\s*\{([\s\S]*?)\}\s*\}/.exec(CSS_SRC);
+  assert.ok(desktopModalMatch, 'expected desktop .sc-modal rule');
+  const desktopModalBody = desktopModalMatch[1];
+  assert.match(desktopModalBody, /\binset:\s*0\b/);
+  assert.match(desktopModalBody, /\bmargin:\s*auto\b/);
+  assert.match(desktopModalBody, /\bheight:\s*fit-content\b/);
+  assert.match(desktopModalBody, /\bmax-height:\s*calc\(100%\s*-\s*32px\)/);
+  assert.doesNotMatch(desktopModalBody, /translate\(-50%,\s*-50%\)/);
+
+  const modalInMatch = /@keyframes\s+sc-modal-in\s*\{([\s\S]*?)\n\}/.exec(CSS_SRC);
+  assert.ok(modalInMatch, 'expected @keyframes sc-modal-in');
+  assert.doesNotMatch(modalInMatch[1], /translate\(-50%,\s*-50%\)/);
+  assert.match(modalInMatch[1], /scale\(0\.95\)/);
+  assert.match(modalInMatch[1], /transform:\s*none/);
+
+  const sheetInMatch = /@keyframes\s+sc-sheet-in\s*\{([\s\S]*?)\n\}/.exec(CSS_SRC);
+  assert.ok(sheetInMatch, 'expected @keyframes sc-sheet-in');
+  assert.match(sheetInMatch[1], /translateY\(28px\)/);
+  assert.match(sheetInMatch[1], /transform:\s*none/);
+
+  // 2) Toasts: clearToasts removes leaving toasts + cancels exitAnim/timers; dismissed toast blocks onAction; openStandalone clears toasts
+  const envToast = makeDomEnv();
+  const MToast = envToast.ctx.ShapeMotion;
+  let actionCalls = 0;
+  const tLeaving = MToast.toast('Conta A', {
+    duration: 4000,
+    actionLabel: 'Desfazer',
+    onAction: () => { actionCalls += 1; },
+  });
+  const btnAction = tLeaving.el.querySelector('.st-toast-action');
+  assert.ok(btnAction);
+
+  // Start animated dismiss (toast is now in leaving state)
+  tLeaving.dismiss(false);
+  assert.equal(btnAction.disabled, true, 'action button disabled immediately on dismiss');
+  assert.equal(tLeaving.el.getAttribute('inert'), '', 'leaving toast gets inert attribute');
+  assert.equal(tLeaving.el.inert, true, 'leaving toast sets inert property');
+
+  // Clicking action button during exit animation must NOT invoke onAction
+  btnAction.click();
+  assert.equal(actionCalls, 0, 'onAction must not fire after dismiss');
+
+  const exitEntry = envToast.animations.filter((a) => a.el === tLeaving.el).pop();
+  assert.ok(exitEntry, 'expected leaving exit animation');
+  assert.equal(exitEntry.anim.cancelled, false);
+  assert.ok(tLeaving.el.parentNode, 'toast still in DOM while animating out');
+
+  // clearToasts() must immediately cancel exitAnim, clear timers, and remove leaving toast + viewport
+  MToast.clearToasts();
+  assert.equal(exitEntry.anim.cancelled, true, 'clearToasts cancels leaving animation');
+  assert.equal(tLeaving.el.parentNode, null, 'clearToasts removes leaving toast from DOM');
+  assert.equal(envToast.doc.getElementById('st-viewport'), null, 'clearToasts removes viewport');
+  assert.equal(envToast.timers.every((t) => t.cleared), true, 'clearToasts clears all toast timers');
+
+  // Double-click guard on action button
+  let doubleCalls = 0;
+  const tDouble = MToast.toast('Ação única', {
+    duration: 4000,
+    actionLabel: 'Ok',
+    onAction: () => { doubleCalls += 1; },
+  });
+  const btnDouble = tDouble.el.querySelector('.st-toast-action');
+  btnDouble.click();
+  btnDouble.click();
+  assert.equal(doubleCalls, 1, 'onAction fires only once even if clicked twice during exit');
+  MToast.clearToasts();
+
+  // openStandalone clears toasts on account switch
+  const openStandaloneMatch = /function\s+openStandalone\s*\([\s\S]*?\n  \}/.exec(APP_SRC);
+  assert.ok(openStandaloneMatch, 'expected openStandalone in app.js');
+  assert.match(openStandaloneMatch[0], /if\s*\(snapshot\.account\s*!==\s*account\)\s*\{[\s\S]*?motion\('clearToasts'\)/);
+
+  // 3) Closing #share-card-modal with exit animation marks dialog inert and backdrop aria-hidden immediately
+  const envModal = makeDomEnv({ loadShareCard: true });
+  const SC = envModal.ctx.ShapeShareCard;
+  const model = SC.buildWorkoutCardModel({
+    session: 'Upper A',
+    date: '2026-10-16',
+    validSets: 10,
+    exercisesCount: 4,
+    muscleGroups: ['Peito'],
+  });
+  SC.openShareModal(model, { format: 'story', theme: 'dark' });
+  const modal = envModal.doc.getElementById('share-card-modal');
+  const backdrop = envModal.doc.querySelector('.sc-backdrop');
+  assert.ok(modal && backdrop);
+
+  SC.closeShareModal();
+  assert.equal(SC.isOpen(), false);
+  assert.equal(modal.getAttribute('inert'), '', 'exiting .sc-modal must get inert attribute immediately');
+  assert.equal(modal.inert, true, 'exiting .sc-modal must set inert=true immediately');
+  assert.equal(backdrop.getAttribute('aria-hidden'), 'true', 'exiting .sc-backdrop must set aria-hidden=true');
+  assert.ok(modal.parentNode, 'modal stays mounted until exit animation finishes');
+
+  // Finish exit animations and verify removal
+  envModal.animations.filter((a) => a.el === modal || a.el === backdrop).forEach((a) => a.anim.finish());
+  assert.equal(modal.parentNode, null);
+  assert.equal(backdrop.parentNode, null);
+
+  // 4a) attachSheetDrag detach() releases active pointer capture before resetting state
+  const envDrag = makeDomEnv();
+  const MDrag = envDrag.ctx.ShapeMotion;
+  const sheet = envDrag.doc.createElement('div');
+  const handle = envDrag.doc.createElement('div');
+  const captured = [];
+  const released = [];
+  handle.setPointerCapture = (id) => { captured.push(id); };
+  handle.releasePointerCapture = (id) => { released.push(id); };
+
+  const detach = MDrag.attachSheetDrag(sheet, handle, () => {});
+  handle.dispatchEvent({ type: 'pointerdown', pointerId: 42, clientY: 150, timeStamp: 100 });
+  handle.dispatchEvent({ type: 'pointermove', pointerId: 42, clientY: 200, timeStamp: 120 });
+  assert.deepEqual(captured, [42]);
+  assert.equal(sheet.style.transform, 'translateY(50.0px)');
+
+  detach();
+  assert.deepEqual(released, [42], 'detach() must release active pointer capture');
+  assert.equal(sheet.style.transform, '');
+  assert.equal(sheet.style.transition, '');
+
+  // 4b) Enlarged touch area for .sheet-grip and .sc-grip with ::before visual pill
+  assert.match(CSS_SRC, /\.sheet-grip\s*\{[\s\S]*?width:\s*100%;[\s\S]*?min-height:\s*28px;[\s\S]*?background:\s*transparent;/);
+  assert.match(CSS_SRC, /\.sheet-grip::before\s*\{[\s\S]*?width:\s*40px;[\s\S]*?height:\s*5px;/);
+  assert.match(CSS_SRC, /\.sc-grip\s*\{[\s\S]*?width:\s*100%;[\s\S]*?min-height:\s*28px;[\s\S]*?background:\s*transparent;/);
+  assert.match(CSS_SRC, /\.sc-grip::before\s*\{[\s\S]*?width:\s*40px;[\s\S]*?height:\s*5px;/);
+
+  // 4c) flashCopied WeakMap timer, cancelFlashCopied, and isConnected guard
+  const envFlash = makeDomEnv();
+  const MFlash = envFlash.ctx.ShapeMotion;
+  const btn = envFlash.doc.createElement('button');
+  btn.isConnected = true;
+  envFlash.body.appendChild(btn);
+
+  MFlash.flashCopied(btn, { duration: 200 });
+  assert.equal(btn.classList.contains('is-copied-flash'), true);
+  assert.equal(btn._copiedFlashTimer, undefined, 'flashCopied timer stored in WeakMap, not on element');
+
+  MFlash.cancelFlashCopied(btn);
+  assert.equal(btn.classList.contains('is-copied-flash'), false);
+  assert.equal(envFlash.timers.every((t) => t.cleared), true, 'cancelFlashCopied clears pending timer');
+
+  // Disconnected button before callback fires does not mutate classList
+  const btnDetached = envFlash.doc.createElement('button');
+  btnDetached.isConnected = true;
+  MFlash.flashCopied(btnDetached, { duration: 200 });
+  assert.equal(btnDetached.classList.contains('is-copied-flash'), true);
+  btnDetached.isConnected = false;
+  envFlash.flushTimers();
+  assert.equal(btnDetached.classList.contains('is-copied-flash'), true, 'disconnected button skipped in callback');
 });

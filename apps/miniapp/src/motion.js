@@ -336,21 +336,42 @@
 
   /* copy button micro-swap (never unmounts, never steals focus, never mutates textContent) ----- */
 
+  var copiedFlashTimers = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+  function cancelFlashCopied(btn) {
+    if (!btn) return;
+    var timer = copiedFlashTimers ? copiedFlashTimers.get(btn) : btn._copiedFlashTimer;
+    if (timer) {
+      clearTimeout(timer);
+      if (copiedFlashTimers) copiedFlashTimers.delete(btn);
+      else btn._copiedFlashTimer = null;
+    }
+    if (btn.isConnected !== false && btn.classList) {
+      try { btn.classList.remove('is-copied-flash'); } catch (e) { /* ignore */ }
+    }
+  }
+
   function flashCopied(btn, opts) {
-    if (!btn || reduced()) return;
+    if (!btn || reduced() || btn.isConnected === false) return;
     var duration = (opts && typeof opts.duration === 'number' && opts.duration > 0) ? opts.duration : 180;
-    if (btn._copiedFlashTimer) {
-      clearTimeout(btn._copiedFlashTimer);
-      btn._copiedFlashTimer = null;
+    var prev = copiedFlashTimers ? copiedFlashTimers.get(btn) : btn._copiedFlashTimer;
+    if (prev) {
+      clearTimeout(prev);
+      if (copiedFlashTimers) copiedFlashTimers.delete(btn);
+      else btn._copiedFlashTimer = null;
     }
     if (btn.classList) {
       btn.classList.remove('is-copied-flash');
       try { void btn.offsetWidth; } catch (e) { /* ignore */ }
       btn.classList.add('is-copied-flash');
-      btn._copiedFlashTimer = setTimeout(function () {
-        btn._copiedFlashTimer = null;
+      var timer = setTimeout(function () {
+        if (copiedFlashTimers) copiedFlashTimers.delete(btn);
+        else btn._copiedFlashTimer = null;
+        if (btn.isConnected === false) return;
         try { btn.classList.remove('is-copied-flash'); } catch (e) { /* ignore */ }
       }, duration);
+      if (copiedFlashTimers) copiedFlashTimers.set(btn, timer);
+      else btn._copiedFlashTimer = timer;
     }
   }
 
@@ -404,7 +425,7 @@
       dragging = false;
       var pid = activeId;
       activeId = null;
-      if (typeof handleEl.releasePointerCapture === 'function' && pid !== undefined) {
+      if (typeof handleEl.releasePointerCapture === 'function' && pid !== null && pid !== undefined) {
         try { handleEl.releasePointerCapture(pid); } catch (err) { /* ignore */ }
       }
       var endY = (e && typeof e.clientY === 'number') ? e.clientY : lastY;
@@ -446,8 +467,12 @@
     handleEl.addEventListener('pointercancel', onEnd);
 
     return function detach() {
+      var pid = activeId;
       dragging = false;
       activeId = null;
+      if (pid !== null && pid !== undefined && typeof handleEl.releasePointerCapture === 'function') {
+        try { handleEl.releasePointerCapture(pid); } catch (err) { /* ignore */ }
+      }
       clearSnap();
       if (typeof handleEl.removeEventListener === 'function') {
         handleEl.removeEventListener('pointerdown', onDown);
@@ -465,6 +490,7 @@
   /* Sonner-style stacked mini-toasts (max 2, swipe-to-dismiss, XSS-safe, account-isolated) ----- */
 
   var activeToasts = [];
+  var leavingToasts = [];
   var toastViewport = null;
 
   function ensureToastViewport() {
@@ -494,9 +520,23 @@
     }
   }
 
+  function maybeRemoveToastViewport() {
+    if (!activeToasts.length && !leavingToasts.length && toastViewport && toastViewport.parentNode && !toastViewport.children.length) {
+      toastViewport.parentNode.removeChild(toastViewport);
+      toastViewport = null;
+    }
+  }
+
   function destroyToastEntry(entry) {
     if (!entry) return;
     entry.closed = true;
+    if (entry.actionBtn) {
+      entry.actionBtn.disabled = true;
+    }
+    if (entry.el) {
+      if (typeof entry.el.setAttribute === 'function') entry.el.setAttribute('inert', '');
+      try { entry.el.inert = true; } catch (e) { /* ignore */ }
+    }
     if (entry.timer) {
       clearTimeout(entry.timer);
       entry.timer = null;
@@ -505,18 +545,28 @@
       clearTimeout(entry.exitTimer);
       entry.exitTimer = null;
     }
+    if (entry.exitAnim) {
+      var anim = entry.exitAnim;
+      entry.exitAnim = null;
+      anim.onfinish = null;
+      anim.oncancel = null;
+      try { if (typeof anim.cancel === 'function') anim.cancel(); } catch (e) { /* ignore */ }
+    }
     if (typeof entry.cleanupSwipe === 'function') {
       try { entry.cleanupSwipe(); } catch (e) { /* ignore */ }
       entry.cleanupSwipe = null;
     }
+    var lIdx = leavingToasts.indexOf(entry);
+    if (lIdx >= 0) leavingToasts.splice(lIdx, 1);
     if (entry.el && entry.el.parentNode) {
       entry.el.parentNode.removeChild(entry.el);
     }
   }
 
   function clearToasts() {
-    var list = activeToasts.slice();
+    var list = activeToasts.concat(leavingToasts);
     activeToasts = [];
+    leavingToasts = [];
     for (var i = 0; i < list.length; i++) {
       destroyToastEntry(list[i]);
     }
@@ -551,11 +601,16 @@
     span.textContent = msg;
     node.appendChild(span);
 
-    var entry = { el: node, timer: null, exitTimer: null, closed: false, cleanupSwipe: null };
+    var entry = { el: node, timer: null, exitTimer: null, exitAnim: null, closed: false, actionBtn: null, cleanupSwipe: null };
 
     function dismiss(immediate) {
       if (entry.closed) return;
       entry.closed = true;
+      if (entry.actionBtn) {
+        entry.actionBtn.disabled = true;
+      }
+      if (typeof node.setAttribute === 'function') node.setAttribute('inert', '');
+      try { node.inert = true; } catch (e) { /* ignore */ }
       if (entry.timer) {
         clearTimeout(entry.timer);
         entry.timer = null;
@@ -566,10 +621,7 @@
 
       if (immediate || !on()) {
         destroyToastEntry(entry);
-        if (!activeToasts.length && toastViewport && toastViewport.parentNode && !toastViewport.children.length) {
-          toastViewport.parentNode.removeChild(toastViewport);
-          toastViewport = null;
-        }
+        maybeRemoveToastViewport();
         return;
       }
 
@@ -578,12 +630,10 @@
         entry.cleanupSwipe = null;
       }
       if (node.style) node.style.pointerEvents = 'none';
+      leavingToasts.push(entry);
       var finish = function () {
         destroyToastEntry(entry);
-        if (!activeToasts.length && toastViewport && toastViewport.parentNode && !toastViewport.children.length) {
-          toastViewport.parentNode.removeChild(toastViewport);
-          toastViewport = null;
-        }
+        maybeRemoveToastViewport();
       };
       var anim = play(node, [{ opacity: 1, transform: STILL }, { opacity: 0, transform: 'translateY(12px)' }],
         { duration: dur('exit'), easing: ease('out'), fill: 'forwards' });
@@ -591,6 +641,7 @@
         finish();
         return;
       }
+      entry.exitAnim = anim;
       anim.onfinish = finish;
       anim.oncancel = finish;
       entry.exitTimer = setTimeout(finish, dur('exit') + 120);
@@ -602,9 +653,11 @@
       actionBtn.className = 'st-toast-action';
       actionBtn.textContent = String(o.actionLabel);
       actionBtn.addEventListener('click', function () {
+        if (entry.closed) return;
         try { o.onAction(); } catch (e) { /* ignore */ }
         dismiss(false);
       });
+      entry.actionBtn = actionBtn;
       node.appendChild(actionBtn);
     }
 
@@ -727,6 +780,7 @@
     snapshot: safe(snapshot, null), leave: safe(leave, null),
     out: safe(out, false), keep: safe(keep), handoff: safe(handoff, null),
     flashCopied: safe(flashCopied),
+    cancelFlashCopied: safe(cancelFlashCopied),
     attachSheetDrag: safe(attachSheetDrag, function () {}),
     toast: safe(toast, null),
     clearToasts: safe(clearToasts),

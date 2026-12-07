@@ -1023,6 +1023,13 @@
       if (node.parentNode) node.parentNode.removeChild(node);
     };
     if (animateOut && M && typeof M.out === 'function') {
+      if (dlg) {
+        if (typeof dlg.setAttribute === 'function') dlg.setAttribute('inert', '');
+        try { dlg.inert = true; } catch (e) { /* ignore */ }
+      }
+      if (bd && typeof bd.setAttribute === 'function') {
+        bd.setAttribute('aria-hidden', 'true');
+      }
       [dlg, bd].forEach(function (node) {
         if (!node) return;
         modalState.exitingNodes.push(node);

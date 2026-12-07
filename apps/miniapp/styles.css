@@ -752,7 +752,24 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   animation: sheet-up 240ms var(--ease-drawer);
 }
 @keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
-.sheet-grip { width: 40px; height: 5px; margin: 0 auto 10px; border-radius: 3px; background: var(--fill-strong); touch-action: none; cursor: grab; }
+.sheet-grip {
+  width: 100%;
+  min-height: 28px;
+  margin: -4px 0 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  touch-action: none;
+  cursor: grab;
+}
+.sheet-grip::before {
+  content: "";
+  width: 40px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--fill-strong);
+}
 .sheet-title { margin: 0 0 10px; font-size: 19px; font-weight: 750; }
 .sheet .results { overflow-y: auto; flex: 1; margin-top: 8px; }
 .sheet .result { border-bottom: 1px solid var(--line); border-radius: 0; min-height: 52px; }
@@ -3030,38 +3047,49 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   animation: sc-sheet-in 240ms var(--ease-drawer);
 }
 .sc-grip {
-  width: 40px;
-  height: 5px;
-  margin: 0 auto 10px;
-  border-radius: 3px;
-  background: var(--fill-strong);
+  width: 100%;
+  min-height: 28px;
+  margin: -4px 0 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
   touch-action: none;
   cursor: grab;
+}
+.sc-grip::before {
+  content: "";
+  width: 40px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--fill-strong);
 }
 @keyframes sc-sheet-in {
   from {
     opacity: 0;
     transform: translateY(28px);
   }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 @keyframes sc-modal-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.95);
+    transform: scale(0.95);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: none;
   }
 }
 @media (min-width: 560px) {
   .sc-modal {
-    left: 50%;
-    right: auto;
-    bottom: auto;
-    top: 50%;
-    margin: 0;
-    transform: translate(-50%, -50%);
+    inset: 0;
+    margin: auto;
+    height: fit-content;
+    max-height: calc(100% - 32px);
     border-radius: var(--radius-sheet);
     border-bottom: 1px solid var(--line);
     animation: sc-modal-in 240ms var(--ease-drawer);

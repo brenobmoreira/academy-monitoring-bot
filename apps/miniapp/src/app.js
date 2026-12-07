@@ -6306,8 +6306,9 @@
       clearStandaloneNutrition();
       clearStandaloneProfile();
       if (phase5) phase5.resetState();
-    if (phase6) phase6.resetState();
-    if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+      if (phase6) phase6.resetState();
+      if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+      motion('clearToasts');
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
       lastSaved = null;

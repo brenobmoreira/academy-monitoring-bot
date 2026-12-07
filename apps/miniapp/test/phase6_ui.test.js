@@ -693,3 +693,338 @@ test('4. Session races (sessionGen), logout isolation & XSS safety', async () =>
   assert.equal(p.view.querySelectorAll('img').length, 0, 'no img injected in league detail');
   assert.ok(p.view.textContent.includes(xss));
 });
+
+test('5. 403 forbidden on rotate-code and DELETE shows permission error without locking session', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          leagues: [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }],
+        });
+      }
+      if (url === '/api/leagues/lg-1' && (!init || init.method === 'GET')) {
+        return jsonRes(200, detail);
+      }
+      if (url === '/api/leagues/lg-1/rotate-code' && init.method === 'POST') {
+        return jsonRes(403, { code: 'forbidden', error: 'forbidden' });
+      }
+      if (url === '/api/leagues/lg-1' && init.method === 'DELETE') {
+        return jsonRes(403, { code: 'forbidden', error: 'forbidden' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+
+  // 403 forbidden on rotate-code -> shows error in league detail, keeps session active
+  p.doc.getElementById('p6-rotate-code').click();
+  p.doc.getElementById('p6-confirm-rotate').click();
+  await flush();
+  assert.equal(p.view.querySelector('.standalone-login'), null, '403 forbidden on rotate-code must not lock session');
+  assert.match(p.view.textContent, /Apenas o criador da liga pode fazer esta ação\./);
+  assert.ok(p.doc.getElementById('p6-copy-code'), 'remains on league detail screen');
+
+  // 403 forbidden on DELETE -> shows error in league detail, keeps session active
+  p.doc.getElementById('p6-delete-league').click();
+  p.doc.getElementById('p6-confirm-delete').click();
+  await flush();
+  assert.equal(p.view.querySelector('.standalone-login'), null, '403 forbidden on DELETE must not lock session');
+  assert.match(p.view.textContent, /Apenas o criador da liga pode fazer esta ação\./);
+  assert.ok(p.doc.getElementById('p6-copy-code'), 'remains on league detail screen');
+});
+
+test('6. Race between mutation on league A and navigation to league B does not corrupt league B', async () => {
+  let resolveRotateA;
+  let resolveLeaveA;
+  let resolveDeleteA;
+  let listState = [
+    { id: 'lg-a', name: 'Liga A', inviteCode: 'AAAA1111', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 },
+    { id: 'lg-b', name: 'Liga B', inviteCode: 'BBBB2222', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 150, leaderPoints: 150 },
+  ];
+
+  function detailFor(id, name, code) {
+    return {
+      league: { id, name, inviteCode: code, role: 'owner', memberCount: 2, createdAt: 1700000000 },
+      season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+      leaderboard: [
+        { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+      ],
+    };
+  }
+
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { leagues: listState });
+      }
+      if (url === '/api/leagues/lg-a' && (!init || init.method === 'GET')) {
+        return jsonRes(200, detailFor('lg-a', 'Liga A', 'AAAA1111'));
+      }
+      if (url === '/api/leagues/lg-b' && (!init || init.method === 'GET')) {
+        return jsonRes(200, detailFor('lg-b', 'Liga B', 'BBBB2222'));
+      }
+      if (url === '/api/leagues/lg-a/rotate-code' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveRotateA = resolve; });
+      }
+      if (url === '/api/leagues/lg-a/leave' && init.method === 'POST') {
+        return new Promise((resolve) => { resolveLeaveA = resolve; });
+      }
+      if (url === '/api/leagues/lg-a' && init.method === 'DELETE') {
+        return new Promise((resolve) => { resolveDeleteA = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open Leagues -> open Liga A -> trigger rotate-code (stays in flight)
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[0].click();
+  await flush();
+  p.doc.getElementById('p6-rotate-code').click();
+  p.doc.getElementById('p6-confirm-rotate').click();
+  await flush();
+  assert.ok(resolveRotateA, 'rotate-code on Liga A in flight');
+
+  // Navigate back to list and open Liga B BEFORE Liga A responds
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[1].click();
+  await flush();
+  assert.match(p.view.textContent, /Liga B/);
+  assert.match(p.doc.getElementById('p6-copy-code').textContent, /BBBB2222/);
+
+  // Delayed rotate-code response for Liga A resolves -> MUST NOT mutate Liga B's code
+  resolveRotateA(jsonRes(200, { ok: true, inviteCode: 'NEWCODEA' }));
+  await flush();
+  assert.match(p.view.textContent, /Liga B/);
+  assert.match(p.doc.getElementById('p6-copy-code').textContent, /BBBB2222/);
+  assert.doesNotMatch(p.view.textContent, /NEWCODEA/);
+
+  // Now open Liga A -> trigger leave (in flight) -> navigate to Liga B -> resolve leave A
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[0].click();
+  await flush();
+  p.doc.getElementById('p6-leave-league').click();
+  p.doc.getElementById('p6-confirm-leave').click();
+  await flush();
+  assert.ok(resolveLeaveA, 'leave on Liga A in flight');
+
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[1].click();
+  await flush();
+  assert.match(p.view.textContent, /Liga B/);
+
+  // Resolve leave on Liga A -> MUST NOT close Liga B detail
+  resolveLeaveA(jsonRes(200, { ok: true, leagueDeleted: false }));
+  await flush();
+  assert.match(p.view.textContent, /Liga B/);
+  assert.ok(p.doc.getElementById('p6-copy-code'), 'still showing Liga B detail');
+
+  // Repeat for DELETE on Liga A while user navigates to Liga B
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[0].click();
+  await flush();
+  p.doc.getElementById('p6-delete-league').click();
+  p.doc.getElementById('p6-confirm-delete').click();
+  await flush();
+  assert.ok(resolveDeleteA, 'DELETE on Liga A in flight');
+
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.view.querySelectorAll('.p6-league-row-btn')[1].click();
+  await flush();
+  assert.match(p.view.textContent, /Liga B/);
+
+  listState = [listState[1]];
+  resolveDeleteA(jsonRes(200, { ok: true, deleted: true }));
+  await flush();
+  assert.match(p.view.textContent, /Liga B/);
+  assert.ok(p.doc.getElementById('p6-copy-code'), 'DELETE on Liga A must not close Liga B detail');
+});
+
+test('7. Plan template application is blocked while PUT /api/plan is saving', async () => {
+  let resolveSavePlan;
+
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/plan' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          plan: {
+            id: 1,
+            name: 'Ficha Atual',
+            sessions: [
+              { name: 'Treino A', exercises: [{ name: 'Supino', muscleGroup: 'Peito', setsTarget: 3, repsMin: 8, repsMax: 12, restSeconds: 90 }] },
+            ],
+          },
+          exercisesCatalog: [],
+          muscleGroups: ['Peito', 'Quadríceps'],
+        });
+      }
+      if (url === '/api/plan/templates') {
+        return jsonRes(200, { templates: SAMPLE_TEMPLATES });
+      }
+      if (url === '/api/plan' && init.method === 'PUT') {
+        return new Promise((resolve) => { resolveSavePlan = resolve; });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  // Open plan editor and open templates panel + expand a template
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  p.doc.getElementById('btn-plan-templates').click();
+  await flush();
+  p.view.querySelectorAll('.p6-tpl-toggle')[0].click();
+  findBtn(p.view, 'Usar esta ficha').click();
+  assert.match(p.view.textContent, /Substituir ficha em edição\?/);
+
+  // Start PUT /api/plan (stays in flight -> planState.saving === true)
+  p.doc.getElementById('p5-save-plan').click();
+  await flush();
+  assert.ok(resolveSavePlan, 'PUT /api/plan is in flight');
+
+  // Confirm button in templates panel MUST be disabled and clicking does not apply or close panel
+  const confirmBtn = findBtn(p.view, 'Confirmar');
+  assert.ok(confirmBtn, 'confirm button still visible');
+  assert.equal(confirmBtn.disabled, true, 'confirm button disabled while plan is saving');
+  confirmBtn.click();
+  assert.ok(p.doc.getElementById('p6-templates-panel'), 'templates panel remains open while saving');
+  assert.equal(p.doc.getElementById('p5-plan-name').value, 'Ficha Atual', 'plan draft not overwritten while saving');
+
+  // Finish saving cleanly
+  resolveSavePlan(jsonRes(200, { status: 'saved', plan: { name: 'Ficha Atual', sessions: [] } }));
+  await flush();
+});
+
+test('8. Season countdown uses account timezone / S.catalog.today instead of fixed America/Sao_Paulo', async () => {
+  // 2026-12-31T01:30:00Z is still 2026-12-30 in America/Sao_Paulo (UTC-3),
+  // but already 2026-12-31 in Europe/Lisbon (UTC+0) -> must show ÚLTIMO DIA, not FALTA 1 DIA.
+  const makeFetch = (catalogOverrides) => async (url, init) => {
+    if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+    if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog(catalogOverrides) });
+    if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+      return jsonRes(200, {
+        leagues: [{ id: 'lg-tz', name: 'Liga Lisboa', inviteCode: 'LISB1234', role: 'owner', memberCount: 1, month: '2026-12', myRank: 1, myPoints: 100, leaderPoints: 100 }],
+      });
+    }
+    if (url === '/api/leagues/lg-tz') {
+      return jsonRes(200, {
+        league: { id: 'lg-tz', name: 'Liga Lisboa', inviteCode: 'LISB1234', role: 'owner', memberCount: 1, createdAt: 1700000000 },
+        season: { month: '2026-12', startDate: '2026-12-01', endDate: '2026-12-31', rules: {} },
+        leaderboard: [
+          { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 100, breakdown: { workouts: 100, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 2, activeDays: 2, prCount: 0 },
+        ],
+      });
+    }
+    throw new Error('unexpected ' + url);
+  };
+
+  // Case A: account tz = Europe/Lisbon (no catalog.today -> uses Intl.DateTimeFormat with account tz)
+  const pTz = await bootPhase6({
+    now: Date.parse('2026-12-31T01:30:00Z'),
+    fetch: makeFetch({ tz: 'Europe/Lisbon', today: '' }),
+  });
+  pTz.doc.getElementById('btn-leagues').click();
+  await flush();
+  pTz.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.match(pTz.view.textContent, /DEZEMBRO 2026 · ÚLTIMO DIA/);
+  assert.doesNotMatch(pTz.view.textContent, /FALTA 1 DIA/);
+
+  // Case B: explicit S.catalog.today = '2026-12-31'
+  const pToday = await bootPhase6({
+    now: Date.parse('2026-12-31T01:30:00Z'),
+    fetch: makeFetch({ tz: 'America/Sao_Paulo', today: '2026-12-31' }),
+  });
+  pToday.doc.getElementById('btn-leagues').click();
+  await flush();
+  pToday.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.match(pToday.view.textContent, /DEZEMBRO 2026 · ÚLTIMO DIA/);
+  assert.doesNotMatch(pToday.view.textContent, /FALTA 1 DIA/);
+});
+
+test('9. 404 on leave, rotate-code, and DELETE clears stale detail, reloads list, and shows notice', async () => {
+  for (const scenario of [
+    { name: 'leave', triggerId: 'p6-leave-league', confirmId: 'p6-confirm-leave' },
+    { name: 'rotate-code', triggerId: 'p6-rotate-code', confirmId: 'p6-confirm-rotate' },
+    { name: 'DELETE', triggerId: 'p6-delete-league', confirmId: 'p6-confirm-delete' },
+  ]) {
+    let listLoads = 0;
+    let leagueExists = true;
+    const p = await bootPhase6({
+      fetch: async (url, init) => {
+        if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+        if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+        if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+        if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+          listLoads++;
+          return jsonRes(200, {
+            leagues: leagueExists
+              ? [{ id: 'lg-gone', name: 'Liga Removida', inviteCode: 'GONE1234', role: 'owner', memberCount: 1, month: '2026-04', myRank: 1, myPoints: 50, leaderPoints: 50 }]
+              : [],
+          });
+        }
+        if (url === '/api/leagues/lg-gone' && (!init || init.method === 'GET')) {
+          return jsonRes(200, {
+            league: { id: 'lg-gone', name: 'Liga Removida', inviteCode: 'GONE1234', role: 'owner', memberCount: 1, createdAt: 1700000000 },
+            season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+            leaderboard: [
+              { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 50, breakdown: { workouts: 50, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 1, activeDays: 1, prCount: 0 },
+            ],
+          });
+        }
+        if (
+          (url === '/api/leagues/lg-gone/leave' && init.method === 'POST')
+          || (url === '/api/leagues/lg-gone/rotate-code' && init.method === 'POST')
+          || (url === '/api/leagues/lg-gone' && init.method === 'DELETE')
+        ) {
+          leagueExists = false;
+          return jsonRes(404, { code: 'not_found', error: 'not_found' });
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    p.doc.getElementById('btn-leagues').click();
+    await flush();
+    assert.equal(listLoads, 1, `${scenario.name}: initial list load`);
+    p.view.querySelector('.p6-league-row-btn').click();
+    await flush();
+
+    p.doc.getElementById(scenario.triggerId).click();
+    p.doc.getElementById(scenario.confirmId).click();
+    await flush();
+
+    assert.equal(listLoads, 2, `${scenario.name}: reloads GET /api/leagues after 404`);
+    assert.equal(p.doc.getElementById('p6-copy-code'), null, `${scenario.name}: stale detail cleared`);
+    assert.match(p.view.textContent, /Esta liga não está mais disponível\./, `${scenario.name}: shows unavailability notice`);
+  }
+});

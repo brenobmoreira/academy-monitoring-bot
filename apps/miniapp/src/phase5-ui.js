@@ -299,7 +299,12 @@
       return planState.sessions.length > 0;
     }
 
+    function isPlanBusy() {
+      return Boolean(planState.saving || planState.catalogReloadBusy);
+    }
+
     function applyTemplate(tpl) {
+      if (isPlanBusy()) return false;
       if (!tpl || typeof tpl !== 'object') return false;
       planState.name = (typeof tpl.name === 'string' && tpl.name.trim()) ? tpl.name.trim() : 'Minha Ficha';
       planState.sessions = Array.isArray(tpl.sessions) ? tpl.sessions.map(function (sess) {
@@ -802,8 +807,9 @@
           id: 'btn-plan-templates',
           class: 'btn-soft p5-btn-compact',
           'aria-expanded': String(p6.isTemplatesOpen()),
+          disabled: isPlanBusy(),
           text: 'Fichas prontas',
-          onclick: function () { if (!planState.saving && !planState.catalogReloadBusy) p6.toggleTemplatesPanel(); },
+          onclick: function () { if (!isPlanBusy()) p6.toggleTemplatesPanel(); },
         })
         : null;
       var backBtn = h('button', {
@@ -1802,6 +1808,7 @@
       resetState: resetState,
       openPlanEditor: openPlanEditor,
       hasPlanSessions: hasPlanSessions,
+      isPlanBusy: isPlanBusy,
       applyTemplate: applyTemplate,
       openProgressScreen: openProgressScreen,
       openCustomFoodsScreen: openCustomFoodsScreen,

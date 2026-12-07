@@ -5919,6 +5919,7 @@
       say: say,
       applyTemplateToPlan: function (tpl) { return phase5 ? phase5.applyTemplate(tpl) : false; },
       hasPlanDraftSessions: function () { return phase5 ? phase5.hasPlanSessions() : false; },
+      isPlanBusy: function () { return phase5 ? phase5.isPlanBusy() : false; },
       renderPlanEditor: function () { if (phase5) phase5.renderPlanEditor(); },
     })
     : null;

@@ -1262,7 +1262,8 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   color: var(--hint);
 }
 #standalone-code,
-#standalone-user {
+#standalone-user,
+.standalone-auth-input {
   width: 100%;
   min-height: 48px;
   padding: 12px 14px;
@@ -1273,13 +1274,37 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-size: 16px;
 }
 #standalone-code:focus,
-#standalone-user:focus {
+#standalone-user:focus,
+.standalone-auth-input:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 #standalone-code:focus-visible,
-#standalone-user:focus-visible {
+#standalone-user:focus-visible,
+.standalone-auth-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.standalone-auth-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.standalone-field-hint {
+  margin: -2px 0 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--hint);
+}
+.standalone-auth-switch {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 4px;
+  justify-content: center;
+  text-align: center;
+}
+.standalone-auth-switch:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -3213,14 +3238,21 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   gap: 8px;
 }
 
-/* Phase 6 · Conectar minha IA (MCP) in Profile */
-.p6-ai-section {
+/* Phase 6 · Conectar minha IA (MCP) & Segurança in Profile */
+.p6-ai-section,
+.p6-sec-section {
   margin-top: 20px;
   padding-top: 20px;
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.p6-pw-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 0 4px;
 }
 .p6-ai-head {
   display: flex;

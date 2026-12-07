@@ -93,7 +93,7 @@ def test_atomic_migration_v3_to_v4_preserves_data_and_is_idempotent(tmp_path: Pa
     # Re-open store -> atomic v3 -> v4 migration
     store = SqliteShapeStore(db_path, PEPPER)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         tables = {
             r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }

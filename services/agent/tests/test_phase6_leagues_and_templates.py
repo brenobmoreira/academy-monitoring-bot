@@ -86,6 +86,8 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "planTemplates": True,
                 "leagues": True,
                 "aiConnect": True,
+                "signup": True,
+                "changePassword": True,
             },
         }
 
@@ -113,6 +115,8 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "planTemplates": False,
                 "leagues": False,
                 "aiConnect": False,
+                "signup": False,
+                "changePassword": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

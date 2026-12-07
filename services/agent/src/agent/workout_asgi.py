@@ -36,6 +36,7 @@ from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
+from agent.storage.auth import hash_ip
 from agent.storage.plan_templates import list_plan_templates
 from agent.storage.sqlite_store import (
     API_TOKEN_MAX_ACTIVE,
@@ -44,9 +45,19 @@ from agent.storage.sqlite_store import (
     API_TOKEN_RATE_WINDOW,
     API_TOKEN_SCOPES,
     LEAGUE_JOIN_WINDOW,
+    PASSWORD_CHANGE_RATE_LIMIT,
+    PASSWORD_CHANGE_RATE_WINDOW,
+    PASSWORD_WHITESPACE_MESSAGE,
+    SIGNUP_RATE_LIMIT,
+    SIGNUP_RATE_WINDOW,
     ApiTokenLimitError,
     ApiTokenValidationError,
+    BetaInviteError,
     FoodValidationError,
+    InvalidCredentialsError,
+    PasswordValidationError,
+    PasswordWhitespaceError,
+    SessionRevokedError,
     SessionUser,
     SqliteShapeStore,
     exercise_norm,
@@ -648,6 +659,156 @@ async def sign_out(request: Request) -> JSONResponse:
     return response
 
 
+MAX_AUTH_PAYLOAD_BYTES = 4096
+
+
+def _reject_password_whitespace() -> JSONResponse:
+    return _json(
+        {"status": "rejected", "code": "password_whitespace", "message": PASSWORD_WHITESPACE_MESSAGE},
+        422,
+    )
+
+
+async def sign_up(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    data = await _body(request, max_bytes=MAX_AUTH_PAYLOAD_BYTES)
+    store: SqliteShapeStore = request.app.state.store
+
+    now = int(time.time())
+    client_ip = _client_ip(request, trust_proxy_headers=config.trust_proxy_headers)
+    ip_key = hash_ip(client_ip, config.session_pepper) if (client_ip and client_ip.strip()) else "unknown"
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"signup_ip:{ip_key}",
+        window=SIGNUP_RATE_WINDOW,
+        limit=SIGNUP_RATE_LIMIT,
+        now=now,
+    )
+    if not allowed:
+        response = _reject(429, "attempt_limit")
+        response.headers["Retry-After"] = str(SIGNUP_RATE_WINDOW)
+        return response
+
+    allowed_keys = {"inviteCode", "user", "displayName", "password"}
+    if set(data) != allowed_keys:
+        return _reject(422, "invalid_signup")
+
+    invite_code = data.get("inviteCode")
+    raw_user = data.get("user")
+    display_name = data.get("displayName")
+    password = data.get("password")
+    if (
+        not isinstance(invite_code, str)
+        or not isinstance(raw_user, str)
+        or not isinstance(display_name, str)
+        or not isinstance(password, str)
+    ):
+        return _reject(422, "invalid_signup")
+
+    try:
+        # User, invite use and first web session are committed in one transaction.
+        created, token = await run_in_threadpool(
+            store.redeem_beta_invite_and_create_user,
+            invite_code,
+            raw_user,
+            display_name,
+            password,
+            tz=config.timezone.key,
+            now=now,
+        )
+    except BetaInviteError as exc:
+        if exc.code == "invalid_invite":
+            return _reject(403, "invalid_invite")
+        if exc.code == "slug_taken":
+            return _reject(409, "slug_taken")
+        if exc.code == "password_whitespace":
+            return _reject_password_whitespace()
+        return _reject(422, "invalid_signup")
+
+    response = _json({"ok": True, "account": created.slug, "displayName": created.display_name}, 201)
+    response.set_cookie(
+        COOKIE_NAME,
+        token,
+        max_age=SESSION_SECONDS,
+        secure=True,
+        httponly=True,
+        samesite="strict",
+        path="/api",
+    )
+    return response
+
+
+async def change_password(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    if _has_pat_authorization(request):
+        return _reject(403, "pat_forbidden")
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account_if_present=True)
+
+    now = int(time.time())
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"pw_change:{user.user_id}",
+        window=PASSWORD_CHANGE_RATE_WINDOW,
+        limit=PASSWORD_CHANGE_RATE_LIMIT,
+        now=now,
+    )
+    if not allowed:
+        response = _reject(429, "attempt_limit")
+        response.headers["Retry-After"] = str(PASSWORD_CHANGE_RATE_WINDOW)
+        return response
+
+    data = await _body(request, max_bytes=MAX_AUTH_PAYLOAD_BYTES)
+    if set(data) != {"currentPassword", "newPassword"}:
+        return _reject(422, "invalid_password")
+
+    current_password = data.get("currentPassword")
+    new_password = data.get("newPassword")
+    if not isinstance(current_password, str) or not isinstance(new_password, str):
+        return _reject(422, "invalid_password")
+
+    raw_token = _raw_session_token(request)
+    current_session_hash = store.session_token_hash(raw_token) if raw_token is not None else ""
+    try:
+        rotated_token = await run_in_threadpool(
+            store.change_user_password,
+            user.user_id,
+            current_password,
+            new_password,
+            current_session_hash=current_session_hash,
+            now=now,
+        )
+    except PasswordWhitespaceError:
+        return _reject_password_whitespace()
+    except PasswordValidationError:
+        return _reject(422, "invalid_password")
+    except InvalidCredentialsError:
+        return _reject(401, "invalid_credentials")
+    except SessionRevokedError:
+        # A concurrent "Sair" revoked this session during scrypt: nothing was changed.
+        response = _reject(401, "session_revoked")
+        response.delete_cookie(COOKIE_NAME, path="/api", secure=True, httponly=True, samesite="strict")
+        return response
+
+    response = _json({"ok": True})
+    if rotated_token is not None:
+        response.set_cookie(
+            COOKIE_NAME,
+            rotated_token,
+            max_age=SESSION_SECONDS,
+            secure=True,
+            httponly=True,
+            samesite="strict",
+            path="/api",
+        )
+    return response
+
+
 async def healthz(_request: Request) -> JSONResponse:
     return _json({"ok": True})
 
@@ -665,6 +826,8 @@ async def capabilities(request: Request) -> JSONResponse:
                 "planTemplates": is_sqlite,
                 "leagues": is_sqlite,
                 "aiConnect": is_sqlite,
+                "signup": is_sqlite,
+                "changePassword": is_sqlite,
             },
         }
     )
@@ -2500,6 +2663,8 @@ app = Starlette(
         Route("/api/capabilities", capabilities, methods=["GET"]),
         Route("/api/session", sign_in, methods=["POST"]),
         Route("/api/session", sign_out, methods=["DELETE"]),
+        Route("/api/signup", sign_up, methods=["POST"]),
+        Route("/api/account/password", change_password, methods=["POST"]),
         Route("/api/catalog", catalog, methods=["GET"]),
         Route("/api/plan", get_plan, methods=["GET"]),
         Route("/api/plan", put_plan, methods=["PUT"]),

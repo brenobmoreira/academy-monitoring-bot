@@ -74,6 +74,8 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "planTemplates": True,
                 "leagues": True,
                 "aiConnect": True,
+                "signup": True,
+                "changePassword": True,
             },
         }
 
@@ -101,6 +103,8 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "planTemplates": False,
                 "leagues": False,
                 "aiConnect": False,
+                "signup": False,
+                "changePassword": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

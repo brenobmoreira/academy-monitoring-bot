@@ -1479,32 +1479,60 @@ class SqliteShapeStore:
         """
         ts = int(time.time()) if now is None else now
         with self.connect() as db:
-            invites = db.execute(
-                """
-                SELECT id, code_prefix, note, max_uses, uses_count,
-                       created_at, expires_at, revoked_at
-                FROM beta_invites
-                ORDER BY created_at DESC, rowid DESC
-                """
-            ).fetchall()
-            users = db.execute(
-                """
-                SELECT id, created_at, timezone, signup_invite_id
-                FROM users
-                WHERE signup_invite_id IS NOT NULL
-                """
-            ).fetchall()
-            logged = db.execute(
-                """
-                SELECT w.user_id, w.workout_date AS day
-                FROM workout_logs w JOIN users u ON u.id = w.user_id
-                WHERE u.signup_invite_id IS NOT NULL AND w.undone_at IS NULL
-                UNION
-                SELECT m.user_id, m.meal_date AS day
-                FROM meal_logs m JOIN users u ON u.id = m.user_id
-                WHERE u.signup_invite_id IS NOT NULL
-                """
-            ).fetchall()
+            return self._funnel_from(db, ts)
+
+    @classmethod
+    def read_beta_funnel(cls, path: Path, *, now: int | None = None) -> list[dict[str, object]]:
+        """Same report as ``beta_funnel`` but on one read-only connection.
+
+        Never creates or migrates the database: raises ``FileNotFoundError`` if it is
+        missing and ``ValueError`` if its schema is not the current one.
+        """
+        if not path.is_file():
+            raise FileNotFoundError(f"database not found: {path}")
+        ts = int(time.time()) if now is None else now
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout = 5000")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise ValueError(
+                    f"database schema is v{version}, expected v{SCHEMA_VERSION}; "
+                    "restart the app to migrate first"
+                )
+            return cls._funnel_from(db, ts)
+        finally:
+            db.close()
+
+    @classmethod
+    def _funnel_from(cls, db: sqlite3.Connection, ts: int) -> list[dict[str, object]]:
+        invites = db.execute(
+            """
+            SELECT id, code_prefix, note, max_uses, uses_count,
+                   created_at, expires_at, revoked_at
+            FROM beta_invites
+            ORDER BY created_at DESC, rowid DESC
+            """
+        ).fetchall()
+        users = db.execute(
+            """
+            SELECT id, created_at, timezone, signup_invite_id
+            FROM users
+            WHERE signup_invite_id IS NOT NULL
+            """
+        ).fetchall()
+        logged = db.execute(
+            """
+            SELECT w.user_id, w.workout_date AS day
+            FROM workout_logs w JOIN users u ON u.id = w.user_id
+            WHERE u.signup_invite_id IS NOT NULL AND w.undone_at IS NULL
+            UNION
+            SELECT m.user_id, m.meal_date AS day
+            FROM meal_logs m JOIN users u ON u.id = m.user_id
+            WHERE u.signup_invite_id IS NOT NULL
+            """
+        ).fetchall()
 
         dates_by_user: dict[str, set[str]] = {}
         for row in logged:
@@ -1528,7 +1556,7 @@ class SqliteShapeStore:
 
         funnel: list[dict[str, object]] = []
         for row in invites:
-            invite = self._row_to_beta_invite(row, ts)
+            invite = cls._row_to_beta_invite(row, ts)
             counts = counts_by_invite.get(invite["id"])
             if counts is None and not invite["active"]:
                 continue

@@ -337,9 +337,9 @@ O `shape-funnel-export.timer` atualiza `/srv/shape/metrics/funnel.json` (0644, s
 
 > **A instalação na VPS exige o OK explícito do Luan.** Faça um backup manual do banco antes de reiniciar o app nesta versão: a migração para o schema v6 roda no primeiro start.
 
-> **Voltar para a versão anterior (v5):** o app antigo continua funcionando com o banco v6, mas não registra o convite de quem se cadastrar. Durante um rollback, pause os cadastros por convite (não divulgue convites novos) para não perder a atribuição.
+> **Voltar para a versão anterior (v5):** o app antigo continua funcionando com o banco v6, mas não registra o convite de quem se cadastrar. Antes do rollback, revogue os convites em uso (`shape_admin.py list-invites` e `revoke-invite`) para que nenhum link já divulgado aceite cadastro enquanto o v5 estiver no ar; ao voltar para o v6, crie convites novos para os canais. Os cadastros feitos durante o rollback ficam fora do funil.
 
-O `ExecStart=` lê o caminho do banco de `SHAPE_SQLITE_DB` em `/etc/shape/pilot.env`. Confira que `/srv/shape/app` já está nesta versão e que o app já reiniciou (banco no v6). Depois:
+O `ExecStart=` lê o caminho do banco de `SHAPE_SQLITE_DB` em `/etc/shape/pilot.env`. O serviço só pode escrever em `/var/lib/shape-pilot` (arquivos `-wal`/`-shm` do SQLite) e `/srv/shape/metrics`; se o banco estiver em outra pasta, acrescente essa pasta com `sudo systemctl edit shape-funnel-export.service` (`[Service]` + `ReadWritePaths=<pasta do banco>`). Confira que `/srv/shape/app` já está nesta versão e que o app já reiniciou (banco no v6). Depois:
 
 ```sh
 sudo install -d -o shape -g shape -m 0755 /srv/shape/metrics

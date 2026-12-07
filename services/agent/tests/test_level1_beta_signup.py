@@ -895,3 +895,17 @@ def test_beta_funnel_survives_invalid_user_timezone(tmp_path: Path) -> None:
 
     (row,) = store.beta_funnel(now=FUNNEL_SIGNUP + 8 * FUNNEL_DAY)
     assert (row["signups"], row["eligible_7d"], row["activated_7d"]) == (2, 2, 1)
+
+
+def test_read_beta_funnel_is_read_only_and_matches(tmp_path: Path) -> None:
+    db_path = tmp_path / "ro.sqlite3"
+    store = SqliteShapeStore(db_path, PEPPER)
+    code, _info = store.create_beta_invite(max_uses=3, now=FUNNEL_SIGNUP)
+    _funnel_signup(store, code, "leitura", now=FUNNEL_SIGNUP)
+    now = FUNNEL_SIGNUP + 8 * FUNNEL_DAY
+    assert SqliteShapeStore.read_beta_funnel(db_path, now=now) == store.beta_funnel(now=now)
+
+    missing = tmp_path / "nao-existe.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        SqliteShapeStore.read_beta_funnel(missing)
+    assert not missing.exists()

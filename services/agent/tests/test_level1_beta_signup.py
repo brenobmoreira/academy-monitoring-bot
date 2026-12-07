@@ -882,3 +882,18 @@ def test_beta_funnel_counts_deactivated_users(tmp_path: Path) -> None:
 
     (row,) = store.beta_funnel(now=FUNNEL_SIGNUP + 25 * FUNNEL_DAY)
     assert (row["signups"], row["activated_7d"], row["active_week3"]) == (1, 1, 1)
+
+
+def test_beta_funnel_survives_invalid_user_timezone(tmp_path: Path) -> None:
+    # One bad timezone row must not abort the whole export; it falls back to Sao Paulo.
+    store = SqliteShapeStore(tmp_path / "badtz.sqlite3", PEPPER)
+    code, _info = store.create_beta_invite(max_uses=3, now=FUNNEL_SIGNUP)
+    bad = _funnel_signup(store, code, "fuso-ruim", now=FUNNEL_SIGNUP)
+    empty = _funnel_signup(store, code, "fuso-vazio", now=FUNNEL_SIGNUP)
+    with store.connect(write=True) as db:
+        db.execute("UPDATE users SET timezone = 'Not/AZone' WHERE id = ?", (bad,))
+        db.execute("UPDATE users SET timezone = '' WHERE id = ?", (empty,))
+    _log_workouts(store, bad, "2026-03-10", "2026-03-11", "2026-03-12")
+
+    (row,) = store.beta_funnel(now=FUNNEL_SIGNUP + 8 * FUNNEL_DAY)
+    assert (row["signups"], row["eligible_7d"], row["activated_7d"]) == (2, 2, 1)

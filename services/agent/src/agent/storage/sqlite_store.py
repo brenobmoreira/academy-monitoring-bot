@@ -726,14 +726,17 @@ def _load_taco_rows() -> list[tuple[str, str, float, float, float, float, float]
     return rows
 
 
+def _zone_or_default(tz_name: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name or "America/Sao_Paulo")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("America/Sao_Paulo")
+
+
 def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     if override is not None:
         return override
-    try:
-        tz = ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        tz = ZoneInfo("America/Sao_Paulo")
-    return datetime.now(tz).date()
+    return datetime.now(_zone_or_default(tz_name)).date()
 
 
 def _missing_onboarding_fields(profile_data: dict[str, Any]) -> list[str]:
@@ -1510,7 +1513,7 @@ class SqliteShapeStore:
             counts = counts_by_invite.setdefault(user["signup_invite_id"], dict.fromkeys(counters, 0))
             counts["signups"] += 1
             # Log dates are already local to the user, so the signup date must be too.
-            signup_day = datetime.fromtimestamp(user["created_at"], ZoneInfo(user["timezone"])).date()
+            signup_day = datetime.fromtimestamp(user["created_at"], _zone_or_default(user["timezone"])).date()
             offsets = [(date.fromisoformat(d) - signup_day).days for d in dates_by_user.get(user["id"], ())]
             elapsed = ts - user["created_at"]
             if elapsed >= 7 * 86400:

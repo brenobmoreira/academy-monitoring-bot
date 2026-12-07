@@ -329,6 +329,8 @@ A saída é `{"generated_at": "<ISO-8601 UTC>", "invites": [...]}` e traz **apen
 
 Datas são as do fuso do usuário. Treinos desfeitos não contam, nem contas criadas sem convite (`create-user`, demonstração).
 
+**Atenção:** o `note` do convite vai junto para o `funnel.json`, que qualquer usuário do servidor pode ler. Use só rótulos de canal ou turma (ex.: `tiktok-luan`), nunca nome, e-mail ou telefone de alguém.
+
 #### Exportação diária na VPS (timer `systemd`)
 
 O `shape-funnel-export.timer` atualiza `/srv/shape/metrics/funnel.json` (0644, somente agregados) todos os dias às **23:30 America/Sao_Paulo**, para leitura pelos agentes de operação.

@@ -35,7 +35,9 @@ from starlette.routing import Route
 from agent.logs import describe, install, register_secrets
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
+from agent.storage.plan_templates import list_plan_templates
 from agent.storage.sqlite_store import (
+    LEAGUE_JOIN_WINDOW,
     FoodValidationError,
     SessionUser,
     SqliteShapeStore,
@@ -59,6 +61,9 @@ CHECKIN_MEASURE_RANGES: dict[str, tuple[float, float]] = {
     "thighCm": (10.0, 250.0),
 }
 SUBMISSION_ID = re.compile(r"[0-9a-f]{32}")
+LEAGUE_ID_RE = re.compile(r"[0-9a-f]{32}")
+LEAGUE_INVITE_CODE_RE = re.compile(r"[A-Z2-9]{8}")
+LEAGUE_MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 PROFILE_WRITE_ID = re.compile(r"[A-Za-z0-9_-]{8,120}")
 ALLOWED_ANALYSIS_TYPES = frozenset(
     {
@@ -649,6 +654,8 @@ async def capabilities(request: Request) -> JSONResponse:
                 "progress": is_sqlite,
                 "checkins": is_sqlite,
                 "customFoods": is_sqlite,
+                "planTemplates": is_sqlite,
+                "leagues": is_sqlite,
             },
         }
     )
@@ -2137,6 +2144,179 @@ async def delete_food_favorite(request: Request) -> JSONResponse:
     return _json({"ok": True, "deleted": True})
 
 
+async def get_plan_templates(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    await _authorize_sqlite(request, check_account=True)
+    return _json({"templates": list_plan_templates()})
+
+
+def _parse_league_id(raw_id: str) -> str | None:
+    if not raw_id or not LEAGUE_ID_RE.fullmatch(raw_id):
+        return None
+    return raw_id
+
+
+def _parse_league_month(raw_month: str) -> str | None:
+    if not LEAGUE_MONTH_RE.fullmatch(raw_month):
+        return None
+    year = int(raw_month[:4])
+    if not 2000 <= year <= 2100:
+        return None
+    return raw_month
+
+
+async def list_leagues(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    leagues = await run_in_threadpool(store.list_leagues, user.user_id)
+    return _json({"leagues": leagues})
+
+
+async def create_league(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request)
+    errors: list[dict[str, str]] = []
+    for key in data:
+        if key != "name":
+            errors.append({"path": key, "message": "unknown field"})
+    raw_name = data.get("name")
+    name: str | None = None
+    if not isinstance(raw_name, str):
+        errors.append({"path": "name", "message": "expected string"})
+    else:
+        trimmed = raw_name.strip()
+        if not 2 <= len(trimmed) <= 50 or not trimmed.isprintable():
+            errors.append({"path": "name", "message": "expected 2-50 printable characters"})
+        else:
+            name = trimmed
+    if errors or name is None:
+        return _json({"status": "rejected", "code": "invalid_league", "errors": errors}, 422)
+    status, league = await run_in_threadpool(store.create_league, user.user_id, name, now=int(time.time()))
+    if status == "user_limit":
+        return _reject(409, "league_limit")
+    assert league is not None
+    return _json({"league": league}, 201)
+
+
+async def join_league(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    data = await _body(request)
+    errors: list[dict[str, str]] = []
+    for key in data:
+        if key != "inviteCode":
+            errors.append({"path": key, "message": "unknown field"})
+    raw_code = data.get("inviteCode")
+    code: str | None = None
+    if not isinstance(raw_code, str):
+        errors.append({"path": "inviteCode", "message": "expected string"})
+    else:
+        normalized = raw_code.strip().upper().replace("-", "")
+        if not LEAGUE_INVITE_CODE_RE.fullmatch(normalized):
+            errors.append({"path": "inviteCode", "message": "expected 8-character invite code"})
+        else:
+            code = normalized
+    if errors or code is None:
+        return _json({"status": "rejected", "code": "invalid_invite_code", "errors": errors}, 422)
+    status, league = await run_in_threadpool(store.join_league, user.user_id, code, now=int(time.time()))
+    if status == "rate_limited":
+        response = _reject(429, "attempt_limit")
+        response.headers["Retry-After"] = str(LEAGUE_JOIN_WINDOW)
+        return response
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "league_full":
+        return _reject(409, "league_full")
+    if status == "user_limit":
+        return _reject(409, "league_limit")
+    assert league is not None
+    return _json({"league": league, "alreadyMember": status == "already_member"})
+
+
+async def get_league_detail(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        return _reject(404, "not_found")
+    query = request.query_params
+    if set(query) - {"month"} or len(query.getlist("month")) > 1:
+        return _reject(422, "invalid_month")
+    month_param: str | None = None
+    if "month" in query:
+        month_param = _parse_league_month(query.get("month", ""))
+        if month_param is None:
+            return _reject(422, "invalid_month")
+    detail = await run_in_threadpool(store.get_league_detail, user.user_id, league_id, month=month_param)
+    if detail is None:
+        return _reject(404, "not_found")
+    return _json(detail)
+
+
+async def leave_league(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        return _reject(404, "not_found")
+    status, payload = await run_in_threadpool(
+        store.leave_league, user.user_id, league_id, now=int(time.time())
+    )
+    if status == "not_found" or payload is None:
+        return _reject(404, "not_found")
+    return _json(payload)
+
+
+async def rotate_league_code(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        return _reject(404, "not_found")
+    status, new_code = await run_in_threadpool(
+        store.rotate_league_code, user.user_id, league_id, now=int(time.time())
+    )
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "forbidden":
+        return _reject(403, "forbidden")
+    assert new_code is not None
+    return _json({"ok": True, "inviteCode": new_code})
+
+
+async def delete_league(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        return _reject(404, "not_found")
+    status = await run_in_threadpool(store.delete_league, user.user_id, league_id)
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "forbidden":
+        return _reject(403, "forbidden")
+    return _json({"ok": True, "deleted": True})
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -2188,6 +2368,14 @@ app = Starlette(
         Route("/api/catalog", catalog, methods=["GET"]),
         Route("/api/plan", get_plan, methods=["GET"]),
         Route("/api/plan", put_plan, methods=["PUT"]),
+        Route("/api/plan/templates", get_plan_templates, methods=["GET"]),
+        Route("/api/leagues", list_leagues, methods=["GET"]),
+        Route("/api/leagues", create_league, methods=["POST"]),
+        Route("/api/leagues/join", join_league, methods=["POST"]),
+        Route("/api/leagues/{league_id}", get_league_detail, methods=["GET"]),
+        Route("/api/leagues/{league_id}", delete_league, methods=["DELETE"]),
+        Route("/api/leagues/{league_id}/leave", leave_league, methods=["POST"]),
+        Route("/api/leagues/{league_id}/rotate-code", rotate_league_code, methods=["POST"]),
         Route("/api/exercises", create_exercise, methods=["POST"]),
         Route("/api/progress", get_progress, methods=["GET"]),
         Route("/api/checkins", post_checkin, methods=["POST"]),

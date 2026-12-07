@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from starlette.testclient import TestClient
 
 from agent import workout_asgi
 from agent.storage.sqlite_store import SqliteShapeStore
+
+
+def _today_sp() -> date:
+    return datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+
 
 ORIGIN = "https://shape.example.test"
 PEPPER = "e2e-sqlite-session-pepper-very-secret-1234"
@@ -108,7 +114,7 @@ def test_sqlite_startup_validation(monkeypatch, tmp_path):
 
 def test_sqlite_all_endpoints_and_default_user_compat(sqlite_env, monkeypatch):
     monkeypatch.setenv("SHAPE_DEFAULT_USER", "luan")
-    today_s = date.today().isoformat()
+    today_s = _today_sp().isoformat()
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
         assert client.app.state.sheet is None
         assert client.app.state.journal is None
@@ -219,7 +225,7 @@ def test_sqlite_all_endpoints_and_default_user_compat(sqlite_env, monkeypatch):
 
 def test_two_users_full_cross_isolation_luan_and_breno(sqlite_env):
     """Mandatory 2-user cross-isolation test: luan & breno in the same app and SQLite DB."""
-    today_s = date.today().isoformat()
+    today_s = _today_sp().isoformat()
     with (
         TestClient(workout_asgi.app, base_url=ORIGIN) as luan_client,
         TestClient(workout_asgi.app, base_url=ORIGIN) as breno_client,

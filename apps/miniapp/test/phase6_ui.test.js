@@ -1691,3 +1691,44 @@ test('12. AI Connect (MCP): clipboard keeps button focused without rerender & bl
   assert.equal(brenoStatus.textContent, '', 'stale clipboard from previous account must not leak');
   assert.equal(brenoStatus.hidden, true);
 });
+
+test('13. AI Connect (MCP): late failed POST after leaving and returning to Profile re-enables form without stale error', async () => {
+  let resolvePost;
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, AI_CONNECT_CAPS);
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/tokens' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { tokens: [], mcpPath: '/mcp', maxActive: 10 });
+      }
+      if (url === '/api/tokens' && init.method === 'POST') {
+        return new Promise((resolve) => { resolvePost = resolve; });
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+
+  // Enter Profile, open form, submit POST /api/tokens (stays pending)
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+  p.doc.getElementById('p6-ai-new-btn').click();
+  p.doc.getElementById('p6-ai-name').input('Broken Key');
+  p.doc.getElementById('p6-ai-form').submit();
+  await flush(3);
+
+  // Leave Profile and return while POST is still in-flight -> controls render disabled
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+  assert.equal(p.doc.getElementById('p6-ai-name').disabled, true, 'input disabled while POST in flight');
+  assert.equal(p.doc.getElementById('p6-ai-submit-btn').disabled, true, 'submit disabled while POST in flight');
+
+  // Now reject/fail the stale POST -> controls MUST re-enable without showing error from previous visit
+  resolvePost(jsonRes(500, { error: 'internal_error' }));
+  await flush();
+  assert.equal(p.doc.getElementById('p6-ai-name').disabled, false, 'input re-enabled after late failed POST');
+  assert.equal(p.doc.getElementById('p6-ai-submit-btn').disabled, false, 'submit re-enabled after late failed POST');
+  assert.equal(p.view.textContent.includes('Não foi possível gerar a chave agora'), false, 'stale visit error stays hidden');
+});

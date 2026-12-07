@@ -1677,7 +1677,10 @@
         var leftScreen = aiConnectState.visitSeq !== visit || S.screen !== 'profile';
         if (!res.ok) {
           if (res.handledAuth) return;
-          if (leftScreen) return;
+          if (leftScreen) {
+            if (S.screen === 'profile') rerenderProfile();
+            return;
+          }
           if (res.err && res.err.status === 409 && res.err.code === 'limit_reached') {
             aiConnectState.createError = 'Limite de ' + aiConnectState.maxActive +
               ' chaves ativas atingido. Revogue uma chave antiga para gerar outra.';

@@ -14,7 +14,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from agent import workout_asgi
-from agent.mcp_server import MCP_MAX_BODY_BYTES, MCP_PROTOCOL_VERSION
+from agent.mcp_server import MCP_MAX_BATCH_SIZE, MCP_MAX_BODY_BYTES, MCP_PROTOCOL_VERSION
 from agent.storage.sqlite_store import (
     API_TOKEN_MAX_ACTIVE,
     API_TOKEN_PREFIX,
@@ -66,7 +66,7 @@ def _login(client: TestClient, slug: str, code: str) -> dict[str, str]:
 def _mcp_post(
     client: TestClient,
     token: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any] | list[Any],
     *,
     headers: dict[str, str] | None = None,
 ) -> Any:
@@ -544,7 +544,29 @@ def test_mcp_protocol_errors_and_all_7_tools_multi_tenant(
         )
         assert r_bad_w.json()["result"]["isError"] is True
 
-        # 7. log_checkin with read_write token
+        # 7. log_checkin with read_write token (only persisted fields; notes rejected)
+        r_ck_notes = _mcp_post(
+            client,
+            tok_luan_rw,
+            {
+                "jsonrpc": "2.0",
+                "id": 130,
+                "method": "tools/call",
+                "params": {
+                    "name": "log_checkin",
+                    "arguments": {
+                        "weight_kg": 79.4,
+                        "notes": "Jejum",
+                        "date": "2026-04-10",
+                    },
+                },
+            },
+        )
+        ck_notes_res = r_ck_notes.json()["result"]
+        assert ck_notes_res["isError"] is True
+        assert ck_notes_res["structuredContent"]["error"] == "invalid_arguments"
+        assert "notes" in ck_notes_res["structuredContent"]["message"]
+
         r_ck = _mcp_post(
             client,
             tok_luan_rw,
@@ -557,7 +579,6 @@ def test_mcp_protocol_errors_and_all_7_tools_multi_tenant(
                     "arguments": {
                         "weight_kg": 79.4,
                         "waist_cm": 81.5,
-                        "notes": "Jejum",
                         "date": "2026-04-10",
                     },
                 },
@@ -567,7 +588,7 @@ def test_mcp_protocol_errors_and_all_7_tools_multi_tenant(
         assert ck_res["isError"] is False
         assert ck_res["structuredContent"]["checkin"]["weightKg"] == 79.4
         assert ck_res["structuredContent"]["checkin"]["waistCm"] == 81.5
-        assert ck_res["structuredContent"]["notes"] == "Jejum"
+        assert "notes" not in ck_res["structuredContent"]
 
         # 5. get_day_summary reflects water + checkin for Luan, and NOT for Breno
         r_day_a = _mcp_post(
@@ -636,3 +657,106 @@ def test_mcp_respects_account_civil_timezone(monkeypatch: pytest.MonkeyPatch, tm
         )
         assert r_a.json()["result"]["structuredContent"]["date"] == expected_luan
         assert r_b.json()["result"]["structuredContent"]["date"] == expected_breno
+
+
+def test_mcp_jsonrpc_batch_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    assert luan is not None
+    tok, _ = store.create_api_token(luan.id, "Batch Client", scope="read_write")
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        # Empty batch -> 400 with -32600
+        r_empty = _mcp_post(client, tok, [])
+        assert r_empty.status_code == 400
+        assert r_empty.headers["Cache-Control"] == "no-store"
+        assert r_empty.json()["error"]["code"] == -32600
+
+        # Oversized batch -> 400 with -32600
+        too_many = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(MCP_MAX_BATCH_SIZE + 1)]
+        r_over = _mcp_post(client, tok, too_many)
+        assert r_over.status_code == 400
+        assert r_over.json()["error"]["code"] == -32600
+
+        # Notifications-only batch -> 202 Accepted empty body
+        r_notifs = _mcp_post(
+            client,
+            tok,
+            [
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "method": "notifications/cancelled"},
+            ],
+        )
+        assert r_notifs.status_code == 202
+        assert r_notifs.content == b""
+        assert r_notifs.headers["Cache-Control"] == "no-store"
+
+        # Mixed batch: ping + tools/list + notification + invalid non-dict item
+        r_mixed = _mcp_post(
+            client,
+            tok,
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                "not-an-object",
+            ],
+        )
+        assert r_mixed.status_code == 200
+        assert r_mixed.headers["Cache-Control"] == "no-store"
+        body = r_mixed.json()
+        assert isinstance(body, list) and len(body) == 3
+        assert body[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+        assert body[1]["id"] == 2
+        tool_defs = body[1]["result"]["tools"]
+        checkin_schema = next(t["inputSchema"] for t in tool_defs if t["name"] == "log_checkin")
+        assert "notes" not in checkin_schema["properties"]
+        assert checkin_schema["additionalProperties"] is False
+        assert body[2]["id"] is None
+        assert body[2]["error"]["code"] == -32600
+
+
+def test_mcp_origin_header_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    assert luan is not None
+    tok, _ = store.create_api_token(luan.id, "Origin Client", scope="read")
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        # Missing Origin (CLI / Claude Desktop / server-to-server) -> allowed
+        r_no_origin = _mcp_post(client, tok, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        assert r_no_origin.status_code == 200
+        assert r_no_origin.json()["result"] == {}
+
+        # Authorized Origin (exact and default-port/case normalized) -> allowed
+        r_ok = _mcp_post(
+            client,
+            tok,
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            headers={"Origin": ORIGIN},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["result"] == {}
+
+        r_ok_norm = _mcp_post(
+            client,
+            tok,
+            {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            headers={"Origin": "HTTPS://SHAPE.EXAMPLE.TEST:443"},
+        )
+        assert r_ok_norm.status_code == 200
+
+        # Unauthorized Origins -> 403 Forbidden with Cache-Control: no-store
+        for bad_origin in ("https://evil.example", "*", "null", "http://shape.example.test"):
+            r_bad = _mcp_post(
+                client,
+                tok,
+                {"jsonrpc": "2.0", "id": 4, "method": "ping"},
+                headers={"Origin": bad_origin},
+            )
+            assert r_bad.status_code == 403
+            assert r_bad.headers["Cache-Control"] == "no-store"
+
+        r_get_bad = client.get("/mcp", headers={"Origin": "https://evil.example"})
+        assert r_get_bad.status_code == 403
+        assert r_get_bad.headers["Cache-Control"] == "no-store"

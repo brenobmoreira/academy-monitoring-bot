@@ -22,6 +22,8 @@
     var leagueDetailReqSeq = 0;
     var detailViewSeq = 0;
     var tokensListReqSeq = 0;
+    var profileVisitSeq = 0;
+    var aiCopySeq = 0;
 
     // -------------------------------------------------------------------------
     // Isolated in-memory state (cleared 100% on logout or account switch)
@@ -73,6 +75,7 @@
 
     function makeEmptyAiConnectState() {
       return {
+        visitSeq: profileVisitSeq,
         status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
         error: '',
         notice: '',
@@ -94,7 +97,14 @@
       };
     }
 
+    function onEnterProfile() {
+      profileVisitSeq += 1;
+      aiConnectState.visitSeq = profileVisitSeq;
+    }
+
     function clearAiConnectSecret() {
+      profileVisitSeq += 1;
+      aiConnectState.visitSeq = profileVisitSeq;
       aiConnectState.oneTimeSecret = '';
       aiConnectState.oneTimeTokenInfo = null;
       aiConnectState.copyFeedback = '';
@@ -102,6 +112,8 @@
     }
 
     function resetState() {
+      profileVisitSeq += 1;
+      aiCopySeq += 1;
       templatesState = makeEmptyTemplatesState();
       leaguesState = makeEmptyLeaguesState();
       aiConnectState = makeEmptyAiConnectState();
@@ -1551,20 +1563,39 @@
     }
 
     function copyAiText(text, successMsg) {
+      var owner = ctx.getAccount();
+      var gen = currentGen();
+      var visit = aiConnectState.visitSeq;
+      aiCopySeq += 1;
+      var seq = aiCopySeq;
+      var fallbackMsg = 'Não foi possível copiar automaticamente. Selecione e copie o texto acima.';
+
+      function applyCopyFeedback(msg) {
+        if (!isCurrentSession(gen, owner) || aiConnectState.visitSeq !== visit || S.screen !== 'profile') return;
+        if (seq !== aiCopySeq) return;
+        aiConnectState.copyFeedback = msg;
+        var statusEl = typeof document !== 'undefined' && document.getElementById
+          ? document.getElementById('p6-ai-copy-status')
+          : null;
+        if (statusEl) {
+          statusEl.textContent = msg;
+          statusEl.hidden = !msg;
+          if (typeof statusEl.removeAttribute === 'function' && typeof statusEl.setAttribute === 'function') {
+            if (msg) statusEl.removeAttribute('hidden');
+            else statusEl.setAttribute('hidden', '');
+          }
+        }
+      }
+
       var clip = root.navigator && root.navigator.clipboard;
       if (clip && typeof clip.writeText === 'function') {
         clip.writeText(text).then(function () {
-          if (S.screen !== 'profile') return;
-          aiConnectState.copyFeedback = successMsg;
-          rerenderProfile();
+          applyCopyFeedback(successMsg);
         }, function () {
-          if (S.screen !== 'profile') return;
-          aiConnectState.copyFeedback = 'Não foi possível copiar automaticamente. Selecione e copie o texto acima.';
-          rerenderProfile();
+          applyCopyFeedback(fallbackMsg);
         });
       } else {
-        aiConnectState.copyFeedback = 'Não foi possível copiar automaticamente. Selecione e copie o texto acima.';
-        rerenderProfile();
+        applyCopyFeedback(fallbackMsg);
       }
     }
 
@@ -1631,6 +1662,7 @@
       var scope = aiConnectState.formScope === 'read_write' ? 'read_write' : 'read';
       var owner = ctx.getAccount();
       var gen = currentGen();
+      var visit = aiConnectState.visitSeq;
       if (!owner) return;
 
       aiConnectState.createBusy = true;
@@ -1642,8 +1674,10 @@
       apiRequest('tokens', 'POST', JSON.stringify({ name: trimmed, scope: scope }), owner, gen).then(function (res) {
         if (res.stale) return;
         aiConnectState.createBusy = false;
+        var leftScreen = aiConnectState.visitSeq !== visit || S.screen !== 'profile';
         if (!res.ok) {
           if (res.handledAuth) return;
+          if (leftScreen) return;
           if (res.err && res.err.status === 409 && res.err.code === 'limit_reached') {
             aiConnectState.createError = 'Limite de ' + aiConnectState.maxActive +
               ' chaves ativas atingido. Revogue uma chave antiga para gerar outra.';
@@ -1660,21 +1694,30 @@
         var data = res.data || {};
         var rawToken = typeof data.token === 'string' ? data.token : '';
         var info = data.tokenInfo && typeof data.tokenInfo === 'object' ? data.tokenInfo : null;
-        if (rawToken) {
-          aiConnectState.oneTimeSecret = rawToken;
-          aiConnectState.oneTimeTokenInfo = info;
-          aiConnectState.copyFeedback = '';
-        }
         if (info && info.id) {
           aiConnectState.tokens = [info].concat(
             aiConnectState.tokens.filter(function (t) { return t && t.id !== info.id; })
           );
           aiConnectState.status = 'ready';
+        } else {
+          aiConnectState.status = 'idle';
         }
         aiConnectState.formOpen = false;
         aiConnectState.formName = '';
         aiConnectState.formScope = 'read';
         aiConnectState.createError = '';
+        if (leftScreen) {
+          aiConnectState.oneTimeSecret = '';
+          aiConnectState.oneTimeTokenInfo = null;
+          aiConnectState.notice = 'Uma chave foi criada após você sair da tela. Como o segredo só aparece na hora, revogue e gere outra se precisar copiá-la.';
+          if (S.screen === 'profile') rerenderProfile();
+          return;
+        }
+        if (rawToken) {
+          aiConnectState.oneTimeSecret = rawToken;
+          aiConnectState.oneTimeTokenInfo = info;
+          aiConnectState.copyFeedback = '';
+        }
         aiConnectState.notice = '';
         aiConnectState.pendingFocusId = rawToken ? 'p6-ai-copy-secret' : 'p6-ai-new-btn';
         rerenderProfile();
@@ -1792,9 +1835,14 @@
             })));
       }
 
-      var copyFeedbackEl = aiConnectState.copyFeedback
-        ? h('p', { class: 'p6-copy-feedback', role: 'status', text: aiConnectState.copyFeedback })
-        : null;
+      var copyFeedbackEl = h('p', {
+        id: 'p6-ai-copy-status',
+        class: 'p6-copy-feedback',
+        role: 'status',
+        'aria-live': 'polite',
+        hidden: !aiConnectState.copyFeedback,
+        text: aiConnectState.copyFeedback || '',
+      });
 
       var noticeEl = aiConnectState.notice
         ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: aiConnectState.notice })
@@ -2005,6 +2053,7 @@
       renderTemplatesPanel: renderTemplatesPanel,
       openLeaguesScreen: openLeaguesScreen,
       renderLeagues: renderLeagues,
+      onEnterProfile: onEnterProfile,
       clearAiConnectSecret: clearAiConnectSecret,
       loadAiTokens: loadAiTokens,
       renderAiConnectSection: renderAiConnectSection,

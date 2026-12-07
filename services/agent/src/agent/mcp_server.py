@@ -14,6 +14,7 @@ import time
 import uuid
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from starlette.concurrency import run_in_threadpool
@@ -26,6 +27,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "shape-mcp"
 MCP_SERVER_VERSION = "1.0.0"
 MCP_MAX_BODY_BYTES = 64 * 1024  # 64 KiB
+MCP_MAX_BATCH_SIZE = 20
 MCP_AUTH_FAIL_WINDOW = 60
 MCP_AUTH_FAIL_LIMIT = 30
 
@@ -177,11 +179,6 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "maximum": 250,
                     "description": "Medida da cintura em cm (10 a 250).",
                 },
-                "notes": {
-                    "type": "string",
-                    "maxLength": 280,
-                    "description": "Observação opcional do check-in (até 280 caracteres).",
-                },
                 "date": {
                     "type": "string",
                     "pattern": r"^\d{4}-\d{2}-\d{2}$",
@@ -207,14 +204,6 @@ def _tools_for_scope(scope: str) -> list[dict[str, Any]]:
         for t in _TOOL_DEFINITIONS
         if t["scope"] in allowed_scopes
     ]
-
-
-def _jsonrpc_result(req_id: str | int | None, result: dict[str, Any]) -> JSONResponse:
-    return JSONResponse(
-        {"jsonrpc": "2.0", "id": req_id, "result": result},
-        status_code=200,
-        headers=_NO_STORE_HEADERS,
-    )
 
 
 def _jsonrpc_error(
@@ -386,7 +375,7 @@ def _execute_tool(
         }
 
     if tool_name == "log_checkin":
-        unknown = set(arguments) - {"weight_kg", "waist_cm", "notes", "date"}
+        unknown = set(arguments) - {"weight_kg", "waist_cm", "date"}
         if unknown:
             raise _ToolArgError(f"unknown argument(s): {', '.join(sorted(unknown))}")
         day_str = _parse_iso_date(arguments.get("date"), tz_name)
@@ -406,22 +395,182 @@ def _execute_tool(
             has_metric = True
         if not has_metric:
             raise _ToolArgError("at least one of weight_kg or waist_cm is required")
-        notes: str | None = None
-        if "notes" in arguments and arguments["notes"] is not None:
-            raw_notes = arguments["notes"]
-            if not isinstance(raw_notes, str):
-                raise _ToolArgError("notes must be a string")
-            trimmed = raw_notes.strip()
-            if len(trimmed) > 280 or (trimmed and not trimmed.isprintable()):
-                raise _ToolArgError("notes must be up to 280 printable characters")
-            notes = trimmed or None
         receipt = store.upsert_checkin(user_id, None, None, payload, now=int(time.time()))
-        result = dict(receipt.body) if receipt.body is not None else {"ok": True, "status": receipt.status}
-        if notes is not None:
-            result["notes"] = notes
-        return result
+        return dict(receipt.body) if receipt.body is not None else {"ok": True, "status": receipt.status}
 
     raise _ToolArgError(f"unknown tool: {tool_name}")
+
+
+def _normalize_origin(raw: str) -> str | None:
+    if not raw or raw == "*" or raw.lower() == "null":
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _allowed_origins_for_request(request: Request) -> frozenset[str]:
+    config = request.app.state.config
+    configured = getattr(config, "allowed_origins", None)
+    raw_origins: tuple[str, ...]
+    if configured is not None:
+        raw_origins = tuple(str(o) for o in configured)
+    else:
+        origin = getattr(config, "origin", "")
+        raw_origins = (str(origin),) if origin else ()
+    allowed: set[str] = set()
+    for raw in raw_origins:
+        norm = _normalize_origin(raw.strip())
+        if norm is not None:
+            allowed.add(norm)
+    return frozenset(allowed)
+
+
+def _is_origin_allowed(request: Request) -> bool:
+    origins = request.headers.getlist("origin")
+    if not origins:
+        return True
+    if len(origins) != 1:
+        return False
+    normalized = _normalize_origin(origins[0])
+    if normalized is None:
+        return False
+    return normalized in _allowed_origins_for_request(request)
+
+
+def _jsonrpc_result_obj(req_id: str | int | None, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error_obj(
+    req_id: str | int | None,
+    code: int,
+    message: str,
+    *,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+async def _dispatch_jsonrpc_item(
+    item: Any,
+    store: SqliteShapeStore,
+    user: dict[str, Any],
+    token_info: dict[str, Any],
+) -> tuple[dict[str, Any] | None, int]:
+    if not isinstance(item, dict) or item.get("jsonrpc") != "2.0":
+        return _jsonrpc_error_obj(None, -32600, "Invalid Request"), 400
+
+    method = item.get("method")
+    if not isinstance(method, str) or not method:
+        return _jsonrpc_error_obj(None, -32600, "Invalid Request"), 400
+
+    has_id = "id" in item
+    req_id = item.get("id")
+    if has_id and (type(req_id) is bool or (req_id is not None and not isinstance(req_id, (str, int)))):
+        return _jsonrpc_error_obj(None, -32600, "Invalid Request"), 400
+
+    # JSON-RPC Notification (no "id"): acknowledge without response body.
+    if not has_id:
+        return None, 202
+
+    params = item.get("params")
+    if params is not None and not isinstance(params, dict):
+        return _jsonrpc_error_obj(req_id, -32602, "Invalid params: expected object"), 200
+
+    if method == "initialize":
+        return (
+            _jsonrpc_result_obj(
+                req_id,
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": MCP_SERVER_VERSION,
+                    },
+                },
+            ),
+            200,
+        )
+
+    if method == "ping":
+        return _jsonrpc_result_obj(req_id, {}), 200
+
+    if method == "tools/list":
+        return _jsonrpc_result_obj(req_id, {"tools": _tools_for_scope(str(token_info["scope"]))}), 200
+
+    if method == "tools/call":
+        call_params = params or {}
+        tool_name = call_params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return _jsonrpc_error_obj(req_id, -32602, "Invalid params: missing tool name"), 200
+        tool_def = _TOOLS_BY_NAME.get(tool_name)
+        if tool_def is None:
+            return _jsonrpc_error_obj(req_id, -32602, f"Unknown tool: {tool_name}"), 200
+
+        # Re-verify token scope before executing write tools.
+        token_scope = str(token_info["scope"])
+        if tool_def["scope"] == "read_write" and token_scope != "read_write":
+            return (
+                _jsonrpc_result_obj(
+                    req_id,
+                    _tool_result(
+                        {
+                            "error": "permission_denied",
+                            "message": (
+                                f"Permissão negada: o token com escopo '{token_scope}' "
+                                f"não pode executar '{tool_name}'."
+                            ),
+                            "requiredScope": "read_write",
+                        },
+                        is_error=True,
+                    ),
+                ),
+                200,
+            )
+
+        raw_args = call_params.get("arguments")
+        if raw_args is None:
+            tool_args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            return _jsonrpc_error_obj(req_id, -32602, "Invalid params: arguments must be an object"), 200
+
+        try:
+            data = await run_in_threadpool(_execute_tool, store, user, tool_name, tool_args)
+        except _ToolArgError as exc:
+            return (
+                _jsonrpc_result_obj(
+                    req_id,
+                    _tool_result({"error": "invalid_arguments", "message": str(exc)}, is_error=True),
+                ),
+                200,
+            )
+        return _jsonrpc_result_obj(req_id, _tool_result(data, is_error=False)), 200
+
+    return _jsonrpc_error_obj(req_id, -32601, f"Method not found: {method}"), 200
 
 
 async def handle_mcp_get(request: Request) -> Response:
@@ -432,6 +581,12 @@ async def handle_mcp_get(request: Request) -> Response:
             status_code=501,
             headers=_NO_STORE_HEADERS,
         )
+    if not _is_origin_allowed(request):
+        return JSONResponse(
+            {"error": "forbidden_origin"},
+            status_code=403,
+            headers=_NO_STORE_HEADERS,
+        )
     return Response(
         status_code=405,
         headers={"Allow": "POST", "Cache-Control": "no-store"},
@@ -439,11 +594,18 @@ async def handle_mcp_get(request: Request) -> Response:
 
 
 async def handle_mcp_post(request: Request) -> Response:
-    """Handle MCP Streamable HTTP JSON-RPC 2.0 POST requests."""
+    """Handle MCP Streamable HTTP JSON-RPC 2.0 POST requests (single or batch)."""
     if request.app.state.config.backend != "sqlite" or request.app.state.store is None:
         return JSONResponse(
             {"error": "not_supported"},
             status_code=501,
+            headers=_NO_STORE_HEADERS,
+        )
+
+    if not _is_origin_allowed(request):
+        return JSONResponse(
+            {"error": "forbidden_origin"},
+            status_code=403,
             headers=_NO_STORE_HEADERS,
         )
 
@@ -487,87 +649,22 @@ async def handle_mcp_post(request: Request) -> Response:
     except (ValueError, UnicodeDecodeError, RecursionError, ClientDisconnect):
         return _jsonrpc_error(None, -32700, "Parse error", http_status=400)
 
-    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
-        return _jsonrpc_error(None, -32600, "Invalid Request", http_status=400)
+    if isinstance(payload, list):
+        if not payload or len(payload) > MCP_MAX_BATCH_SIZE:
+            return _jsonrpc_error(None, -32600, "Invalid Request", http_status=400)
+        responses: list[dict[str, Any]] = []
+        for item in payload:
+            resp_obj, _ = await _dispatch_jsonrpc_item(item, store, user, token_info)
+            if resp_obj is not None:
+                responses.append(resp_obj)
+        if not responses:
+            return Response(status_code=202, headers=_NO_STORE_HEADERS)
+        return JSONResponse(responses, status_code=200, headers=_NO_STORE_HEADERS)
 
-    method = payload.get("method")
-    if not isinstance(method, str) or not method:
-        return _jsonrpc_error(None, -32600, "Invalid Request", http_status=400)
+    if isinstance(payload, dict):
+        resp_obj, http_status = await _dispatch_jsonrpc_item(payload, store, user, token_info)
+        if resp_obj is None:
+            return Response(status_code=202, headers=_NO_STORE_HEADERS)
+        return JSONResponse(resp_obj, status_code=http_status, headers=_NO_STORE_HEADERS)
 
-    has_id = "id" in payload
-    req_id = payload.get("id")
-    if has_id and (type(req_id) is bool or (req_id is not None and not isinstance(req_id, (str, int)))):
-        return _jsonrpc_error(None, -32600, "Invalid Request", http_status=400)
-
-    # JSON-RPC Notification (no "id"): acknowledge with 202 Accepted and empty body.
-    if not has_id:
-        return Response(status_code=202, headers=_NO_STORE_HEADERS)
-
-    params = payload.get("params")
-    if params is not None and not isinstance(params, dict):
-        return _jsonrpc_error(req_id, -32602, "Invalid params: expected object")
-
-    if method == "initialize":
-        return _jsonrpc_result(
-            req_id,
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {
-                    "name": MCP_SERVER_NAME,
-                    "version": MCP_SERVER_VERSION,
-                },
-            },
-        )
-
-    if method == "ping":
-        return _jsonrpc_result(req_id, {})
-
-    if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": _tools_for_scope(str(token_info["scope"]))})
-
-    if method == "tools/call":
-        call_params = params or {}
-        tool_name = call_params.get("name")
-        if not isinstance(tool_name, str) or not tool_name:
-            return _jsonrpc_error(req_id, -32602, "Invalid params: missing tool name")
-        tool_def = _TOOLS_BY_NAME.get(tool_name)
-        if tool_def is None:
-            return _jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
-
-        # Re-verify token scope before executing write tools.
-        token_scope = str(token_info["scope"])
-        if tool_def["scope"] == "read_write" and token_scope != "read_write":
-            return _jsonrpc_result(
-                req_id,
-                _tool_result(
-                    {
-                        "error": "permission_denied",
-                        "message": (
-                            f"Permissão negada: o token com escopo '{token_scope}' "
-                            f"não pode executar '{tool_name}'."
-                        ),
-                        "requiredScope": "read_write",
-                    },
-                    is_error=True,
-                ),
-            )
-
-        raw_args = call_params.get("arguments")
-        if raw_args is None:
-            tool_args: dict[str, Any] = {}
-        elif isinstance(raw_args, dict):
-            tool_args = raw_args
-        else:
-            return _jsonrpc_error(req_id, -32602, "Invalid params: arguments must be an object")
-
-        try:
-            data = await run_in_threadpool(_execute_tool, store, user, tool_name, tool_args)
-        except _ToolArgError as exc:
-            return _jsonrpc_result(
-                req_id,
-                _tool_result({"error": "invalid_arguments", "message": str(exc)}, is_error=True),
-            )
-        return _jsonrpc_result(req_id, _tool_result(data, is_error=False))
-
-    return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+    return _jsonrpc_error(None, -32600, "Invalid Request", http_status=400)

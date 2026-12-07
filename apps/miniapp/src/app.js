@@ -4393,6 +4393,9 @@
       ensureProfileDraftFor('onboarding');
       if (onboardingStep < 1 || onboardingStep > 4) onboardingStep = 1;
     }
+    if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
+      phase6.clearAiConnectSecret();
+    }
     S.screen = 'onboarding';
     els.tabBar.hidden = true;
     els.dates.hidden = true;
@@ -4417,6 +4420,9 @@
     profileNotice = '';
     ensureProfileDraftFor('profile');
     S.screen = 'profile';
+    if (phase6 && typeof phase6.onEnterProfile === 'function') {
+      phase6.onEnterProfile();
+    }
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.review.hidden = true;

@@ -310,6 +310,9 @@ async function bootPhase6(opts = {}) {
   if (opts.clipboard !== false) {
     navigatorObj.clipboard = {
       writeText: async (text) => {
+        if (typeof opts.clipboardWrite === 'function') {
+          return opts.clipboardWrite(text, copiedTexts);
+        }
         if (opts.clipboardReject) throw new Error('denied');
         copiedTexts.push(text);
       },
@@ -1565,4 +1568,126 @@ test('10. AI Connect (MCP): sessionGen race, leaving profile/logout clears secre
   await flush();
   assert.equal(p.doc.getElementById('p6-ai-secret-box'), null, 'one-time secret cleared upon leaving Profile');
   assert.equal(p.view.textContent.includes('shp_pat_ephemeral_secret_abc'), false);
+});
+
+test('11. AI Connect (MCP): late POST /api/tokens after leaving Profile never reveals secret', async () => {
+  let resolvePost;
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, AI_CONNECT_CAPS);
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/tokens' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { tokens: [], mcpPath: '/mcp', maxActive: 10 });
+      }
+      if (url === '/api/tokens' && init.method === 'POST') {
+        return new Promise((resolve) => { resolvePost = resolve; });
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+
+  // Enter Profile and submit token creation
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+  p.doc.getElementById('p6-ai-new-btn').click();
+  p.doc.getElementById('p6-ai-name').input('Late Key');
+  p.doc.getElementById('p6-ai-form').submit();
+  await flush(3);
+
+  // Leave Profile BEFORE POST /api/tokens resolves
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+
+  // Resolve POST /api/tokens late while outside Profile
+  resolvePost(jsonRes(201, {
+    token: 'shp_pat_late_secret_must_never_appear',
+    tokenInfo: {
+      id: 'tok-late-1',
+      name: 'Late Key',
+      tokenPrefix: 'shp_pat_late1234',
+      scope: 'read',
+      createdAt: 1712720000,
+      lastUsedAt: null,
+      expiresAt: null,
+    },
+  }));
+  await flush();
+
+  // Return to Profile: token is listed, notice is shown, secret is NEVER exposed
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+  assert.equal(p.doc.getElementById('p6-ai-secret-box'), null, 'secret box must not render for late POST');
+  assert.equal(p.view.textContent.includes('shp_pat_late_secret_must_never_appear'), false, 'raw secret never leaked');
+  assert.match(p.view.textContent, /Late Key/, 'created token still reflected in list');
+  assert.match(p.view.textContent, /Uma chave foi criada após você sair da tela/, 'controlled notice shown');
+});
+
+test('12. AI Connect (MCP): clipboard keeps button focused without rerender & blocks cross-account leak', async () => {
+  let currentAccount = 'luan';
+  let pendingClipResolve = null;
+
+  const p = await bootPhase6({
+    clipboardWrite: (text, copiedTexts) => new Promise((resolve) => {
+      pendingClipResolve = () => {
+        copiedTexts.push(text);
+        resolve();
+      };
+    }),
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, AI_CONNECT_CAPS);
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: currentAccount, catalog: baseCatalog() });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
+      if (url === '/api/session' && init.method === 'POST') {
+        currentAccount = JSON.parse(init.body).user;
+        return jsonRes(200, { ok: true });
+      }
+      if (url === '/api/tokens' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { tokens: [], mcpPath: '/mcp', maxActive: 10 });
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+
+  // Open Profile as Luan, focus Copy URL button, click it
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+  const copyUrlBtn = p.doc.getElementById('p6-ai-copy-url');
+  copyUrlBtn.focus();
+  copyUrlBtn.click();
+  assert.ok(pendingClipResolve, 'clipboard promise initiated');
+
+  // Resolve clipboard -> status updates in place, button node is NOT unmounted and stays focused
+  pendingClipResolve();
+  pendingClipResolve = null;
+  await flush();
+  assert.strictEqual(p.doc.getElementById('p6-ai-copy-url'), copyUrlBtn, 'button not unmounted');
+  assert.strictEqual(p.doc.activeElement, copyUrlBtn, 'focus preserved on copy button');
+  const statusEl = p.doc.getElementById('p6-ai-copy-status');
+  assert.ok(statusEl);
+  assert.equal(statusEl.textContent, 'URL do endpoint MCP copiada.');
+  assert.equal(statusEl.hidden, false);
+
+  // Trigger another slow clipboard copy as Luan, then logout & login as Breno before it resolves
+  copyUrlBtn.click();
+  const staleLuanClipResolve = pendingClipResolve;
+  pendingClipResolve = null;
+
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.querySelector('input[type="text"]').input('breno');
+  p.doc.querySelector('input[type="password"]').input('secret');
+  p.doc.querySelector('form').submit();
+  await flush();
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+
+  // Now resolve Luan's stale clipboard promise -> must NOT touch Breno's #p6-ai-copy-status
+  staleLuanClipResolve();
+  await flush();
+  const brenoStatus = p.doc.getElementById('p6-ai-copy-status');
+  assert.ok(brenoStatus);
+  assert.equal(brenoStatus.textContent, '', 'stale clipboard from previous account must not leak');
+  assert.equal(brenoStatus.hidden, true);
 });

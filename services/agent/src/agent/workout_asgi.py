@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -94,7 +95,6 @@ from agent.voice_parser import (
     build_messages,
     load_food_context,
     load_workout_context,
-    resolve_food_ref,
     sanitize_food,
     sanitize_workout,
 )
@@ -164,6 +164,11 @@ def _provider(model: str) -> str:
     return model.split("/", 1)[0].strip().lower() if "/" in model else ""
 
 
+def _same_provider(model_a: str, model_b: str) -> bool:
+    provider_a = _provider(model_a)
+    return bool(provider_a) and provider_a == _provider(model_b)
+
+
 @dataclass(frozen=True)
 class VoiceConfig:
     """Optional voice for the PWA (sqlite backend only). Absent keys = voice disabled, never an error."""
@@ -172,10 +177,12 @@ class VoiceConfig:
     transcribe_api_key: str = field(default="", repr=False)
     transcribe_model: str = "gemini/gemini-3.7-flash"
     transcribe_fallback_model: str = ""
+    transcribe_fallback_api_key: str = field(default="", repr=False)
     transcribe_timeout_s: float = 25.0
     parse_api_key: str = field(default="", repr=False)
     parse_model: str = "gemini/gemini-3.8-flash"
     parse_fallback_model: str = ""
+    parse_fallback_api_key: str = field(default="", repr=False)
     parse_timeout_s: float = 20.0
     max_bytes: int = 1_500_000
     max_seconds: int = 90
@@ -186,42 +193,86 @@ class VoiceConfig:
     def from_env(cls, backend: str) -> VoiceConfig:
         llm_key = os.getenv("LLM_API_KEY", "").strip()
         llm_model = os.getenv("LLM_MODEL", "").strip()
-        transcribe_key = os.getenv("TRANSCRIBE_API_KEY", "").strip() or llm_key
+        llm_fb_model = os.getenv("LLM_FALLBACK_MODEL", "").strip()
+        llm_fb_key = os.getenv("LLM_FALLBACK_API_KEY", "").strip()
+
+        raw_tx_key = os.getenv("TRANSCRIBE_API_KEY", "").strip()
+        raw_tx_fb_key = os.getenv("TRANSCRIBE_FALLBACK_API_KEY", "").strip()
+        raw_parse_key = os.getenv("VOICE_PARSE_API_KEY", "").strip()
+        raw_parse_fb_key = os.getenv("VOICE_PARSE_FALLBACK_API_KEY", "").strip()
+
+        # Register every secret read from env for log masking even if voice ends up disabled.
+        register_secrets((raw_tx_key, raw_tx_fb_key, raw_parse_key, raw_parse_fb_key, llm_key, llm_fb_key))
+
         transcribe_model = os.getenv("TRANSCRIBE_MODEL", "").strip() or "gemini/gemini-3.7-flash"
+        if raw_tx_key:
+            transcribe_key = raw_tx_key
+        elif llm_key and llm_model and _same_provider(transcribe_model, llm_model):
+            transcribe_key = llm_key
+        else:
+            transcribe_key = ""
+
+        tx_fb_model = os.getenv("TRANSCRIBE_FALLBACK_MODEL", "").strip()
+        tx_fb_key = raw_tx_fb_key
+        if tx_fb_model and not tx_fb_key:
+            if transcribe_key and _same_provider(tx_fb_model, transcribe_model):
+                tx_fb_key = transcribe_key
+            else:
+                tx_fb_model = ""
+
         parse_model = (
             os.getenv("VOICE_PARSE_MODEL", "").strip()
             or llm_model
             or transcribe_model
             or "gemini/gemini-3.8-flash"
         )
-        parse_key = os.getenv("VOICE_PARSE_API_KEY", "").strip()
-        if not parse_key:
-            same_as_llm = bool(llm_key) and bool(llm_model) and _provider(parse_model) == _provider(llm_model)
-            parse_key = llm_key if same_as_llm else transcribe_key
+        if raw_parse_key:
+            parse_key = raw_parse_key
+        elif llm_key and llm_model and _same_provider(parse_model, llm_model):
+            parse_key = llm_key
+        elif transcribe_key and _same_provider(parse_model, transcribe_model):
+            parse_key = transcribe_key
+        else:
+            parse_key = ""
+
+        parse_fb_model = os.getenv("VOICE_PARSE_FALLBACK_MODEL", "").strip() or llm_fb_model
+        parse_fb_key = ""
+        if parse_fb_model:
+            if raw_parse_fb_key:
+                parse_fb_key = raw_parse_fb_key
+            elif llm_fb_key and llm_fb_model and _same_provider(parse_fb_model, llm_fb_model):
+                parse_fb_key = llm_fb_key
+            elif parse_key and _same_provider(parse_fb_model, parse_model):
+                parse_fb_key = parse_key
+            elif llm_key and llm_model and _same_provider(parse_fb_model, llm_model):
+                parse_fb_key = llm_key
+            elif transcribe_key and _same_provider(parse_fb_model, transcribe_model):
+                parse_fb_key = transcribe_key
+            else:
+                parse_fb_model = ""
+
         switch = os.getenv("VOICE_API_ENABLED", "").strip().lower()
         max_bytes = int(_env_number("VOICE_MAX_BYTES", 1_500_000, 2048, 20_000_000))
-        config = cls(
+        return cls(
             enabled=backend == "sqlite"
             and bool(transcribe_key)
+            and bool(parse_key)
             and switch not in ("false", "0", "no", "off"),
             transcribe_api_key=transcribe_key,
             transcribe_model=transcribe_model,
-            transcribe_fallback_model=os.getenv("TRANSCRIBE_FALLBACK_MODEL", "").strip(),
+            transcribe_fallback_model=tx_fb_model,
+            transcribe_fallback_api_key=tx_fb_key,
             transcribe_timeout_s=_env_number("TRANSCRIBE_TIMEOUT_S", 25.0, 1.0, 120.0),
             parse_api_key=parse_key,
             parse_model=parse_model,
-            parse_fallback_model=(
-                os.getenv("VOICE_PARSE_FALLBACK_MODEL", "").strip()
-                or os.getenv("LLM_FALLBACK_MODEL", "").strip()
-            ),
+            parse_fallback_model=parse_fb_model,
+            parse_fallback_api_key=parse_fb_key,
             parse_timeout_s=_env_number("VOICE_PARSE_TIMEOUT_S", 20.0, 1.0, 120.0),
             max_bytes=max_bytes,
             max_seconds=int(_env_number("VOICE_MAX_SECONDS", 90, 5, 600)),
             daily_token_budget=int(_env_number("VOICE_DAILY_TOKEN_BUDGET", 500_000, 1000, 1_000_000_000)),
             user_daily_tokens=int(_env_number("VOICE_USER_DAILY_TOKENS", 120_000, 1000, 1_000_000_000)),
         )
-        register_secrets((transcribe_key, parse_key, llm_key))
-        return config
 
 
 @dataclass(frozen=True)
@@ -2743,6 +2794,7 @@ VOICE_MINUTE = 60
 VOICE_DAY = 86_400
 VOICE_GLOBAL_CONCURRENCY = 4
 VOICE_PARSE_MAX_BYTES = 8192
+VOICE_BODY_READ_TIMEOUT_S = 15.0
 _VOICE_IDEMPOTENCY_RE = re.compile(r"[0-9a-f]{32}")
 _VOICE_DIGITS_RE = re.compile(r"[0-9]{1,12}")
 _VOICE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -2849,6 +2901,11 @@ def build_voice_services(
                 TRANSCRIBE_MODEL=voice.transcribe_model,
                 TRANSCRIBE_API_KEY=SecretStr(voice.transcribe_api_key) if voice.transcribe_api_key else None,
                 TRANSCRIBE_FALLBACK_MODEL=voice.transcribe_fallback_model or None,
+                TRANSCRIBE_FALLBACK_API_KEY=(
+                    SecretStr(voice.transcribe_fallback_api_key)
+                    if voice.transcribe_fallback_api_key
+                    else None
+                ),
                 TRANSCRIBE_TIMEOUT_S=voice.transcribe_timeout_s,
                 TRANSCRIBE_DEADLINE_S=max(45.0, voice.transcribe_timeout_s),
                 VOICE_MAX_SECONDS=voice.max_seconds,
@@ -2864,6 +2921,7 @@ def build_voice_services(
             model=voice.parse_model,
             fallback_model=voice.parse_fallback_model,
             api_key=voice.parse_api_key or None,
+            fallback_api_key=voice.parse_fallback_api_key or None,
             timeout_s=voice.parse_timeout_s,
             budget=budget,
         )
@@ -2891,19 +2949,14 @@ async def _voice_preflight(
     return store, user.user_id
 
 
-async def _voice_rate_limit(
-    store: SqliteShapeStore, user_id: str, prefix: str, per_min: int, per_day: int
+async def _voice_check_limit(
+    store: SqliteShapeStore, user_id: str, scope: str, window: int, limit: int
 ) -> None:
-    now = int(time.time())
-    for scope, window, limit in (
-        (f"{prefix}_min", VOICE_MINUTE, per_min),
-        (f"{prefix}_day", VOICE_DAY, per_day),
-    ):
-        allowed = await run_in_threadpool(
-            store.check_rate_limit, f"{scope}:{user_id}", window=window, limit=limit, now=now
-        )
-        if not allowed:
-            raise _VoiceError("rate_limited", retry_after=window)
+    allowed = await run_in_threadpool(
+        store.check_rate_limit, f"{scope}:{user_id}", window=window, limit=limit, now=int(time.time())
+    )
+    if not allowed:
+        raise _VoiceError("rate_limited", retry_after=window)
 
 
 def _single_header(request: Request, name: str) -> str | None:
@@ -2915,18 +2968,25 @@ def _single_header(request: Request, name: str) -> str | None:
     return values[0].strip(" \t")
 
 
-async def _read_audio(request: Request, *, max_bytes: int, declared: int | None) -> bytes:
+async def _read_audio(
+    request: Request, *, max_bytes: int, declared: int | None, timeout_s: float | None = None
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
+    deadline = VOICE_BODY_READ_TIMEOUT_S if timeout_s is None else timeout_s
     try:
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                chunks.clear()
-                raise _VoiceError("too_large")
-            chunks.append(bytes(chunk))
+        async with asyncio.timeout(deadline):
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    chunks.clear()
+                    raise _VoiceError("too_large")
+                chunks.append(bytes(chunk))
+    except TimeoutError:
+        chunks.clear()
+        raise _VoiceError("timeout") from None
     except ClientDisconnect:
         chunks.clear()
         raise _VoiceError("bad_request") from None
@@ -2979,7 +3039,7 @@ async def voice_transcribe(request: Request) -> JSONResponse:
             if duration_ms > config.voice.max_seconds * 1000:
                 raise _VoiceError("too_long")
 
-        await _voice_rate_limit(store, user_id, "voice_tx", VOICE_TX_MIN_LIMIT, VOICE_TX_DAY_LIMIT)
+        await _voice_check_limit(store, user_id, "voice_tx_min", VOICE_MINUTE, VOICE_TX_MIN_LIMIT)
 
         if user_id in services.inflight_users:
             raise _VoiceError("rate_limited", retry_after=2)
@@ -2994,6 +3054,8 @@ async def voice_transcribe(request: Request) -> JSONResponse:
 
             async def run() -> CachedResponse:
                 nonlocal audio_bytes
+                # Daily quota applies only to new audio reaching the provider (not replays or rejects).
+                await _voice_check_limit(store, user_id, "voice_tx_day", VOICE_DAY, VOICE_TX_DAY_LIMIT)
                 audio = Audio(mime_type=base_mime, data=audio_bytes)
                 audio_bytes = b""
                 transcript = await transcriber.transcribe(audio, principal_key=principal_key)
@@ -3078,13 +3140,17 @@ async def voice_parse(request: Request) -> JSONResponse:
         parser = services.parser
         if parser is None:
             raise _VoiceError("disabled")
-        await _voice_rate_limit(store, user_id, "voice_parse", VOICE_PARSE_MIN_LIMIT, VOICE_PARSE_DAY_LIMIT)
+        await _voice_check_limit(store, user_id, "voice_parse_min", VOICE_MINUTE, VOICE_PARSE_MIN_LIMIT)
         try:
-            data = await _body(request, max_bytes=VOICE_PARSE_MAX_BYTES)
+            async with asyncio.timeout(VOICE_BODY_READ_TIMEOUT_S):
+                data = await _body(request, max_bytes=VOICE_PARSE_MAX_BYTES)
+        except TimeoutError:
+            raise _VoiceError("timeout") from None
         except RequestError as exc:
             code = {413: "too_large", 415: "unsupported_media_type"}.get(exc.status_code, "bad_request")
             raise _VoiceError(code) from None
         text, view, day = _validate_parse_body(data)
+        await _voice_check_limit(store, user_id, "voice_parse_day", VOICE_DAY, VOICE_PARSE_DAY_LIMIT)
 
         context: WorkoutContext | FoodContext
         if view == "workout":
@@ -3096,9 +3162,7 @@ async def voice_parse(request: Request) -> JSONResponse:
         if isinstance(context, WorkoutContext):
             result = sanitize_workout(raw, context)
         else:
-            result = await run_in_threadpool(
-                sanitize_food, raw, context, lambda ref: resolve_food_ref(store, user_id, ref)
-            )
+            result = sanitize_food(raw, context)
         if day is not None:
             result["date"] = day
         _log_voice("parse", "ok", 200, started)
@@ -3133,6 +3197,8 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
+    if request.url.path.startswith("/api/voice/"):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 

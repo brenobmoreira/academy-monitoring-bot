@@ -35,12 +35,16 @@ AUDIO = b"\x1a\x45\xdf\xa3" + b"a" * 4096
 OTHER_AUDIO = b"\x1a\x45\xdf\xa3" + b"b" * 4096
 VOICE_ENV = (
     "TRANSCRIBE_API_KEY",
+    "TRANSCRIBE_FALLBACK_API_KEY",
     "LLM_API_KEY",
     "LLM_MODEL",
     "LLM_FALLBACK_MODEL",
+    "LLM_FALLBACK_API_KEY",
     "VOICE_API_ENABLED",
     "VOICE_PARSE_MODEL",
     "VOICE_PARSE_API_KEY",
+    "VOICE_PARSE_FALLBACK_MODEL",
+    "VOICE_PARSE_FALLBACK_API_KEY",
     "TRANSCRIBE_MODEL",
     "TRANSCRIBE_FALLBACK_MODEL",
     "VOICE_MAX_BYTES",
@@ -213,8 +217,64 @@ def test_capabilities_voice_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 def test_capabilities_voice_llm_key_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _sqlite_env(monkeypatch, tmp_path, voice=False)
     monkeypatch.setenv("LLM_API_KEY", FAKE_KEY)
+    # Without LLM_MODEL (unknown provider), LLM_API_KEY is NOT sent to Gemini.
+    with TestClient(workout_asgi.create_pilot_app(), base_url=ORIGIN) as client:
+        assert client.get("/api/capabilities").json()["features"]["voice"] is False
+
+    # Same provider (gemini/*) reuses LLM_API_KEY safely.
+    monkeypatch.setenv("LLM_MODEL", "gemini/gemini-3.8-flash")
     with TestClient(workout_asgi.create_pilot_app(), base_url=ORIGIN) as client:
         assert client.get("/api/capabilities").json()["features"]["voice"] is True
+
+
+def test_voice_config_never_sends_key_to_wrong_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_voice_env(monkeypatch)
+    # Failure 1: openrouter LLM key must never become Gemini transcribe key.
+    monkeypatch.setenv("LLM_MODEL", "openrouter/anthropic/claude")
+    monkeypatch.setenv("LLM_API_KEY", "openrouter-secret-123456")
+    cfg = workout_asgi.VoiceConfig.from_env("sqlite")
+    assert cfg.enabled is False
+    assert cfg.transcribe_api_key == ""
+
+    # Failure 2: cross-provider fallback without its own key is dropped;
+    # with LLM_FALLBACK_API_KEY it uses that key.
+    _clear_voice_env(monkeypatch)
+    monkeypatch.setenv("LLM_MODEL", "gemini/gemini-3.8-flash")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-primary-123456")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "groq/llama-3.3")
+    cfg2 = workout_asgi.VoiceConfig.from_env("sqlite")
+    assert cfg2.enabled is True
+    assert cfg2.parse_fallback_model == ""
+    assert cfg2.parse_fallback_api_key == ""
+
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", "groq-fallback-654321")
+    cfg3 = workout_asgi.VoiceConfig.from_env("sqlite")
+    assert cfg3.enabled is True
+    assert cfg3.parse_fallback_model == "groq/llama-3.3"
+    assert cfg3.parse_fallback_api_key == "groq-fallback-654321"
+    # Registered for log masking.
+    from agent.logs import mask
+
+    assert "groq-fallback-654321" not in mask("key=groq-fallback-654321")
+
+    # Failure 3: cross-provider VOICE_PARSE_MODEL without its own key must not reuse transcribe key.
+    _clear_voice_env(monkeypatch)
+    monkeypatch.setenv("TRANSCRIBE_API_KEY", "gemini-only-key-999999")
+    monkeypatch.setenv("VOICE_PARSE_MODEL", "openai/gpt-4o-mini")
+    cfg4 = workout_asgi.VoiceConfig.from_env("sqlite")
+    assert cfg4.enabled is False
+    assert cfg4.parse_api_key == ""
+
+    # Cross-provider transcribe fallback needs TRANSCRIBE_FALLBACK_API_KEY or is dropped.
+    _clear_voice_env(monkeypatch)
+    monkeypatch.setenv("TRANSCRIBE_API_KEY", "gemini-only-key-999999")
+    monkeypatch.setenv("TRANSCRIBE_FALLBACK_MODEL", "vertex_ai/gemini-2.5-flash")
+    cfg5 = workout_asgi.VoiceConfig.from_env("sqlite")
+    assert cfg5.transcribe_fallback_model == ""
+    monkeypatch.setenv("TRANSCRIBE_FALLBACK_API_KEY", "vertex-key-888888")
+    cfg6 = workout_asgi.VoiceConfig.from_env("sqlite")
+    assert cfg6.transcribe_fallback_model == "vertex_ai/gemini-2.5-flash"
+    assert cfg6.transcribe_fallback_api_key == "vertex-key-888888"
 
 
 def test_sheet_backend_voice_false_and_501(
@@ -660,11 +720,6 @@ def test_sanitize_workout_limits() -> None:
 
 def test_sanitize_food_limits_and_refs() -> None:
     ctx = FoodContext(candidates=[FoodCandidate("taco", 1, "Arroz, tipo 1, cozido")])
-    seen: list[str] = []
-
-    def resolve(ref: str) -> FoodCandidate | None:
-        seen.append(ref)
-        return None
 
     raw = {
         "meal": "Brunch",
@@ -672,7 +727,7 @@ def test_sanitize_food_limits_and_refs() -> None:
         + [{"name": "x", "foodId": 7, "grams": 10}] * 30,
         "waterMl": 10,
     }
-    result = sanitize_food(raw, ctx, resolve)
+    result = sanitize_food(raw, ctx)
     assert result["meal"] is None and result["waterMl"] is None
     assert len(result["items"]) == 25
     assert result["items"][0] == {
@@ -682,10 +737,153 @@ def test_sanitize_food_limits_and_refs() -> None:
         "grams": 150.6,
         "matched": True,
     }
-    # A bare integer foodId is never trusted.
+    # A bare integer foodId is never trusted, nor is an out-of-context t<id>/c<id>.
     assert result["items"][1]["matched"] is False
-    assert seen and all(ref == "7" for ref in seen)
+    out_of_ctx = sanitize_food(
+        {"items": [{"name": "banana", "foodId": "t999", "grams": 100}]},
+        ctx,
+    )
+    assert out_of_ctx["items"][0] == {
+        "name": "banana",
+        "foodId": None,
+        "source": None,
+        "grams": 100,
+        "matched": False,
+    }
 
 
 def test_parse_json_object_tolerates_fence() -> None:
     assert parse_json_object('```json\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_parser_disables_sdk_retries_and_guards_fallback_key() -> None:
+    import asyncio
+
+    seen: list[dict[str, Any]] = []
+
+    async def completion(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return {"choices": [{"message": {"content": '{"exercises": []}'}}]}
+
+    budget = MemoryBudget(principal_daily=1_000_000, global_daily=1_000_000, timezone="UTC")
+    # Cross-provider fallback without fallback_api_key is ignored.
+    parser = VoiceParser(
+        model="gemini/primary",
+        fallback_model="openai/other",
+        api_key="gemini-key",
+        budget=budget,
+        completion=completion,
+    )
+    assert parser.fallback_model == ""
+    asyncio.run(parser.complete([{"role": "user", "content": "x"}], principal_key="shape:u"))
+    assert seen[0]["num_retries"] == 0
+    assert seen[0]["max_retries"] == 0
+
+
+def test_sanitize_huge_numbers_and_warning_priority() -> None:
+    huge = 10**400
+    w_ctx = WorkoutContext(sessions={"Upper A": ["Supino"]}, exercises=["Supino"])
+    w_res = sanitize_workout(
+        {
+            "exercises": [{"name": "Supino", "work": [{"kg": huge, "reps": 8}, {"kg": 50, "reps": huge}]}],
+            "warnings": [f"model warning {i}" for i in range(12)],
+        },
+        w_ctx,
+    )
+    assert w_res["exercises"][0]["work"] == [{"kg": None, "reps": 8, "rir": None}]
+    # Server warnings come first and cannot be suppressed by 12 model warnings.
+    assert any("carga fora do esperado" in w for w in w_res["warnings"])
+    assert any("sem repetições válidas" in w for w in w_res["warnings"])
+    assert len(w_res["warnings"]) == 12
+
+    f_ctx = FoodContext(candidates=[FoodCandidate("taco", 1, "Arroz")])
+    f_res = sanitize_food(
+        {
+            "items": [{"name": "Arroz", "foodId": "t1", "grams": huge}],
+            "waterMl": huge,
+            "warnings": [f"llm {i}" for i in range(12)],
+        },
+        f_ctx,
+    )
+    assert f_res["items"][0]["grams"] is None
+    assert f_res["waterMl"] is None
+    assert any("água fora do esperado" in w for w in f_res["warnings"])
+
+
+def test_voice_method_not_allowed_has_no_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_client: Any
+) -> None:
+    _sqlite_env(monkeypatch, tmp_path)
+    client = make_client()
+    for path in ("/api/voice/transcribe", "/api/voice/parse"):
+        resp = client.get(path)
+        assert resp.status_code == 405
+        assert resp.headers.get("Cache-Control") == "no-store"
+
+
+def test_voice_upload_timeout_releases_slot_and_user(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import asyncio
+
+    from starlette.requests import Request as StarletteRequest
+
+    _sqlite_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(workout_asgi, "VOICE_BODY_READ_TIMEOUT_S", 0.05)
+
+    async def slow_receive() -> dict[str, Any]:
+        await asyncio.sleep(0.5)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    req = StarletteRequest(
+        {"type": "http", "method": "POST", "path": "/api/voice/transcribe", "headers": []},
+        receive=slow_receive,
+    )
+    with pytest.raises(workout_asgi._VoiceError) as exc_info:
+        asyncio.run(workout_asgi._read_audio(req, max_bytes=10_000, declared=None))
+    assert exc_info.value.code == "timeout"
+
+
+def test_daily_quota_not_consumed_by_rejects_or_idempotent_replays(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_client: Any
+) -> None:
+    env = _sqlite_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(workout_asgi, "VOICE_TX_DAY_LIMIT", 2)
+    monkeypatch.setattr(workout_asgi, "VOICE_TX_MIN_LIMIT", 50)
+    monkeypatch.setattr(workout_asgi, "VOICE_PARSE_DAY_LIMIT", 2)
+    monkeypatch.setattr(workout_asgi, "VOICE_PARSE_MIN_LIMIT", 50)
+    fake = FakeTranscriber()
+    completion = FakeCompletion(content={"exercises": []})
+    client = make_client(transcriber=fake, completion=completion)
+    _login(client)
+
+    # Rejected short audio and inflight/gate 429 must not consume daily transcribe quota.
+    assert _tx(client, audio=b"x" * 100).status_code == 400
+    services: workout_asgi.VoiceServices = client.app.state.voice  # type: ignore[attr-defined]
+    services.inflight_users.add(env.luan_id)
+    assert _tx(client).status_code == 429
+    services.inflight_users.discard(env.luan_id)
+
+    # Idempotent replay must not consume daily quota either.
+    key = "b" * 32
+    assert _tx(client, **{"Idempotency-Key": key}).status_code == 200
+    assert _tx(client, **{"Idempotency-Key": key}).status_code == 200
+    assert _tx(client, **{"Idempotency-Key": key}).status_code == 200
+    # Second distinct audio succeeds (2/2 daily quota).
+    assert _tx(client, audio=OTHER_AUDIO).status_code == 200
+    # Third distinct audio hits daily limit.
+    third = _tx(client, audio=AUDIO)
+    assert third.status_code == 429 and _code(third) == "rate_limited"
+    assert third.headers["Retry-After"] == str(workout_asgi.VOICE_DAY)
+
+    # Invalid JSON / validation failures must not consume daily parse quota.
+    assert (
+        client.post(
+            "/api/voice/parse", content="{bad", headers={"Origin": ORIGIN, "Content-Type": "application/json"}
+        ).status_code
+        == 400
+    )
+    assert _parse(client, {"text": "   ", "view": "food"}).status_code == 422
+    assert _parse(client, {"text": "supino 1", "view": "workout"}).status_code == 200
+    assert _parse(client, {"text": "supino 2", "view": "workout"}).status_code == 200
+    over = _parse(client, {"text": "supino 3", "view": "workout"})
+    assert over.status_code == 429 and _code(over) == "rate_limited"
+    assert over.headers["Retry-After"] == str(workout_asgi.VOICE_DAY)

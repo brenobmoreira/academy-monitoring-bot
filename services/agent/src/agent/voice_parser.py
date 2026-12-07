@@ -365,15 +365,20 @@ def build_messages(view: View, text: str, context: WorkoutContext | FoodContext)
 
 
 def _number(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        if isinstance(value, str):
-            try:
-                value = float(value.strip().replace(",", "."))
-            except ValueError:
-                return None
-        else:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip().replace(",", "."))
+        except (ValueError, OverflowError):
             return None
-    value = float(value)
+    elif isinstance(value, int | float):
+        try:
+            value = float(value)
+        except OverflowError:
+            return None
+    else:
+        return None
     return value if math.isfinite(value) else None
 
 
@@ -390,17 +395,34 @@ def _name(value: Any) -> str | None:
 
 
 class _Warnings:
+    """Server warnings take priority over model warnings so prompt injection cannot hide them."""
+
     def __init__(self, raw: Any) -> None:
-        self.items: list[str] = []
+        self._server: list[str] = []
+        self._model: list[str] = []
         if isinstance(raw, list):
             for item in raw:
                 if isinstance(item, str):
-                    self.add(item)
+                    self._append(self._model, item)
+
+    @staticmethod
+    def _append(bucket: list[str], message: str) -> None:
+        text = " ".join(message.split())[:MAX_WARNING_CHARS]
+        if text and text.isprintable() and text not in bucket and len(bucket) < MAX_WARNINGS:
+            bucket.append(text)
 
     def add(self, message: str) -> None:
-        text = " ".join(message.split())[:MAX_WARNING_CHARS]
-        if text and text.isprintable() and text not in self.items and len(self.items) < MAX_WARNINGS:
-            self.items.append(text)
+        self._append(self._server, message)
+
+    @property
+    def items(self) -> list[str]:
+        out = list(self._server)
+        for text in self._model:
+            if len(out) >= MAX_WARNINGS:
+                break
+            if text not in out:
+                out.append(text)
+        return out
 
 
 def _sets(raw: Any, label: str, warnings: _Warnings, *, with_rir: bool) -> list[dict[str, Any]]:
@@ -474,9 +496,8 @@ def sanitize_workout(raw: Any, context: WorkoutContext) -> dict[str, Any]:
 def sanitize_food(
     raw: Any,
     context: FoodContext,
-    resolve: Callable[[str], FoodCandidate | None],
 ) -> dict[str, Any]:
-    """`resolve` checks a foodId the context does not hold (scoped to the same user_id)."""
+    """Validates food draft strictly against the pre-filtered candidates sent in the prompt."""
     if not isinstance(raw, dict):
         raise VoiceParseError("parse_failed")
     warnings = _Warnings(raw.get("warnings"))
@@ -501,8 +522,8 @@ def sanitize_food(
         raw_ref = entry.get("foodId")
         food: FoodCandidate | None = None
         if raw_ref is not None:
-            ref = str(raw_ref).strip().lower() if isinstance(raw_ref, str | int) else ""
-            food = context.by_ref(ref) or (resolve(ref) if ref else None)
+            ref = raw_ref.strip().lower() if isinstance(raw_ref, str) else ""
+            food = context.by_ref(ref) if ref else None
             if food is None:
                 warnings.add(f'Alimento "{spoken or "?"}" não foi encontrado no seu catálogo.')
         elif spoken is not None:
@@ -603,6 +624,10 @@ class _BudgetRefused(Exception):
 Completion = Callable[..., Awaitable[Any]]
 
 
+def _provider(model: str) -> str:
+    return model.split("/", 1)[0].strip().lower() if "/" in model else ""
+
+
 class VoiceParser:
     """One structured completion per call, primary then (on failure) fallback, metered."""
 
@@ -619,11 +644,18 @@ class VoiceParser:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.model = model
-        self.fallback_model = fallback_model
         self.budget = budget
         self.timeout_s = timeout_s
         self._api_key = api_key
-        self._fallback_api_key = fallback_api_key if fallback_api_key is not None else api_key
+        same_provider = (
+            bool(fallback_model) and bool(_provider(model)) and _provider(fallback_model) == _provider(model)
+        )
+        if fallback_model and (fallback_api_key is not None or same_provider):
+            self.fallback_model = fallback_model
+            self._fallback_api_key: str | None = fallback_api_key if fallback_api_key is not None else api_key
+        else:
+            self.fallback_model = ""
+            self._fallback_api_key = None
         self._completion: Completion = completion or litellm.acompletion
         self._clock = clock or (lambda: datetime.now(UTC))
 
@@ -641,6 +673,8 @@ class VoiceParser:
             "temperature": 0,
             "max_tokens": MAX_COMPLETION_TOKENS,
             "timeout": self.timeout_s,
+            "num_retries": 0,
+            "max_retries": 0,
             "drop_params": True,
         }
         if api_key:

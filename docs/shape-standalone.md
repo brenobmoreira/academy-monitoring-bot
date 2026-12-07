@@ -334,22 +334,25 @@ modo `sheet` as duas rotas respondem `501 not_supported`.
 ### Variáveis em `/etc/shape/pilot.env` (todas opcionais)
 
 ```dotenv
-# Liga a voz. Sem esta chave, usa LLM_API_KEY; sem nenhuma das duas, a voz fica desligada.
+# Liga a voz. Sem esta chave, só herda LLM_API_KEY se LLM_MODEL for do mesmo provedor;
+# sem chave compatível, a voz fica desligada.
 TRANSCRIBE_API_KEY=<chave-gemini>
 # Desliga explicitamente mesmo com chave ("false" ou "0").
 VOICE_API_ENABLED=true
 TRANSCRIBE_MODEL=gemini/gemini-3.7-flash        # só gemini/ ou vertex_ai/ (modelos que aceitam áudio)
 TRANSCRIBE_FALLBACK_MODEL=
+TRANSCRIBE_FALLBACK_API_KEY=                    # obrigatório se fallback for de outro provedor
 TRANSCRIBE_TIMEOUT_S=25
 # Texto -> rascunho estruturado. Padrão: LLM_MODEL, senão TRANSCRIBE_MODEL.
 VOICE_PARSE_MODEL=
-VOICE_PARSE_FALLBACK_MODEL=                      # padrão: LLM_FALLBACK_MODEL
-VOICE_PARSE_API_KEY=                             # padrão: LLM_API_KEY (mesmo provedor) ou TRANSCRIBE_API_KEY
+VOICE_PARSE_FALLBACK_MODEL=                     # padrão: LLM_FALLBACK_MODEL (descartado se outro provedor sem chave)
+VOICE_PARSE_API_KEY=                            # só herda LLM_API_KEY ou TRANSCRIBE_API_KEY do mesmo provedor
+VOICE_PARSE_FALLBACK_API_KEY=                   # padrão: LLM_FALLBACK_API_KEY (mesmo provedor)
 VOICE_PARSE_TIMEOUT_S=20
-VOICE_MAX_BYTES=1500000                          # 1,5 MiB por áudio
+VOICE_MAX_BYTES=1500000                         # 1,5 MiB por áudio
 VOICE_MAX_SECONDS=90
-VOICE_DAILY_TOKEN_BUDGET=500000                  # orçamento diário do processo (em memória, aproximado)
-VOICE_USER_DAILY_TOKENS=120000                   # orçamento diário por conta
+VOICE_DAILY_TOKEN_BUDGET=500000                 # orçamento diário do processo (em memória, aproximado)
+VOICE_USER_DAILY_TOKENS=120000                  # orçamento diário por conta
 ```
 
 Valores numéricos inválidos impedem o serviço de subir (erro de configuração explícito). Configuração

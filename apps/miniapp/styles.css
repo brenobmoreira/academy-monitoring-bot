@@ -835,6 +835,48 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-size: 14px;
   font-weight: 600;
 }
+.voice-review-banner {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1.5px var(--accent-line), var(--shadow);
+}
+.voice-review-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.voice-review-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+.voice-review-close {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 8px;
+}
+.voice-review-warnings {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+}
+.voice-review-warnings li + li { margin-top: 4px; }
+.voice-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.voice-review-note {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--hint);
+}
 
 /* Rest timer --------------------------------------------------------------------------- */
 

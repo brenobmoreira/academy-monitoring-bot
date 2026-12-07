@@ -15,7 +15,6 @@ function replaceRequired(html, pattern, replacement) {
 export async function stageShape(destination) {
   let html = (await read('index.html')).toString('utf8');
   html = replaceRequired(html, /[ \t]*<script src="https:\/\/telegram\.org\/js\/telegram-web-app\.js"><\/script>\r?\n/, '');
-  html = replaceRequired(html, /[ \t]*<script src="src\/voice\.js"><\/script>\r?\n/, '');
   html = replaceRequired(html, /[ \t]*<script src="dev\/voice-stub\.js"><\/script>\r?\n/, '');
   html = replaceRequired(html, /<\/head>/, [
     '  <meta name="shape-mode" content="standalone">',
@@ -33,7 +32,7 @@ export async function stageShape(destination) {
   const sourcePaths = [
     'styles.css', 'assets/shape.svg', 'src/app.js',
     'src/avatar.js', 'src/body.js', 'src/core.js', 'src/motion.js',
-    'src/muscle-motion.js', 'src/phase5-ui.js', 'src/phase6-ui.js', 'src/share-card.js', 'src/stroll.js'
+    'src/muscle-motion.js', 'src/phase5-ui.js', 'src/phase6-ui.js', 'src/share-card.js', 'src/stroll.js', 'src/voice.js'
   ];
   for (const path of sourcePaths) publicFiles.set(path, await read(path));
   for (const path of ['manifest.webmanifest', 'register.js', 'assets/icon-192.png', 'assets/icon-512.png']) {

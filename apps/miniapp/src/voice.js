@@ -390,7 +390,10 @@
     var MediaRecorderCtor = pickMediaRecorder(o);
     var setTimer = pickTimer(o, 'setTimeout', setTimeout);
     var clearTimer = pickTimer(o, 'clearTimeout', clearTimeout);
+    var isStandalone = Boolean(o.standalone || (typeof o.uploadUrl === 'string' && o.uploadUrl));
+    var standaloneUploadUrl = (typeof o.uploadUrl === 'string' && o.uploadUrl) ? o.uploadUrl : '/api/voice/transcribe';
     var hasUploadConfig = Boolean(
+      isStandalone ||
       o.fetch !== undefined ||
       o.vu ||
       o.session !== undefined ||
@@ -487,9 +490,9 @@
 
     function uploadTranscription(meta) {
       abortActiveUpload('superseded');
-      var info = currentSessionInfo();
+      var info = isStandalone ? null : currentSessionInfo();
       var blobToSend = currentBlob;
-      if (!info.vu || !info.token) {
+      if (!isStandalone && (!info.vu || !info.token)) {
         Promise.resolve().then(function () {
           dispatch({
             type: 'TRANSCRIBE_ERROR',
@@ -522,21 +525,27 @@
       activeUpload = uploadObj;
 
       var headers = {
-        Authorization: 'Bearer ' + info.token,
         'Content-Type': currentMime || (blobToSend && blobToSend.type) || 'application/octet-stream',
         'Idempotency-Key': meta.idempotencyKey,
       };
+      if (isStandalone) {
+        var acct = typeof o.getAccount === 'function' ? o.getAccount() : '';
+        if (typeof acct === 'string' && acct) headers['X-Shape-Account'] = acct;
+      } else {
+        headers.Authorization = 'Bearer ' + info.token;
+      }
       if (typeof lastDurationMs === 'number' && Number.isFinite(lastDurationMs) && lastDurationMs > 0) {
         headers['X-Audio-Duration-Ms'] = String(Math.round(lastDurationMs));
       }
 
       var reqInit = {
         method: 'POST',
-        credentials: 'omit',
+        credentials: isStandalone ? 'same-origin' : 'omit',
         headers: headers,
         body: blobToSend,
         signal: controller.signal,
       };
+      if (isStandalone) reqInit.cache = 'no-store';
 
       function clearUploadState() {
         if (uploadObj.timeoutId !== null) {
@@ -562,9 +571,10 @@
         });
       }, C.VOICE_LIMITS.UPLOAD_TIMEOUT_MS);
 
+      var targetUrl = isStandalone ? standaloneUploadUrl : (info.vu + '/v1/voice/transcriptions');
       var fetchPromise;
       try {
-        fetchPromise = Promise.resolve(fetchFn(info.vu + '/v1/voice/transcriptions', reqInit));
+        fetchPromise = Promise.resolve(fetchFn(targetUrl, reqInit));
       } catch (syncErr) {
         fetchPromise = Promise.reject(syncErr);
       }
@@ -579,10 +589,22 @@
           clearUploadState();
           if (uploadObj.abortedBy) return;
           if (!res || !res.ok) {
+            var errInput = extractErrorInput(res, body);
+            var errCode = typeof errInput === 'string'
+              ? errInput
+              : (errInput && errInput.error && typeof errInput.error.code === 'string'
+                ? errInput.error.code
+                : (errInput && typeof errInput.code === 'string' ? errInput.code : ''));
+            if (isStandalone && res && (res.status === 401 || (res.status === 409 && errCode === 'account_mismatch'))) {
+              if (typeof o.onAuthExpired === 'function') {
+                try { o.onAuthExpired({ status: res.status, code: errCode || httpStatusCode(res.status), body: body }); } catch (e) { /* ignore */ }
+              }
+              if (state.status !== 'sending' || state.generation !== meta.generation) return;
+            }
             dispatch({
               type: 'TRANSCRIBE_ERROR',
               generation: meta.generation,
-              error: extractErrorInput(res, body),
+              error: errInput,
               now: reducerNow(),
             });
             return;

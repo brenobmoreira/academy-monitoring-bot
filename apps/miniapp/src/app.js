@@ -1380,7 +1380,7 @@
 
     var reset = h('div', { class: 'foot-actions' }, restoreButton('workout'), h('button', { type: 'button', class: 'btn-text', onclick: resetWorkout, text: 'Limpar este treino' }));
 
-    els.view.replaceChildren.apply(els.view, [head, chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset] : [cardsBox], workoutEvolution())
+    els.view.replaceChildren.apply(els.view, [head, renderVoiceBanner('workout'), chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset] : [cardsBox], workoutEvolution())
       .filter(function (el) { return !!el; }));
     if (!w.session) bodyEl = bodyNote = null;
     if (isVoiceActive()) setFormLocked(true);
@@ -2249,7 +2249,7 @@
         : status === 'values_unavailable' ? 'Valores da tabela indisponíveis; soma parcial.' : '' });
     notice.hidden = !status || status === 'ready';
     var total = h('p', { id: 'meal-nutrition', class: 'meal-nutrition', 'aria-live': 'polite', 'aria-atomic': 'true' });
-    var foodNodes = [head, savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset]
+    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset]
       .filter(function (node) { return !!node; });
     els.view.replaceChildren.apply(els.view, foodNodes);
     syncNutrition();
@@ -2908,7 +2908,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
   }
   function isPhase6Busy() {
     return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
@@ -3155,6 +3155,13 @@
   var voicePlanBOpen = false;
   var voiceUiBlocked = null;
   var voicePreviewResult = null;
+  var voiceTextMode = false;
+  var voiceTextDraft = '';
+  var voiceTextError = '';
+  var voiceTextNotice = '';
+  var voiceParsing = false;
+  var voiceParseAbort = null;
+  var voiceBanner = null;
   var voiceTimerId = null;
   var voiceStartedAt = 0;
   var lockedControls = [];
@@ -3172,7 +3179,7 @@
   }
 
   function isVoiceActive() {
-    return voicePlanBOpen || !!voiceUiBlocked || !!voicePreviewResult || !!(voiceCtrl && voiceCtrl.state().status !== 'idle');
+    return voicePlanBOpen || !!voiceUiBlocked || !!voicePreviewResult || voiceTextMode || voiceParsing || !!(voiceCtrl && voiceCtrl.state().status !== 'idle');
   }
 
   function ensureVoiceEls() {
@@ -3314,6 +3321,26 @@
     if (!S.catalog || !V) {
       return { showButton: false, canRecord: false, disabled: false, planB: false, reason: 'no_voice', message: '', mime: null };
     }
+    if (standalone) {
+      if (!account || standaloneOffline || !hasFeature('voice')) {
+        return { showButton: false, canRecord: false, disabled: false, planB: false, reason: 'no_voice', message: '', mime: null };
+      }
+      if (S.view !== 'workout' && !(S.view === 'food' && nutritionState === 'ready')) {
+        return { showButton: false, canRecord: false, disabled: false, planB: false, reason: 'no_voice', message: '', mime: null };
+      }
+      var canRecord = hasRealVoiceMedia();
+      var checkerSa = voiceTypeChecker();
+      var mimeSa = checkerSa ? C.pickVoiceMime(checkerSa) : null;
+      return {
+        showButton: true,
+        canRecord: canRecord,
+        disabled: false,
+        planB: !canRecord,
+        reason: canRecord ? '' : 'unsupported_device',
+        message: canRecord ? '' : 'Microfone indisponível neste navegador. Você pode descrever por texto.',
+        mime: mimeSa,
+      };
+    }
     if (!inTelegram) {
       if (!VS) {
         return { showButton: false, canRecord: false, disabled: false, planB: false, reason: 'no_voice', message: '', mime: null };
@@ -3406,10 +3433,435 @@
     }
   }
 
+  function abortStandaloneVoiceParse() {
+    if (voiceParseAbort && typeof voiceParseAbort.abort === 'function') {
+      try { voiceParseAbort.abort(); } catch (e) { /* ignore */ }
+    }
+    voiceParseAbort = null;
+    if (voiceParsing) {
+      voiceParsing = false;
+      notifyUpdateGuard();
+      if (S.catalog) syncVoiceUi();
+    }
+  }
+
+  function resetStandaloneVoiceState(destroyCtrl) {
+    if (voiceParseAbort && typeof voiceParseAbort.abort === 'function') {
+      try { voiceParseAbort.abort(); } catch (e) { /* ignore */ }
+    }
+    voiceParseAbort = null;
+    if (voiceParsing) {
+      voiceParsing = false;
+      notifyUpdateGuard();
+    }
+    voiceTextMode = false;
+    voiceTextDraft = '';
+    voiceTextError = '';
+    voiceTextNotice = '';
+    voiceBanner = null;
+    voicePlanBOpen = false;
+    voiceUiBlocked = null;
+    voicePreviewResult = null;
+    clearVoiceTimer();
+    if (voiceCtrl) {
+      try { voiceCtrl.cancel(); } catch (e) { /* ignore */ }
+      if (destroyCtrl) voiceCtrl = null;
+    }
+    if (destroyCtrl) voiceSessionResult = null;
+    mmOnStream(null);
+    setFormLocked(false);
+    if (els.dockPrimary) els.dockPrimary.removeAttribute('aria-busy');
+    if (els.voicePanel) {
+      els.voicePanel.hidden = true;
+      els.voicePanel.replaceChildren();
+    }
+    if (destroyCtrl && els.dockMic) {
+      els.dockMic.hidden = true;
+    }
+  }
+
+  function openVoiceTextMode(notice) {
+    voicePlanBOpen = false;
+    voiceUiBlocked = null;
+    voicePreviewResult = null;
+    voiceTextError = '';
+    voiceTextNotice = typeof notice === 'string' ? notice : '';
+    voiceTextMode = true;
+    if (voiceCtrl && voiceCtrl.state().status !== 'idle') {
+      voiceCtrl.cancel();
+    }
+    syncVoiceUi();
+  }
+
+  function cancelStandaloneVoice() {
+    abortStandaloneVoiceParse();
+    voiceTextMode = false;
+    voiceTextDraft = '';
+    voiceTextError = '';
+    voiceTextNotice = '';
+    voicePlanBOpen = false;
+    voiceUiBlocked = null;
+    voicePreviewResult = null;
+    if (voiceCtrl && voiceCtrl.state().status !== 'idle') {
+      voiceCtrl.cancel();
+      return;
+    }
+    syncVoiceUi();
+  }
+
+  function voiceParseErrorMessage(status, body) {
+    var inner = body && typeof body === 'object' && body.error && typeof body.error === 'object' ? body.error : body;
+    var code = inner && typeof inner.code === 'string' ? inner.code : '';
+    var msg = inner && typeof inner.message === 'string' ? inner.message.trim() : '';
+    if (msg) return msg;
+    if (code === 'timeout' || status === 504) return 'Demorou demais para entender o texto. Tente novamente.';
+    if (code === 'rate_limited' || status === 429) return 'Muitas tentativas seguidas. Aguarde um momento e tente novamente.';
+    if (code === 'budget_exhausted') return 'Limite diário de voz atingido.';
+    if (code === 'parse_failed' || status === 502) return 'Não consegui interpretar o texto agora. Revise e tente novamente.';
+    if (code === 'invalid_request' || status === 422 || status === 400) return 'Verifique o texto informado e tente novamente.';
+    if (code === 'disabled' || status === 503) return 'Serviço de voz indisponível no momento.';
+    return 'Não consegui entender agora. Verifique sua conexão e tente novamente.';
+  }
+
+  function fmtVoiceNum(v) {
+    if (v === null || v === undefined || v === '') return '';
+    var n = Number(v);
+    if (!Number.isFinite(n)) return '';
+    return C.formatBR(n);
+  }
+
+  function fmtVoiceReps(v) {
+    if (v === null || v === undefined || v === '') return '';
+    var n = Number(v);
+    if (!Number.isFinite(n)) return '';
+    return String(Math.round(n));
+  }
+
+  function applyVoiceWorkoutResult(result) {
+    var warnings = Array.isArray(result && result.warnings)
+      ? result.warnings.filter(function (w) { return typeof w === 'string' && w.trim(); })
+      : [];
+    if (result && typeof result.date === 'string' && S.dates.some(function (d) { return d.key === result.date; })) {
+      S.workout.date = result.date;
+    }
+    if (result && typeof result.session === 'string' && S.catalog && Array.isArray(S.catalog.sessions) &&
+      S.catalog.sessions.indexOf(result.session) >= 0) {
+      S.workout.session = result.session;
+    }
+    var f = S.workout.session ? form() : null;
+    var list = result && Array.isArray(result.exercises) ? result.exercises : [];
+    if (list.length && !f) {
+      warnings.push('Escolha uma sessão na ficha para preencher os exercícios.');
+    }
+    var maxSets = (C.LIMITS && C.LIMITS.MAX_SETS) || 20;
+    list.forEach(function (ex) {
+      if (!ex || typeof ex !== 'object') return;
+      var rawName = typeof ex.name === 'string' ? ex.name.trim() : '';
+      if (!ex.matched || !rawName) {
+        if (rawName) {
+          warnings.push('Exercício não encontrado na ficha/catálogo: "' + rawName + '". Adicione manualmente se desejar.');
+        }
+        return;
+      }
+      if (!f) return;
+      var card = f.cards.filter(function (c) { return C.sameName(c.name, rawName); })[0];
+      if (!card) {
+        var catEx = (S.catalog.ex || []).filter(function (e) { return C.sameName(e.name, rawName); })[0];
+        var exName = catEx ? catEx.name : rawName;
+        var exGroup = catEx ? catEx.group : '';
+        var row = planRowFor(exName);
+        card = C.newCard(exName, exGroup, row);
+        card.fromPlan = false;
+        f.cards.push(card);
+      }
+      if (Array.isArray(ex.work) && ex.work.length > 0) {
+        var mappedSets = ex.work.slice(0, maxSets).map(function (s) {
+          var item = s && typeof s === 'object' ? s : {};
+          return {
+            kg: fmtVoiceNum(item.kg),
+            reps: fmtVoiceReps(item.reps),
+            rir: fmtVoiceNum(item.rir),
+          };
+        });
+        if (mappedSets.length) card.sets = mappedSets;
+      }
+      if (Array.isArray(ex.warmup) && ex.warmup.length > 0) {
+        var w0 = ex.warmup[0] && typeof ex.warmup[0] === 'object' ? ex.warmup[0] : {};
+        card.warmup = {
+          kg: fmtVoiceNum(w0.kg),
+          reps: fmtVoiceReps(w0.reps),
+        };
+        if (ex.warmup.length > 1) {
+          warnings.push('Aquecimento de ' + card.name + ': preenchida apenas a 1ª série (ajuste se precisar).');
+        }
+      }
+      card.open = true;
+    });
+    if (f) f.touchedAt = Date.now();
+    saveDraft();
+    voiceTextMode = false;
+    voiceTextDraft = '';
+    voiceTextError = '';
+    voiceTextNotice = '';
+    if (voiceCtrl && voiceCtrl.state().status !== 'idle') {
+      voiceCtrl.cancel();
+    }
+    voiceBanner = {
+      view: 'workout',
+      title: 'Rascunho de treino preenchido por voz. Confira antes de salvar.',
+      warnings: warnings,
+      waterMl: null,
+      waterApplied: false,
+    };
+    syncVoiceUi();
+    render();
+    say('happy', 'Preenchi seu treino! Confira os valores antes de salvar.');
+  }
+
+  function applyVoiceFoodResult(result) {
+    var warnings = Array.isArray(result && result.warnings)
+      ? result.warnings.filter(function (w) { return typeof w === 'string' && w.trim(); })
+      : [];
+    if (result && typeof result.date === 'string' && S.dates.some(function (d) { return d.key === result.date; })) {
+      S.food.date = result.date;
+    }
+    if (result && typeof result.meal === 'string' && result.meal.trim()) {
+      var mealName = result.meal.trim();
+      if (!S.catalog.meals || !S.catalog.meals.length || S.catalog.meals.indexOf(mealName) >= 0) {
+        S.food.meal = mealName;
+      }
+    }
+    var list = result && Array.isArray(result.items) ? result.items : [];
+    var maxItems = (C.LIMITS && C.LIMITS.MAX_FOOD_ITEMS) || 30;
+    list.forEach(function (it) {
+      if (!it || typeof it !== 'object') return;
+      var rawName = typeof it.name === 'string' ? it.name.trim() : '';
+      if (!it.matched || it.foodId === null || it.foodId === undefined || !rawName) {
+        if (rawName) {
+          warnings.push('Alimento não encontrado no catálogo: "' + rawName + '". Adicione manualmente.');
+        }
+        return;
+      }
+      var grams = it.grams === null || it.grams === undefined ? NaN : Number(it.grams);
+      if (!Number.isFinite(grams) || grams <= 0) {
+        warnings.push('Faltou a quantidade em gramas para "' + rawName + '". Adicione manualmente com o peso.');
+        return;
+      }
+      if (S.food.items.length >= maxItems) {
+        warnings.push('Limite de ' + maxItems + ' itens no prato atingido; alguns itens não entraram.');
+        return;
+      }
+      var foodName = C.canonicalFood(rawName, S.catalog);
+      if (Array.isArray(S.catalog.foods) && S.catalog.foods.indexOf(foodName) < 0) {
+        S.catalog.foods.push(foodName);
+      }
+      S.food.items.push({
+        kind: 'food',
+        food: foodName,
+        qty: C.formatBR(grams),
+        unit: 'g',
+        measure: '',
+        foodId: it.foodId,
+        source: it.source === 'taco' || it.source === 'custom' ? it.source : null,
+      });
+    });
+    canonicalizeFoodItems();
+    var validWaterMl = (result && typeof result.waterMl === 'number' && Number.isFinite(result.waterMl) &&
+      result.waterMl >= 50 && result.waterMl <= 5000) ? Math.round(result.waterMl) : null;
+    saveDraft();
+    voiceTextMode = false;
+    voiceTextDraft = '';
+    voiceTextError = '';
+    voiceTextNotice = '';
+    if (voiceCtrl && voiceCtrl.state().status !== 'idle') {
+      voiceCtrl.cancel();
+    }
+    voiceBanner = {
+      view: 'food',
+      title: 'Rascunho de refeição preenchido por voz. Confira antes de salvar.',
+      warnings: warnings,
+      waterMl: validWaterMl,
+      waterApplied: false,
+    };
+    syncVoiceUi();
+    render();
+    say('happy', 'Preenchi sua refeição! Confira os itens antes de salvar.');
+  }
+
+  function renderVoiceBanner(view) {
+    if (!standalone || !voiceBanner || voiceBanner.view !== view) return null;
+    var b = voiceBanner;
+    var nodes = [
+      h('div', { class: 'voice-review-head' },
+        h('strong', { class: 'voice-review-title', text: b.title }),
+        h('button', {
+          type: 'button',
+          class: 'btn-text voice-review-close',
+          'aria-label': 'Fechar aviso de preenchimento por voz',
+          text: 'Fechar',
+          onclick: function () {
+            voiceBanner = null;
+            if (S.view === 'workout') renderWorkout();
+            else if (S.view === 'food') renderFood();
+          },
+        }))
+    ];
+    if (b.warnings && b.warnings.length) {
+      nodes.push(h('ul', { class: 'voice-review-warnings' }, b.warnings.map(function (w) {
+        return h('li', { text: String(w) });
+      })));
+    }
+    if (b.waterMl && !b.waterApplied) {
+      nodes.push(h('div', { class: 'voice-review-actions' },
+        h('button', {
+          type: 'button',
+          class: 'btn-soft voice-water-apply',
+          text: '+ ' + b.waterMl + ' ml de água',
+          onclick: function () {
+            stepWater(b.waterMl / 1000);
+            b.waterApplied = true;
+            if (S.view === 'food') renderFood();
+          },
+        })));
+    } else if (b.waterMl && b.waterApplied) {
+      nodes.push(h('p', { class: 'voice-review-note', text: '+' + b.waterMl + ' ml adicionados ao rascunho de água (salve para registrar).' }));
+    }
+    return h('section', {
+      id: 'voice-review-banner',
+      class: 'voice-review-banner',
+      role: 'status',
+      'aria-live': 'polite',
+    }, nodes);
+  }
+
+  function submitStandaloneVoiceParse() {
+    if (!standalone || !account || !S.catalog) return;
+    if (voiceParsing || isMutationInFlight()) return;
+    var taEl = $('voice-textarea');
+    var rawText = taEl ? taEl.value : (voiceTextMode ? voiceTextDraft : (voiceCtrl ? voiceCtrl.state().text : ''));
+    if (voiceTextMode) voiceTextDraft = rawText;
+    else if (voiceCtrl && voiceCtrl.state().status === 'transcribed') voiceCtrl.editText(rawText);
+
+    var trimmed = String(rawText || '').trim();
+    if (!trimmed) {
+      voiceTextError = 'Digite ou grave o que deseja preencher.';
+      syncVoiceUi();
+      return;
+    }
+    if (trimmed.length > 2000) {
+      voiceTextError = 'Texto muito longo (máximo de 2000 caracteres).';
+      syncVoiceUi();
+      return;
+    }
+
+    var myGen = sessionGen;
+    var myOwner = account;
+    var myView = S.view === 'food' ? 'food' : 'workout';
+    var myDate = myView === 'workout' ? S.workout.date : S.food.date;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    voiceParseAbort = controller;
+    voiceParsing = true;
+    voiceTextError = '';
+    notifyUpdateGuard();
+    syncVoiceUi();
+
+    var headers = { 'Content-Type': 'application/json' };
+    if (myOwner) headers['X-Shape-Account'] = myOwner;
+    var payload = { text: trimmed, view: myView };
+    if (myDate) payload.date = myDate;
+
+    Promise.resolve().then(function () {
+      return fetch('/api/voice/parse', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: headers,
+        body: JSON.stringify(payload),
+        signal: controller ? controller.signal : undefined,
+      });
+    }).then(function (res) {
+      var readJson = (res && typeof res.json === 'function')
+        ? Promise.resolve().then(function () { return res.json(); }).catch(function () { return null; })
+        : Promise.resolve(null);
+      return readJson.then(function (body) { return { res: res, body: body }; });
+    }).then(function (out) {
+      if (voiceParseAbort === controller) voiceParseAbort = null;
+      if (sessionGen !== myGen || account !== myOwner) {
+        if (voiceParsing) {
+          voiceParsing = false;
+          notifyUpdateGuard();
+        }
+        return;
+      }
+      if (controller && controller.signal && controller.signal.aborted) {
+        if (voiceParsing) {
+          voiceParsing = false;
+          notifyUpdateGuard();
+          syncVoiceUi();
+        }
+        return;
+      }
+      var res = out.res;
+      var body = out.body;
+      if (!res || !res.ok) {
+        voiceParsing = false;
+        notifyUpdateGuard();
+        if (res && res.status === 401) {
+          lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
+          return;
+        }
+        if (res && res.status === 409 && body && body.code === 'account_mismatch') {
+          lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+          return;
+        }
+        voiceTextError = voiceParseErrorMessage(res ? res.status : 0, body);
+        syncVoiceUi();
+        setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
+        return;
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        voiceParsing = false;
+        notifyUpdateGuard();
+        voiceTextError = 'Resposta inválida ao interpretar o texto. Tente novamente.';
+        syncVoiceUi();
+        setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
+        return;
+      }
+      voiceParsing = false;
+      notifyUpdateGuard();
+      if (myView === 'food') applyVoiceFoodResult(body);
+      else applyVoiceWorkoutResult(body);
+    }, function (err) {
+      if (voiceParseAbort === controller) voiceParseAbort = null;
+      if (sessionGen !== myGen || account !== myOwner) {
+        if (voiceParsing) {
+          voiceParsing = false;
+          notifyUpdateGuard();
+        }
+        return;
+      }
+      voiceParsing = false;
+      notifyUpdateGuard();
+      if ((err && err.name === 'AbortError') || (controller && controller.signal && controller.signal.aborted)) {
+        syncVoiceUi();
+        return;
+      }
+      voiceTextError = 'Sem conexão para interpretar o texto. Tente novamente.';
+      syncVoiceUi();
+      setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
+    });
+  }
+
   function onMicClick() {
     wake();
     var avail = voiceContextAvailable();
     if (!avail.showButton) return;
+    if (standalone && (avail.planB || !avail.canRecord)) {
+      cancelReview();
+      if (S.sheetOpen) closeSheet();
+      openVoiceTextMode(avail.message || 'Microfone indisponível neste navegador. Descreva seu treino ou refeição por texto.');
+      return;
+    }
     if (avail.planB) {
       voicePreviewResult = null;
       voicePlanBOpen = false;
@@ -3422,10 +3874,14 @@
       syncVoiceUi();
       return;
     }
+    if (standalone && !voiceCtrl) initVoice();
     if (!voiceCtrl) return;
     voicePlanBOpen = false;
     voiceUiBlocked = null;
     voicePreviewResult = null;
+    voiceTextMode = false;
+    voiceTextError = '';
+    voiceTextNotice = '';
     cancelReview();
     if (S.sheetOpen) closeSheet();
     voiceCtrl.start();
@@ -3435,6 +3891,67 @@
     ensureVoiceEls();
     var panel = els.voicePanel;
     if (!panel) return;
+
+    if (standalone && voiceParsing) {
+      panel.hidden = false;
+      panel.replaceChildren(
+        h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Entendendo…' })),
+        h('p', { class: 'voice-copy', role: 'status', text: 'Entendendo o que você disse...' }),
+        h('div', { class: 'voice-actions' },
+          h('button', { type: 'button', class: 'btn-text', text: 'Cancelar', onclick: abortStandaloneVoiceParse }))
+      );
+      return;
+    }
+
+    if (standalone && voiceTextMode) {
+      panel.hidden = false;
+      var taText = h('textarea', {
+        id: 'voice-textarea',
+        class: 'textarea' + (voiceTextError ? ' is-bad' : ''),
+        rows: '3',
+        maxlength: '2000',
+        placeholder: S.view === 'food'
+          ? 'Ex.: Almoço: 150g de arroz branco, 120g de frango grelhado e 500ml de água'
+          : 'Ex.: Supino reto 3x10 com 60kg, aquecimento 1x12 com 30kg',
+        'aria-label': 'Descreva seu treino ou refeição',
+        value: voiceTextDraft,
+        oninput: function () {
+          voiceTextDraft = taText.value;
+          if (voiceTextError) {
+            voiceTextError = '';
+            var errNode = $('voice-text-error');
+            if (errNode) { errNode.textContent = ''; errNode.hidden = true; }
+            taText.classList.remove('is-bad');
+          }
+        },
+      });
+      var textErrEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: voiceTextError || '' });
+      textErrEl.hidden = !voiceTextError;
+      var textActions = [];
+      if (hasRealVoiceMedia() && voiceCtrl) {
+        textActions.push(h('button', {
+          type: 'button',
+          class: 'btn-soft',
+          text: 'Gravar áudio',
+          onclick: function () {
+            voiceTextMode = false;
+            voiceTextError = '';
+            voiceTextNotice = '';
+            voiceCtrl.start();
+          },
+        }));
+      }
+      textActions.push(h('button', { type: 'button', class: 'btn-text', text: 'Fechar', onclick: cancelStandaloneVoice }));
+      var textNodes = [
+        h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Descreva seu treino ou refeição' })),
+      ];
+      if (voiceTextNotice) {
+        textNodes.push(h('p', { class: 'voice-copy', text: voiceTextNotice }));
+      }
+      textNodes.push(taText, textErrEl, h('div', { class: 'voice-actions' }, textActions));
+      panel.replaceChildren.apply(panel, textNodes);
+      return;
+    }
 
     if (voicePlanBOpen) {
       panel.hidden = false;
@@ -3483,12 +4000,22 @@
 
     panel.hidden = false;
     if (st.status === 'consent') {
+      var consentActions = [
+        h('button', { type: 'button', class: 'btn-primary', text: 'Entendi', onclick: function () { voiceCtrl.acceptConsent(); } }),
+        h('button', { type: 'button', class: 'btn-text', text: 'Agora não', onclick: function () { voiceCtrl.declineConsent(); } }),
+      ];
+      if (standalone) {
+        consentActions.push(h('button', {
+          type: 'button',
+          class: 'btn-text',
+          text: 'Prefere digitar?',
+          onclick: function () { openVoiceTextMode(); },
+        }));
+      }
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Antes de gravar' })),
         h('p', { class: 'voice-copy', text: 'Seu áudio vai para transcrição automática (Google Gemini) e é apagado em seguida. Você confere o texto antes de eu registrar.' }),
-        h('div', { class: 'voice-actions' },
-          h('button', { type: 'button', class: 'btn-primary', text: 'Entendi', onclick: function () { voiceCtrl.acceptConsent(); } }),
-          h('button', { type: 'button', class: 'btn-text', text: 'Agora não', onclick: function () { voiceCtrl.declineConsent(); } }))
+        h('div', { class: 'voice-actions' }, consentActions)
       );
       return;
     }
@@ -3528,42 +4055,60 @@
     }
 
     if (st.status === 'transcribed') {
+      var shownErr = standalone ? (voiceTextError || st.textError) : st.textError;
       var ta = h('textarea', {
         id: 'voice-textarea',
-        class: 'textarea' + (st.textError ? ' is-bad' : ''),
+        class: 'textarea' + (shownErr ? ' is-bad' : ''),
         rows: '3',
         'aria-label': 'Texto transcrito',
         value: st.text || '',
-        oninput: function () { voiceCtrl.editText(ta.value); },
+        oninput: function () {
+          voiceTextError = '';
+          voiceCtrl.editText(ta.value);
+        },
       });
-      var errEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: st.textError || '' });
-      errEl.hidden = !st.textError;
+      var errEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: shownErr || '' });
+      errEl.hidden = !shownErr;
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Entendi:' })),
         ta,
         errEl,
         h('div', { class: 'voice-actions' },
-          h('button', { type: 'button', class: 'btn-soft', text: 'Regravar', onclick: function () { voiceCtrl.rerecord(); } }),
-          h('button', { type: 'button', class: 'btn-text', text: 'Cancelar', onclick: function () { voiceCtrl.cancel(); } }))
+          h('button', { type: 'button', class: 'btn-soft', text: 'Regravar', onclick: function () { voiceTextError = ''; voiceCtrl.rerecord(); } }),
+          h('button', { type: 'button', class: 'btn-text', text: 'Cancelar', onclick: function () { voiceTextError = ''; voiceCtrl.cancel(); } }))
       );
       return;
     }
 
     if (st.status === 'error') {
       var err = st.error || C.voiceError('unknown');
+      var hasPlanBBtn = false;
       var buttons = (err.buttons || []).map(function (btn) {
+        if (btn.id === 'plan_b') hasPlanBBtn = true;
+        var label = (standalone && btn.id === 'plan_b') ? 'Digitar texto' : btn.label;
         return h('button', {
           type: 'button',
           class: btn.id === 'plan_b' ? 'btn-soft' : 'btn-primary',
-          text: btn.label,
+          text: label,
           onclick: function () {
             if (btn.id === 'retry') voiceCtrl.retry();
             else if (btn.id === 'retry_permission') voiceCtrl.retryPermission();
             else if (btn.id === 'rerecord') voiceCtrl.rerecord();
-            else if (btn.id === 'plan_b') voiceCtrl.planB();
+            else if (btn.id === 'plan_b') {
+              if (standalone) openVoiceTextMode();
+              else voiceCtrl.planB();
+            }
           },
         });
       });
+      if (standalone && !hasPlanBBtn) {
+        buttons.push(h('button', {
+          type: 'button',
+          class: 'btn-text',
+          text: 'Prefere digitar?',
+          onclick: function () { openVoiceTextMode(); },
+        }));
+      }
       buttons.push(h('button', { type: 'button', class: 'btn-text', text: 'Cancelar', onclick: function () { voiceCtrl.cancel(); } }));
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Não deu para gravar' })),
@@ -3585,8 +4130,26 @@
     if (active) stopRest(true);
     setFormLocked(active);
     if (active) perch(null);
+    if (els.dockPrimary && !(standalone && voiceParsing)) {
+      els.dockPrimary.removeAttribute('aria-busy');
+    }
 
-    if (voicePlanBOpen) {
+    if (standalone && voiceParsing) {
+      setVoiceMascot('thinking', 'Entendendo o que você disse...');
+      setMain('Entendendo…', null);
+      setMainActive(false, null);
+      if (els.dockPrimary) els.dockPrimary.setAttribute('aria-busy', 'true');
+      setSecondary('Cancelar', abortStandaloneVoiceParse);
+    } else if (standalone && voiceTextMode) {
+      if (voiceTextError) {
+        setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
+      } else {
+        clearVoiceMascot();
+        say('idle', 'Descreva seu treino ou refeição para preencher o formulário.');
+      }
+      setMain('Preencher', submitStandaloneVoiceParse);
+      setSecondary('Cancelar', cancelStandaloneVoice);
+    } else if (voicePlanBOpen) {
       clearVoiceMascot();
       say('idle', 'Você pode mandar áudio direto no chat.');
       setMain('Fechar app', closeMiniApp);
@@ -3616,37 +4179,45 @@
         clearVoiceMascot();
         say('idle', 'Antes de gravar, confira o aviso de privacidade.');
       } else if (st.status === 'transcribed' || st.status === 'confirming') {
+        var shownTranscribedErr = standalone ? (voiceTextError || st.textError) : st.textError;
         var currentMascot = Avatar && Avatar.mood ? Avatar.mood() : (els.shape && els.shape.getAttribute('data-state'));
-        var unchangedTranscribed = !!(prevState && prevState.status === st.status && !prevState.textError && !st.textError);
-        if (st.textError) {
+        var unchangedTranscribed = !!(prevState && prevState.status === st.status && !prevState.textError && !shownTranscribedErr);
+        if (shownTranscribedErr) {
           clearVoiceMascot();
-          say('alert', st.textError);
+          say('alert', shownTranscribedErr);
         } else if (hasRichState('understood')) {
           if (!(unchangedTranscribed && currentMascot === 'understood')) {
-            setVoiceMascot('understood', 'Confira o texto antes de enviar.');
+            setVoiceMascot('understood', standalone ? 'Confira o texto antes de preencher.' : 'Confira o texto antes de enviar.');
           }
         } else if (!(unchangedTranscribed && currentMascot === 'happy')) {
           clearVoiceMascot();
-          say('happy', 'Confira o texto antes de enviar.');
+          say('happy', standalone ? 'Confira o texto antes de preencher.' : 'Confira o texto antes de enviar.');
         }
       }
 
       if (st.status === 'transcribed' || st.status === 'confirming') {
-        setMain('Enviar', function () { voiceCtrl.send(); });
-        setSecondary('Cancelar', function () { voiceCtrl.cancel(); });
+        if (standalone) {
+          setMain('Preencher', submitStandaloneVoiceParse);
+          setSecondary('Cancelar', cancelStandaloneVoice);
+        } else {
+          setMain('Enviar', function () { voiceCtrl.send(); });
+          setSecondary('Cancelar', function () { voiceCtrl.cancel(); });
+        }
       } else {
         hideMain();
         setSecondary(null);
       }
     }
 
-    if (prevState && prevState.status === 'transcribed' && st.status === 'transcribed' && !voicePlanBOpen && !voiceUiBlocked && !voicePreviewResult) {
+    if (prevState && prevState.status === 'transcribed' && st.status === 'transcribed' &&
+        !voicePlanBOpen && !voiceUiBlocked && !voicePreviewResult && !(standalone && (voiceParsing || voiceTextMode))) {
       var ta = $('voice-textarea');
       var errEl = $('voice-text-error');
+      var activeErr = standalone ? (voiceTextError || st.textError) : st.textError;
       if (ta && errEl) {
-        ta.classList.toggle('is-bad', !!st.textError);
-        errEl.textContent = st.textError || '';
-        errEl.hidden = !st.textError;
+        ta.classList.toggle('is-bad', !!activeErr);
+        errEl.textContent = activeErr || '';
+        errEl.hidden = !activeErr;
         syncVoiceDock();
         return;
       }
@@ -3659,6 +4230,36 @@
   function initVoice() {
     ensureVoiceEls();
     if (!V || !S.catalog) return;
+
+    if (standalone) {
+      if (!account || !hasFeature('voice')) {
+        voiceCtrl = null;
+        voiceSessionResult = null;
+        syncVoiceDock();
+        return;
+      }
+      var saFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+      voiceSessionResult = { ok: true, status: 'ready', session: null, showButton: true, canRecord: hasRealVoiceMedia() };
+      voiceCtrl = V.createVoiceController({
+        standalone: true,
+        uploadUrl: '/api/voice/transcribe',
+        storage: storage,
+        fetch: saFetch,
+        getAccount: function () { return account; },
+        onState: function (next, prev) { syncVoiceUi(prev); },
+        onPlanB: function () { openVoiceTextMode(); },
+        onStream: mmOnStream,
+        onAuthExpired: function (info) {
+          var isMismatch = !!(info && info.code === 'account_mismatch');
+          var msg = isMismatch
+            ? 'A sessão mudou para outra conta. Entre novamente para abrir sua ficha.'
+            : 'A sessão expirou. Entre novamente para continuar.';
+          lockStandalone(msg, !isMismatch);
+        },
+      });
+      syncVoiceDock();
+      return;
+    }
 
     if (!inTelegram) {
       if (!VS) {
@@ -3759,6 +4360,7 @@
       aiConnect: false,
       signup: false,
       changePassword: false,
+      voice: false,
     },
   };
   var pendingInviteCode = '';
@@ -5866,6 +6468,7 @@
       return false;
     }
     if (name === 'signup') return true;
+    if (name === 'voice') return !!V;
     if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
@@ -5879,12 +6482,14 @@
     stopRest(true);
     strollStop(true);
     cancelReview();
+    if (standalone) resetStandaloneVoiceState(false);
     if (S.sheetOpen) closeSheet();
     S.screen = screenName;
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.review.hidden = true;
     els.dock.hidden = true;
+    if (els.dockMic) els.dockMic.hidden = true;
     els.view.hidden = false;
     renderSessionControls();
     syncForm();
@@ -6407,6 +7012,7 @@
   function lockStandalone(message, writeLock) {
     consumeInviteFromUrl();
     sessionGen++;
+    resetStandaloneVoiceState(true);
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
     if (writeLock) localWrite(sessionKey, { locked: true });
@@ -6628,6 +7234,7 @@
     var catalog = C.normalizeCatalog(snapshot.catalog);
     catalog.view = '';
     if (snapshot.account !== account) {
+      resetStandaloneVoiceState(true);
       resetExerciseHistoryState();
       clearExerciseHistoryCache();
       clearStandaloneNutrition();
@@ -6663,6 +7270,8 @@
           if (bootOwner !== account || !S.catalog || S.catalog.view) return;
           S.capabilities = caps;
           renderSessionControls();
+          if (hasFeature('voice') && !voiceCtrl) initVoice();
+          else syncVoiceDock();
           if (S.screen === 'form') {
             if (S.view === 'workout') renderWorkout();
             else if (S.view === 'food') renderFood();
@@ -7267,6 +7876,7 @@
         if (standalone) suspendRest();
         else stopRest(true);
         releaseRestWakeLock();
+        if (standalone) abortStandaloneVoiceParse();
         if (voiceCtrl) voiceCtrl.hide();
         mmOnStream(null); // deterministic meter cleanup
       });
@@ -7380,7 +7990,7 @@
         say('idle', 'Rascunho carregado! Ajuste as gramas ou troque itens antes de enviar.');
         choreograph('notice');
       } else if (draft) say('idle', 'Rascunho recuperado. Continue de onde parou.');
-      if (!standalone) initVoice();
+      if (!standalone || hasFeature('voice')) initVoice();
       if (catalog.ft) {
         var timeout = new Promise(function (resolve) {
           setTimeout(function () { resolve(Object.assign({}, catalog, { tableStatus: 'unavailable', freeFoods: true })); }, 8000);

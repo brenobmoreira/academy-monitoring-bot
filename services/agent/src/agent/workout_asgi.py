@@ -33,11 +33,19 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from agent.logs import describe, install, register_secrets
+from agent.mcp_server import handle_mcp_get, handle_mcp_post
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.plan_templates import list_plan_templates
 from agent.storage.sqlite_store import (
+    API_TOKEN_MAX_ACTIVE,
+    API_TOKEN_PREFIX,
+    API_TOKEN_RATE_LIMIT,
+    API_TOKEN_RATE_WINDOW,
+    API_TOKEN_SCOPES,
     LEAGUE_JOIN_WINDOW,
+    ApiTokenLimitError,
+    ApiTokenValidationError,
     FoodValidationError,
     SessionUser,
     SqliteShapeStore,
@@ -656,6 +664,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "customFoods": is_sqlite,
                 "planTemplates": is_sqlite,
                 "leagues": is_sqlite,
+                "aiConnect": is_sqlite,
             },
         }
     )
@@ -2317,6 +2326,132 @@ async def delete_league(request: Request) -> JSONResponse:
     return _json({"ok": True, "deleted": True})
 
 
+_API_TOKEN_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _has_pat_authorization(request: Request) -> bool:
+    for header in request.headers.getlist("authorization"):
+        parts = header.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip().startswith(API_TOKEN_PREFIX):
+            return True
+    return False
+
+
+async def list_api_tokens(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    if _has_pat_authorization(request):
+        return _reject(403, "pat_forbidden")
+    store, user = await _authorize_sqlite(request, check_account=True)
+    tokens = await run_in_threadpool(store.list_api_tokens, user.user_id, now=int(time.time()))
+    return _json({"tokens": tokens, "mcpPath": "/mcp", "maxActive": API_TOKEN_MAX_ACTIVE})
+
+
+async def create_api_token(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    if _has_pat_authorization(request):
+        return _reject(403, "pat_forbidden")
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    now = int(time.time())
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"pat_create:{user.user_id}",
+        window=API_TOKEN_RATE_WINDOW,
+        limit=API_TOKEN_RATE_LIMIT,
+        now=now,
+    )
+    if not allowed:
+        response = _reject(429, "attempt_limit")
+        response.headers["Retry-After"] = str(API_TOKEN_RATE_WINDOW)
+        return response
+
+    data = await _body(request)
+    errors: list[dict[str, str]] = []
+    allowed_keys = {"name", "scope", "expiresAt"}
+    for key in data:
+        if key not in allowed_keys:
+            errors.append({"path": key, "message": "unknown field"})
+
+    raw_name = data.get("name")
+    name: str | None = None
+    if not isinstance(raw_name, str):
+        errors.append({"path": "name", "message": "expected string"})
+    else:
+        trimmed = raw_name.strip()
+        if not 1 <= len(trimmed) <= 48 or not trimmed.isprintable():
+            errors.append({"path": "name", "message": "expected 1-48 printable characters"})
+        else:
+            name = trimmed
+
+    raw_scope = data.get("scope", "read")
+    scope: str | None = None
+    if not isinstance(raw_scope, str) or raw_scope not in API_TOKEN_SCOPES:
+        errors.append({"path": "scope", "message": "expected 'read' or 'read_write'"})
+    else:
+        scope = raw_scope
+
+    expires_at: int | None = None
+    if "expiresAt" in data and data["expiresAt"] is not None:
+        raw_exp = data["expiresAt"]
+        if type(raw_exp) is not int or raw_exp <= now or raw_exp > _SQLITE_INT64_MAX:
+            errors.append({"path": "expiresAt", "message": "expected future unix timestamp"})
+        else:
+            expires_at = raw_exp
+
+    if errors or name is None or scope is None:
+        return _json({"status": "rejected", "code": "invalid_token", "errors": errors}, 422)
+
+    try:
+        raw_token, token_info = await run_in_threadpool(
+            store.create_api_token,
+            user.user_id,
+            name,
+            scope,
+            expires_at,
+            now=now,
+        )
+    except ApiTokenLimitError:
+        return _reject(409, "limit_reached")
+    except ApiTokenValidationError:
+        return _reject(422, "invalid_token")
+
+    return _json({"token": raw_token, "tokenInfo": token_info}, 201)
+
+
+async def delete_api_token(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    if _has_pat_authorization(request):
+        return _reject(403, "pat_forbidden")
+    config: PilotConfig = request.app.state.config
+    _mutation(request, config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    now = int(time.time())
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"pat_revoke:{user.user_id}",
+        window=API_TOKEN_RATE_WINDOW,
+        limit=API_TOKEN_RATE_LIMIT,
+        now=now,
+    )
+    if not allowed:
+        response = _reject(429, "attempt_limit")
+        response.headers["Retry-After"] = str(API_TOKEN_RATE_WINDOW)
+        return response
+
+    token_id = request.path_params.get("token_id", "")
+    if not _API_TOKEN_ID_RE.fullmatch(token_id):
+        return _json({"error": "not_found"}, 404)
+
+    revoked = await run_in_threadpool(store.revoke_api_token, user.user_id, token_id, now=now)
+    if not revoked:
+        return _json({"error": "not_found"}, 404)
+    return _json({"revoked": True, "id": token_id})
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -2329,7 +2464,7 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     except Exception as exc:
         log.warning("Shape pilot request failed: %s", describe(exc))
         response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
-    if request.url.path.startswith("/api/"):
+    if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
     return response
@@ -2393,6 +2528,11 @@ app = Starlette(
         Route("/api/water", submit_nutrition, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
         Route("/api/workouts/{submission}/undo", undo_workout, methods=["POST"]),
+        Route("/api/tokens", list_api_tokens, methods=["GET"]),
+        Route("/api/tokens", create_api_token, methods=["POST"]),
+        Route("/api/tokens/{token_id}", delete_api_token, methods=["DELETE"]),
+        Route("/mcp", handle_mcp_get, methods=["GET"]),
+        Route("/mcp", handle_mcp_post, methods=["POST"]),
     ],
     exception_handlers={RequestError: request_error},
     middleware=[Middleware(BaseHTTPMiddleware, dispatch=server_error)],

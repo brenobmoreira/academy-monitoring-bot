@@ -198,7 +198,7 @@ curl -sf https://<hostname-da-api>/api/healthz
 curl -sf https://<hostname-da-api>/api/capabilities
 ```
 
-O endpoint `/api/capabilities` deve responder `{"authMode":"multi","features":{"plan":true,"progress":true,"checkins":true,"customFoods":true}}`.
+O endpoint `/api/capabilities` deve responder `{"authMode":"multi","features":{"plan":true,"progress":true,"checkins":true,"customFoods":true,"planTemplates":true,"leagues":true,"aiConnect":true}}`.
 
 ### 4. Validar backup WAL do novo banco (em diretório separado)
 
@@ -249,3 +249,34 @@ Como o banco `shape.sqlite3` é separado do `journal.sqlite3` legado e a planilh
 5. Restaure **tanto a origem quanto o destino** no `shape-pilot-backup.service` de volta para o journal legado (`StateDirectory=shape-pilot-backup` e `ExecStart=/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py /var/lib/shape-pilot/journal.sqlite3 /var/lib/shape-pilot-backup`) e recarregue o systemd (`sudo systemctl daemon-reload`).
 6. Somente após concluir e conferir a reconciliação do passo 3, execute `sudo systemctl start shape-pilot.service` e libere os demais escritores da planilha.
 7. Confirme `GET /api/capabilities` retornando `{"authMode":"single",...}` — o PWA `/shape/` revalida `/api/capabilities` ao abrir o login e volta automaticamente ao fluxo legado de código único. Guarde os arquivos `export-<slug>-rollback.json` até confirmar a operação normal.
+
+---
+
+## Conectar minha IA — MCP Streamable HTTP (`/mcp`) e PATs (Fase 6 · PR 4)
+
+No backend `SHAPE_BACKEND=sqlite`, cada usuário autenticado pode conectar sua própria IA (Claude, ChatGPT ou outro cliente compatível com **MCP Streamable HTTP**, protocolo `2025-03-26`) em **Meu perfil → Conectar minha IA (MCP)**. No backend legado `sheet`, as rotas `/api/tokens` e `/mcp` respondem `501` e a seção permanece oculta na UI.
+
+### Personal Access Tokens (PATs)
+
+- **Gerenciamento exclusivo via sessão web:** `GET /api/tokens`, `POST /api/tokens` e `DELETE /api/tokens/{token_id}` exigem cookie de sessão web válido e `Origin` confiável; um PAT (`shp_pat_...`) **nunca** pode gerenciar tokens (`401`/`403`).
+- **Armazenamento seguro:** o segredo `shp_pat_<token>` é exibido **uma única vez** na criação e nunca é armazenado em texto puro nem gravado em logs — o SQLite persiste apenas `HMAC-SHA256(SHAPE_SESSION_PEPPER, raw_token)` e o prefixo visual (`shp_pat_xxxxxxxx`).
+- **Escopos:**
+  - `read` (padrão, recomendado): expõe apenas as 5 tools de leitura (`get_profile_and_goals`, `get_training_plan`, `get_progress_summary`, `get_day_summary`, `list_leagues`).
+  - `read_write`: expõe todas as 7 tools, adicionando `log_water` (delta 50–5000 mL) e `log_checkin` (`weight_kg` e/ou `waist_cm`).
+- **Limites e segurança:**
+  - Máximo de **10 tokens ativos** por conta (`409 limit_reached` ao exceder).
+  - Rate limiting por conta nas rotas de criação/revogação (`429` com `Retry-After`).
+  - Todas as respostas de `/api/tokens` e `/mcp` incluem `Cache-Control: no-store`.
+  - No endpoint `POST /mcp`: exige `Authorization: Bearer shp_pat_...`, `Content-Type: application/json` (`415`), payload máximo de **64 KiB** (`413`), e `GET /mcp` responde `405 Method Not Allowed` com `Allow: POST` (Streamable HTTP stateless). Todas as datas padrão respeitam a timezone civil da conta.
+
+### Diretiva Caddy na VPS OVH
+
+Para expor `/mcp` no mesmo domínio HTTPS do `shape-pilot` (além de `/api/*`), adicione o bloco `handle /mcp` no `Caddyfile` encaminhando ao serviço local `shape-pilot` (ex.: `127.0.0.1:8010`):
+
+```caddyfile
+handle /mcp {
+    reverse_proxy 127.0.0.1:8010
+}
+```
+
+Após recarregar o Caddy (`sudo systemctl reload caddy`), valide que `GET https://<hostname-da-api>/mcp` responde `405` (com `Allow: POST`) e `POST` sem `Authorization` responde `401`.

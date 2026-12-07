@@ -2934,6 +2934,9 @@
   function showForm() {
     var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
       S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues';
+    if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
+      phase6.clearAiConnectSecret();
+    }
     clearCopyTimer();
     endSend();
     S.screen = 'form';
@@ -4390,6 +4393,9 @@
       ensureProfileDraftFor('onboarding');
       if (onboardingStep < 1 || onboardingStep > 4) onboardingStep = 1;
     }
+    if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
+      phase6.clearAiConnectSecret();
+    }
     S.screen = 'onboarding';
     els.tabBar.hidden = true;
     els.dates.hidden = true;
@@ -4414,6 +4420,9 @@
     profileNotice = '';
     ensureProfileDraftFor('profile');
     S.screen = 'profile';
+    if (phase6 && typeof phase6.onEnterProfile === 'function') {
+      phase6.onEnterProfile();
+    }
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.review.hidden = true;
@@ -4889,6 +4898,10 @@
       }));
     }
 
+    var aiConnectSection = (phase6 && hasFeature('aiConnect') && typeof phase6.renderAiConnectSection === 'function')
+      ? phase6.renderAiConnectSection()
+      : null;
+
     els.view.replaceChildren(
       h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
         head,
@@ -4900,7 +4913,8 @@
         bodySection,
         routineSection,
         goalsSection,
-        footerActions.length ? h('div', { class: 'standalone-actions' }, footerActions) : null));
+        footerActions.length ? h('div', { class: 'standalone-actions' }, footerActions) : null,
+        aiConnectSection));
   }
 
   function submitProfile(isOnboarding) {
@@ -5809,12 +5823,15 @@
       standaloneCapabilities.features[name] !== true) {
       return false;
     }
-    if (name === 'leagues' || name === 'planTemplates') return !!phase6;
+    if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect') return !!phase6;
     return !!phase5;
   }
 
   function prepareSubScreen(screenName) {
     if (!standalone || !account || !S.catalog || S.catalog.view) return;
+    if (S.screen === 'profile' && screenName !== 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
+      phase6.clearAiConnectSecret();
+    }
     userInteractedSinceBoot = true;
     stopRest(true);
     strollStop(true);
@@ -6004,6 +6021,7 @@
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
+      renderProfile: renderProfile,
       say: say,
       openShareCard: openShareCard,
       setMascot: function (mood, text, opts) {
@@ -6012,7 +6030,7 @@
         if (isStrollActive() || isVoiceActive()) return;
         var expectedScreen = opts && opts.screen ? String(opts.screen) : '';
         if (expectedScreen && S.screen !== expectedScreen) return;
-        if (S.screen !== 'leagues' && S.screen !== 'plan_editor') return;
+        if (S.screen !== 'leagues' && S.screen !== 'plan_editor' && S.screen !== 'profile') return;
         var alias = { proud: 'happy', focus: 'focused', acknowledge: 'idle' };
         var mapped = alias[mood] || mood || 'idle';
         var validStates = (Avatar && Array.isArray(Avatar.STATES))

@@ -85,6 +85,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "customFoods": True,
                 "planTemplates": True,
                 "leagues": True,
+                "aiConnect": True,
             },
         }
 
@@ -111,6 +112,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "customFoods": False,
                 "planTemplates": False,
                 "leagues": False,
+                "aiConnect": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}
@@ -263,7 +265,7 @@ def test_sqlite_v2_to_v3_migration_atomic_and_preserves_data(
     assert any(sql == f"PRAGMA user_version = {SCHEMA_VERSION}" and in_tx for sql, in_tx in observed)
 
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         wk_count = db.execute("SELECT COUNT(*) FROM workout_logs WHERE user_id = 'u1'").fetchone()[0]
         assert wk_count == 1
         tables = {

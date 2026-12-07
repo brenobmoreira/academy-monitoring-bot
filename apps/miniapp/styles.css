@@ -3146,3 +3146,212 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   align-items: center;
   gap: 8px;
 }
+
+/* Phase 6 · Conectar minha IA (MCP) in Profile */
+.p6-ai-section {
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.p6-ai-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.p6-ai-sub {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--hint);
+}
+.p6-ai-endpoint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.p6-ai-endpoint-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.p6-ai-endpoint-label {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--hint);
+}
+.p6-ai-endpoint-code,
+.p6-ai-secret-code,
+.p6-ai-prefix {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-all;
+}
+.p6-ai-btn {
+  min-height: 44px;
+  padding: 0 14px;
+}
+.p6-ai-btn:focus-visible,
+.p6-ai-scope-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.p6-ai-secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.p6-ai-secret-warn {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--accent-text);
+}
+.p6-ai-secret-code {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--fill);
+  border: 1px solid var(--line);
+  user-select: all;
+}
+.p6-ai-secret-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.p6-ai-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.p6-ai-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hint);
+}
+.p6-ai-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.p6-ai-field-label {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--hint);
+}
+.p6-ai-scope-group {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--fill);
+  border: 1px solid var(--line);
+}
+.p6-ai-scope-pill {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--hint);
+  background: transparent;
+  cursor: pointer;
+}
+.p6-ai-scope-pill[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.p6-ai-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.p6-ai-empty {
+  margin: 0;
+  padding: 8px 0;
+  font-size: 13px;
+  color: var(--hint);
+}
+.p6-ai-error-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.p6-ai-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.p6-ai-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.p6-ai-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.p6-ai-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.p6-ai-row-name {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+}
+.p6-ai-scope-badge {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--hint);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+}
+.p6-ai-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+  color: var(--hint);
+}
+.p6-ai-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

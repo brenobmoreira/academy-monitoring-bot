@@ -32,13 +32,26 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
 LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
+
+BETA_INVITE_PREFIX = "SHAPE-"
+BETA_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+BETA_INVITE_RANDOM_LEN = 8
+BETA_INVITE_CUSTOM_RE = re.compile(r"^[A-Z0-9_-]{6,32}$")
+BETA_INVITE_MAX_USES_LIMIT = 1000
+BETA_INVITE_NOTE_MAX_LEN = 80
+PASSWORD_MIN_LEN = 8
+PASSWORD_MAX_LEN = 128
+SIGNUP_RATE_WINDOW = 15 * 60
+SIGNUP_RATE_LIMIT = 10
+PASSWORD_CHANGE_RATE_WINDOW = 15 * 60
+PASSWORD_CHANGE_RATE_LIMIT = 8
 
 API_TOKEN_PREFIX = "shp_pat_"
 API_TOKEN_MAX_ACTIVE = 10
@@ -472,6 +485,22 @@ class ApiTokenValidationError(ValueError):
     """Raised when API token creation parameters fail validation."""
 
 
+class BetaInviteError(ValueError):
+    """Raised when beta invite creation or redemption fails."""
+
+    def __init__(self, message: str, *, code: str = "invalid_invite") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class InvalidCredentialsError(Exception):
+    """Raised when a user supplies invalid credentials for an account action."""
+
+
+class PasswordValidationError(ValueError):
+    """Raised when a password fails policy validation."""
+
+
 class FoodValidationError(ValueError):
     """Raised when food, favorite, or meal nutrition calculations fail validation."""
 
@@ -837,6 +866,28 @@ class SqliteShapeStore:
                         ON api_tokens(user_id, revoked_at, created_at DESC)
                     """
                 )
+            if version < 5:
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS beta_invites (
+                        id TEXT PRIMARY KEY,
+                        code_prefix TEXT NOT NULL,
+                        code_hash TEXT NOT NULL UNIQUE,
+                        note TEXT NOT NULL DEFAULT '',
+                        max_uses INTEGER NOT NULL,
+                        uses_count INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER,
+                        revoked_at INTEGER
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_beta_invites_created
+                        ON beta_invites(created_at DESC)
+                    """
+                )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -1135,6 +1186,349 @@ class SqliteShapeStore:
         token_hash = hash_session_token(token, self._pepper)
         with self.connect(write=True) as db:
             db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    def create_session(self, user_id: str, *, now: int | None = None) -> str:
+        """Create and persist a fresh web session token for an active user."""
+        ts = int(time.time()) if now is None else now
+        token = secrets.token_urlsafe(32)
+        token_hash = hash_session_token(token, self._pepper)
+        with self.connect(write=True) as db:
+            row = db.execute("SELECT id, is_active FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None or int(row["is_active"]) != 1:
+                raise KeyError(f"unknown or inactive user_id: {user_id}")
+            db.execute("DELETE FROM sessions WHERE expires_at <= ?", (ts,))
+            db.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                (token_hash, user_id, ts + self.session_seconds, ts),
+            )
+        return token
+
+    def change_user_password(
+        self,
+        user_id: str,
+        current_password: str,
+        new_password: str,
+        keep_session_hash: str | None = None,
+        *,
+        now: int | None = None,
+    ) -> str | None:
+        """Verify *current_password*, update password hash, and revoke other web sessions.
+
+        When *keep_session_hash* is None (recommended), revokes all prior sessions and
+        issues a fresh rotated session token in the same transaction, returning it.
+        When *keep_session_hash* is provided, preserves only that session and returns None.
+        """
+        if (
+            not isinstance(new_password, str)
+            or not PASSWORD_MIN_LEN <= len(new_password) <= PASSWORD_MAX_LEN
+            or not new_password.strip()
+        ):
+            raise PasswordValidationError(
+                f"new_password must be {PASSWORD_MIN_LEN}-{PASSWORD_MAX_LEN} non-whitespace characters"
+            )
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            user_row = db.execute(
+                "SELECT id, secret_hash, is_active FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        if (
+            user_row is None
+            or int(user_row["is_active"]) != 1
+            or not isinstance(current_password, str)
+            or not verify_secret(current_password, str(user_row["secret_hash"]))
+        ):
+            raise InvalidCredentialsError("invalid_credentials")
+
+        verified_hash = str(user_row["secret_hash"])
+        new_hash = hash_secret(new_password)
+        rotated_token: str | None = None
+
+        with self.connect(write=True) as db:
+            fresh = db.execute(
+                "SELECT id, secret_hash, is_active FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if (
+                fresh is None
+                or int(fresh["is_active"]) != 1
+                or not hmac.compare_digest(str(fresh["secret_hash"]), verified_hash)
+            ):
+                raise InvalidCredentialsError("invalid_credentials")
+            db.execute(
+                "UPDATE users SET secret_hash = ?, updated_at = ? WHERE id = ?",
+                (new_hash, ts, user_id),
+            )
+            if isinstance(keep_session_hash, str) and keep_session_hash:
+                db.execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                    (user_id, keep_session_hash),
+                )
+            else:
+                db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                db.execute("DELETE FROM sessions WHERE expires_at <= ?", (ts,))
+                rotated_token = secrets.token_urlsafe(32)
+                rotated_hash = hash_session_token(rotated_token, self._pepper)
+                db.execute(
+                    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                    (rotated_hash, user_id, ts + self.session_seconds, ts),
+                )
+        return rotated_token
+
+    # ---- Closed Beta Invites (Level 1) ---------------------------------------------------------
+
+    @staticmethod
+    def _row_to_beta_invite(row: sqlite3.Row, ts: int) -> dict[str, Any]:
+        max_uses = int(row["max_uses"])
+        uses_count = int(row["uses_count"])
+        expires_at = int(row["expires_at"]) if row["expires_at"] is not None else None
+        revoked_at = int(row["revoked_at"]) if row["revoked_at"] is not None else None
+        active = revoked_at is None and (expires_at is None or expires_at > ts) and uses_count < max_uses
+        return {
+            "id": str(row["id"]),
+            "codePrefix": str(row["code_prefix"]),
+            "note": str(row["note"]),
+            "maxUses": max_uses,
+            "usesCount": uses_count,
+            "createdAt": int(row["created_at"]),
+            "expiresAt": expires_at,
+            "revokedAt": revoked_at,
+            "active": active,
+        }
+
+    def create_beta_invite(
+        self,
+        max_uses: int = 10,
+        expires_in_days: int | None = 30,
+        note: str = "",
+        custom_code: str | None = None,
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Create a closed-beta invite code, storing only its HMAC-SHA256 hash and safe prefix."""
+        if type(max_uses) is not int or not 1 <= max_uses <= BETA_INVITE_MAX_USES_LIMIT:
+            raise BetaInviteError(
+                f"max_uses must be an integer between 1 and {BETA_INVITE_MAX_USES_LIMIT}",
+                code="invalid_invite_params",
+            )
+        ts = int(time.time()) if now is None else now
+        expires_at: int | None = None
+        if expires_in_days is not None:
+            if type(expires_in_days) is not int or not 1 <= expires_in_days <= 3650:
+                raise BetaInviteError(
+                    "expires_in_days must be None or an integer between 1 and 3650",
+                    code="invalid_invite_params",
+                )
+            expires_at = ts + expires_in_days * 86400
+        if not isinstance(note, str):
+            raise BetaInviteError("note must be a string", code="invalid_invite_params")
+        clean_note = note.strip()
+        if len(clean_note) > BETA_INVITE_NOTE_MAX_LEN or (clean_note and not clean_note.isprintable()):
+            raise BetaInviteError(
+                f"note must be up to {BETA_INVITE_NOTE_MAX_LEN} printable characters",
+                code="invalid_invite_params",
+            )
+
+        candidates: list[str] = []
+        if custom_code is not None:
+            if not isinstance(custom_code, str):
+                raise BetaInviteError("custom_code must be a string", code="invalid_invite_params")
+            normalized = custom_code.strip().upper()
+            if not BETA_INVITE_CUSTOM_RE.fullmatch(normalized):
+                raise BetaInviteError(
+                    "custom_code must be 6-32 chars matching [A-Z0-9_-]",
+                    code="invalid_invite_params",
+                )
+            candidates.append(normalized)
+        else:
+            for _ in range(5):
+                suffix = "".join(secrets.choice(BETA_INVITE_ALPHABET) for _ in range(BETA_INVITE_RANDOM_LEN))
+                candidates.append(f"{BETA_INVITE_PREFIX}{suffix}")
+
+        invite_id = str(uuid.uuid4())
+        with self.connect(write=True) as db:
+            for raw_code in candidates:
+                code_hash = hash_session_token(raw_code, self._pepper)
+                code_prefix = raw_code[:10]
+                try:
+                    db.execute(
+                        """
+                        INSERT INTO beta_invites (
+                            id, code_prefix, code_hash, note, max_uses, uses_count,
+                            created_at, expires_at, revoked_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL)
+                        """,
+                        (invite_id, code_prefix, code_hash, clean_note, max_uses, ts, expires_at),
+                    )
+                except sqlite3.IntegrityError:
+                    if custom_code is not None:
+                        raise BetaInviteError("invite code already exists", code="invite_exists") from None
+                    continue
+                row = db.execute(
+                    """
+                    SELECT id, code_prefix, note, max_uses, uses_count,
+                           created_at, expires_at, revoked_at
+                    FROM beta_invites
+                    WHERE id = ?
+                    """,
+                    (invite_id,),
+                ).fetchone()
+                return raw_code, self._row_to_beta_invite(row, ts)
+
+        raise RuntimeError("failed to generate unique beta invite code")
+
+    def list_beta_invites(
+        self,
+        include_inactive: bool = False,
+        *,
+        now: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List beta invite metadata (never includes code_hash)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            if include_inactive:
+                rows = db.execute(
+                    """
+                    SELECT id, code_prefix, note, max_uses, uses_count,
+                           created_at, expires_at, revoked_at
+                    FROM beta_invites
+                    ORDER BY created_at DESC, rowid DESC
+                    """
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """
+                    SELECT id, code_prefix, note, max_uses, uses_count,
+                           created_at, expires_at, revoked_at
+                    FROM beta_invites
+                    WHERE revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND uses_count < max_uses
+                    ORDER BY created_at DESC, rowid DESC
+                    """,
+                    (ts,),
+                ).fetchall()
+        return [self._row_to_beta_invite(r, ts) for r in rows]
+
+    def revoke_beta_invite(self, invite_id: str, *, now: int | None = None) -> bool:
+        """Mark a beta invite as revoked. Returns True if an active invite was revoked."""
+        if not isinstance(invite_id, str) or not invite_id.strip():
+            return False
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                "UPDATE beta_invites SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                (ts, invite_id.strip()),
+            )
+            return cur.rowcount > 0
+
+    def redeem_beta_invite_and_create_user(
+        self,
+        invite_code: str,
+        slug: str,
+        display_name: str,
+        password: str,
+        tz: str = "America/Sao_Paulo",
+        *,
+        now: int | None = None,
+    ) -> UserRecord:
+        """Atomically redeem a beta invite and create a new user account inside BEGIN IMMEDIATE.
+
+        Always validates the invite before checking slug availability so uninvited callers
+        cannot enumerate existing user slugs.
+        """
+        if not isinstance(invite_code, str):
+            raise BetaInviteError("invalid or unavailable beta invite", code="invalid_invite")
+        norm_code = invite_code.strip().upper()
+        if not norm_code or len(norm_code) > 64:
+            raise BetaInviteError("invalid or unavailable beta invite", code="invalid_invite")
+
+        ts = int(time.time()) if now is None else now
+        code_hash = hash_session_token(norm_code, self._pepper)
+
+        with self.connect(write=True) as db:
+            invite = db.execute(
+                """
+                SELECT id, code_hash, max_uses, uses_count, expires_at, revoked_at
+                FROM beta_invites
+                WHERE code_hash = ?
+                """,
+                (code_hash,),
+            ).fetchone()
+            if (
+                invite is None
+                or not hmac.compare_digest(str(invite["code_hash"]), code_hash)
+                or invite["revoked_at"] is not None
+                or (invite["expires_at"] is not None and int(invite["expires_at"]) <= ts)
+                or int(invite["uses_count"]) >= int(invite["max_uses"])
+            ):
+                raise BetaInviteError("invalid or unavailable beta invite", code="invalid_invite")
+
+            try:
+                norm_slug = normalize_slug(slug)
+            except ValueError as exc:
+                raise BetaInviteError(str(exc), code="invalid_signup") from None
+
+            if not isinstance(display_name, str):
+                raise BetaInviteError("display_name must be a string", code="invalid_signup")
+            clean_name = display_name.strip()
+            if not 1 <= len(clean_name) <= 48 or not clean_name.isprintable():
+                raise BetaInviteError(
+                    "display_name must be 1-48 printable characters",
+                    code="invalid_signup",
+                )
+
+            if (
+                not isinstance(password, str)
+                or not PASSWORD_MIN_LEN <= len(password) <= PASSWORD_MAX_LEN
+                or not password.strip()
+            ):
+                raise BetaInviteError(
+                    f"password must be {PASSWORD_MIN_LEN}-{PASSWORD_MAX_LEN} non-whitespace characters",
+                    code="invalid_signup",
+                )
+
+            try:
+                ZoneInfo(tz)
+            except ZoneInfoNotFoundError:
+                raise BetaInviteError(f"invalid timezone: {tz!r}", code="invalid_signup") from None
+
+            existing = db.execute("SELECT 1 FROM users WHERE slug = ?", (norm_slug,)).fetchone()
+            if existing is not None:
+                raise BetaInviteError("slug already taken", code="slug_taken")
+
+            secret_hash = hash_secret(password)
+            user_id = uuid.uuid4().hex
+            db.execute(
+                """
+                INSERT INTO users (
+                    id, slug, display_name, secret_hash, timezone, is_active, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (user_id, norm_slug, clean_name, secret_hash, tz, ts, ts),
+            )
+            db.execute(
+                "INSERT INTO profiles (user_id, updated_at) VALUES (?, ?)",
+                (user_id, ts),
+            )
+            cur = db.execute(
+                "UPDATE beta_invites SET uses_count = uses_count + 1 WHERE id = ? AND uses_count < max_uses",
+                (invite["id"],),
+            )
+            if cur.rowcount != 1:
+                raise BetaInviteError("invalid or unavailable beta invite", code="invalid_invite")
+
+        return UserRecord(
+            id=user_id,
+            slug=norm_slug,
+            display_name=clean_name,
+            timezone=tz,
+            is_active=True,
+            created_at=ts,
+            updated_at=ts,
+        )
 
     # ---- Catalog & Exercise History ------------------------------------------------------------
 

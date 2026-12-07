@@ -31,6 +31,7 @@
     var templatesState = makeEmptyTemplatesState();
     var leaguesState = makeEmptyLeaguesState();
     var aiConnectState = makeEmptyAiConnectState();
+    var passwordState = makeEmptyPasswordState();
 
     function makeEmptyTemplatesState() {
       return {
@@ -97,9 +98,23 @@
       };
     }
 
+    function makeEmptyPasswordState() {
+      return {
+        visitSeq: profileVisitSeq,
+        formOpen: false,
+        currentPassword: '',
+        newPassword: '',
+        confirmPassword: '',
+        busy: false,
+        error: '',
+        pendingFocusId: '',
+      };
+    }
+
     function onEnterProfile() {
       profileVisitSeq += 1;
       aiConnectState.visitSeq = profileVisitSeq;
+      passwordState.visitSeq = profileVisitSeq;
     }
 
     function clearAiConnectSecret() {
@@ -109,6 +124,13 @@
       aiConnectState.oneTimeTokenInfo = null;
       aiConnectState.copyFeedback = '';
       aiConnectState.confirmRevokeId = '';
+      passwordState.visitSeq = profileVisitSeq;
+      passwordState.currentPassword = '';
+      passwordState.newPassword = '';
+      passwordState.confirmPassword = '';
+      passwordState.formOpen = false;
+      passwordState.error = '';
+      passwordState.pendingFocusId = '';
     }
 
     function resetState() {
@@ -117,6 +139,7 @@
       templatesState = makeEmptyTemplatesState();
       leaguesState = makeEmptyLeaguesState();
       aiConnectState = makeEmptyAiConnectState();
+      passwordState = makeEmptyPasswordState();
     }
 
     // -------------------------------------------------------------------------
@@ -2074,6 +2097,228 @@
         listBody);
     }
 
+    // -------------------------------------------------------------------------
+    // Level 1 · Segurança · Alterar senha (Meu Perfil)
+    // -------------------------------------------------------------------------
+    function schedulePasswordFocus() {
+      var targetId = passwordState.pendingFocusId;
+      if (!targetId) return;
+      passwordState.pendingFocusId = '';
+      var gen = currentGen();
+      var owner = ctx.getAccount();
+      var focusNow = function () {
+        if (!isCurrentSession(gen, owner) || S.screen !== 'profile') return;
+        var el = document.getElementById(targetId);
+        if (el && typeof el.focus === 'function') el.focus();
+      };
+      if (typeof queueMicrotask === 'function') queueMicrotask(focusNow);
+      else Promise.resolve().then(focusNow);
+    }
+
+    function submitPasswordChange() {
+      if (passwordState.busy || !ctx.hasFeature('changePassword')) return;
+      var cur = String(passwordState.currentPassword || '');
+      var next = String(passwordState.newPassword || '');
+      var conf = String(passwordState.confirmPassword || '');
+      if (!cur) {
+        passwordState.error = 'Informe sua senha atual.';
+        passwordState.pendingFocusId = 'p6-pw-current';
+        rerenderProfile();
+        return;
+      }
+      if (next.length < 8 || next.length > 128 || !next.trim()) {
+        passwordState.error = 'A nova senha deve ter entre 8 e 128 caracteres.';
+        passwordState.pendingFocusId = 'p6-pw-new';
+        rerenderProfile();
+        return;
+      }
+      if (next !== conf) {
+        passwordState.error = 'As novas senhas não conferem.';
+        passwordState.pendingFocusId = 'p6-pw-confirm';
+        rerenderProfile();
+        return;
+      }
+
+      var gen = currentGen();
+      var owner = ctx.getAccount();
+      var visit = passwordState.visitSeq;
+      passwordState.busy = true;
+      passwordState.error = '';
+      rerenderProfile();
+
+      ctx.standaloneRequest(
+        'account/password',
+        'POST',
+        JSON.stringify({ currentPassword: cur, newPassword: next }),
+        owner
+      ).then(function () {
+        if (!isCurrentSession(gen, owner)) return;
+        passwordState.busy = false;
+        passwordState.currentPassword = '';
+        passwordState.newPassword = '';
+        passwordState.confirmPassword = '';
+        passwordState.formOpen = false;
+        passwordState.error = '';
+        passwordState.pendingFocusId = 'p6-pw-open-btn';
+        if (typeof ctx.toast === 'function') {
+          ctx.toast('Senha atualizada. Outras sessões foram desconectadas.');
+        }
+        setMascot('happy', 'Senha atualizada! Suas outras sessões foram desconectadas.', { screen: 'profile' });
+        if (S.screen === 'profile' && passwordState.visitSeq === visit) {
+          rerenderProfile();
+        }
+      }).catch(function (err) {
+        if (!isCurrentSession(gen, owner)) return;
+        passwordState.busy = false;
+        if (err && err.status === 401 && err.code === 'invalid_credentials') {
+          passwordState.currentPassword = '';
+          passwordState.error = 'Senha atual incorreta.';
+          passwordState.pendingFocusId = 'p6-pw-current';
+          if (S.screen === 'profile' && passwordState.visitSeq === visit) {
+            rerenderProfile();
+          }
+          return;
+        }
+        if (handleAuthOrAccountError(err, owner, gen)) return;
+        if (err && err.status === 429) {
+          passwordState.error = 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
+        } else if (err && (err.status === 400 || err.status === 422)) {
+          passwordState.error = 'Nova senha inválida. Use pelo menos 8 caracteres.';
+        } else {
+          passwordState.error = 'Não foi possível atualizar a senha agora. Tente novamente.';
+        }
+        if (S.screen === 'profile' && passwordState.visitSeq === visit) {
+          rerenderProfile();
+        }
+      });
+    }
+
+    function renderSecuritySection() {
+      if (!ctx.hasFeature('changePassword')) return null;
+
+      var head = h('div', { class: 'p6-ai-head' },
+        h('h2', { class: 'section-title m-0', text: 'Segurança' }),
+        h('p', {
+          class: 'p6-ai-sub',
+          text: 'Altere sua senha de acesso. Outras sessões ativas serão desconectadas.',
+        }));
+
+      var bodyNode;
+      if (passwordState.formOpen) {
+        var curInput = h('input', {
+          id: 'p6-pw-current',
+          class: 'p6-input',
+          type: 'password',
+          autocomplete: 'current-password',
+          maxlength: '256',
+          required: true,
+          value: passwordState.currentPassword,
+          disabled: passwordState.busy,
+          oninput: function () {
+            passwordState.currentPassword = String(curInput.value || '');
+            passwordState.error = '';
+          },
+        });
+        var newInput = h('input', {
+          id: 'p6-pw-new',
+          class: 'p6-input',
+          type: 'password',
+          autocomplete: 'new-password',
+          minlength: '8',
+          maxlength: '128',
+          required: true,
+          value: passwordState.newPassword,
+          disabled: passwordState.busy,
+          oninput: function () {
+            passwordState.newPassword = String(newInput.value || '');
+            passwordState.error = '';
+          },
+        });
+        var confInput = h('input', {
+          id: 'p6-pw-confirm',
+          class: 'p6-input',
+          type: 'password',
+          autocomplete: 'new-password',
+          minlength: '8',
+          maxlength: '128',
+          required: true,
+          value: passwordState.confirmPassword,
+          disabled: passwordState.busy,
+          oninput: function () {
+            passwordState.confirmPassword = String(confInput.value || '');
+            passwordState.error = '';
+          },
+        });
+
+        bodyNode = h('form', {
+          class: 'p6-pw-form family-tray-in',
+          onsubmit: function (e) {
+            e.preventDefault();
+            submitPasswordChange();
+          },
+        },
+          h('label', { class: 'p6-ai-field-label', for: 'p6-pw-current', text: 'Senha atual' }),
+          curInput,
+          h('label', { class: 'p6-ai-field-label', for: 'p6-pw-new', text: 'Nova senha (mín. 8 caracteres)' }),
+          newInput,
+          h('label', { class: 'p6-ai-field-label', for: 'p6-pw-confirm', text: 'Confirmar nova senha' }),
+          confInput,
+          passwordState.error
+            ? h('p', { class: 'p6-error', role: 'alert', text: passwordState.error })
+            : null,
+          h('div', { class: 'p6-ai-form-actions' },
+            h('button', {
+              type: 'submit',
+              class: 'btn-primary p6-ai-btn',
+              disabled: passwordState.busy,
+              'aria-busy': passwordState.busy ? 'true' : null,
+              text: passwordState.busy ? 'Salvando…' : 'Salvar nova senha',
+            }),
+            h('button', {
+              type: 'button',
+              class: 'btn-soft p6-ai-btn',
+              disabled: passwordState.busy,
+              text: 'Cancelar',
+              onclick: function () {
+                passwordState.formOpen = false;
+                passwordState.currentPassword = '';
+                passwordState.newPassword = '';
+                passwordState.confirmPassword = '';
+                passwordState.error = '';
+                passwordState.pendingFocusId = 'p6-pw-open-btn';
+                rerenderProfile();
+              },
+            })));
+      } else {
+        bodyNode = h('div', { class: 'p6-ai-toolbar' },
+          h('button', {
+            id: 'p6-pw-open-btn',
+            type: 'button',
+            class: 'btn-soft p6-ai-btn',
+            text: 'Alterar senha',
+            onclick: function () {
+              passwordState.formOpen = true;
+              passwordState.currentPassword = '';
+              passwordState.newPassword = '';
+              passwordState.confirmPassword = '';
+              passwordState.error = '';
+              passwordState.pendingFocusId = 'p6-pw-current';
+              rerenderProfile();
+            },
+          }));
+      }
+
+      schedulePasswordFocus();
+
+      return h('div', {
+        class: 'profile-section p6-sec-section',
+        id: 'p6-security-section',
+        'aria-label': 'Segurança',
+      },
+        head,
+        bodyNode);
+    }
+
     return {
       resetState: resetState,
       isTemplatesOpen: isTemplatesOpen,
@@ -2086,6 +2331,7 @@
       clearAiConnectSecret: clearAiConnectSecret,
       loadAiTokens: loadAiTokens,
       renderAiConnectSection: renderAiConnectSection,
+      renderSecuritySection: renderSecuritySection,
     };
   }
 

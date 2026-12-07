@@ -280,3 +280,38 @@ handle /mcp {
 ```
 
 Após recarregar o Caddy (`sudo systemctl reload caddy`), valide que `GET https://<hostname-da-api>/mcp` responde `405` (com `Allow: POST`) e `POST` sem `Authorization` responde `401`.
+
+---
+
+## Beta Fechado: Convites de Auto-cadastro e Troca de Senha (Nível 1)
+
+No backend `SHAPE_BACKEND=sqlite`, o Shape suporta auto-cadastro controlado por convite (`features.signup: true`) e troca de senha autenticada em **Meu perfil → Segurança** (`features.changePassword: true`). No backend legado `sheet`, ambas as flags ficam `false` e os endpoints respondem `501`.
+
+### 1. Gerenciar convites via CLI (`scripts/shape_admin.py`)
+
+Execute sempre com a mesma `SHAPE_SESSION_PEPPER` configurada no serviço `shape-pilot`, pois os códigos de convite são armazenados apenas como `HMAC-SHA256(SHAPE_SESSION_PEPPER, normalized_code)` (nunca em texto puro):
+
+```bash
+# Criar convite (imprime o código e o link /shape/?invite=<CODE> uma única vez)
+python3 scripts/shape_admin.py create-invite --db /var/lib/shape/shape.sqlite3 \
+  --max-uses 20 --days 30 --note "Turma Academia"
+
+# Listar convites ativos (ou --all para incluir revogados/expirados/esgotados)
+python3 scripts/shape_admin.py list-invites --db /var/lib/shape/shape.sqlite3
+
+# Revogar um convite específico
+python3 scripts/shape_admin.py revoke-invite --db /var/lib/shape/shape.sqlite3 --id <INVITE_UUID>
+```
+
+### 2. Fluxo de Auto-cadastro (`/shape/?invite=<CODE>` e `POST /api/signup`)
+
+- Ao abrir `/shape/?invite=<CODE>`, o app entra direto no modo **Criar conta**, pré-preenche o código e remove `?invite=...` da URL via `history.replaceState` para não expor o código no histórico do navegador.
+- `POST /api/signup` exige `Origin` válido, `Content-Type: application/json`, payload máximo de **4 KiB** e rate limit dedicado por IP (10 tentativas / 15 min → `429` com `Retry-After`).
+- O resgate ocorre em transação atômica (`BEGIN IMMEDIATE`): valida o convite **antes** de verificar disponibilidade do `slug` (impedindo enumeração de usuários sem convite válido). Convite inválido, revogado, expirado ou esgotado retorna `403 invalid_invite` de forma uniforme; `slug` já existente retorna `409 slug_taken`.
+- Em caso de sucesso (`201`, `Cache-Control: no-store`), emite cookie de sessão web (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api`) e entra diretamente no Onboarding guiado.
+
+### 3. Troca de Senha em Meu Perfil (`POST /api/account/password`)
+
+- Disponível em **Meu perfil → Segurança → Alterar senha** apenas via sessão web autenticada (`PAT shp_pat_...` é explicitamente rejeitado com `403 pat_forbidden`).
+- Exige `Origin` válido, rate limit por conta (8 tentativas / 15 min → `429`), validação da senha atual via `scrypt` (`401 invalid_credentials` sem derrubar a sessão atual) e nova senha de 8 a 128 caracteres não-espaços (`422 invalid_password`).
+- Em caso de sucesso (`200`, `Cache-Control: no-store`), atualiza o hash da senha, revoga todas as sessões antigas do usuário e emite um novo cookie de sessão rotacionado para o dispositivo atual.

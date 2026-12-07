@@ -144,9 +144,74 @@ def cmd_export_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_create_invite(args: argparse.Namespace) -> int:
+    store = _open_store(args.db, args.pepper_env)
+    expires_in_days = None if args.days == 0 else args.days
+    raw_code, info = store.create_beta_invite(
+        max_uses=args.max_uses,
+        expires_in_days=expires_in_days,
+        note=args.note,
+        custom_code=args.code,
+    )
+    output: dict[str, object] = {
+        "action": "create-invite",
+        "id": info["id"],
+        "code": raw_code,
+        "link": f"/shape/?invite={raw_code}",
+        "prefix": info["codePrefix"],
+        "uses": f"{info['usesCount']}/{info['maxUses']}",
+        "max_uses": info["maxUses"],
+        "uses_count": info["usesCount"],
+        "expires_at": info["expiresAt"],
+        "note": info["note"],
+    }
+    print(json.dumps(output, ensure_ascii=False))
+    return 0
+
+
+def cmd_list_invites(args: argparse.Namespace) -> int:
+    store = _open_store(args.db, args.pepper_env)
+    invites = [
+        {
+            "id": inv["id"],
+            "prefix": inv["codePrefix"],
+            "uses": f"{inv['usesCount']}/{inv['maxUses']}",
+            "uses_count": inv["usesCount"],
+            "max_uses": inv["maxUses"],
+            "expires_at": inv["expiresAt"],
+            "revoked_at": inv["revokedAt"],
+            "active": inv["active"],
+            "note": inv["note"],
+        }
+        for inv in store.list_beta_invites(include_inactive=bool(args.all))
+    ]
+    print(json.dumps({"invites": invites}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_revoke_invite(args: argparse.Namespace) -> int:
+    store = _open_store(args.db, args.pepper_env)
+    revoked = store.revoke_beta_invite(args.id)
+    if not revoked:
+        print(
+            json.dumps({"error": f"active invite not found: {args.id}"}, ensure_ascii=False), file=sys.stderr
+        )
+        return 1
+    print(json.dumps({"action": "revoke-invite", "id": args.id, "revoked": True}, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="Path to SQLite database file")
+    common.add_argument(
+        "--pepper-env",
+        default=argparse.SUPPRESS,
+        help="Environment variable holding session pepper (default: SHAPE_SESSION_PEPPER)",
+    )
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True, help="Path to SQLite database file")
+    parser.add_argument("--db", type=Path, default=None, help="Path to SQLite database file")
     parser.add_argument(
         "--pepper-env",
         default="SHAPE_SESSION_PEPPER",
@@ -154,7 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_create = sub.add_parser("create-user", help="Create a new user account")
+    p_create = sub.add_parser("create-user", parents=[common], help="Create a new user account")
     p_create.add_argument("--slug", required=True, help="Unique user slug (2-32 lowercase chars)")
     p_create.add_argument("--name", required=True, help="Display name")
     p_create.add_argument("--timezone", default="America/Sao_Paulo", help="IANA timezone")
@@ -162,25 +227,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--code-file", type=Path, help="Write access code to file (0600)")
     p_create.set_defaults(func=cmd_create_user)
 
-    p_rotate = sub.add_parser("rotate-secret", help="Rotate a user's access code")
+    p_rotate = sub.add_parser("rotate-secret", parents=[common], help="Rotate a user's access code")
     p_rotate.add_argument("--slug", required=True, help="Target user slug")
     p_rotate.add_argument("--code-stdin", action="store_true", help="Read new access code from stdin")
     p_rotate.add_argument("--code-file", type=Path, help="Write new access code to file (0600)")
     p_rotate.add_argument("--keep-sessions", action="store_true", help="Do not revoke active sessions")
     p_rotate.set_defaults(func=cmd_rotate_secret)
 
-    p_deact = sub.add_parser("deactivate-user", help="Deactivate (or reactivate) a user account")
+    p_deact = sub.add_parser(
+        "deactivate-user", parents=[common], help="Deactivate (or reactivate) a user account"
+    )
     p_deact.add_argument("--slug", required=True, help="Target user slug")
     p_deact.add_argument("--reactivate", action="store_true", help="Reactivate instead of deactivating")
     p_deact.set_defaults(func=cmd_deactivate_user)
 
-    p_list = sub.add_parser("list-users", help="List all user accounts")
+    p_list = sub.add_parser("list-users", parents=[common], help="List all user accounts")
     p_list.set_defaults(func=cmd_list_users)
 
-    p_export = sub.add_parser("export-user", help="Export all data for one user as JSON")
+    p_export = sub.add_parser("export-user", parents=[common], help="Export all data for one user as JSON")
     p_export.add_argument("--slug", required=True, help="Target user slug")
     p_export.add_argument("--output", type=Path, help="Write export JSON to file instead of stdout")
     p_export.set_defaults(func=cmd_export_user)
+
+    p_create_inv = sub.add_parser("create-invite", parents=[common], help="Create a closed-beta invite code")
+    p_create_inv.add_argument("--max-uses", type=int, default=10, help="Maximum redemptions (1-1000)")
+    p_create_inv.add_argument(
+        "--days", type=int, default=30, help="Expiration in days (default: 30, 0 for no expiration)"
+    )
+    p_create_inv.add_argument("--note", default="", help="Optional admin note (up to 80 chars)")
+    p_create_inv.add_argument("--code", default=None, help="Optional custom code (6-32 [A-Z0-9_-])")
+    p_create_inv.set_defaults(func=cmd_create_invite)
+
+    p_list_inv = sub.add_parser("list-invites", parents=[common], help="List closed-beta invites")
+    p_list_inv.add_argument(
+        "--all", action="store_true", help="Include revoked, expired, and exhausted invites"
+    )
+    p_list_inv.set_defaults(func=cmd_list_invites)
+
+    p_revoke_inv = sub.add_parser("revoke-invite", parents=[common], help="Revoke a closed-beta invite")
+    p_revoke_inv.add_argument("--id", required=True, help="Invite UUID to revoke")
+    p_revoke_inv.set_defaults(func=cmd_revoke_invite)
 
     return parser
 
@@ -188,6 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.db is None:
+        parser.error("the following arguments are required: --db")
     try:
         return int(args.func(args))
     except (ValueError, KeyError) as exc:

@@ -3745,8 +3745,19 @@
   var capabilitiesPromise = null;
   var DEFAULT_CAPABILITIES = {
     authMode: 'single',
-    features: { plan: false, progress: false, checkins: false, customFoods: false, planTemplates: false, leagues: false },
+    features: {
+      plan: false,
+      progress: false,
+      checkins: false,
+      customFoods: false,
+      planTemplates: false,
+      leagues: false,
+      aiConnect: false,
+      signup: false,
+      changePassword: false,
+    },
   };
+  var pendingInviteCode = '';
   var account = '';
   var sessionGen = 0;
   var pending = null;
@@ -4910,6 +4921,10 @@
       }));
     }
 
+    var securitySection = (phase6 && hasFeature('changePassword') && typeof phase6.renderSecuritySection === 'function')
+      ? phase6.renderSecuritySection()
+      : null;
+
     var aiConnectSection = (phase6 && hasFeature('aiConnect') && typeof phase6.renderAiConnectSection === 'function')
       ? phase6.renderAiConnectSection()
       : null;
@@ -4926,6 +4941,7 @@
         routineSection,
         goalsSection,
         footerActions.length ? h('div', { class: 'standalone-actions' }, footerActions) : null,
+        securitySection,
         aiConnectSection));
   }
 
@@ -5836,7 +5852,8 @@
       standaloneCapabilities.features[name] !== true) {
       return false;
     }
-    if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect') return !!phase6;
+    if (name === 'signup') return true;
+    if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
 
@@ -6036,6 +6053,7 @@
       showForm: showForm,
       renderProfile: renderProfile,
       say: say,
+      toast: function (msg) { motion('toast', msg); },
       openShareCard: openShareCard,
       setMascot: function (mood, text, opts) {
         if (!text) return;
@@ -6120,7 +6138,231 @@
     return null;
   }
 
+  function consumeInviteFromUrl() {
+    if (typeof window === 'undefined' || !window.location || !window.location.search) return;
+    var search = String(window.location.search || '');
+    if (!search || search === '?') return;
+    var inviteVal = '';
+    var hasInvite = false;
+    var nextSearch = '';
+    if (typeof URLSearchParams === 'function') {
+      try {
+        var params = new URLSearchParams(search);
+        if (params.has('invite')) {
+          hasInvite = true;
+          inviteVal = String(params.get('invite') || '').trim().toUpperCase().slice(0, 64);
+          params.delete('invite');
+          var rest = params.toString();
+          nextSearch = rest ? '?' + rest : '';
+        }
+      } catch (e) { /* ignore malformed search */ }
+    } else {
+      var m = /[?&]invite=([^&#]*)/.exec(search);
+      if (m) {
+        hasInvite = true;
+        try { inviteVal = decodeURIComponent(m[1]).trim().toUpperCase().slice(0, 64); }
+        catch (e) { inviteVal = String(m[1] || '').trim().toUpperCase().slice(0, 64); }
+        nextSearch = search.replace(/([?&])invite=[^&#]*(&?)/, function (_, pre, post) {
+          if (pre === '?' && post === '&') return '?';
+          if (pre === '&' && post === '&') return '&';
+          return '';
+        });
+      }
+    }
+    if (!hasInvite) return;
+    if (inviteVal) pendingInviteCode = inviteVal;
+    if (window.history && typeof window.history.replaceState === 'function') {
+      try {
+        var cleanUrl = (window.location.pathname || '/') + nextSearch + (window.location.hash || '');
+        window.history.replaceState(null, '', cleanUrl);
+      } catch (e) { /* ignore restricted history */ }
+    }
+  }
+
+  function buildSignupControl(initialInvite, onBackToLogin) {
+    var errEl = h('p', { class: 'standalone-profile-error', role: 'alert', hidden: true, text: '' });
+    function setErr(msg, focusEl) {
+      errEl.textContent = msg || '';
+      errEl.hidden = !msg;
+      if (msg) say('alert', msg);
+      if (focusEl && typeof focusEl.focus === 'function') focusEl.focus();
+    }
+
+    var inviteInput = h('input', {
+      id: 'standalone-invite',
+      name: 'inviteCode',
+      type: 'text',
+      autocomplete: 'off',
+      autocapitalize: 'characters',
+      spellcheck: 'false',
+      required: true,
+      maxlength: '64',
+      class: 'standalone-auth-input',
+      placeholder: 'Ex.: SHAPE-ABCD1234',
+      'aria-label': 'Código de convite',
+    });
+    if (initialInvite) inviteInput.value = initialInvite;
+
+    var userInput = h('input', {
+      id: 'standalone-signup-user',
+      name: 'username',
+      type: 'text',
+      autocomplete: 'username',
+      autocapitalize: 'none',
+      spellcheck: 'false',
+      required: true,
+      maxlength: '32',
+      class: 'standalone-auth-input',
+      placeholder: 'Ex.: joao',
+      'aria-label': 'Usuário',
+      'aria-describedby': 'standalone-signup-user-hint',
+    });
+
+    var nameInput = h('input', {
+      id: 'standalone-display-name',
+      name: 'displayName',
+      type: 'text',
+      autocomplete: 'name',
+      required: true,
+      maxlength: '48',
+      class: 'standalone-auth-input',
+      placeholder: 'Ex.: João Silva',
+      'aria-label': 'Como quer ser chamado',
+    });
+
+    var passInput = h('input', {
+      id: 'standalone-password',
+      name: 'password',
+      type: 'password',
+      autocomplete: 'new-password',
+      required: true,
+      minlength: '8',
+      maxlength: '128',
+      class: 'standalone-auth-input',
+      'aria-label': 'Senha',
+    });
+
+    var confirmInput = h('input', {
+      id: 'standalone-password-confirm',
+      name: 'passwordConfirm',
+      type: 'password',
+      autocomplete: 'new-password',
+      required: true,
+      minlength: '8',
+      maxlength: '128',
+      class: 'standalone-auth-input',
+      'aria-label': 'Confirmar senha',
+    });
+
+    var submitBtn = h('button', { type: 'submit', class: 'btn-primary', text: 'Criar conta' });
+    var switchBtn = h('button', {
+      type: 'button',
+      class: 'btn-text standalone-auth-switch',
+      'data-auth-switch': 'login',
+      text: 'Já tenho conta · Entrar',
+      onclick: function () {
+        if (standaloneBusy) return;
+        passInput.value = '';
+        confirmInput.value = '';
+        pendingInviteCode = '';
+        onBackToLogin();
+      },
+    });
+
+    var form = h('form', {
+      class: 'standalone-login standalone-signup',
+      onsubmit: function (e) {
+        e.preventDefault();
+        if (standaloneBusy) return;
+        var inviteCode = String(inviteInput.value || '').trim().toUpperCase();
+        var userSlug = String(userInput.value || '').trim().toLowerCase();
+        var displayName = String(nameInput.value || '').trim();
+        var password = String(passInput.value || '');
+        var confirmPassword = String(confirmInput.value || '');
+
+        if (!inviteCode) {
+          setErr('Informe seu código de convite.', inviteInput);
+          return;
+        }
+        if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(userSlug)) {
+          setErr('Usuário inválido. Use 2 a 32 letras minúsculas, números, _ ou -.', userInput);
+          return;
+        }
+        if (!displayName || displayName.length > 48) {
+          setErr('Informe como quer ser chamado (até 48 caracteres).', nameInput);
+          return;
+        }
+        if (password.length < 8 || password.length > 128 || !password.trim()) {
+          setErr('A senha deve ter pelo menos 8 caracteres.', passInput);
+          return;
+        }
+        if (password !== confirmPassword) {
+          setErr('As senhas não conferem.', confirmInput);
+          return;
+        }
+
+        setErr('');
+        setStandaloneBusy(true);
+        submitBtn.disabled = true;
+        switchBtn.disabled = true;
+        say('thinking', 'Criando sua conta…');
+
+        var payload = JSON.stringify({
+          inviteCode: inviteCode,
+          user: userSlug,
+          displayName: displayName,
+          password: password,
+        });
+        passInput.value = '';
+        confirmInput.value = '';
+
+        standaloneRequest('signup', 'POST', payload).then(function () {
+          writeLastUser(userSlug);
+          pendingInviteCode = '';
+          return loadStandalone(true).then(function () {
+            motion('toast', 'Conta criada! Bem-vindo ao Shape.');
+          });
+        }).catch(function (err) {
+          if (account || !form.parentNode) return;
+          setStandaloneBusy(false);
+          submitBtn.disabled = false;
+          switchBtn.disabled = false;
+          var msg = 'Não foi possível criar a conta agora. Tente novamente.';
+          var target = null;
+          if (err && err.status === 403 && err.code === 'invalid_invite') {
+            msg = 'Código de convite inválido, expirado ou esgotado.';
+            target = inviteInput;
+          } else if (err && err.status === 409 && err.code === 'slug_taken') {
+            msg = 'Este nome de usuário já está em uso. Escolha outro.';
+            target = userInput;
+          } else if (err && err.status === 429) {
+            msg = 'Muitas tentativas. Aguarde alguns minutos e tente novamente.';
+          } else if (err && (err.status === 400 || err.status === 422)) {
+            msg = 'Revise os dados preenchidos (usuário e senha de pelo menos 8 caracteres).';
+          }
+          setErr(msg, target);
+        });
+      },
+    },
+      h('label', { for: 'standalone-invite', text: 'Código de convite' }),
+      inviteInput,
+      h('label', { for: 'standalone-signup-user', text: 'Usuário' }),
+      userInput,
+      h('p', { id: 'standalone-signup-user-hint', class: 'standalone-field-hint', text: 'Letras minúsculas e números, ex.: joao' }),
+      h('label', { for: 'standalone-display-name', text: 'Como quer ser chamado' }),
+      nameInput,
+      h('label', { for: 'standalone-password', text: 'Senha' }),
+      passInput,
+      h('label', { for: 'standalone-password-confirm', text: 'Confirmar senha' }),
+      confirmInput,
+      errEl,
+      submitBtn);
+
+    return h('div', { class: 'standalone-auth-wrap' }, form, switchBtn);
+  }
+
   function lockStandalone(message, writeLock) {
+    consumeInviteFromUrl();
     sessionGen++;
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
@@ -6156,88 +6398,126 @@
     setStandaloneBusy(false);
     standaloneOffline = false;
     sessionControls.replaceChildren();
-    var codeLabel = h('label', { for: 'standalone-code', text: 'Código de acesso' });
-    var input = h('input', {
-      id: 'standalone-code', type: 'password', autocomplete: 'off', required: true,
-      maxlength: '256', class: 'standalone-code',
-    });
-    var button = h('button', { type: 'submit', class: 'btn-primary', text: 'Entrar' });
-    var formChildren = [];
-    if (standaloneCapabilities && standaloneCapabilities.authMode === 'multi') {
-      var uf = buildUserField();
-      formChildren.push(uf.label, uf.input);
+
+    var lockGen = sessionGen;
+
+    function showSignupView(initialInvite) {
+      if (account || lockGen !== sessionGen) return;
+      var signupWrap = buildSignupControl(initialInvite, function () {
+        showLoginView(message);
+      });
+      standalonePanel('Criar conta no Shape', 'Use seu código de convite para começar.', signupWrap);
     }
-    formChildren.push(codeLabel, input, button);
-    var login = h('form', { class: 'standalone-login', onsubmit: function (e) {
-      e.preventDefault();
-      var code = input.value.trim();
-      if (!code || standaloneBusy) return;
-      function submitWithCaps(caps) {
-        if (account || !login.parentNode) {
-          setStandaloneBusy(false);
-          button.disabled = false;
-          return;
-        }
-        var isMulti = !!(caps && caps.authMode === 'multi');
-        var activeUserInput = syncLoginUserField(login, codeLabel, isMulti ? 'multi' : 'single');
-        var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
-        if (isMulti && !userSlug) {
-          setStandaloneBusy(false);
-          button.disabled = false;
-          var sub = els.view.querySelector('.standalone-panel .view-sub');
-          var promptMsg = 'Informe seu usuário para entrar.';
-          if (sub) sub.textContent = promptMsg;
-          say('idle', promptMsg);
-          if (activeUserInput && typeof activeUserInput.focus === 'function') activeUserInput.focus();
-          return;
-        }
-        input.value = '';
-        say('thinking', 'Conectando à sua ficha…');
-        var body = isMulti
-          ? JSON.stringify({ user: userSlug, code: code })
-          : JSON.stringify({ code: code });
-        standaloneRequest('session', 'POST', body).then(function () {
-          if (userSlug) writeLastUser(userSlug);
-          return loadStandalone(true);
-        }).catch(function (err) {
-          var isAuth = standAuthFailure(err);
-          var msg = isAuth
-            ? (isMulti
-              ? 'Usuário ou código inválido, ou sessão expirada.'
-              : 'Código inválido ou sessão expirada. Confira seu código.')
-            : (err && err.status === 429)
-              ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
-              : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
-          lockStandalone(msg, isAuth);
-        });
+
+    function showLoginView(loginMsg) {
+      if (account || lockGen !== sessionGen) return;
+      var codeLabel = h('label', { for: 'standalone-code', text: 'Código de acesso' });
+      var input = h('input', {
+        id: 'standalone-code', type: 'password', autocomplete: 'off', required: true,
+        maxlength: '256', class: 'standalone-code',
+      });
+      var button = h('button', { type: 'submit', class: 'btn-primary', text: 'Entrar' });
+      var formChildren = [];
+      if (standaloneCapabilities && standaloneCapabilities.authMode === 'multi') {
+        var uf = buildUserField();
+        formChildren.push(uf.label, uf.input);
       }
-      if (capabilitiesPromise) {
+      formChildren.push(codeLabel, input, button);
+      var login = h('form', { class: 'standalone-login', onsubmit: function (e) {
+        e.preventDefault();
+        var code = input.value.trim();
+        if (!code || standaloneBusy) return;
+        function submitWithCaps(caps) {
+          if (account || !login.parentNode) {
+            setStandaloneBusy(false);
+            button.disabled = false;
+            return;
+          }
+          var isMulti = !!(caps && caps.authMode === 'multi');
+          var activeUserInput = syncLoginUserField(login, codeLabel, isMulti ? 'multi' : 'single');
+          var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
+          if (isMulti && !userSlug) {
+            setStandaloneBusy(false);
+            button.disabled = false;
+            var sub = els.view.querySelector('.standalone-panel .view-sub');
+            var promptMsg = 'Informe seu usuário para entrar.';
+            if (sub) sub.textContent = promptMsg;
+            say('idle', promptMsg);
+            if (activeUserInput && typeof activeUserInput.focus === 'function') activeUserInput.focus();
+            return;
+          }
+          input.value = '';
+          say('thinking', 'Conectando à sua ficha…');
+          var body = isMulti
+            ? JSON.stringify({ user: userSlug, code: code })
+            : JSON.stringify({ code: code });
+          standaloneRequest('session', 'POST', body).then(function () {
+            if (userSlug) writeLastUser(userSlug);
+            return loadStandalone(true);
+          }).catch(function (err) {
+            var isAuth = standAuthFailure(err);
+            var msg = isAuth
+              ? (isMulti
+                ? 'Usuário ou código inválido, ou sessão expirada.'
+                : 'Código inválido ou sessão expirada. Confira seu código.')
+              : (err && err.status === 429)
+                ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
+                : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
+            lockStandalone(msg, isAuth);
+          });
+        }
+        if (capabilitiesPromise) {
+          setStandaloneBusy(true);
+          button.disabled = true;
+          say('thinking', 'Verificando modo de acesso…');
+          capabilitiesPromise.then(submitWithCaps);
+          return;
+        }
+        var currentMulti = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
+        var currentUserInput = login.querySelector('#standalone-user');
+        var currentUserSlug = currentUserInput ? currentUserInput.value.trim().toLowerCase() : '';
+        if (currentMulti && !currentUserSlug) {
+          var subNow = els.view.querySelector('.standalone-panel .view-sub');
+          var promptNow = 'Informe seu usuário para entrar.';
+          if (subNow) subNow.textContent = promptNow;
+          say('idle', promptNow);
+          if (currentUserInput && typeof currentUserInput.focus === 'function') currentUserInput.focus();
+          return;
+        }
         setStandaloneBusy(true);
         button.disabled = true;
-        say('thinking', 'Verificando modo de acesso…');
-        capabilitiesPromise.then(submitWithCaps);
-        return;
-      }
-      var currentMulti = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
-      var currentUserInput = login.querySelector('#standalone-user');
-      var currentUserSlug = currentUserInput ? currentUserInput.value.trim().toLowerCase() : '';
-      if (currentMulti && !currentUserSlug) {
-        var subNow = els.view.querySelector('.standalone-panel .view-sub');
-        var promptNow = 'Informe seu usuário para entrar.';
-        if (subNow) subNow.textContent = promptNow;
-        say('idle', promptNow);
-        if (currentUserInput && typeof currentUserInput.focus === 'function') currentUserInput.focus();
-        return;
-      }
-      setStandaloneBusy(true);
-      button.disabled = true;
-      submitWithCaps(standaloneCapabilities || DEFAULT_CAPABILITIES);
-    } }, formChildren);
-    standalonePanel('Entrar no Shape', message, login);
-    fetchStandaloneCapabilities().then(function (caps) {
-      if (account || !login.parentNode) return;
-      syncLoginUserField(login, codeLabel, caps && caps.authMode === 'multi' ? 'multi' : 'single');
-    });
+        submitWithCaps(standaloneCapabilities || DEFAULT_CAPABILITIES);
+      } }, formChildren);
+
+      var signupSwitchBtn = h('button', {
+        type: 'button',
+        class: 'btn-text standalone-auth-switch',
+        'data-auth-switch': 'signup',
+        hidden: !(standaloneCapabilities && standaloneCapabilities.features && standaloneCapabilities.features.signup === true),
+        text: 'Tenho um convite · Criar conta',
+        onclick: function () {
+          if (standaloneBusy) return;
+          showSignupView(pendingInviteCode);
+        },
+      });
+      var authWrap = h('div', { class: 'standalone-auth-wrap' }, login, signupSwitchBtn);
+      standalonePanel('Entrar no Shape', loginMsg, authWrap);
+      fetchStandaloneCapabilities().then(function (caps) {
+        if (account || lockGen !== sessionGen || !login.parentNode) return;
+        syncLoginUserField(login, codeLabel, caps && caps.authMode === 'multi' ? 'multi' : 'single');
+        var canSignup = !!(caps && caps.features && caps.features.signup === true);
+        signupSwitchBtn.hidden = !canSignup;
+        if (canSignup && pendingInviteCode) {
+          showSignupView(pendingInviteCode);
+        }
+      });
+    }
+
+    if (pendingInviteCode && standaloneCapabilities && standaloneCapabilities.features && standaloneCapabilities.features.signup === true) {
+      showSignupView(pendingInviteCode);
+    } else {
+      showLoginView(message);
+    }
   }
 
   function logoutStandalone() {
@@ -6383,6 +6663,7 @@
   }
 
   function initStandalone() {
+    consumeInviteFromUrl();
     sessionControls = h('div', { class: 'standalone-controls' });
     els.view.parentNode.insertBefore(sessionControls, els.view);
     standalonePanel('Shape', 'Abrindo a ficha…');

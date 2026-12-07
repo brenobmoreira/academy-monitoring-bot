@@ -309,6 +309,26 @@ python3 scripts/shape_admin.py revoke-invite --db /var/lib/shape/shape.sqlite3 -
 - O link usa **fragmento** (`/shape/#invite=<CODE>`): fragmentos não são enviados ao servidor, então o código não aparece em logs HTTP de proxy/Caddy.
 - O banco guarda só um prefixo visual curto para identificar o convite em `list-invites`: códigos gerados guardam no máximo 8 caracteres (`SHAPE-AB`, só 2 aleatórios); códigos customizados guardam só os 3 primeiros.
 
+#### Funil por convite
+
+```bash
+# Imprime o JSON; com --output grava o arquivo de forma atômica (0644). A pasta precisa existir.
+python3 scripts/shape_admin.py funnel --db /var/lib/shape/shape.sqlite3 [--output funnel.json]
+```
+
+A saída é `{"generated_at": "<ISO-8601 UTC>", "invites": [...]}` e traz **apenas agregados** (nenhum dado pessoal). Aparecem os convites com pelo menos um cadastro, mesmo revogados ou expirados, e os convites ainda ativos sem cadastro.
+
+| Campo | Significado |
+| --- | --- |
+| `invite_id`, `code_prefix`, `note` | Identificação do convite (a mesma de `list-invites`) |
+| `signups` | Contas criadas com o convite, inclusive as desativadas depois |
+| `eligible_7d` | Cadastros com 7 dias completos (7 × 24 h) |
+| `activated_7d` | Dos elegíveis, quem registrou treino ou refeição em **3 datas locais distintas** entre o dia do cadastro e o 6º dia seguinte |
+| `eligible_week3` | Cadastros com 21 dias completos |
+| `active_week3` | Dos elegíveis, quem registrou ao menos um treino ou refeição entre o 14º e o 20º dia após o cadastro |
+
+Datas são as do fuso do usuário. Treinos desfeitos não contam, nem contas criadas sem convite (`create-user`, demonstração).
+
 ### 2. Fluxo de Auto-cadastro (`/shape/#invite=<CODE>` e `POST /api/signup`)
 
 - Ao abrir `/shape/#invite=<CODE>` (ou o formato antigo `/shape/?invite=<CODE>`, aceito por compatibilidade), o app entra direto no modo **Criar conta**, pré-preenche o código e remove `invite=...` da URL (fragmento e query) via `history.replaceState`, preservando o path, para não expor o código no histórico do navegador.

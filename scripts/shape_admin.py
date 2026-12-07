@@ -7,7 +7,9 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -201,6 +203,40 @@ def cmd_revoke_invite(args: argparse.Namespace) -> int:
     return 0
 
 
+def _publish_file(path: Path, text: str) -> None:
+    """Atomically replace ``path`` with a world-readable file; never creates directories."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def cmd_funnel(args: argparse.Namespace) -> int:
+    store = _open_store(args.db, args.pepper_env)
+    report = {
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "invites": store.beta_funnel(),
+    }
+    serialized = json.dumps(report, ensure_ascii=False, indent=2)
+    if not args.output:
+        print(serialized)
+        return 0
+    try:
+        if not args.output.parent.is_dir():
+            raise OSError(f"output directory does not exist: {args.output.parent}")
+        _publish_file(args.output, serialized + "\n")
+    except OSError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    print(json.dumps({"action": "funnel", "output": str(args.output)}, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="Path to SQLite database file")
@@ -263,6 +299,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--all", action="store_true", help="Include revoked, expired, and exhausted invites"
     )
     p_list_inv.set_defaults(func=cmd_list_invites)
+
+    p_funnel = sub.add_parser("funnel", parents=[common], help="Aggregate signup funnel per invite")
+    p_funnel.add_argument("--output", type=Path, help="Atomically write the JSON to this file (0644)")
+    p_funnel.set_defaults(func=cmd_funnel)
 
     p_revoke_inv = sub.add_parser("revoke-invite", parents=[common], help="Revoke a closed-beta invite")
     p_revoke_inv.add_argument("--id", required=True, help="Invite UUID to revoke")

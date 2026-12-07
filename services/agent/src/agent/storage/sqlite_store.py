@@ -1466,6 +1466,76 @@ class SqliteShapeStore:
                 ).fetchall()
         return [self._row_to_beta_invite(r, ts) for r in rows]
 
+    def beta_funnel(self, *, now: int | None = None) -> list[dict[str, object]]:
+        """Per-invite signup/activation/retention counts (aggregates only, no user data).
+
+        Lists invites with at least one signup, plus unused ones that are still active.
+        """
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            invites = db.execute(
+                """
+                SELECT id, code_prefix, note, max_uses, uses_count,
+                       created_at, expires_at, revoked_at
+                FROM beta_invites
+                ORDER BY created_at DESC, rowid DESC
+                """
+            ).fetchall()
+            users = db.execute(
+                """
+                SELECT id, created_at, timezone, signup_invite_id
+                FROM users
+                WHERE signup_invite_id IS NOT NULL
+                """
+            ).fetchall()
+            logged = db.execute(
+                """
+                SELECT w.user_id, w.workout_date AS day
+                FROM workout_logs w JOIN users u ON u.id = w.user_id
+                WHERE u.signup_invite_id IS NOT NULL AND w.undone_at IS NULL
+                UNION
+                SELECT m.user_id, m.meal_date AS day
+                FROM meal_logs m JOIN users u ON u.id = m.user_id
+                WHERE u.signup_invite_id IS NOT NULL
+                """
+            ).fetchall()
+
+        dates_by_user: dict[str, set[str]] = {}
+        for row in logged:
+            dates_by_user.setdefault(row["user_id"], set()).add(row["day"])
+
+        counters = ("signups", "eligible_7d", "activated_7d", "eligible_week3", "active_week3")
+        counts_by_invite: dict[str, dict[str, int]] = {}
+        for user in users:
+            counts = counts_by_invite.setdefault(user["signup_invite_id"], dict.fromkeys(counters, 0))
+            counts["signups"] += 1
+            # Log dates are already local to the user, so the signup date must be too.
+            signup_day = datetime.fromtimestamp(user["created_at"], ZoneInfo(user["timezone"])).date()
+            offsets = [(date.fromisoformat(d) - signup_day).days for d in dates_by_user.get(user["id"], ())]
+            elapsed = ts - user["created_at"]
+            if elapsed >= 7 * 86400:
+                counts["eligible_7d"] += 1
+                counts["activated_7d"] += sum(0 <= n <= 6 for n in offsets) >= 3
+            if elapsed >= 21 * 86400:
+                counts["eligible_week3"] += 1
+                counts["active_week3"] += any(14 <= n <= 20 for n in offsets)
+
+        funnel: list[dict[str, object]] = []
+        for row in invites:
+            invite = self._row_to_beta_invite(row, ts)
+            counts = counts_by_invite.get(invite["id"])
+            if counts is None and not invite["active"]:
+                continue
+            funnel.append(
+                {
+                    "invite_id": invite["id"],
+                    "code_prefix": invite["codePrefix"],
+                    "note": invite["note"],
+                    **(counts or dict.fromkeys(counters, 0)),
+                }
+            )
+        return funnel
+
     def revoke_beta_invite(self, invite_id: str, *, now: int | None = None) -> bool:
         """Mark a beta invite as revoked. Returns True if an active invite was revoked."""
         if not isinstance(invite_id, str) or not invite_id.strip():

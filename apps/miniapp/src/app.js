@@ -199,7 +199,7 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods') ? 'base'
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues') ? 'base'
       : Avatar.formFor ? Avatar.formFor(ctx)
         : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
           : ctx.resting ? 'descanso'
@@ -861,7 +861,7 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
-    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods') {
+    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues') {
       syncForm();
       return;
     }
@@ -1322,15 +1322,33 @@
     cardEls = [];
     if (!list.length) {
       if (!w.session && hasFeature('plan')) {
-        cardsBox.appendChild(h('div', { class: 'empty-plan' },
-          mascot('idle', 'Nenhuma sessão na ficha', 'Monte sua primeira ficha direto por aqui para começar a treinar.', 'base'),
-          h('button', {
+        var canTemplates = hasFeature('planTemplates');
+        var emptyActions = canTemplates
+          ? h('div', { class: 'p6-empty-plan-actions mt-12' },
+            h('button', {
+              type: 'button',
+              id: 'btn-pick-template',
+              class: 'btn-primary',
+              text: 'Escolher ficha pronta',
+              onclick: function () { if (phase5) phase5.openPlanEditor({ openTemplates: true }); },
+            }),
+            h('button', {
+              type: 'button',
+              id: 'btn-build-plan',
+              class: 'btn-soft',
+              text: 'Montar minha ficha',
+              onclick: function () { if (phase5) phase5.openPlanEditor(); },
+            }))
+          : h('button', {
             type: 'button',
             id: 'btn-build-plan',
             class: 'btn-primary mt-12',
             text: 'Montar minha ficha',
             onclick: function () { if (phase5) phase5.openPlanEditor(); },
-          })));
+          });
+        cardsBox.appendChild(h('div', { class: 'empty-plan' },
+          mascot('idle', 'Nenhuma sessão na ficha', 'Monte sua primeira ficha direto por aqui para começar a treinar.', 'base'),
+          emptyActions));
       } else {
         cardsBox.appendChild(h('div', { class: 'empty-plan' }, mascot('idle', w.session ? 'Ficha vazia nesta sessão' : 'Nenhuma sessão na ficha',
           w.session ? 'Adicione exercícios do catálogo logo abaixo.' : 'Cadastre a ficha na planilha e mande /app de novo.', 'base')));
@@ -2894,7 +2912,7 @@
 
   function showForm() {
     var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
-      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods';
+      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues';
     clearCopyTimer();
     endSend();
     S.screen = 'form';
@@ -3691,7 +3709,7 @@
   var capabilitiesPromise = null;
   var DEFAULT_CAPABILITIES = {
     authMode: 'single',
-    features: { plan: false, progress: false, checkins: false, customFoods: false },
+    features: { plan: false, progress: false, checkins: false, customFoods: false, planTemplates: false, leagues: false },
   };
   var account = '';
   var sessionGen = 0;
@@ -4235,6 +4253,20 @@
             if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
             if (S.screen === 'progress') showForm();
             else if (phase5) phase5.openProgressScreen();
+          },
+        }));
+      }
+      if (hasFeature('leagues')) {
+        actions.push(h('button', {
+          type: 'button',
+          class: 'btn-profile-chip' + (S.screen === 'leagues' ? ' is-active' : ''),
+          id: 'btn-leagues',
+          'aria-pressed': String(S.screen === 'leagues'),
+          text: 'Ligas',
+          onclick: function () {
+            if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            if (S.screen === 'leagues') showForm();
+            else if (phase6) phase6.openLeaguesScreen();
           },
         }));
       }
@@ -5752,8 +5784,12 @@
   }
 
   function hasFeature(name) {
-    return !!(standalone && phase5 && standaloneCapabilities &&
-      standaloneCapabilities.features && standaloneCapabilities.features[name] === true);
+    if (!standalone || !standaloneCapabilities || !standaloneCapabilities.features ||
+      standaloneCapabilities.features[name] !== true) {
+      return false;
+    }
+    if (name === 'leagues' || name === 'planTemplates') return !!phase6;
+    return !!phase5;
   }
 
   function prepareSubScreen(screenName) {
@@ -5842,8 +5878,31 @@
     return Promise.resolve({ ok: true, stale: false });
   }
 
+  var phase6 = null;
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
     ? window.ShapePhase5UI.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      getPhase6: function () { return phase6; },
+      standaloneRequest: standaloneRequest,
+      standAuthFailure: standAuthFailure,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      showForm: showForm,
+      say: say,
+      reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
+      invalidateNutritionCatalog: invalidateNutritionCatalog,
+    })
+    : null;
+
+  phase6 = (standalone && window.ShapePhase6UI && typeof window.ShapePhase6UI.create === 'function')
+    ? window.ShapePhase6UI.create({
       h: h,
       C: C,
       els: els,
@@ -5858,8 +5917,9 @@
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
       say: say,
-      reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
-      invalidateNutritionCatalog: invalidateNutritionCatalog,
+      applyTemplateToPlan: function (tpl) { return phase5 ? phase5.applyTemplate(tpl) : false; },
+      hasPlanDraftSessions: function () { return phase5 ? phase5.hasPlanSessions() : false; },
+      renderPlanEditor: function () { if (phase5) phase5.renderPlanEditor(); },
     })
     : null;
 
@@ -5936,6 +5996,7 @@
     clearStandaloneNutrition();
     clearStandaloneProfile();
     if (phase5) phase5.resetState();
+    if (phase6) phase6.resetState();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -6106,6 +6167,7 @@
       clearStandaloneNutrition();
       clearStandaloneProfile();
       if (phase5) phase5.resetState();
+    if (phase6) phase6.resetState();
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
       lastSaved = null;

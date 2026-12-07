@@ -1,0 +1,1209 @@
+/**
+ * Shape Phase 6 UI: 1-Tap Plan Templates & Private Monthly Leagues (Strava/Ember minimalist).
+ * Classic browser script exposing global ShapePhase6UI. Zero external deps, strict DOM/XSS safety
+ * (no innerHTML with user or API data; exclusively createElement + textContent).
+ */
+(function (root) {
+  'use strict';
+
+  var MONTH_NAMES = [
+    'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
+    'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO',
+  ];
+
+  function create(ctx) {
+    var h = ctx.h;
+    var els = ctx.els;
+    var S = ctx.S;
+
+    // Monotonic request sequence counters (never reset on logout/resetState)
+    var templatesReqSeq = 0;
+    var leaguesListReqSeq = 0;
+    var leagueDetailReqSeq = 0;
+
+    // -------------------------------------------------------------------------
+    // Isolated in-memory state (cleared 100% on logout or account switch)
+    // -------------------------------------------------------------------------
+    var templatesState = makeEmptyTemplatesState();
+    var leaguesState = makeEmptyLeaguesState();
+
+    function makeEmptyTemplatesState() {
+      return {
+        open: false,
+        status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+        error: '',
+        templates: [],
+        expandedId: '',
+        confirmReplaceId: '',
+      };
+    }
+
+    function makeEmptyLeaguesState() {
+      return {
+        mode: 'list', // 'list' | 'detail'
+        listStatus: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+        listError: '',
+        listNotice: '',
+        leagues: [],
+        formMode: '', // '' | 'create' | 'join'
+        createName: '',
+        createBusy: false,
+        createError: '',
+        joinCode: '',
+        joinBusy: false,
+        joinError: '',
+        detailId: '',
+        detailMonth: '',
+        currentMonth: '',
+        detailStatus: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+        detailError: '',
+        detail: null,
+        detailNotice: '',
+        expandedMemberSlug: '',
+        copyFeedback: '',
+        confirmAction: '', // '' | 'leave' | 'rotate' | 'delete'
+        actionBusy: false,
+        actionError: '',
+      };
+    }
+
+    function resetState() {
+      templatesState = makeEmptyTemplatesState();
+      leaguesState = makeEmptyLeaguesState();
+    }
+
+    // -------------------------------------------------------------------------
+    // Session & API helpers (strict sessionGen + owner guards)
+    // -------------------------------------------------------------------------
+    function currentGen() {
+      return typeof ctx.getSessionGen === 'function' ? ctx.getSessionGen() : 0;
+    }
+
+    function isCurrentSession(gen, owner) {
+      return !!owner && gen === currentGen() && owner === ctx.getAccount();
+    }
+
+    function handleAuthOrAccountError(err, owner, gen) {
+      if (!isCurrentSession(gen, owner)) return true;
+      if (ctx.standAuthFailure(err)) {
+        ctx.saveDraft();
+        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
+        return true;
+      }
+      if (err && err.status === 409 && err.code === 'account') {
+        ctx.saveDraft();
+        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+        return true;
+      }
+      return false;
+    }
+
+    function apiRequest(path, method, body, owner, gen) {
+      return ctx.standaloneRequest(path, method, body, owner).then(function (data) {
+        if (!isCurrentSession(gen, owner)) {
+          return { ok: false, stale: true, handledAuth: false };
+        }
+        return { ok: true, stale: false, handledAuth: false, data: data };
+      }, function (err) {
+        if (!isCurrentSession(gen, owner)) {
+          return { ok: false, stale: true, handledAuth: false };
+        }
+        if (handleAuthOrAccountError(err, owner, gen)) {
+          return { ok: false, stale: false, handledAuth: true, err: err };
+        }
+        return { ok: false, stale: false, handledAuth: false, err: err };
+      });
+    }
+
+    function formatApiError(err, fallback) {
+      if (!err) return fallback;
+      if (err.status === 429) {
+        return 'Muitas tentativas. Aguarde alguns minutos e tente novamente.';
+      }
+      if (err.status === 409 && err.code === 'league_full') {
+        return 'Esta liga já atingiu o limite de membros.';
+      }
+      if (err.status === 409 && err.code === 'league_limit') {
+        return 'Você atingiu o limite de ligas ativas.';
+      }
+      if (err.status === 403 && err.code === 'forbidden') {
+        return 'Apenas o criador da liga pode fazer esta ação.';
+      }
+      if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
+        var parts = err.errors.slice(0, 3).map(function (item) {
+          var p = item && item.path ? String(item.path) : '';
+          var m = item && item.message ? String(item.message) : '';
+          return p && m ? (p + ': ' + m) : (m || p);
+        }).filter(Boolean);
+        if (parts.length) return 'Dados inválidos: ' + parts.join(' · ');
+      }
+      if (err.message === 'timeout') {
+        return 'O servidor demorou para responder. Tente novamente.';
+      }
+      return fallback;
+    }
+
+    // -------------------------------------------------------------------------
+    // Date & formatting helpers
+    // -------------------------------------------------------------------------
+    function nowDateObj() {
+      var ms = (typeof root.__shapeNow === 'function') ? root.__shapeNow() : Date.now();
+      return new Date(ms);
+    }
+
+    function todayIso() {
+      var d = nowDateObj();
+      try {
+        var parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'America/Sao_Paulo',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).formatToParts(d);
+        var map = {};
+        parts.forEach(function (p) { map[p.type] = p.value; });
+        if (map.year && map.month && map.day) {
+          return map.year + '-' + map.month + '-' + map.day;
+        }
+      } catch (e) { /* fallback to local */ }
+      var y = d.getFullYear();
+      var m = String(d.getMonth() + 1).padStart(2, '0');
+      var day = String(d.getDate()).padStart(2, '0');
+      return y + '-' + m + '-' + day;
+    }
+
+    function shiftMonth(monthStr, delta) {
+      var m = /^(\d{4})-(\d{2})$/.exec(String(monthStr || ''));
+      if (!m) return '';
+      var year = Number(m[1]);
+      var mon = Number(m[2]) - 1 + delta;
+      var d = new Date(Date.UTC(year, mon, 1));
+      return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0');
+    }
+
+    function formatMonthLabel(monthStr) {
+      var m = /^(\d{4})-(\d{2})$/.exec(String(monthStr || ''));
+      if (!m) return String(monthStr || '').toUpperCase();
+      var idx = Number(m[2]) - 1;
+      var name = MONTH_NAMES[idx] || m[2];
+      return name + ' ' + m[1];
+    }
+
+    function seasonStatusTag(season, currentMonth) {
+      var monthStr = season && season.month ? String(season.month) : '';
+      var endDate = season && season.endDate ? String(season.endDate) : '';
+      var cur = currentMonth || todayIso().slice(0, 7);
+      if (monthStr && cur && monthStr < cur) {
+        return { closed: true, text: 'ENCERRADA' };
+      }
+      if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+        var today = todayIso();
+        var tMs = Date.parse(today + 'T00:00:00Z');
+        var eMs = Date.parse(endDate + 'T00:00:00Z');
+        if (Number.isFinite(tMs) && Number.isFinite(eMs)) {
+          var diff = Math.round((eMs - tMs) / 86400000);
+          if (diff < 0) return { closed: true, text: 'ENCERRADA' };
+          if (diff === 0) return { closed: false, text: 'ÚLTIMO DIA' };
+          if (diff === 1) return { closed: false, text: 'FALTA 1 DIA' };
+          return { closed: false, text: 'FALTAM ' + diff + ' DIAS' };
+        }
+      }
+      return { closed: false, text: 'EM ANDAMENTO' };
+    }
+
+    function initialsFor(name) {
+      var clean = String(name || '').trim();
+      if (!clean) return '?';
+      var words = clean.split(/\s+/).filter(Boolean);
+      if (words.length >= 2) {
+        return (words[0].charAt(0) + words[words.length - 1].charAt(0)).toUpperCase();
+      }
+      return clean.slice(0, 2).toUpperCase();
+    }
+
+    function normalizeInviteCode(raw) {
+      return String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+    }
+
+    function pluralize(n, singular, plural) {
+      return n + ' ' + (n === 1 ? singular : plural);
+    }
+
+    // =========================================================================
+    // 1. 1-TAP PLAN TEMPLATES (inside Plan Editor)
+    // =========================================================================
+
+    function isTemplatesOpen() {
+      return !!templatesState.open;
+    }
+
+    function openTemplatesPanel() {
+      if (!ctx.hasFeature('planTemplates') || !ctx.getAccount()) return;
+      templatesState.open = true;
+      templatesState.confirmReplaceId = '';
+      if (templatesState.status === 'idle' || templatesState.status === 'error') {
+        loadTemplates();
+      } else if (S.screen === 'plan_editor') {
+        ctx.renderPlanEditor();
+      }
+    }
+
+    function toggleTemplatesPanel() {
+      if (templatesState.open) {
+        templatesState.open = false;
+        templatesState.confirmReplaceId = '';
+        if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+        return;
+      }
+      openTemplatesPanel();
+    }
+
+    function loadTemplates() {
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var reqId = ++templatesReqSeq;
+      templatesState.status = 'loading';
+      templatesState.error = '';
+      if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+      apiRequest('plan/templates', 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || reqId !== templatesReqSeq || !isCurrentSession(gen, owner)) return;
+        if (!res.ok) {
+          templatesState.status = 'error';
+          templatesState.error = formatApiError(res.err, 'Não foi possível carregar as fichas prontas agora.');
+          if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+          return;
+        }
+        var data = res.data;
+        templatesState.templates = Array.isArray(data && data.templates) ? data.templates.slice() : [];
+        templatesState.status = 'ready';
+        if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+      });
+    }
+
+    function commitTemplate(tpl) {
+      if (!tpl || typeof ctx.applyTemplateToPlan !== 'function') return;
+      templatesState.open = false;
+      templatesState.confirmReplaceId = '';
+      templatesState.expandedId = '';
+      ctx.applyTemplateToPlan(tpl);
+    }
+
+    function requestApplyTemplate(tpl) {
+      if (!tpl) return;
+      var hasSessions = typeof ctx.hasPlanDraftSessions === 'function' && ctx.hasPlanDraftSessions();
+      if (hasSessions) {
+        templatesState.confirmReplaceId = String(tpl.id || '');
+        if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+        return;
+      }
+      commitTemplate(tpl);
+    }
+
+    function renderTemplatesPanel() {
+      if (!templatesState.open || !ctx.hasFeature('planTemplates')) return null;
+
+      var head = h('div', { class: 'p6-tpl-head' },
+        h('div', {},
+          h('span', { class: 'p6-eyebrow', text: 'COMECE EM 1 TOQUE' }),
+          h('h2', { class: 'p6-section-title', text: 'Fichas prontas' })),
+        h('button', {
+          type: 'button',
+          class: 'btn-text',
+          text: 'Fechar',
+          onclick: function () {
+            templatesState.open = false;
+            templatesState.confirmReplaceId = '';
+            if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+          },
+        }));
+
+      if (templatesState.status === 'loading') {
+        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel', role: 'status', 'aria-busy': 'true' },
+          head,
+          h('p', { class: 'p6-muted', text: 'Carregando fichas prontas…' }));
+      }
+
+      if (templatesState.status === 'error') {
+        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel', role: 'alert' },
+          head,
+          h('p', { class: 'p6-error', text: templatesState.error }),
+          h('button', {
+            type: 'button',
+            class: 'btn-soft mt-8',
+            text: 'Tentar novamente',
+            onclick: loadTemplates,
+          }));
+      }
+
+      if (!templatesState.templates.length) {
+        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel' },
+          head,
+          h('p', { class: 'p6-muted', text: 'Nenhuma ficha pronta disponível no momento.' }));
+      }
+
+      var list = h('ul', { class: 'p6-flat-list' }, templatesState.templates.map(function (tpl) {
+        var tplId = String(tpl.id || '');
+        var expanded = templatesState.expandedId === tplId;
+        var confirming = templatesState.confirmReplaceId === tplId;
+        var sessions = Array.isArray(tpl.sessions) ? tpl.sessions : [];
+        var daysLabel = tpl.daysPerWeek ? (tpl.daysPerWeek + 'x/sem') : (sessions.length + 'x/sem');
+
+        var toggleBtn = h('button', {
+          type: 'button',
+          class: 'p6-tpl-toggle',
+          'aria-expanded': String(expanded),
+          onclick: function () {
+            templatesState.expandedId = expanded ? '' : tplId;
+            if (expanded) templatesState.confirmReplaceId = '';
+            if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+          },
+        },
+        h('div', { class: 'p6-tpl-row-top' },
+          h('strong', { class: 'p6-tpl-name', text: String(tpl.name || 'Ficha') }),
+          h('span', { class: 'p6-tpl-meta', text: daysLabel })),
+        tpl.description ? h('p', { class: 'p6-tpl-desc', text: String(tpl.description) }) : null);
+
+        var detailEl = null;
+        if (expanded) {
+          var sessNames = sessions.map(function (s) { return String(s && s.name || 'Sessão'); }).join(' · ');
+          var actionRow = confirming
+            ? h('div', { class: 'p6-inline-confirm', role: 'alert' },
+              h('span', { class: 'p6-confirm-label', text: 'Substituir ficha em edição?' }),
+              h('div', { class: 'p6-confirm-btns' },
+                h('button', {
+                  type: 'button',
+                  class: 'btn-primary p6-btn-compact',
+                  text: 'Confirmar',
+                  onclick: function () { commitTemplate(tpl); },
+                }),
+                h('button', {
+                  type: 'button',
+                  class: 'btn-text',
+                  text: 'Cancelar',
+                  onclick: function () {
+                    templatesState.confirmReplaceId = '';
+                    if (S.screen === 'plan_editor') ctx.renderPlanEditor();
+                  },
+                })))
+            : h('div', { class: 'p6-tpl-actions' },
+              h('button', {
+                type: 'button',
+                class: 'btn-primary p6-btn-compact',
+                text: 'Usar esta ficha',
+                onclick: function () { requestApplyTemplate(tpl); },
+              }));
+
+          detailEl = h('div', { class: 'p6-tpl-detail' },
+            sessNames ? h('p', { class: 'p6-tpl-sessions', text: sessNames }) : null,
+            actionRow);
+        }
+
+        return h('li', { class: 'p6-flat-row' }, toggleBtn, detailEl);
+      }));
+
+      return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel' }, head, list);
+    }
+
+    // =========================================================================
+    // 2. PRIVATE MONTHLY LEAGUES (S.screen === 'leagues')
+    // =========================================================================
+
+    function openLeaguesScreen(notice) {
+      if (!ctx.hasFeature('leagues') || !ctx.getAccount()) return;
+      ctx.prepareSubScreen('leagues');
+      leaguesState.mode = 'list';
+      leaguesState.formMode = '';
+      leaguesState.createError = '';
+      leaguesState.joinError = '';
+      leaguesState.listNotice = notice ? String(notice) : '';
+      leaguesState.confirmAction = '';
+      leaguesState.actionError = '';
+      leaguesState.copyFeedback = '';
+      loadLeaguesList();
+    }
+
+    function loadLeaguesList() {
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var reqId = ++leaguesListReqSeq;
+      leaguesState.listStatus = 'loading';
+      leaguesState.listError = '';
+      renderLeagues();
+      apiRequest('leagues', 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || reqId !== leaguesListReqSeq || !isCurrentSession(gen, owner)) return;
+        if (!res.ok) {
+          leaguesState.listStatus = 'error';
+          leaguesState.listError = formatApiError(res.err, 'Não foi possível carregar suas ligas agora.');
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        leaguesState.leagues = Array.isArray(res.data && res.data.leagues) ? res.data.leagues.slice() : [];
+        leaguesState.listStatus = 'ready';
+        if (S.screen === 'leagues') renderLeagues();
+      });
+    }
+
+    function openLeagueDetail(leagueId, notice, monthOverride) {
+      var owner = ctx.getAccount();
+      if (!owner || !leagueId) return;
+      leaguesState.mode = 'detail';
+      leaguesState.detailId = String(leagueId);
+      leaguesState.detailMonth = monthOverride ? String(monthOverride) : '';
+      leaguesState.detailNotice = notice ? String(notice) : '';
+      leaguesState.expandedMemberSlug = '';
+      leaguesState.copyFeedback = '';
+      leaguesState.confirmAction = '';
+      leaguesState.actionBusy = false;
+      leaguesState.actionError = '';
+      loadLeagueDetail(leaguesState.detailId, leaguesState.detailMonth);
+    }
+
+    function loadLeagueDetail(leagueId, monthStr) {
+      var owner = ctx.getAccount();
+      if (!owner || !leagueId) return;
+      var gen = currentGen();
+      var reqId = ++leagueDetailReqSeq;
+      leaguesState.detailStatus = 'loading';
+      leaguesState.detailError = '';
+      if (S.screen === 'leagues') renderLeagues();
+      var path = 'leagues/' + encodeURIComponent(String(leagueId));
+      if (monthStr) path += '?month=' + encodeURIComponent(String(monthStr));
+      apiRequest(path, 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || reqId !== leagueDetailReqSeq || !isCurrentSession(gen, owner)) return;
+        if (!res.ok) {
+          leaguesState.detailStatus = 'error';
+          leaguesState.detailError = res.err && res.err.status === 404
+            ? 'Liga não encontrada ou você não faz mais parte dela.'
+            : formatApiError(res.err, 'Não foi possível carregar os detalhes da liga.');
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        leaguesState.detail = res.data || null;
+        if (!monthStr && res.data && res.data.season && res.data.season.month) {
+          leaguesState.currentMonth = String(res.data.season.month);
+        }
+        leaguesState.detailStatus = 'ready';
+        if (S.screen === 'leagues') renderLeagues();
+      });
+    }
+
+    function submitCreateLeague() {
+      if (leaguesState.createBusy) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var name = String(leaguesState.createName || '').trim();
+      if (name.length < 2 || name.length > 50) {
+        leaguesState.createError = 'Informe um nome entre 2 e 50 caracteres.';
+        renderLeagues();
+        return;
+      }
+      leaguesState.createBusy = true;
+      leaguesState.createError = '';
+      renderLeagues();
+      apiRequest('leagues', 'POST', JSON.stringify({ name: name }), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
+        leaguesState.createBusy = false;
+        if (!res.ok) {
+          leaguesState.createError = formatApiError(res.err, 'Não foi possível criar a liga.');
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        var league = res.data && res.data.league;
+        leaguesState.createName = '';
+        leaguesState.formMode = '';
+        if (league && league.id) {
+          var codeText = league.inviteCode ? (' Código de convite: ' + league.inviteCode) : '';
+          openLeagueDetail(league.id, 'Liga criada!' + codeText);
+        } else {
+          loadLeaguesList();
+        }
+      });
+    }
+
+    function submitJoinLeague() {
+      if (leaguesState.joinBusy) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var code = normalizeInviteCode(leaguesState.joinCode);
+      if (code.length !== 8) {
+        leaguesState.joinError = 'Informe os 8 caracteres do código de convite.';
+        renderLeagues();
+        return;
+      }
+      leaguesState.joinBusy = true;
+      leaguesState.joinError = '';
+      renderLeagues();
+      apiRequest('leagues/join', 'POST', JSON.stringify({ inviteCode: code }), owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
+        leaguesState.joinBusy = false;
+        if (!res.ok) {
+          if (res.err && res.err.status === 404) {
+            leaguesState.joinError = 'Código de convite inválido ou não encontrado.';
+          } else {
+            leaguesState.joinError = formatApiError(res.err, 'Não foi possível entrar na liga.');
+          }
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        var league = res.data && res.data.league;
+        var already = !!(res.data && res.data.alreadyMember);
+        leaguesState.joinCode = '';
+        leaguesState.formMode = '';
+        if (league && league.id) {
+          openLeagueDetail(league.id, already ? 'Você já faz parte desta liga.' : 'Você entrou na liga!');
+        } else {
+          loadLeaguesList();
+        }
+      });
+    }
+
+    function copyInviteCode(code) {
+      var clean = String(code || '').trim();
+      if (!clean) return;
+      var owner = ctx.getAccount();
+      var gen = currentGen();
+      var clip = root.navigator && root.navigator.clipboard;
+      if (clip && typeof clip.writeText === 'function') {
+        Promise.resolve(clip.writeText(clean)).then(function () {
+          if (!isCurrentSession(gen, owner) || S.screen !== 'leagues') return;
+          leaguesState.copyFeedback = '✓ Código copiado';
+          renderLeagues();
+        }, function () {
+          if (!isCurrentSession(gen, owner) || S.screen !== 'leagues') return;
+          leaguesState.copyFeedback = 'Código: ' + clean;
+          renderLeagues();
+        });
+      } else {
+        leaguesState.copyFeedback = 'Código: ' + clean;
+        renderLeagues();
+      }
+    }
+
+    function runLeaveLeague() {
+      if (leaguesState.actionBusy || !leaguesState.detailId) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var lid = leaguesState.detailId;
+      leaguesState.actionBusy = true;
+      leaguesState.actionError = '';
+      renderLeagues();
+      apiRequest('leagues/' + encodeURIComponent(lid) + '/leave', 'POST', '{}', owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
+        leaguesState.actionBusy = false;
+        if (!res.ok) {
+          leaguesState.actionError = formatApiError(res.err, 'Não foi possível sair da liga.');
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        leaguesState.detail = null;
+        leaguesState.detailId = '';
+        leaguesState.confirmAction = '';
+        leaguesState.mode = 'list';
+        leaguesState.listNotice = 'Você saiu da liga.';
+        if (S.screen === 'leagues') loadLeaguesList();
+      });
+    }
+
+    function runRotateCode() {
+      if (leaguesState.actionBusy || !leaguesState.detailId) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var lid = leaguesState.detailId;
+      leaguesState.actionBusy = true;
+      leaguesState.actionError = '';
+      renderLeagues();
+      apiRequest('leagues/' + encodeURIComponent(lid) + '/rotate-code', 'POST', '{}', owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
+        leaguesState.actionBusy = false;
+        if (!res.ok) {
+          leaguesState.actionError = formatApiError(res.err, 'Não foi possível gerar um novo código.');
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        var newCode = res.data && res.data.inviteCode ? String(res.data.inviteCode) : '';
+        if (newCode && leaguesState.detail && leaguesState.detail.league) {
+          leaguesState.detail.league.inviteCode = newCode;
+        }
+        leaguesState.confirmAction = '';
+        leaguesState.copyFeedback = '';
+        leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
+        if (S.screen === 'leagues') renderLeagues();
+      });
+    }
+
+    function runDeleteLeague() {
+      if (leaguesState.actionBusy || !leaguesState.detailId) return;
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var lid = leaguesState.detailId;
+      leaguesState.actionBusy = true;
+      leaguesState.actionError = '';
+      renderLeagues();
+      apiRequest('leagues/' + encodeURIComponent(lid), 'DELETE', undefined, owner, gen).then(function (res) {
+        if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
+        leaguesState.actionBusy = false;
+        if (!res.ok) {
+          leaguesState.actionError = formatApiError(res.err, 'Não foi possível excluir a liga.');
+          if (S.screen === 'leagues') renderLeagues();
+          return;
+        }
+        leaguesState.detail = null;
+        leaguesState.detailId = '';
+        leaguesState.confirmAction = '';
+        leaguesState.mode = 'list';
+        leaguesState.listNotice = 'Liga excluída.';
+        if (S.screen === 'leagues') loadLeaguesList();
+      });
+    }
+
+    function renderInlineForm() {
+      if (leaguesState.formMode === 'create') {
+        var nameInput = h('input', {
+          type: 'text',
+          id: 'p6-create-name',
+          class: 'text-input',
+          placeholder: 'Ex.: Turma da Academia',
+          maxlength: '50',
+          value: leaguesState.createName,
+          oninput: function () { leaguesState.createName = nameInput.value; leaguesState.createError = ''; },
+        });
+        return h('form', {
+          class: 'p6-inline-form',
+          onsubmit: function (ev) { ev.preventDefault(); submitCreateLeague(); },
+        },
+        h('label', { class: 'field-label', for: 'p6-create-name', text: 'Nome da nova liga' }),
+        nameInput,
+        leaguesState.createError ? h('p', { class: 'p6-error mt-8', role: 'alert', text: leaguesState.createError }) : null,
+        h('div', { class: 'p6-form-actions mt-12' },
+          h('button', {
+            type: 'submit',
+            id: 'p6-submit-create',
+            class: 'btn-primary p6-btn-compact',
+            disabled: leaguesState.createBusy,
+            text: leaguesState.createBusy ? 'Criando…' : 'Criar liga',
+          }),
+          h('button', {
+            type: 'button',
+            class: 'btn-text',
+            disabled: leaguesState.createBusy,
+            text: 'Cancelar',
+            onclick: function () { leaguesState.formMode = ''; leaguesState.createError = ''; renderLeagues(); },
+          })));
+      }
+
+      if (leaguesState.formMode === 'join') {
+        var codeInput = h('input', {
+          type: 'text',
+          id: 'p6-join-code',
+          class: 'text-input p6-code-input',
+          placeholder: 'Ex.: ABCD1234',
+          maxlength: '12',
+          autocapitalize: 'characters',
+          spellcheck: 'false',
+          value: leaguesState.joinCode,
+          oninput: function () { leaguesState.joinCode = codeInput.value; leaguesState.joinError = ''; },
+        });
+        return h('form', {
+          class: 'p6-inline-form',
+          onsubmit: function (ev) { ev.preventDefault(); submitJoinLeague(); },
+        },
+        h('label', { class: 'field-label', for: 'p6-join-code', text: 'Código de convite (8 caracteres)' }),
+        codeInput,
+        leaguesState.joinError ? h('p', { class: 'p6-error mt-8', role: 'alert', text: leaguesState.joinError }) : null,
+        h('div', { class: 'p6-form-actions mt-12' },
+          h('button', {
+            type: 'submit',
+            id: 'p6-submit-join',
+            class: 'btn-primary p6-btn-compact',
+            disabled: leaguesState.joinBusy,
+            text: leaguesState.joinBusy ? 'Entrando…' : 'Entrar na liga',
+          }),
+          h('button', {
+            type: 'button',
+            class: 'btn-text',
+            disabled: leaguesState.joinBusy,
+            text: 'Cancelar',
+            onclick: function () { leaguesState.formMode = ''; leaguesState.joinError = ''; renderLeagues(); },
+          })));
+      }
+
+      return null;
+    }
+
+    function renderLeaguesList() {
+      var hasLeagues = leaguesState.listStatus === 'ready' && leaguesState.leagues.length > 0;
+      var topActions = hasLeagues
+        ? h('div', { class: 'p6-head-actions' },
+          h('button', {
+            type: 'button',
+            id: 'p6-open-create',
+            class: 'btn-soft p6-btn-compact',
+            text: '+ Criar',
+            onclick: function () {
+              leaguesState.formMode = leaguesState.formMode === 'create' ? '' : 'create';
+              leaguesState.createError = '';
+              renderLeagues();
+            },
+          }),
+          h('button', {
+            type: 'button',
+            id: 'p6-open-join',
+            class: 'btn-soft p6-btn-compact',
+            text: 'Entrar',
+            onclick: function () {
+              leaguesState.formMode = leaguesState.formMode === 'join' ? '' : 'join';
+              leaguesState.joinError = '';
+              renderLeagues();
+            },
+          }),
+          h('button', {
+            type: 'button',
+            class: 'btn-text p6-back-btn',
+            text: 'Voltar',
+            onclick: function () { ctx.showForm(); },
+          }))
+        : h('button', {
+          type: 'button',
+          class: 'btn-text p6-back-btn',
+          text: 'Voltar',
+          onclick: function () { ctx.showForm(); },
+        });
+
+      var header = h('div', { class: 'p6-head' },
+        h('div', {},
+          h('span', { class: 'p6-eyebrow', text: 'TEMPORADA MENSAL' }),
+          h('h1', { class: 'view-title', text: 'Ligas' })),
+        topActions);
+
+      var noticeEl = leaguesState.listNotice
+        ? h('p', { class: 'p6-notice', role: 'status', text: leaguesState.listNotice })
+        : null;
+
+      var inlineForm = renderInlineForm();
+
+      if (leaguesState.listStatus === 'loading') {
+        els.view.replaceChildren.apply(els.view, [
+          header,
+          noticeEl,
+          h('div', { class: 'p6-state', role: 'status', 'aria-busy': 'true' },
+            h('p', { class: 'p6-muted', text: 'Carregando suas ligas…' })),
+        ].filter(Boolean));
+        return;
+      }
+
+      if (leaguesState.listStatus === 'error') {
+        els.view.replaceChildren.apply(els.view, [
+          header,
+          h('div', { class: 'p6-state is-error', role: 'alert' },
+            h('p', { class: 'p6-error', text: leaguesState.listError }),
+            h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadLeaguesList })),
+        ].filter(Boolean));
+        return;
+      }
+
+      if (!leaguesState.leagues.length) {
+        var emptyEl = h('section', { class: 'p6-empty' },
+          h('p', {
+            class: 'p6-empty-lead',
+            text: 'Compita com amigos por disciplina e PRs próprios — o placar zera todo dia 1º.',
+          }),
+          h('div', { class: 'p6-empty-actions' },
+            h('button', {
+              type: 'button',
+              id: 'p6-open-create',
+              class: 'btn-primary',
+              text: 'Criar liga',
+              onclick: function () {
+                leaguesState.formMode = 'create';
+                leaguesState.createError = '';
+                renderLeagues();
+              },
+            }),
+            h('button', {
+              type: 'button',
+              id: 'p6-open-join',
+              class: 'btn-soft',
+              text: 'Entrar com código',
+              onclick: function () {
+                leaguesState.formMode = 'join';
+                leaguesState.joinError = '';
+                renderLeagues();
+              },
+            })));
+
+        els.view.replaceChildren.apply(els.view, [header, noticeEl, inlineForm, emptyEl].filter(Boolean));
+        return;
+      }
+
+      var listEl = h('ul', { class: 'p6-flat-list p6-leagues-list' }, leaguesState.leagues.map(function (lg) {
+        var rankStr = lg.myRank ? ('#' + lg.myRank) : '—';
+        var ptsStr = (Number(lg.myPoints) || 0) + ' pts';
+        var membersStr = pluralize(Number(lg.memberCount) || 0, 'membro', 'membros');
+        return h('li', { class: 'p6-flat-row' },
+          h('button', {
+            type: 'button',
+            class: 'p6-league-row-btn',
+            onclick: function () { openLeagueDetail(lg.id); },
+          },
+          h('div', { class: 'p6-league-row-main' },
+            h('strong', { class: 'p6-league-name', text: String(lg.name || 'Liga') }),
+            h('span', { class: 'p6-league-sub', text: membersStr })),
+          h('div', { class: 'p6-league-row-right' },
+            h('span', { class: 'p6-league-rank' + (lg.myRank === 1 ? ' is-first' : ''), text: rankStr + ' · ' + ptsStr }))));
+      }));
+
+      var privacyNote = h('p', {
+        class: 'p6-privacy-note',
+        text: 'Apenas disciplina e PRs próprios — peso, calorias e cargas ficam privados.',
+      });
+
+      els.view.replaceChildren.apply(els.view, [header, noticeEl, inlineForm, listEl, privacyNote].filter(Boolean));
+    }
+
+    function buildHeroContextLine(me, leaderboard, closed) {
+      var suffix = closed ? ' · temporada encerrada' : ' · zera dia 1º';
+      if (!me || !leaderboard.length) return '';
+      var leader = leaderboard[0];
+      if (!leader || (Number(leader.totalPoints) || 0) === 0) {
+        return closed ? 'Nenhum ponto registrado nesta temporada.' : 'Temporada aberta · zera dia 1º';
+      }
+      if (me.rank === 1) {
+        var rival = leaderboard.find(function (m) { return !m.isMe; });
+        if (!rival) return 'Você lidera a temporada!' + suffix;
+        var leadDiff = (Number(me.totalPoints) || 0) - (Number(rival.totalPoints) || 0);
+        if (leadDiff > 0) {
+          return leadDiff + ' pts à frente de ' + rival.displayName + suffix;
+        }
+        return 'Empatado na liderança com ' + rival.displayName + suffix;
+      }
+      var gap = (Number(leader.totalPoints) || 0) - (Number(me.totalPoints) || 0);
+      return gap + ' pts atrás de ' + leader.displayName + suffix;
+    }
+
+    function renderLeagueDetail() {
+      var detail = leaguesState.detail;
+      var league = detail && detail.league ? detail.league : null;
+      var season = detail && detail.season ? detail.season : null;
+      var leaderboard = (detail && Array.isArray(detail.leaderboard)) ? detail.leaderboard : [];
+
+      var activeMonth = (season && season.month) || leaguesState.detailMonth || leaguesState.currentMonth || todayIso().slice(0, 7);
+      var currentMonth = leaguesState.currentMonth || todayIso().slice(0, 7);
+      var prevMonth = shiftMonth(currentMonth, -1);
+      var statusInfo = seasonStatusTag(season || { month: activeMonth }, currentMonth);
+      var eyebrowText = 'TEMPORADA · ' + formatMonthLabel(activeMonth) + ' · ' + statusInfo.text;
+
+      var header = h('div', { class: 'p6-head' },
+        h('div', { class: 'p6-head-title' },
+          h('span', { class: 'p6-eyebrow', text: eyebrowText }),
+          h('h1', { class: 'view-title', text: league ? String(league.name || 'Liga') : 'Liga' })),
+        h('button', {
+          type: 'button',
+          class: 'btn-text p6-back-btn',
+          text: 'Voltar',
+          onclick: function () {
+            leaguesState.mode = 'list';
+            leaguesState.confirmAction = '';
+            leaguesState.actionError = '';
+            loadLeaguesList();
+          },
+        }));
+
+      var monthSwitcher = h('div', { class: 'p6-month-switch', role: 'group', 'aria-label': 'Mês da temporada' },
+        h('button', {
+          type: 'button',
+          id: 'p6-month-current',
+          class: 'p6-month-btn',
+          'aria-pressed': String(activeMonth === currentMonth),
+          disabled: leaguesState.detailStatus === 'loading',
+          text: 'Mês atual',
+          onclick: function () {
+            if (activeMonth === currentMonth) return;
+            leaguesState.detailMonth = currentMonth;
+            leaguesState.expandedMemberSlug = '';
+            loadLeagueDetail(leaguesState.detailId, currentMonth);
+          },
+        }),
+        h('button', {
+          type: 'button',
+          id: 'p6-month-prev',
+          class: 'p6-month-btn',
+          'aria-pressed': String(activeMonth === prevMonth),
+          disabled: leaguesState.detailStatus === 'loading',
+          text: 'Mês anterior',
+          onclick: function () {
+            if (activeMonth === prevMonth) return;
+            leaguesState.detailMonth = prevMonth;
+            leaguesState.expandedMemberSlug = '';
+            loadLeagueDetail(leaguesState.detailId, prevMonth);
+          },
+        }));
+
+      if (leaguesState.detailStatus === 'loading') {
+        els.view.replaceChildren(header, monthSwitcher,
+          h('div', { class: 'p6-state', role: 'status', 'aria-busy': 'true' },
+            h('p', { class: 'p6-muted', text: 'Carregando placar da liga…' })));
+        return;
+      }
+
+      if (leaguesState.detailStatus === 'error' || !league) {
+        els.view.replaceChildren(header,
+          h('div', { class: 'p6-state is-error', role: 'alert' },
+            h('p', { class: 'p6-error', text: leaguesState.detailError || 'Liga indisponível.' }),
+            h('button', {
+              type: 'button',
+              class: 'btn-soft mt-8',
+              text: 'Tentar novamente',
+              onclick: function () { loadLeagueDetail(leaguesState.detailId, leaguesState.detailMonth); },
+            })));
+        return;
+      }
+
+      var noticeEl = leaguesState.detailNotice
+        ? h('p', { class: 'p6-notice', role: 'status', text: leaguesState.detailNotice })
+        : null;
+
+      var me = leaderboard.find(function (m) { return !!m.isMe; }) || null;
+      var leaderPoints = leaderboard.length ? (Number(leaderboard[0].totalPoints) || 0) : 0;
+      var allZero = leaderPoints === 0;
+
+      // Pure typography hero (zero boxed cards)
+      var heroEl = me
+        ? h('section', { class: 'p6-hero' },
+          h('div', { class: 'p6-hero-nums' },
+            h('span', { class: 'p6-hero-rank' + (me.rank === 1 && !allZero ? ' is-first' : ''), text: me.rank + 'º' }),
+            h('span', { class: 'p6-hero-pts', text: (Number(me.totalPoints) || 0) + ' pts' })),
+          h('p', { class: 'p6-hero-context', text: buildHeroContextLine(me, leaderboard, statusInfo.closed) }))
+        : null;
+
+      var zeroStateEl = allZero
+        ? h('div', { class: 'p6-zero-cta' },
+          h('p', { class: 'p6-muted', text: 'Ninguém pontuou neste mês ainda. Registre um treino para abrir o placar.' }),
+          h('button', {
+            type: 'button',
+            id: 'p6-go-workout',
+            class: 'btn-primary p6-btn-compact mt-8',
+            text: 'Ir para Treino',
+            onclick: function () { ctx.showForm(); },
+          }))
+        : null;
+
+      // Sticky/highlighted self strip when > 6 members and user outside Top 3
+      var meStripEl = (leaderboard.length > 6 && me && me.rank > 3)
+        ? h('div', { class: 'p6-me-strip', role: 'status' },
+          h('span', { text: 'Você · #' + me.rank }),
+          h('strong', { class: 'p6-me-strip-pts', text: (Number(me.totalPoints) || 0) + ' pts' }))
+        : null;
+
+      // Flat leaderboard with subtle hairlines
+      var lbList = h('ul', { class: 'p6-flat-list p6-lb-list' }, leaderboard.map(function (m) {
+        var isExpanded = leaguesState.expandedMemberSlug === m.slug;
+        var pts = Number(m.totalPoints) || 0;
+        var pct = leaderPoints > 0 ? Math.max(pts > 0 ? 4 : 0, Math.round((pts / leaderPoints) * 100)) : 0;
+        var accentRow = (m.rank === 1 && leaderPoints > 0) || !!m.isMe;
+
+        var barFill = h('span', { class: 'p6-lb-bar-fill' + (accentRow ? ' is-accent' : '') });
+        barFill.style.width = pct + '%';
+
+        var rowBtn = h('button', {
+          type: 'button',
+          class: 'p6-lb-row' + (m.isMe ? ' is-me' : ''),
+          'aria-expanded': String(isExpanded),
+          onclick: function () {
+            leaguesState.expandedMemberSlug = isExpanded ? '' : String(m.slug || '');
+            renderLeagues();
+          },
+        },
+        h('span', { class: 'p6-lb-rank' + (m.rank === 1 && leaderPoints > 0 ? ' is-first' : ''), text: m.rank + 'º' }),
+        h('span', { class: 'p6-avatar' + (m.isMe ? ' is-me' : ''), 'aria-hidden': 'true', text: initialsFor(m.displayName) }),
+        h('div', { class: 'p6-lb-main' },
+          h('div', { class: 'p6-lb-name-row' },
+            h('span', { class: 'p6-lb-name', text: String(m.displayName || m.slug || 'Membro') }),
+            m.isMe ? h('span', { class: 'p6-me-tag', text: 'você' }) : null),
+          h('div', { class: 'p6-lb-bar', 'aria-hidden': 'true' }, barFill)),
+        h('span', { class: 'p6-lb-pts', text: pts + ' pts' }));
+
+        var breakdownEl = null;
+        if (isExpanded) {
+          var bd = m.breakdown || {};
+          var wCount = Number(m.workoutsCount) || 0;
+          var prCount = Number(m.prCount) || 0;
+          var bdText = pluralize(wCount, 'treino', 'treinos') + ' (+' + (Number(bd.workouts) || 0) + ')'
+            + ' · dieta (+' + (Number(bd.nutrition) || 0) + ')'
+            + ' · água (+' + (Number(bd.water) || 0) + ')'
+            + ' · streak (+' + (Number(bd.streaks) || 0) + ')'
+            + ' · ' + pluralize(prCount, 'PR', 'PRs') + ' (+' + (Number(bd.prs) || 0) + ')';
+          breakdownEl = h('p', { class: 'p6-lb-breakdown', text: bdText });
+        }
+
+        return h('li', { class: 'p6-flat-row p6-lb-item' }, rowBtn, breakdownEl);
+      }));
+
+      var privacyNote = h('p', {
+        class: 'p6-privacy-note',
+        text: 'Apenas disciplina e PRs próprios — peso, calorias e cargas ficam privados.',
+      });
+
+      // Discreet footer actions
+      var isOwner = league.role === 'owner';
+      var inviteCode = String(league.inviteCode || '');
+
+      var confirmBox = null;
+      if (leaguesState.confirmAction === 'leave') {
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+          h('span', { class: 'p6-confirm-label', text: 'Sair desta liga?' }),
+          h('div', { class: 'p6-confirm-btns' },
+            h('button', {
+              type: 'button',
+              id: 'p6-confirm-leave',
+              class: 'btn-primary p6-btn-compact',
+              disabled: leaguesState.actionBusy,
+              text: leaguesState.actionBusy ? 'Saindo…' : 'Confirmar',
+              onclick: runLeaveLeague,
+            }),
+            h('button', {
+              type: 'button',
+              class: 'btn-text',
+              disabled: leaguesState.actionBusy,
+              text: 'Cancelar',
+              onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
+            })));
+      } else if (leaguesState.confirmAction === 'rotate') {
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+          h('span', { class: 'p6-confirm-label', text: 'Gerar novo código? O anterior deixará de funcionar.' }),
+          h('div', { class: 'p6-confirm-btns' },
+            h('button', {
+              type: 'button',
+              id: 'p6-confirm-rotate',
+              class: 'btn-primary p6-btn-compact',
+              disabled: leaguesState.actionBusy,
+              text: leaguesState.actionBusy ? 'Gerando…' : 'Confirmar',
+              onclick: runRotateCode,
+            }),
+            h('button', {
+              type: 'button',
+              class: 'btn-text',
+              disabled: leaguesState.actionBusy,
+              text: 'Cancelar',
+              onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
+            })));
+      } else if (leaguesState.confirmAction === 'delete') {
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+          h('span', { class: 'p6-confirm-label', text: 'Excluir esta liga para todos os membros?' }),
+          h('div', { class: 'p6-confirm-btns' },
+            h('button', {
+              type: 'button',
+              id: 'p6-confirm-delete',
+              class: 'btn-primary p6-btn-compact',
+              disabled: leaguesState.actionBusy,
+              text: leaguesState.actionBusy ? 'Excluindo…' : 'Confirmar',
+              onclick: runDeleteLeague,
+            }),
+            h('button', {
+              type: 'button',
+              class: 'btn-text',
+              disabled: leaguesState.actionBusy,
+              text: 'Cancelar',
+              onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
+            })));
+      }
+
+      var footerActions = h('div', { class: 'p6-footer-actions' },
+        h('button', {
+          type: 'button',
+          id: 'p6-copy-code',
+          class: 'btn-soft p6-btn-compact',
+          text: 'Convidar · ' + inviteCode,
+          onclick: function () { copyInviteCode(inviteCode); },
+        }),
+        h('button', {
+          type: 'button',
+          id: 'p6-leave-league',
+          class: 'btn-text',
+          disabled: leaguesState.actionBusy,
+          text: 'Sair da liga',
+          onclick: function () {
+            leaguesState.confirmAction = 'leave';
+            leaguesState.actionError = '';
+            renderLeagues();
+          },
+        }),
+        isOwner ? h('button', {
+          type: 'button',
+          id: 'p6-rotate-code',
+          class: 'btn-text',
+          disabled: leaguesState.actionBusy,
+          text: 'Novo código',
+          onclick: function () {
+            leaguesState.confirmAction = 'rotate';
+            leaguesState.actionError = '';
+            renderLeagues();
+          },
+        }) : null,
+        isOwner ? h('button', {
+          type: 'button',
+          id: 'p6-delete-league',
+          class: 'btn-text p6-danger-btn',
+          disabled: leaguesState.actionBusy,
+          text: 'Excluir liga',
+          onclick: function () {
+            leaguesState.confirmAction = 'delete';
+            leaguesState.actionError = '';
+            renderLeagues();
+          },
+        }) : null);
+
+      var copyStatusEl = leaguesState.copyFeedback
+        ? h('p', { class: 'p6-copy-feedback', role: 'status', text: leaguesState.copyFeedback })
+        : null;
+
+      var actionErrEl = leaguesState.actionError
+        ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
+        : null;
+
+      els.view.replaceChildren.apply(els.view, [
+        header,
+        monthSwitcher,
+        noticeEl,
+        heroEl,
+        zeroStateEl,
+        meStripEl,
+        lbList,
+        privacyNote,
+        copyStatusEl,
+        actionErrEl,
+        confirmBox,
+        footerActions,
+      ].filter(Boolean));
+    }
+
+    function renderLeagues() {
+      if (S.screen !== 'leagues') return;
+      if (leaguesState.mode === 'detail') {
+        renderLeagueDetail();
+      } else {
+        renderLeaguesList();
+      }
+    }
+
+    return {
+      resetState: resetState,
+      isTemplatesOpen: isTemplatesOpen,
+      openTemplatesPanel: openTemplatesPanel,
+      toggleTemplatesPanel: toggleTemplatesPanel,
+      renderTemplatesPanel: renderTemplatesPanel,
+      openLeaguesScreen: openLeaguesScreen,
+      renderLeagues: renderLeagues,
+    };
+  }
+
+  var api = { create: create };
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  root.ShapePhase6UI = api;
+})(typeof window !== 'undefined' ? window : globalThis);

@@ -144,6 +144,7 @@
   var MM = window.MuscleMotion || null; // progressive enhancement – absent = no-op
   var Body = window.ShapeBody || null; // the muscle map (src/body.js); the page works without it
   var Stroll = window.ShapeStroll || null; // Ember's stroll between exercises (src/stroll.js); optional
+  var ShareCard = window.ShapeShareCard || null; // Shareable Ember PNG cards (src/share-card.js); optional
   if (Avatar) Avatar.mount(els.shape, els.say);
   if (MM && typeof MM.attachLife === 'function') {
     try { MM.attachLife(els.shape); } catch (e) { /* ignore */ }
@@ -2841,12 +2842,32 @@
       ? (!p.ok ? h('details', { class: 'raw' }, h('summary', { text: 'Ver o JSON' }), h('pre', { class: 'json', text: pretty })) : null)
       : h('div', {}, h('h2', { class: 'section-title', text: 'JSON que iria para o bot' }), h('pre', { class: 'json', id: 'json-out', text: pretty }));
 
+    var shareWorkoutWrap = null;
+    if (standalone && view === 'workout' && ShareCard && typeof ShareCard.openShareModal === 'function') {
+      var reviewValidSets = args.exercises.reduce(function (acc, ex) {
+        return acc + (Array.isArray(ex.work) ? ex.work.length : 0);
+      }, 0);
+      if (reviewValidSets > 0) {
+        shareWorkoutWrap = h('div', { class: 'mt-12' },
+          h('button', {
+            type: 'button',
+            id: 'btn-share-workout-card',
+            class: 'btn-soft btn-block sc-entry-btn',
+            text: 'Compartilhar card',
+            onclick: function (ev) {
+              var model = ShareCard.buildWorkoutCardModel(extractWorkoutCardInput(args));
+              openShareCard(model, ev && ev.currentTarget);
+            },
+          }));
+      }
+    }
+
     var reviewNodes = [
       mascot('happy', null, C.pulsoSummary(pulsoContext()), 'revisao'),
       h('div', { class: 'view-head mt-12' },
         h('h1', { class: 'view-title', text: 'Confira o envio' }),
         h('p', { class: 'view-sub', text: 'Confira os dados abaixo antes de enviar.' })),
-      facts, map, list, meter, raw,
+      facts, map, shareWorkoutWrap, list, meter, raw,
     ].filter(function (node) { return !!node; });
     els.review.replaceChildren.apply(els.review, reviewNodes);
     var reviewOrb = els.review.querySelector ? els.review.querySelector('.mascot-scene .shape') : null;
@@ -5878,6 +5899,70 @@
     return Promise.resolve({ ok: true, stale: false });
   }
 
+  function getDisplayName() {
+    if (S.profile && typeof S.profile.displayName === 'string' && S.profile.displayName.trim()) {
+      return S.profile.displayName.trim();
+    }
+    if (S.catalog && typeof S.catalog.client === 'string' && S.catalog.client.trim()) {
+      return S.catalog.client.trim();
+    }
+    return '';
+  }
+
+  function setShareMascot(mood, text) {
+    if (!text) return;
+    if (rest.active || rest.alertActive) return;
+    if (isStrollActive() || isVoiceActive()) return;
+    var alias = { celebrate: 'happy', proud: 'happy', focus: 'focused', acknowledge: 'idle' };
+    var mapped = alias[mood] || mood || 'happy';
+    var validStates = (Avatar && Array.isArray(Avatar.STATES))
+      ? Avatar.STATES
+      : ['idle', 'focused', 'happy', 'alert', 'thinking'];
+    var safeMood = validStates.indexOf(mapped) >= 0 ? mapped : 'happy';
+    say(safeMood, text);
+    if (mood === 'celebrate' && Avatar && typeof Avatar.pulse === 'function') {
+      try { Avatar.pulse('celebrate'); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function openShareCard(model, triggerEl) {
+    if (!ShareCard || typeof ShareCard.openShareModal !== 'function') return null;
+    return ShareCard.openShareModal(model, {
+      triggerEl: triggerEl || null,
+      setMascot: setShareMascot,
+    });
+  }
+
+  function extractWorkoutCardInput(args) {
+    var a = args && typeof args === 'object' ? args : {};
+    var exList = Array.isArray(a.exercises) ? a.exercises : [];
+    var validSets = 0;
+    var itemsForGroups = [];
+    exList.forEach(function (ex) {
+      if (!ex || typeof ex !== 'object') return;
+      var cnt = Array.isArray(ex.work) ? ex.work.length : 0;
+      validSets += cnt;
+      if (cnt > 0 && ex.name) itemsForGroups.push({ name: ex.name, sets: cnt });
+    });
+    var groups = [];
+    if (S.catalog && C && typeof C.muscleEntries === 'function') {
+      var entries = C.muscleEntries(S.catalog, itemsForGroups, false);
+      entries.forEach(function (entry) {
+        if (entry && entry.group) groups.push(entry.group);
+      });
+    }
+    return {
+      session: a.session || '',
+      date: a.date || (S.catalog && S.catalog.today) || '',
+      complete: a.complete !== false,
+      muscleGroups: groups,
+      validSets: validSets,
+      exercisesCount: exList.length,
+      handle: account || '',
+      displayName: getDisplayName(),
+    };
+  }
+
   var phase6 = null;
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
     ? window.ShapePhase5UI.create({
@@ -5887,6 +5972,7 @@
       S: S,
       hasFeature: hasFeature,
       getAccount: function () { return account; },
+      getDisplayName: getDisplayName,
       getSessionGen: function () { return sessionGen; },
       getPhase6: function () { return phase6; },
       standaloneRequest: standaloneRequest,
@@ -5896,6 +5982,7 @@
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
       say: say,
+      openShareCard: openShareCard,
       reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
       invalidateNutritionCatalog: invalidateNutritionCatalog,
     })
@@ -5909,6 +5996,7 @@
       S: S,
       hasFeature: hasFeature,
       getAccount: function () { return account; },
+      getDisplayName: getDisplayName,
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
       standAuthFailure: standAuthFailure,
@@ -5917,6 +6005,7 @@
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
       say: say,
+      openShareCard: openShareCard,
       setMascot: function (mood, text, opts) {
         if (!text) return;
         if (rest.active || rest.alertActive) return;
@@ -6013,6 +6102,7 @@
     clearStandaloneProfile();
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
+    if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -6184,6 +6274,7 @@
       clearStandaloneProfile();
       if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
+    if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
       lastSaved = null;
@@ -6528,6 +6619,19 @@
         h('div', { class: 'standalone-undo-confirm-actions' }, confirmBtn, cancelBtn)));
     }
     controls.appendChild(backBtn);
+    if (lastSaved.status === 'saved' && ShareCard && typeof ShareCard.openShareModal === 'function' && lastSaved.cardInput) {
+      var savedCardInput = lastSaved.cardInput;
+      controls.appendChild(h('button', {
+        type: 'button',
+        id: 'btn-share-workout-card',
+        class: 'btn-soft sc-entry-btn',
+        text: 'Compartilhar card',
+        onclick: function (ev) {
+          var model = ShareCard.buildWorkoutCardModel(savedCardInput);
+          openShareCard(model, ev && ev.currentTarget);
+        },
+      }));
+    }
     if (canUndo) {
       undoBtn = h('button', {
         type: 'button',
@@ -6568,7 +6672,16 @@
     S.screen = 'result';
     if (status === 'saved' || status === 'undone') {
       clearExerciseHistoryCache();
-      lastSaved = { id: entry.id, owner: owner, status: status, error: '', removed: removed };
+      var savedCardInput = null;
+      if (status === 'saved' && entry && typeof entry.json === 'string') {
+        try {
+          var parsedEntry = JSON.parse(entry.json);
+          if (parsedEntry && parsedEntry.args) {
+            savedCardInput = extractWorkoutCardInput(parsedEntry.args);
+          }
+        } catch (e) { /* ignore malformed entry */ }
+      }
+      lastSaved = { id: entry.id, owner: owner, status: status, error: '', removed: removed, cardInput: savedCardInput };
       renderStandaloneSavedResult();
       refreshStandaloneCatalog(owner);
       if (removed) resumeQueue(false);

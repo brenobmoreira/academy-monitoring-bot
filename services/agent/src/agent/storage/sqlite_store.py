@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import hmac
 import json
 import math
@@ -31,13 +32,30 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
 LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
+
+LEAGUE_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+LEAGUE_INVITE_LEN = 8
+LEAGUE_MAX_PER_USER = 10
+LEAGUE_MAX_MEMBERS = 30
+LEAGUE_JOIN_WINDOW = 60
+LEAGUE_JOIN_LIMIT = 10
+LEAGUE_SEASON_RULES: dict[str, int] = {
+    "workoutDay": 30,
+    "nutritionDay": 15,
+    "proteinBonus": 5,
+    "proteinBonusPct": 85,
+    "waterDay": 10,
+    "waterBonus": 5,
+    "streak7Days": 20,
+    "personalPr": 25,
+}
 
 MUSCLE_GROUPS: tuple[str, ...] = (
     "Peito",
@@ -757,6 +775,31 @@ class SqliteShapeStore:
                 uf_cols = {row["name"] for row in db.execute("PRAGMA table_info(user_foods)").fetchall()}
                 if "fiber_g" not in uf_cols:
                     db.execute("ALTER TABLE user_foods ADD COLUMN fiber_g REAL NOT NULL DEFAULT 0")
+            if version < 3:
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS leagues (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        invite_code TEXT NOT NULL UNIQUE,
+                        owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS league_members (
+                        league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+                        joined_at INTEGER NOT NULL,
+                        PRIMARY KEY (league_id, user_id)
+                    )
+                    """
+                )
+                db.execute("CREATE INDEX IF NOT EXISTS idx_league_members_user ON league_members(user_id)")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -3212,6 +3255,579 @@ class SqliteShapeStore:
                 (favorite_id, user_id),
             )
             return cur.rowcount > 0
+
+    # ---- Closed Friends Leagues & Monthly Seasons (Phase 6) ------------------------------------
+
+    @staticmethod
+    def _generate_unique_invite_code(db: sqlite3.Connection) -> str:
+        for _ in range(32):
+            code = "".join(secrets.choice(LEAGUE_INVITE_ALPHABET) for _ in range(LEAGUE_INVITE_LEN))
+            exists = db.execute("SELECT 1 FROM leagues WHERE invite_code = ?", (code,)).fetchone()
+            if exists is None:
+                return code
+        raise RuntimeError("failed to generate unique league invite code")
+
+    @staticmethod
+    def _month_bounds(month_str: str) -> tuple[str, str]:
+        year = int(month_str[:4])
+        month_num = int(month_str[5:7])
+        last_day = calendar.monthrange(year, month_num)[1]
+        return f"{year:04d}-{month_num:02d}-01", f"{year:04d}-{month_num:02d}-{last_day:02d}"
+
+    @staticmethod
+    def _compute_member_season_score(
+        db: sqlite3.Connection,
+        user_id: str,
+        month_start: str,
+        month_end: str,
+    ) -> dict[str, Any]:
+        # 1. Active goals effective up to month_end (newest start_date first)
+        goal_rows = db.execute(
+            """
+            SELECT start_date, protein_g, water_l
+            FROM user_goals
+            WHERE user_id = ? AND start_date <= ?
+            ORDER BY start_date DESC, created_at DESC, rowid DESC
+            """,
+            (user_id, month_end),
+        ).fetchall()
+
+        def _active_goal_on(d_str: str) -> tuple[float | None, float | None]:
+            for g in goal_rows:
+                if g["start_date"] <= d_str:
+                    p = float(g["protein_g"]) if g["protein_g"] is not None else None
+                    w = float(g["water_l"]) if g["water_l"] is not None else None
+                    return p, w
+            return None, None
+
+        # 2. Workouts: +30 per distinct day in month with active workout_log
+        workout_dates = {
+            str(r["workout_date"])
+            for r in db.execute(
+                """
+                SELECT DISTINCT workout_date
+                FROM workout_logs
+                WHERE user_id = ?
+                  AND undone_at IS NULL
+                  AND workout_date >= ?
+                  AND workout_date <= ?
+                """,
+                (user_id, month_start, month_end),
+            ).fetchall()
+        }
+        workouts_count = len(workout_dates)
+        workout_pts = workouts_count * LEAGUE_SEASON_RULES["workoutDay"]
+
+        # 3. Nutrition: +15 per distinct meal day + 5 bonus if protein_g >= 85% of active goal
+        meal_dates: set[str] = set()
+        nutrition_pts = 0
+        for r in db.execute(
+            """
+            SELECT meal_date, COALESCE(SUM(protein_g), 0) AS protein_g
+            FROM meal_logs
+            WHERE user_id = ?
+              AND meal_date >= ?
+              AND meal_date <= ?
+            GROUP BY meal_date
+            """,
+            (user_id, month_start, month_end),
+        ).fetchall():
+            d_str = str(r["meal_date"])
+            meal_dates.add(d_str)
+            nutrition_pts += LEAGUE_SEASON_RULES["nutritionDay"]
+            goal_protein, _ = _active_goal_on(d_str)
+            if (
+                goal_protein is not None
+                and goal_protein > 0
+                and float(r["protein_g"]) + 1e-9 >= goal_protein * 0.85
+            ):
+                nutrition_pts += LEAGUE_SEASON_RULES["proteinBonus"]
+
+        # 4. Hydration: +10 per distinct day with water > 0 (set/delta) + 5 bonus if >= 100% goal
+        water_by_date: dict[str, float] = {}
+        for r in db.execute(
+            """
+            SELECT log_date, mode, amount_l
+            FROM water_logs
+            WHERE user_id = ?
+              AND log_date >= ?
+              AND log_date <= ?
+            ORDER BY log_date ASC, created_at ASC, rowid ASC
+            """,
+            (user_id, month_start, month_end),
+        ).fetchall():
+            d_str = str(r["log_date"])
+            if r["mode"] == "set":
+                water_by_date[d_str] = float(r["amount_l"])
+            else:
+                water_by_date[d_str] = water_by_date.get(d_str, 0.0) + float(r["amount_l"])
+
+        positive_water_dates: set[str] = set()
+        water_pts = 0
+        for d_str, total_l in water_by_date.items():
+            if total_l > 0:
+                positive_water_dates.add(d_str)
+                water_pts += LEAGUE_SEASON_RULES["waterDay"]
+                _, goal_water = _active_goal_on(d_str)
+                if goal_water is not None and goal_water > 0 and total_l + 1e-9 >= goal_water:
+                    water_pts += LEAGUE_SEASON_RULES["waterBonus"]
+
+        # 5. Streaks within the month: contiguous active days -> (run_len // 7) * 20
+        active_dates = workout_dates | meal_dates | positive_water_dates
+        active_days = len(active_dates)
+        streak_pts = 0
+        if active_dates:
+            ordinals = sorted(date.fromisoformat(d).toordinal() for d in active_dates)
+            run_len = 1
+            for idx in range(1, len(ordinals)):
+                if ordinals[idx] == ordinals[idx - 1] + 1:
+                    run_len += 1
+                else:
+                    streak_pts += (run_len // 7) * LEAGUE_SEASON_RULES["streak7Days"]
+                    run_len = 1
+            streak_pts += (run_len // 7) * LEAGUE_SEASON_RULES["streak7Days"]
+
+        # 6. Personal PRs: +25 per distinct exercise_norm (max 1x/exercise/month, active logs, e1rm > 0)
+        prior_max_by_norm: dict[str, float] = {
+            str(r["exercise_norm"]): float(r["prior_max"])
+            for r in db.execute(
+                """
+                SELECT we.exercise_norm, MAX(we.best_e1rm) AS prior_max
+                FROM workout_exercises we
+                JOIN workout_logs wl ON wl.id = we.workout_log_id
+                WHERE wl.user_id = ?
+                  AND wl.undone_at IS NULL
+                  AND wl.workout_date < ?
+                  AND we.best_e1rm IS NOT NULL
+                  AND we.best_e1rm > 0
+                GROUP BY we.exercise_norm
+                """,
+                (user_id, month_start),
+            ).fetchall()
+        }
+
+        month_sessions_by_norm: dict[str, list[float]] = {}
+        for r in db.execute(
+            """
+            SELECT we.exercise_norm, wl.id AS log_id, wl.workout_date,
+                   MAX(we.best_e1rm) AS session_e1rm
+            FROM workout_exercises we
+            JOIN workout_logs wl ON wl.id = we.workout_log_id
+            WHERE wl.user_id = ?
+              AND wl.undone_at IS NULL
+              AND wl.workout_date >= ?
+              AND wl.workout_date <= ?
+              AND we.best_e1rm IS NOT NULL
+              AND we.best_e1rm > 0
+            GROUP BY we.exercise_norm, wl.id
+            ORDER BY wl.workout_date ASC, wl.id ASC
+            """,
+            (user_id, month_start, month_end),
+        ).fetchall():
+            month_sessions_by_norm.setdefault(str(r["exercise_norm"]), []).append(float(r["session_e1rm"]))
+
+        pr_count = 0
+        for norm, session_e1rms in month_sessions_by_norm.items():
+            if norm in prior_max_by_norm:
+                if max(session_e1rms) > prior_max_by_norm[norm]:
+                    pr_count += 1
+            elif len(session_e1rms) >= 2:
+                first_e1rm = session_e1rms[0]
+                if any(val > first_e1rm for val in session_e1rms[1:]):
+                    pr_count += 1
+        pr_pts = pr_count * LEAGUE_SEASON_RULES["personalPr"]
+
+        total_points = workout_pts + nutrition_pts + water_pts + streak_pts + pr_pts
+        return {
+            "totalPoints": total_points,
+            "breakdown": {
+                "workouts": workout_pts,
+                "nutrition": nutrition_pts,
+                "water": water_pts,
+                "streaks": streak_pts,
+                "prs": pr_pts,
+            },
+            "workoutsCount": workouts_count,
+            "activeDays": active_days,
+            "prCount": pr_count,
+        }
+
+    def _build_league_leaderboard(
+        self,
+        db: sqlite3.Connection,
+        league_id: str,
+        viewer_user_id: str,
+        month_start: str,
+        month_end: str,
+    ) -> list[dict[str, Any]]:
+        members = db.execute(
+            """
+            SELECT lm.user_id, lm.role, lm.joined_at, u.slug, u.display_name
+            FROM league_members lm
+            JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND u.is_active = 1
+            ORDER BY lm.joined_at ASC, u.slug ASC
+            """,
+            (league_id,),
+        ).fetchall()
+
+        scored: list[tuple[tuple[int, int, int, int, int, str], dict[str, Any]]] = []
+        for m in members:
+            score = self._compute_member_season_score(db, str(m["user_id"]), month_start, month_end)
+            sort_key = (
+                -int(score["totalPoints"]),
+                -int(score["activeDays"]),
+                -int(score["workoutsCount"]),
+                -int(score["prCount"]),
+                int(m["joined_at"]),
+                str(m["slug"]),
+            )
+            entry = {
+                "rank": 0,
+                "displayName": str(m["display_name"]),
+                "slug": str(m["slug"]),
+                "isMe": str(m["user_id"]) == viewer_user_id,
+                "role": str(m["role"]),
+                "totalPoints": int(score["totalPoints"]),
+                "breakdown": score["breakdown"],
+                "workoutsCount": int(score["workoutsCount"]),
+                "activeDays": int(score["activeDays"]),
+                "prCount": int(score["prCount"]),
+            }
+            scored.append((sort_key, entry))
+
+        scored.sort(key=lambda item: item[0])
+        leaderboard: list[dict[str, Any]] = []
+        prev_perf: tuple[int, int, int, int] | None = None
+        current_rank = 0
+        for idx, (_key, entry) in enumerate(scored):
+            perf = (
+                entry["totalPoints"],
+                entry["activeDays"],
+                entry["workoutsCount"],
+                entry["prCount"],
+            )
+            if perf != prev_perf:
+                current_rank = idx + 1
+                prev_perf = perf
+            entry["rank"] = current_rank
+            leaderboard.append(entry)
+        return leaderboard
+
+    def list_leagues(
+        self,
+        user_id: str,
+        *,
+        month: str | None = None,
+        today: date | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            month_str = month or _today_for_tz(user["timezone"], today).strftime("%Y-%m")
+            month_start, month_end = self._month_bounds(month_str)
+
+            rows = db.execute(
+                """
+                SELECT l.id, l.name, l.invite_code, lm.role, lm.joined_at
+                FROM league_members lm
+                JOIN leagues l ON l.id = lm.league_id
+                WHERE lm.user_id = ?
+                ORDER BY lm.joined_at ASC, l.created_at ASC, l.id ASC
+                """,
+                (user_id,),
+            ).fetchall()
+
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                lid = str(r["id"])
+                board = self._build_league_leaderboard(db, lid, user_id, month_start, month_end)
+                me = next((item for item in board if item["isMe"]), None)
+                leader_pts = board[0]["totalPoints"] if board else 0
+                result.append(
+                    {
+                        "id": lid,
+                        "name": str(r["name"]),
+                        "inviteCode": str(r["invite_code"]),
+                        "role": str(r["role"]),
+                        "memberCount": len(board),
+                        "month": month_str,
+                        "myRank": me["rank"] if me is not None else None,
+                        "myPoints": me["totalPoints"] if me is not None else 0,
+                        "leaderPoints": leader_pts,
+                    }
+                )
+            return result
+
+    def create_league(
+        self,
+        user_id: str,
+        name: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        ts = int(time.time()) if now is None else now
+        clean_name = name.strip()
+        with self.connect(write=True) as db:
+            current_count = db.execute(
+                "SELECT COUNT(*) FROM league_members WHERE user_id = ?", (user_id,)
+            ).fetchone()[0]
+            if current_count >= LEAGUE_MAX_PER_USER:
+                return "user_limit", None
+            league_id = uuid.uuid4().hex
+            invite_code = self._generate_unique_invite_code(db)
+            db.execute(
+                """
+                INSERT INTO leagues (id, name, invite_code, owner_user_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (league_id, clean_name, invite_code, user_id, ts, ts),
+            )
+            db.execute(
+                """
+                INSERT INTO league_members (league_id, user_id, role, joined_at)
+                VALUES (?, ?, 'owner', ?)
+                """,
+                (league_id, user_id, ts),
+            )
+            return (
+                "created",
+                {
+                    "id": league_id,
+                    "name": clean_name,
+                    "inviteCode": invite_code,
+                    "role": "owner",
+                    "memberCount": 1,
+                    "createdAt": ts,
+                },
+            )
+
+    def join_league(
+        self,
+        user_id: str,
+        invite_code: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        ts = int(time.time()) if now is None else now
+        scope = f"league_join:{user_id}"
+        cutoff = ts - LEAGUE_JOIN_WINDOW
+        with self.connect(write=True) as db:
+            db.execute(
+                "DELETE FROM login_attempts WHERE scope_key = ? AND attempted_at <= ?",
+                (scope, cutoff),
+            )
+            attempts = db.execute(
+                "SELECT COUNT(*) FROM login_attempts WHERE scope_key = ?", (scope,)
+            ).fetchone()[0]
+            if attempts >= LEAGUE_JOIN_LIMIT:
+                return "rate_limited", None
+
+            league = db.execute(
+                "SELECT id, name, invite_code, created_at FROM leagues WHERE invite_code = ?",
+                (invite_code,),
+            ).fetchone()
+            if league is None:
+                db.execute(
+                    "INSERT INTO login_attempts (scope_key, attempted_at) VALUES (?, ?)",
+                    (scope, ts),
+                )
+                return "not_found", None
+
+            league_id = str(league["id"])
+            existing = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            if existing is not None:
+                member_count = db.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM league_members lm
+                    JOIN users u ON u.id = lm.user_id
+                    WHERE lm.league_id = ? AND u.is_active = 1
+                    """,
+                    (league_id,),
+                ).fetchone()[0]
+                return (
+                    "already_member",
+                    {
+                        "id": league_id,
+                        "name": str(league["name"]),
+                        "inviteCode": str(league["invite_code"]),
+                        "role": str(existing["role"]),
+                        "memberCount": int(member_count),
+                        "createdAt": int(league["created_at"]),
+                    },
+                )
+
+            total_members = db.execute(
+                "SELECT COUNT(*) FROM league_members WHERE league_id = ?", (league_id,)
+            ).fetchone()[0]
+            if total_members >= LEAGUE_MAX_MEMBERS:
+                return "league_full", None
+
+            user_leagues = db.execute(
+                "SELECT COUNT(*) FROM league_members WHERE user_id = ?", (user_id,)
+            ).fetchone()[0]
+            if user_leagues >= LEAGUE_MAX_PER_USER:
+                return "user_limit", None
+
+            db.execute(
+                """
+                INSERT INTO league_members (league_id, user_id, role, joined_at)
+                VALUES (?, ?, 'member', ?)
+                """,
+                (league_id, user_id, ts),
+            )
+            member_count = db.execute(
+                """
+                SELECT COUNT(*)
+                FROM league_members lm
+                JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.is_active = 1
+                """,
+                (league_id,),
+            ).fetchone()[0]
+            return (
+                "joined",
+                {
+                    "id": league_id,
+                    "name": str(league["name"]),
+                    "inviteCode": str(league["invite_code"]),
+                    "role": "member",
+                    "memberCount": int(member_count),
+                    "createdAt": int(league["created_at"]),
+                },
+            )
+
+    def get_league_detail(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        month: str | None = None,
+        today: date | None = None,
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            row = db.execute(
+                """
+                SELECT l.id, l.name, l.invite_code, l.created_at, lm.role
+                FROM league_members lm
+                JOIN leagues l ON l.id = lm.league_id
+                WHERE lm.league_id = ? AND lm.user_id = ?
+                """,
+                (league_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+
+            month_str = month or _today_for_tz(user["timezone"], today).strftime("%Y-%m")
+            month_start, month_end = self._month_bounds(month_str)
+            leaderboard = self._build_league_leaderboard(db, league_id, user_id, month_start, month_end)
+            return {
+                "league": {
+                    "id": str(row["id"]),
+                    "name": str(row["name"]),
+                    "inviteCode": str(row["invite_code"]),
+                    "role": str(row["role"]),
+                    "memberCount": len(leaderboard),
+                    "createdAt": int(row["created_at"]),
+                },
+                "season": {
+                    "month": month_str,
+                    "startDate": month_start,
+                    "endDate": month_end,
+                    "rules": dict(LEAGUE_SEASON_RULES),
+                },
+                "leaderboard": leaderboard,
+            }
+
+    def leave_league(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            membership = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            if membership is None:
+                return "not_found", None
+
+            db.execute(
+                "DELETE FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            )
+            next_member = db.execute(
+                """
+                SELECT user_id FROM league_members
+                WHERE league_id = ?
+                ORDER BY joined_at ASC, user_id ASC
+                LIMIT 1
+                """,
+                (league_id,),
+            ).fetchone()
+            if next_member is None:
+                db.execute("DELETE FROM leagues WHERE id = ?", (league_id,))
+                return "left", {"ok": True, "leagueDeleted": True}
+
+            if str(membership["role"]) == "owner":
+                next_owner_id = str(next_member["user_id"])
+                db.execute(
+                    "UPDATE league_members SET role = 'owner' WHERE league_id = ? AND user_id = ?",
+                    (league_id, next_owner_id),
+                )
+                db.execute(
+                    "UPDATE leagues SET owner_user_id = ?, updated_at = ? WHERE id = ?",
+                    (next_owner_id, ts, league_id),
+                )
+            return "left", {"ok": True, "leagueDeleted": False}
+
+    def rotate_league_code(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[str, str | None]:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            membership = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            if membership is None:
+                return "not_found", None
+            if str(membership["role"]) != "owner":
+                return "forbidden", None
+            new_code = self._generate_unique_invite_code(db)
+            db.execute(
+                "UPDATE leagues SET invite_code = ?, updated_at = ? WHERE id = ?",
+                (new_code, ts, league_id),
+            )
+            return "rotated", new_code
+
+    def delete_league(self, user_id: str, league_id: str) -> str:
+        with self.connect(write=True) as db:
+            membership = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            if membership is None:
+                return "not_found"
+            if str(membership["role"]) != "owner":
+                return "forbidden"
+            db.execute("DELETE FROM leagues WHERE id = ?", (league_id,))
+            return "deleted"
 
     # ---- Catalog / Plan / Food / Check-in helpers (used by import CLI & tests) -----------------
 

@@ -13,7 +13,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from agent import workout_asgi
-from agent.storage.sqlite_store import FoodValidationError, SqliteShapeStore
+from agent.storage.sqlite_store import SCHEMA_VERSION, FoodValidationError, SqliteShapeStore
 
 ORIGIN = "https://shape.example.test"
 PEPPER = "phase5-product-api-test-pepper-0123456789"
@@ -65,6 +65,8 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "progress": True,
                 "checkins": True,
                 "customFoods": True,
+                "planTemplates": True,
+                "leagues": True,
             },
         }
 
@@ -89,6 +91,8 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "progress": False,
                 "checkins": False,
                 "customFoods": False,
+                "planTemplates": False,
+                "leagues": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}
@@ -756,10 +760,10 @@ def test_sqlite_v1_to_v2_schema_migration_preserves_data(tmp_path: Path) -> None
     conn.commit()
     conn.close()
 
-    # Open with SqliteShapeStore -> upgrades v1 -> v2 seamlessly without losing data
+    # Open with SqliteShapeStore -> upgrades v1 -> latest schema seamlessly without losing data
     store = SqliteShapeStore(db_path, PEPPER)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
     plan = store.get_plan("u1")
     assert plan["plan"]["name"] == "Plano v1"
@@ -872,9 +876,9 @@ def test_sqlite_v1_to_v2_migration_runs_inside_atomic_transaction(
     store = SqliteShapeStore(db_path, PEPPER)
     assert any(sql.startswith("ALTER TABLE plan_exercises") and in_tx for sql, in_tx in observed)
     assert any(sql.startswith("ALTER TABLE user_foods") and in_tx for sql, in_tx in observed)
-    assert any(sql == "PRAGMA user_version = 2" and in_tx for sql, in_tx in observed)
+    assert any(sql == f"PRAGMA user_version = {SCHEMA_VERSION}" and in_tx for sql, in_tx in observed)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_plan_roundtrip_preserves_imported_textual_prescription(

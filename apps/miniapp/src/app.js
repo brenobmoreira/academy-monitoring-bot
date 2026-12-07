@@ -1901,6 +1901,14 @@
     }
   }
 
+  var sheetDragDetach = null;
+  function detachSheetDrag() {
+    if (typeof sheetDragDetach === 'function') {
+      try { sheetDragDetach(); } catch (e) { /* ignore */ }
+      sheetDragDetach = null;
+    }
+  }
+
   function openSheet(title, content, focusEl) {
     userInteractedSinceBoot = true;
     strollStop(true);
@@ -1908,14 +1916,17 @@
     if (!S.sheetOpen) sheetOpener = document.activeElement || null;
     clearTimeout(sheetFocusTimer);
     sheetFocusTimer = null;
+    detachSheetDrag();
+    var gripEl = h('div', { class: 'sheet-grip', 'aria-hidden': 'true' });
     var titleEl = h('h2', { class: 'sheet-title', id: 'sheet-title', tabindex: '-1', text: title });
-    els.sheet.replaceChildren(h('div', { class: 'sheet-grip', 'aria-hidden': 'true' }), titleEl, content);
+    els.sheet.replaceChildren(gripEl, titleEl, content);
     cancelReview();
     motion('keep', els.sheet); // reopened while it was still sliding out
     motion('keep', els.backdrop);
     els.sheet.hidden = false;
     els.backdrop.hidden = false;
     S.sheetOpen = true;
+    sheetDragDetach = motion('attachSheetDrag', els.sheet, gripEl, closeSheet);
     document.removeEventListener('keydown', onSheetKeydown);
     document.addEventListener('keydown', onSheetKeydown);
     updateBack();
@@ -1933,6 +1944,7 @@
     resetExerciseHistoryState();
     clearTimeout(sheetFocusTimer);
     sheetFocusTimer = null;
+    detachSheetDrag();
     document.removeEventListener('keydown', onSheetKeydown);
     [els.sheet, els.backdrop].forEach(function (el) {
       if (el.hidden) return;
@@ -5323,6 +5335,7 @@
       showForm();
       haptic('success');
       say('happy', kind === 'water' ? 'Água salva na planilha!' : 'Refeição salva na planilha!');
+      motion('toast', kind === 'water' ? 'Água registrada!' : 'Refeição salva!');
       ensureStandaloneNutrition(true, true);
     }).catch(function (err) {
       if (owner !== account) return;
@@ -6121,6 +6134,8 @@
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+    detachSheetDrag();
+    motion('clearToasts');
     // Discard all DOM and in-memory UI belonging to the old account.
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
@@ -6701,6 +6716,7 @@
       }
       lastSaved = { id: entry.id, owner: owner, status: status, error: '', removed: removed, cardInput: savedCardInput };
       renderStandaloneSavedResult();
+      if (status === 'saved') motion('toast', 'Treino salvo!');
       refreshStandaloneCatalog(owner);
       if (removed) resumeQueue(false);
       return;

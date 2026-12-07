@@ -299,6 +299,16 @@
       }
     }
 
+    function flashCopiedBtn(btn) {
+      var M = root.ShapeMotion;
+      if (btn && M && typeof M.flashCopied === 'function') M.flashCopied(btn);
+    }
+
+    function showToast(text, opts) {
+      var M = root.ShapeMotion;
+      if (M && typeof M.toast === 'function') M.toast(text, opts);
+    }
+
     function announceLeagueDetail(detail) {
       if (!detail || S.screen !== 'leagues') return;
       var season = detail.season || null;
@@ -760,6 +770,11 @@
           if (!isSameDetailView(gen, owner, lid, viewSeq) || S.screen !== 'leagues') return;
           leaguesState.copyFeedback = '✓ Código copiado';
           renderLeagues();
+          var copyBtn = els.view && typeof els.view.querySelector === 'function'
+            ? els.view.querySelector('#p6-copy-code')
+            : null;
+          flashCopiedBtn(copyBtn);
+          showToast('Código copiado!');
           speakMascot('happy', 'Código copiado! Chama a turma pra temporada.', 'leagues');
         }, function () {
           if (!isSameDetailView(gen, owner, lid, viewSeq) || S.screen !== 'leagues') return;
@@ -1562,7 +1577,7 @@
       }, 0);
     }
 
-    function copyAiText(text, successMsg) {
+    function copyAiText(text, successMsg, triggerBtn) {
       var owner = ctx.getAccount();
       var gen = currentGen();
       var visit = aiConnectState.visitSeq;
@@ -1570,7 +1585,7 @@
       var seq = aiCopySeq;
       var fallbackMsg = 'Não foi possível copiar automaticamente. Selecione e copie o texto acima.';
 
-      function applyCopyFeedback(msg) {
+      function applyCopyFeedback(msg, copied) {
         if (!isCurrentSession(gen, owner) || aiConnectState.visitSeq !== visit || S.screen !== 'profile') return;
         if (seq !== aiCopySeq) return;
         aiConnectState.copyFeedback = msg;
@@ -1585,17 +1600,21 @@
             else statusEl.setAttribute('hidden', '');
           }
         }
+        if (copied) {
+          flashCopiedBtn(triggerBtn);
+          showToast(msg);
+        }
       }
 
       var clip = root.navigator && root.navigator.clipboard;
       if (clip && typeof clip.writeText === 'function') {
         clip.writeText(text).then(function () {
-          applyCopyFeedback(successMsg);
+          applyCopyFeedback(successMsg, true);
         }, function () {
-          applyCopyFeedback(fallbackMsg);
+          applyCopyFeedback(fallbackMsg, false);
         });
       } else {
-        applyCopyFeedback(fallbackMsg);
+        applyCopyFeedback(fallbackMsg, false);
       }
     }
 
@@ -1724,6 +1743,7 @@
         aiConnectState.notice = '';
         aiConnectState.pendingFocusId = rawToken ? 'p6-ai-copy-secret' : 'p6-ai-new-btn';
         rerenderProfile();
+        showToast('Chave gerada!');
         speakMascot('happy', 'Chave gerada! Copie agora — ela só aparece uma vez.', 'profile');
       });
     }
@@ -1769,6 +1789,7 @@
         aiConnectState.notice = 'Chave revogada.';
         aiConnectState.pendingFocusId = 'p6-ai-new-btn';
         rerenderProfile();
+        showToast('Chave revogada.');
         speakMascot('acknowledge', 'Chave revogada. O acesso dessa IA foi encerrado.', 'profile');
       });
     }
@@ -1796,7 +1817,7 @@
           id: 'p6-ai-copy-url',
           class: 'btn-soft p6-ai-btn',
           text: 'Copiar URL',
-          onclick: function () { copyAiText(endpoint, 'URL do endpoint MCP copiada.'); },
+          onclick: function (ev) { copyAiText(endpoint, 'URL do endpoint MCP copiada.', ev && ev.currentTarget); },
         }));
 
       var secretBanner = null;
@@ -1814,15 +1835,15 @@
               id: 'p6-ai-copy-secret',
               class: 'btn-primary p6-ai-btn',
               text: 'Copiar chave',
-              onclick: function () { copyAiText(secretVal, 'Chave copiada para a área de transferência.'); },
+              onclick: function (ev) { copyAiText(secretVal, 'Chave copiada para a área de transferência.', ev && ev.currentTarget); },
             }),
             h('button', {
               type: 'button',
               id: 'p6-ai-copy-config',
               class: 'btn-soft p6-ai-btn',
               text: 'Copiar config MCP',
-              onclick: function () {
-                copyAiText(buildMcpConfigSnippet(secretVal), 'Configuração MCP copiada.');
+              onclick: function (ev) {
+                copyAiText(buildMcpConfigSnippet(secretVal), 'Configuração MCP copiada.', ev && ev.currentTarget);
               },
             }),
             h('button', {
@@ -1870,35 +1891,40 @@
             aiConnectState.createError = '';
           },
         });
+        var scopeReadBtn = h('button', {
+          type: 'button',
+          id: 'p6-ai-scope-read',
+          class: 'p6-ai-scope-pill',
+          'aria-pressed': String(aiConnectState.formScope !== 'read_write'),
+          disabled: aiConnectState.createBusy,
+          text: 'Só leitura',
+          onclick: function () {
+            aiConnectState.formScope = 'read';
+            scopeReadBtn.setAttribute('aria-pressed', 'true');
+            scopeWriteBtn.setAttribute('aria-pressed', 'false');
+            scopeGroup.setAttribute('data-active-idx', '0');
+          },
+        });
+        var scopeWriteBtn = h('button', {
+          type: 'button',
+          id: 'p6-ai-scope-write',
+          class: 'p6-ai-scope-pill',
+          'aria-pressed': String(aiConnectState.formScope === 'read_write'),
+          disabled: aiConnectState.createBusy,
+          text: 'Leitura e escrita',
+          onclick: function () {
+            aiConnectState.formScope = 'read_write';
+            scopeReadBtn.setAttribute('aria-pressed', 'false');
+            scopeWriteBtn.setAttribute('aria-pressed', 'true');
+            scopeGroup.setAttribute('data-active-idx', '1');
+          },
+        });
         var scopeGroup = h('div', {
           class: 'p6-ai-scope-group',
           role: 'group',
           'aria-label': 'Permissão da chave',
-        },
-          h('button', {
-            type: 'button',
-            id: 'p6-ai-scope-read',
-            class: 'p6-ai-scope-pill',
-            'aria-pressed': String(aiConnectState.formScope !== 'read_write'),
-            disabled: aiConnectState.createBusy,
-            text: 'Só leitura',
-            onclick: function () {
-              aiConnectState.formScope = 'read';
-              rerenderProfile();
-            },
-          }),
-          h('button', {
-            type: 'button',
-            id: 'p6-ai-scope-write',
-            class: 'p6-ai-scope-pill',
-            'aria-pressed': String(aiConnectState.formScope === 'read_write'),
-            disabled: aiConnectState.createBusy,
-            text: 'Leitura e escrita',
-            onclick: function () {
-              aiConnectState.formScope = 'read_write';
-              rerenderProfile();
-            },
-          }));
+          'data-active-idx': aiConnectState.formScope === 'read_write' ? '1' : '0',
+        }, scopeReadBtn, scopeWriteBtn);
         formOrTrigger = h('form', {
           class: 'p6-ai-form',
           id: 'p6-ai-form',

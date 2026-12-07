@@ -247,6 +247,12 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+:root[data-motion="off"] *,
+:root[data-motion="off"] *::before,
+:root[data-motion="off"] *::after {
+  animation: none !important;
+  transition: none !important;
+}
 
 /* Tabs + dates ---------------------------------------------------------------------------- */
 
@@ -743,10 +749,10 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
   background: var(--surface);
   box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.2);
-  animation: sheet-up 0.24s cubic-bezier(0.2, 0.9, 0.3, 1);
+  animation: sheet-up 240ms var(--ease-drawer);
 }
 @keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
-.sheet-grip { width: 40px; height: 5px; margin: 0 auto 10px; border-radius: 3px; background: var(--fill-strong); }
+.sheet-grip { width: 40px; height: 5px; margin: 0 auto 10px; border-radius: 3px; background: var(--fill-strong); touch-action: none; cursor: grab; }
 .sheet-title { margin: 0 0 10px; font-size: 19px; font-weight: 750; }
 .sheet .results { overflow-y: auto; flex: 1; margin-top: 8px; }
 .sheet .result { border-bottom: 1px solid var(--line); border-radius: 0; min-height: 52px; }
@@ -3002,31 +3008,63 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   inset: 0;
   z-index: 90;
   background: var(--backdrop);
+  animation: backdrop-in 200ms var(--ease-out);
 }
 .sc-modal {
   position: fixed;
-  left: 50%;
+  left: 0;
+  right: 0;
   bottom: 0;
-  transform: translateX(-50%);
+  margin: 0 auto;
   z-index: 91;
   width: min(100%, 520px);
   max-height: 92vh;
   max-height: 92dvh;
   overflow-y: auto;
-  padding: 16px 16px calc(var(--safe-bottom) + 18px);
+  padding: 10px 16px calc(var(--safe-bottom) + 18px);
   border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
   border: 1px solid var(--line);
   border-bottom: 0;
   background: var(--surface);
   color: var(--text);
+  animation: sc-sheet-in 240ms var(--ease-drawer);
+}
+.sc-grip {
+  width: 40px;
+  height: 5px;
+  margin: 0 auto 10px;
+  border-radius: 3px;
+  background: var(--fill-strong);
+  touch-action: none;
+  cursor: grab;
+}
+@keyframes sc-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+}
+@keyframes sc-modal-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 @media (min-width: 560px) {
   .sc-modal {
+    left: 50%;
+    right: auto;
     bottom: auto;
     top: 50%;
+    margin: 0;
     transform: translate(-50%, -50%);
     border-radius: var(--radius-sheet);
     border-bottom: 1px solid var(--line);
+    animation: sc-modal-in 240ms var(--ease-drawer);
   }
 }
 .sc-head {
@@ -3354,4 +3392,236 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ==========================================================================
+   UI Craft & Motion (Emil Kowalski standard): press feedback, sliding
+   segmented controls, copy micro-swap, Family Tray expansion, Sonner toasts
+   ========================================================================== */
+
+/* 1. Unified tactile press feedback (scale 0.97) on Phase 5 & Phase 6 controls */
+.sc-pill,
+.sc-action-btn,
+.p6-ai-scope-pill,
+.p6-league-row-btn,
+.p6-tpl-toggle,
+.p6-options-toggle,
+.p6-head-action,
+.p6-ai-btn,
+.p6-month-btn,
+.p6-lb-row,
+.p6-btn-compact,
+.p5-inline-btn,
+.p5-back-btn,
+.p5-btn-compact,
+.p5-icon-btn,
+.p5-picker-item,
+.p5-del-btn,
+.st-toast-action {
+  transition: transform var(--dur-press) var(--ease-out), background var(--dur-quick) var(--ease-out), color var(--dur-quick) var(--ease-out);
+}
+.sc-pill:active,
+.sc-action-btn:active,
+.p6-ai-scope-pill:active,
+.p6-league-row-btn:active,
+.p6-tpl-toggle:active,
+.p6-options-toggle:active,
+.p6-head-action:active,
+.p6-ai-btn:active,
+.p6-month-btn:active,
+.p6-lb-row:active,
+.p6-btn-compact:active,
+.p5-inline-btn:active,
+.p5-back-btn:active,
+.p5-btn-compact:active,
+.p5-icon-btn:active,
+.p5-picker-item:active,
+.p5-del-btn:active,
+.st-toast-action:active {
+  transform: scale(0.97);
+}
+.sc-pill:disabled:active,
+.sc-action-btn:disabled:active,
+.p6-ai-scope-pill:disabled:active,
+.p6-ai-btn:disabled:active,
+.p6-month-btn:disabled:active,
+.p6-btn-compact:disabled:active,
+.p5-btn-compact:disabled:active,
+.p5-icon-btn:disabled:active {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sc-pill:active,
+  .sc-action-btn:active,
+  .p6-ai-scope-pill:active,
+  .p6-league-row-btn:active,
+  .p6-tpl-toggle:active,
+  .p6-options-toggle:active,
+  .p6-head-action:active,
+  .p6-ai-btn:active,
+  .p6-month-btn:active,
+  .p6-lb-row:active,
+  .p6-btn-compact:active,
+  .p5-inline-btn:active,
+  .p5-back-btn:active,
+  .p5-btn-compact:active,
+  .p5-icon-btn:active,
+  .p5-picker-item:active,
+  .p5-del-btn:active,
+  .st-toast-action:active {
+    transform: none;
+  }
+}
+:root[data-motion="off"] .sc-pill:active,
+:root[data-motion="off"] .sc-action-btn:active,
+:root[data-motion="off"] .p6-ai-scope-pill:active,
+:root[data-motion="off"] .p6-league-row-btn:active,
+:root[data-motion="off"] .p6-tpl-toggle:active,
+:root[data-motion="off"] .p6-options-toggle:active,
+:root[data-motion="off"] .p6-head-action:active,
+:root[data-motion="off"] .p6-ai-btn:active,
+:root[data-motion="off"] .p6-month-btn:active,
+:root[data-motion="off"] .p6-lb-row:active,
+:root[data-motion="off"] .p6-btn-compact:active,
+:root[data-motion="off"] .p5-inline-btn:active,
+:root[data-motion="off"] .p5-back-btn:active,
+:root[data-motion="off"] .p5-btn-compact:active,
+:root[data-motion="off"] .p5-icon-btn:active,
+:root[data-motion="off"] .p5-picker-item:active,
+:root[data-motion="off"] .p5-del-btn:active,
+:root[data-motion="off"] .st-toast-action:active {
+  transform: none;
+}
+
+/* 2. Sliding indicator for 2-option Segmented Controls */
+.sc-toggle-group,
+.p6-ai-scope-group {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.sc-toggle-group::before,
+.p6-ai-scope-group::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 6px);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+  pointer-events: none;
+  transition: transform 220ms var(--ease-drawer);
+}
+.sc-toggle-group[data-active-idx="1"]::before,
+.p6-ai-scope-group[data-active-idx="1"]::before {
+  transform: translateX(calc(100% + 4px));
+}
+.sc-pill,
+.p6-ai-scope-pill {
+  position: relative;
+  z-index: 1;
+}
+.sc-toggle-group[data-active-idx] .sc-pill[aria-pressed="true"],
+.p6-ai-scope-group[data-active-idx] .p6-ai-scope-pill[aria-pressed="true"] {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+}
+
+/* 3. Copy button micro-swap (blur + scale, never unmounts or steals focus) */
+@keyframes copied-swap {
+  0% {
+    opacity: 0.45;
+    filter: blur(2px);
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    filter: blur(0px);
+    transform: scale(1);
+  }
+}
+.is-copied-flash {
+  animation: copied-swap 160ms var(--ease-out);
+}
+
+/* 4. Family Tray smooth expansion for Phase 6 collapsible trays */
+@keyframes family-tray-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.p6-footer-options,
+.p6-lb-breakdown,
+.p6-league-breakdown,
+.p6-tpl-detail,
+.p6-ai-form {
+  animation: family-tray-in 200ms var(--ease-drawer) both;
+}
+
+/* 5. Sonner-style stacked mini-toasts (.st-viewport / .st-toast) */
+.st-viewport {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--dock-h) + var(--safe-bottom) + 16px);
+  transform: translateX(-50%);
+  z-index: 120;
+  width: min(calc(100% - 32px), 420px);
+  display: grid;
+  pointer-events: none;
+}
+.st-toast {
+  grid-area: 1 / 1;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  touch-action: none;
+  transition: transform 220ms var(--ease-drawer), opacity 220ms var(--ease-out);
+}
+.st-toast[data-stack-pos="0"] {
+  z-index: 2;
+}
+.st-toast[data-stack-pos="1"] {
+  z-index: 1;
+  transform: translateY(-10px) scale(0.94);
+  opacity: 0.72;
+  pointer-events: none;
+}
+.st-toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.st-toast-action {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.st-toast-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

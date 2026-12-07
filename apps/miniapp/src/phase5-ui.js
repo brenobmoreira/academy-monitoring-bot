@@ -534,6 +534,9 @@
           planState.catalogReloadError = '';
           ctx.showForm();
           ctx.say('happy', 'Ficha salva e atualizada!');
+          if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
+            root.ShapeMotion.toast('Ficha salva!');
+          }
           return;
         }
         var reloadErr = reloadRes.err || { status: reloadRes.status, code: reloadRes.code, message: reloadRes.message };
@@ -1055,6 +1058,9 @@
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
         progressState.checkinNotice = 'Check-in registrado!';
+        if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
+          root.ShapeMotion.toast('Check-in registrado!');
+        }
         loadProgress(progressState.weeks);
       });
     }

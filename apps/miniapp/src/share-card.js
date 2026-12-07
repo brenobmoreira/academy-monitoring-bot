@@ -934,6 +934,8 @@
     canRender: true,
     previousFocus: null,
     keydownHandler: null,
+    detachDrag: null,
+    exitingNodes: [],
     opts: null,
   };
 
@@ -980,18 +982,27 @@
     });
   }
 
-  function teardownModal(restoreFocus) {
+  function flushExitingNodes() {
+    var M = root.ShapeMotion;
+    while (modalState.exitingNodes.length) {
+      var n = modalState.exitingNodes.pop();
+      if (M && typeof M.keep === 'function') M.keep(n);
+      if (n && n.parentNode) n.parentNode.removeChild(n);
+    }
+  }
+
+  function teardownModal(restoreFocus, animateOut) {
     modalState.gen++;
+    flushExitingNodes();
     var doc = root.document;
     if (modalState.keydownHandler && doc && typeof doc.removeEventListener === 'function') {
       doc.removeEventListener('keydown', modalState.keydownHandler);
     }
-    if (modalState.backdrop && modalState.backdrop.parentNode) {
-      modalState.backdrop.parentNode.removeChild(modalState.backdrop);
+    if (typeof modalState.detachDrag === 'function') {
+      try { modalState.detachDrag(); } catch (e) { /* ignore */ }
     }
-    if (modalState.dialog && modalState.dialog.parentNode) {
-      modalState.dialog.parentNode.removeChild(modalState.dialog);
-    }
+    var bd = modalState.backdrop;
+    var dlg = modalState.dialog;
     var prev = modalState.previousFocus;
     modalState.open = false;
     modalState.backdrop = null;
@@ -1000,8 +1011,30 @@
     modalState.model = null;
     modalState.busy = false;
     modalState.keydownHandler = null;
+    modalState.detachDrag = null;
     modalState.previousFocus = null;
     modalState.opts = null;
+
+    var M = root.ShapeMotion;
+    var removeNode = function (node) {
+      if (!node) return;
+      var idx = modalState.exitingNodes.indexOf(node);
+      if (idx >= 0) modalState.exitingNodes.splice(idx, 1);
+      if (node.parentNode) node.parentNode.removeChild(node);
+    };
+    if (animateOut && M && typeof M.out === 'function') {
+      [dlg, bd].forEach(function (node) {
+        if (!node) return;
+        modalState.exitingNodes.push(node);
+        if (!M.out(node, function () { removeNode(node); })) {
+          removeNode(node);
+        }
+      });
+    } else {
+      removeNode(bd);
+      removeNode(dlg);
+    }
+
     if (restoreFocus && prev && typeof prev.focus === 'function') {
       try { prev.focus({ preventScroll: true }); } catch (e) { try { prev.focus(); } catch (_) { /* ignore */ } }
     }
@@ -1009,11 +1042,11 @@
 
   function closeShareModal() {
     if (!modalState.open) return;
-    teardownModal(true);
+    teardownModal(true, true);
   }
 
   function reset() {
-    teardownModal(false);
+    teardownModal(false, false);
   }
 
   function openShareModal(model, opts) {
@@ -1144,6 +1177,7 @@
       modalState.format = next;
       btnStory.setAttribute('aria-pressed', String(next === 'story'));
       btnFeed.setAttribute('aria-pressed', String(next === 'feed'));
+      fmtGroup.setAttribute('data-active-idx', next === 'feed' ? '1' : '0');
       statusEl.textContent = '';
       redraw();
     }
@@ -1153,6 +1187,7 @@
       modalState.theme = next;
       btnDark.setAttribute('aria-pressed', String(next === 'dark'));
       btnLight.setAttribute('aria-pressed', String(next === 'light'));
+      themeGroup.setAttribute('data-active-idx', next === 'light' ? '1' : '0');
       statusEl.textContent = '';
       redraw();
     }
@@ -1182,9 +1217,13 @@
           statusEl.textContent = '';
           return;
         }
-        statusEl.textContent = res.status === 'shared'
+        var doneMsg = res.status === 'shared'
           ? 'Card compartilhado!'
           : 'PNG salvo no dispositivo.';
+        statusEl.textContent = doneMsg;
+        if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
+          root.ShapeMotion.toast(doneMsg);
+        }
         if (typeof o.onSuccess === 'function') {
           try { o.onSuccess(res); } catch (e) { /* ignore */ }
         }
@@ -1208,6 +1247,25 @@
       onclick: closeShareModal,
     });
 
+    var gripEl = el(doc, 'div', {
+      class: 'sc-grip',
+      'aria-hidden': 'true',
+    });
+
+    var fmtGroup = el(doc, 'div', {
+      class: 'sc-toggle-group',
+      role: 'group',
+      'aria-label': 'Formato do card',
+      'data-active-idx': fmtId === 'feed' ? '1' : '0',
+    }, btnStory, btnFeed);
+
+    var themeGroup = el(doc, 'div', {
+      class: 'sc-toggle-group',
+      role: 'group',
+      'aria-label': 'Tema do card',
+      'data-active-idx': themeId === 'light' ? '1' : '0',
+    }, btnDark, btnLight);
+
     var dialog = el(doc, 'div', {
       id: 'share-card-modal',
       class: 'sc-modal',
@@ -1215,18 +1273,20 @@
       'aria-modal': 'true',
       'aria-labelledby': 'sc-modal-title',
     },
+    gripEl,
     el(doc, 'div', { class: 'sc-head' },
       el(doc, 'h2', { id: 'sc-modal-title', class: 'sc-title', text: 'Compartilhar card' }),
       closeTopBtn),
-    el(doc, 'div', { class: 'sc-controls' },
-      el(doc, 'div', { class: 'sc-toggle-group', role: 'group', 'aria-label': 'Formato do card' }, btnStory, btnFeed),
-      el(doc, 'div', { class: 'sc-toggle-group', role: 'group', 'aria-label': 'Tema do card' }, btnDark, btnLight)),
+    el(doc, 'div', { class: 'sc-controls' }, fmtGroup, themeGroup),
     previewWrap,
     statusEl,
     el(doc, 'div', { class: 'sc-actions' }, primaryBtn, downloadBtn));
 
     modalState.backdrop = backdrop;
     modalState.dialog = dialog;
+    if (root.ShapeMotion && typeof root.ShapeMotion.attachSheetDrag === 'function') {
+      modalState.detachDrag = root.ShapeMotion.attachSheetDrag(dialog, gripEl, closeShareModal);
+    }
 
     var host = o.container || doc.body;
     host.appendChild(backdrop);

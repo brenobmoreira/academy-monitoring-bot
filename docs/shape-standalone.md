@@ -329,6 +329,23 @@ A saída é `{"generated_at": "<ISO-8601 UTC>", "invites": [...]}` e traz **apen
 
 Datas são as do fuso do usuário. Treinos desfeitos não contam, nem contas criadas sem convite (`create-user`, demonstração).
 
+#### Exportação diária na VPS (timer `systemd`)
+
+O `shape-funnel-export.timer` atualiza `/srv/shape/metrics/funnel.json` (0644, somente agregados) todos os dias às **23:30 America/Sao_Paulo**, para leitura pelos agentes de operação.
+
+> **A instalação na VPS exige o OK explícito do Luan.** O `shape_admin.py` aplica as migrações pendentes ao abrir o banco: faça um backup manual antes do primeiro `start` com o schema v6.
+
+Confira que `/srv/shape/app` já está nesta versão e que o caminho do banco em `ExecStart=` é o mesmo `SHAPE_SQLITE_DB` de `/etc/shape/pilot.env`. Depois:
+
+```sh
+sudo install -d -o shape -g shape -m 0755 /srv/shape/metrics
+sudo install -m 0644 scripts/systemd/shape-funnel-export.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start shape-funnel-export.service && cat /srv/shape/metrics/funnel.json
+sudo systemctl enable --now shape-funnel-export.timer
+sudo systemctl list-timers shape-funnel-export.timer
+```
+
 ### 2. Fluxo de Auto-cadastro (`/shape/#invite=<CODE>` e `POST /api/signup`)
 
 - Ao abrir `/shape/#invite=<CODE>` (ou o formato antigo `/shape/?invite=<CODE>`, aceito por compatibilidade), o app entra direto no modo **Criar conta**, pré-preenche o código e remove `invite=...` da URL (fragmento e query) via `history.replaceState`, preservando o path, para não expor o código no histórico do navegador.

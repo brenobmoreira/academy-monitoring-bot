@@ -1,0 +1,14 @@
+[Unit]
+Description=Exportação do funil de cadastro Shape (somente agregados)
+
+[Service]
+Type=oneshot
+User=shape
+Group=shape
+EnvironmentFile=/etc/shape/pilot.env
+UMask=0022
+ExecStart=/srv/shape/app/.venv/bin/python /srv/shape/app/scripts/shape_admin.py funnel --db /var/lib/shape-pilot/shape.sqlite3 --output /srv/shape/metrics/funnel.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/shape-pilot /srv/shape/metrics
+PrivateTmp=yes

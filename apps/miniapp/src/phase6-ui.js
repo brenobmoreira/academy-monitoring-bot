@@ -21,12 +21,14 @@
     var leaguesListReqSeq = 0;
     var leagueDetailReqSeq = 0;
     var detailViewSeq = 0;
+    var tokensListReqSeq = 0;
 
     // -------------------------------------------------------------------------
     // Isolated in-memory state (cleared 100% on logout or account switch)
     // -------------------------------------------------------------------------
     var templatesState = makeEmptyTemplatesState();
     var leaguesState = makeEmptyLeaguesState();
+    var aiConnectState = makeEmptyAiConnectState();
 
     function makeEmptyTemplatesState() {
       return {
@@ -69,9 +71,40 @@
       };
     }
 
+    function makeEmptyAiConnectState() {
+      return {
+        status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+        error: '',
+        notice: '',
+        tokens: [],
+        mcpPath: '/mcp',
+        maxActive: 10,
+        formOpen: false,
+        formName: '',
+        formScope: 'read', // 'read' | 'read_write'
+        createBusy: false,
+        createError: '',
+        oneTimeSecret: '',
+        oneTimeTokenInfo: null,
+        copyFeedback: '',
+        confirmRevokeId: '',
+        busyRevokeIds: {},
+        actionError: '',
+        pendingFocusId: '',
+      };
+    }
+
+    function clearAiConnectSecret() {
+      aiConnectState.oneTimeSecret = '';
+      aiConnectState.oneTimeTokenInfo = null;
+      aiConnectState.copyFeedback = '';
+      aiConnectState.confirmRevokeId = '';
+    }
+
     function resetState() {
       templatesState = makeEmptyTemplatesState();
       leaguesState = makeEmptyLeaguesState();
+      aiConnectState = makeEmptyAiConnectState();
     }
 
     // -------------------------------------------------------------------------
@@ -1463,6 +1496,507 @@
       }
     }
 
+    // -------------------------------------------------------------------------
+    // AI Connect (Personal Access Tokens + MCP Streamable HTTP) in Profile
+    // -------------------------------------------------------------------------
+    function rerenderProfile() {
+      if (S.screen === 'profile' && typeof ctx.renderProfile === 'function') {
+        ctx.renderProfile();
+      }
+    }
+
+    function mcpEndpointUrl() {
+      var origin = '';
+      try {
+        if (typeof window !== 'undefined' && window.location && window.location.origin &&
+          window.location.origin !== 'null') {
+          origin = window.location.origin;
+        }
+      } catch (e) { /* ignore */ }
+      var path = aiConnectState.mcpPath || '/mcp';
+      return origin ? (origin + path) : path;
+    }
+
+    function formatTokenDate(unixSec) {
+      if (typeof unixSec !== 'number' || !isFinite(unixSec) || unixSec <= 0) return '';
+      try {
+        var dt = new Date(unixSec * 1000);
+        var dd = String(dt.getDate()).padStart(2, '0');
+        var mm = String(dt.getMonth() + 1).padStart(2, '0');
+        var hh = String(dt.getHours()).padStart(2, '0');
+        var mi = String(dt.getMinutes()).padStart(2, '0');
+        return dd + '/' + mm + ' ' + hh + ':' + mi;
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function scopeLabel(scope) {
+      return scope === 'read_write' ? 'Leitura e escrita' : 'Só leitura';
+    }
+
+    function schedulePendingFocus() {
+      var targetId = aiConnectState.pendingFocusId;
+      if (!targetId) return;
+      aiConnectState.pendingFocusId = '';
+      setTimeout(function () {
+        if (S.screen !== 'profile') return;
+        try {
+          var el = typeof document !== 'undefined' && document.getElementById
+            ? document.getElementById(targetId)
+            : null;
+          if (el && typeof el.focus === 'function') el.focus();
+        } catch (e) { /* ignore */ }
+      }, 0);
+    }
+
+    function copyAiText(text, successMsg) {
+      var clip = root.navigator && root.navigator.clipboard;
+      if (clip && typeof clip.writeText === 'function') {
+        clip.writeText(text).then(function () {
+          if (S.screen !== 'profile') return;
+          aiConnectState.copyFeedback = successMsg;
+          rerenderProfile();
+        }, function () {
+          if (S.screen !== 'profile') return;
+          aiConnectState.copyFeedback = 'Não foi possível copiar automaticamente. Selecione e copie o texto acima.';
+          rerenderProfile();
+        });
+      } else {
+        aiConnectState.copyFeedback = 'Não foi possível copiar automaticamente. Selecione e copie o texto acima.';
+        rerenderProfile();
+      }
+    }
+
+    function buildMcpConfigSnippet(secret) {
+      return JSON.stringify({
+        mcpServers: {
+          shape: {
+            url: mcpEndpointUrl(),
+            headers: {
+              Authorization: 'Bearer ' + secret,
+            },
+          },
+        },
+      }, null, 2);
+    }
+
+    function loadAiTokens(force) {
+      if (!ctx.hasFeature('aiConnect')) return Promise.resolve();
+      if (!force && (aiConnectState.status === 'loading' || aiConnectState.status === 'ready')) {
+        return Promise.resolve();
+      }
+      var owner = ctx.getAccount();
+      var gen = currentGen();
+      if (!owner) return Promise.resolve();
+
+      tokensListReqSeq += 1;
+      var reqSeq = tokensListReqSeq;
+      aiConnectState.status = 'loading';
+      aiConnectState.error = '';
+
+      return apiRequest('tokens', 'GET', undefined, owner, gen).then(function (res) {
+        if (res.stale || reqSeq !== tokensListReqSeq) return;
+        if (!res.ok) {
+          if (res.handledAuth) return;
+          aiConnectState.status = 'error';
+          aiConnectState.error = (res.err && res.err.status === 501)
+            ? 'Conectar minha IA indisponível neste modo.'
+            : 'Não foi possível carregar suas chaves de IA agora.';
+          rerenderProfile();
+          return;
+        }
+        var data = res.data || {};
+        aiConnectState.tokens = Array.isArray(data.tokens) ? data.tokens.slice() : [];
+        if (typeof data.mcpPath === 'string' && data.mcpPath) {
+          aiConnectState.mcpPath = data.mcpPath;
+        }
+        if (typeof data.maxActive === 'number' && data.maxActive > 0) {
+          aiConnectState.maxActive = data.maxActive;
+        }
+        aiConnectState.status = 'ready';
+        aiConnectState.error = '';
+        rerenderProfile();
+      });
+    }
+
+    function submitCreateToken() {
+      if (aiConnectState.createBusy || !ctx.hasFeature('aiConnect')) return;
+      var trimmed = String(aiConnectState.formName || '').trim();
+      if (!trimmed || trimmed.length > 48) {
+        aiConnectState.createError = 'Informe um nome de 1 a 48 caracteres (ex.: Claude).';
+        rerenderProfile();
+        return;
+      }
+      var scope = aiConnectState.formScope === 'read_write' ? 'read_write' : 'read';
+      var owner = ctx.getAccount();
+      var gen = currentGen();
+      if (!owner) return;
+
+      aiConnectState.createBusy = true;
+      aiConnectState.createError = '';
+      aiConnectState.actionError = '';
+      aiConnectState.notice = '';
+      rerenderProfile();
+
+      apiRequest('tokens', 'POST', JSON.stringify({ name: trimmed, scope: scope }), owner, gen).then(function (res) {
+        if (res.stale) return;
+        aiConnectState.createBusy = false;
+        if (!res.ok) {
+          if (res.handledAuth) return;
+          if (res.err && res.err.status === 409 && res.err.code === 'limit_reached') {
+            aiConnectState.createError = 'Limite de ' + aiConnectState.maxActive +
+              ' chaves ativas atingido. Revogue uma chave antiga para gerar outra.';
+          } else if (res.err && res.err.status === 429) {
+            aiConnectState.createError = 'Muitas solicitações seguidas. Aguarde um minuto e tente novamente.';
+          } else if (res.err && (res.err.status === 400 || res.err.status === 422)) {
+            aiConnectState.createError = 'Nome ou permissão inválidos. Use de 1 a 48 caracteres.';
+          } else {
+            aiConnectState.createError = 'Não foi possível gerar a chave agora. Tente novamente.';
+          }
+          rerenderProfile();
+          return;
+        }
+        var data = res.data || {};
+        var rawToken = typeof data.token === 'string' ? data.token : '';
+        var info = data.tokenInfo && typeof data.tokenInfo === 'object' ? data.tokenInfo : null;
+        if (rawToken) {
+          aiConnectState.oneTimeSecret = rawToken;
+          aiConnectState.oneTimeTokenInfo = info;
+          aiConnectState.copyFeedback = '';
+        }
+        if (info && info.id) {
+          aiConnectState.tokens = [info].concat(
+            aiConnectState.tokens.filter(function (t) { return t && t.id !== info.id; })
+          );
+          aiConnectState.status = 'ready';
+        }
+        aiConnectState.formOpen = false;
+        aiConnectState.formName = '';
+        aiConnectState.formScope = 'read';
+        aiConnectState.createError = '';
+        aiConnectState.notice = '';
+        aiConnectState.pendingFocusId = rawToken ? 'p6-ai-copy-secret' : 'p6-ai-new-btn';
+        rerenderProfile();
+        speakMascot('happy', 'Chave gerada! Copie agora — ela só aparece uma vez.', 'profile');
+      });
+    }
+
+    function confirmRevokeToken(tokenId) {
+      if (!tokenId || aiConnectState.busyRevokeIds[tokenId] || !ctx.hasFeature('aiConnect')) return;
+      var owner = ctx.getAccount();
+      var gen = currentGen();
+      if (!owner) return;
+
+      aiConnectState.busyRevokeIds[tokenId] = true;
+      aiConnectState.actionError = '';
+      aiConnectState.notice = '';
+      rerenderProfile();
+
+      apiRequest('tokens/' + encodeURIComponent(tokenId), 'DELETE', undefined, owner, gen).then(function (res) {
+        if (res.stale) return;
+        delete aiConnectState.busyRevokeIds[tokenId];
+        if (!res.ok) {
+          if (res.handledAuth) return;
+          if (res.err && res.err.status === 404) {
+            aiConnectState.tokens = aiConnectState.tokens.filter(function (t) { return t && t.id !== tokenId; });
+            aiConnectState.confirmRevokeId = '';
+            if (aiConnectState.oneTimeTokenInfo && aiConnectState.oneTimeTokenInfo.id === tokenId) {
+              clearAiConnectSecret();
+            }
+            aiConnectState.notice = 'Esta chave já havia sido revogada.';
+            aiConnectState.pendingFocusId = 'p6-ai-new-btn';
+            rerenderProfile();
+            return;
+          }
+          aiConnectState.actionError = (res.err && res.err.status === 429)
+            ? 'Muitas solicitações seguidas. Aguarde um minuto e tente novamente.'
+            : 'Não foi possível revogar a chave agora. Tente novamente.';
+          rerenderProfile();
+          return;
+        }
+        aiConnectState.tokens = aiConnectState.tokens.filter(function (t) { return t && t.id !== tokenId; });
+        aiConnectState.confirmRevokeId = '';
+        if (aiConnectState.oneTimeTokenInfo && aiConnectState.oneTimeTokenInfo.id === tokenId) {
+          clearAiConnectSecret();
+        }
+        aiConnectState.notice = 'Chave revogada.';
+        aiConnectState.pendingFocusId = 'p6-ai-new-btn';
+        rerenderProfile();
+        speakMascot('acknowledge', 'Chave revogada. O acesso dessa IA foi encerrado.', 'profile');
+      });
+    }
+
+    function renderAiConnectSection() {
+      if (!ctx.hasFeature('aiConnect')) return null;
+      if (aiConnectState.status === 'idle') {
+        loadAiTokens(false);
+      }
+
+      var endpoint = mcpEndpointUrl();
+      var head = h('div', { class: 'p6-ai-head' },
+        h('h2', { class: 'section-title m-0', text: 'Conectar minha IA (MCP)' }),
+        h('p', {
+          class: 'p6-ai-sub',
+          text: 'Conecte Claude, ChatGPT ou outro cliente MCP aos seus dados do Shape com chaves pessoais revogáveis.',
+        }));
+
+      var endpointRow = h('div', { class: 'p6-ai-endpoint-row' },
+        h('div', { class: 'p6-ai-endpoint-info' },
+          h('span', { class: 'p6-ai-endpoint-label', text: 'Endpoint MCP' }),
+          h('code', { id: 'p6-ai-endpoint', class: 'p6-ai-endpoint-code', text: endpoint })),
+        h('button', {
+          type: 'button',
+          id: 'p6-ai-copy-url',
+          class: 'btn-soft p6-ai-btn',
+          text: 'Copiar URL',
+          onclick: function () { copyAiText(endpoint, 'URL do endpoint MCP copiada.'); },
+        }));
+
+      var secretBanner = null;
+      if (aiConnectState.oneTimeSecret) {
+        var secretVal = aiConnectState.oneTimeSecret;
+        var secretLabel = aiConnectState.oneTimeTokenInfo && aiConnectState.oneTimeTokenInfo.name
+          ? 'Chave "' + aiConnectState.oneTimeTokenInfo.name + '" criada. Salve agora — por segurança, ela só aparece uma vez.'
+          : 'Chave criada. Salve agora — por segurança, ela só aparece uma vez.';
+        secretBanner = h('div', { class: 'p6-ai-secret-box', id: 'p6-ai-secret-box', role: 'region', 'aria-label': 'Nova chave gerada' },
+          h('p', { class: 'p6-ai-secret-warn', role: 'status', text: secretLabel }),
+          h('code', { id: 'p6-ai-secret-value', class: 'p6-ai-secret-code', text: secretVal }),
+          h('div', { class: 'p6-ai-secret-actions' },
+            h('button', {
+              type: 'button',
+              id: 'p6-ai-copy-secret',
+              class: 'btn-primary p6-ai-btn',
+              text: 'Copiar chave',
+              onclick: function () { copyAiText(secretVal, 'Chave copiada para a área de transferência.'); },
+            }),
+            h('button', {
+              type: 'button',
+              id: 'p6-ai-copy-config',
+              class: 'btn-soft p6-ai-btn',
+              text: 'Copiar config MCP',
+              onclick: function () {
+                copyAiText(buildMcpConfigSnippet(secretVal), 'Configuração MCP copiada.');
+              },
+            }),
+            h('button', {
+              type: 'button',
+              id: 'p6-ai-dismiss-secret',
+              class: 'btn-text p6-ai-btn',
+              text: 'Já salvei',
+              onclick: function () {
+                clearAiConnectSecret();
+                aiConnectState.pendingFocusId = 'p6-ai-new-btn';
+                rerenderProfile();
+              },
+            })));
+      }
+
+      var copyFeedbackEl = aiConnectState.copyFeedback
+        ? h('p', { class: 'p6-copy-feedback', role: 'status', text: aiConnectState.copyFeedback })
+        : null;
+
+      var noticeEl = aiConnectState.notice
+        ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: aiConnectState.notice })
+        : null;
+
+      var actionErrEl = aiConnectState.actionError
+        ? h('p', { class: 'p6-error', role: 'alert', text: aiConnectState.actionError })
+        : null;
+
+      var formOrTrigger = null;
+      if (aiConnectState.formOpen) {
+        var nameInput = h('input', {
+          id: 'p6-ai-name',
+          class: 'text-input',
+          type: 'text',
+          maxlength: '48',
+          placeholder: 'Ex.: Claude / ChatGPT',
+          value: aiConnectState.formName,
+          disabled: aiConnectState.createBusy,
+          oninput: function () {
+            aiConnectState.formName = String(nameInput.value || '');
+            aiConnectState.createError = '';
+          },
+        });
+        var scopeGroup = h('div', {
+          class: 'p6-ai-scope-group',
+          role: 'group',
+          'aria-label': 'Permissão da chave',
+        },
+          h('button', {
+            type: 'button',
+            id: 'p6-ai-scope-read',
+            class: 'p6-ai-scope-pill',
+            'aria-pressed': String(aiConnectState.formScope !== 'read_write'),
+            disabled: aiConnectState.createBusy,
+            text: 'Só leitura',
+            onclick: function () {
+              aiConnectState.formScope = 'read';
+              rerenderProfile();
+            },
+          }),
+          h('button', {
+            type: 'button',
+            id: 'p6-ai-scope-write',
+            class: 'p6-ai-scope-pill',
+            'aria-pressed': String(aiConnectState.formScope === 'read_write'),
+            disabled: aiConnectState.createBusy,
+            text: 'Leitura e escrita',
+            onclick: function () {
+              aiConnectState.formScope = 'read_write';
+              rerenderProfile();
+            },
+          }));
+        formOrTrigger = h('form', {
+          class: 'p6-ai-form',
+          id: 'p6-ai-form',
+          onsubmit: function (ev) {
+            if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+            submitCreateToken();
+          },
+        },
+          h('label', { class: 'p6-ai-field-label', for: 'p6-ai-name', text: 'Nome da conexão' }),
+          nameInput,
+          h('span', { class: 'p6-ai-field-label', text: 'Permissão' }),
+          scopeGroup,
+          aiConnectState.createError
+            ? h('p', { class: 'p6-error', role: 'alert', text: aiConnectState.createError })
+            : null,
+          h('div', { class: 'p6-ai-form-actions' },
+            h('button', {
+              type: 'submit',
+              id: 'p6-ai-submit-btn',
+              class: 'btn-primary p6-ai-btn',
+              disabled: aiConnectState.createBusy,
+              'aria-busy': aiConnectState.createBusy ? 'true' : null,
+              text: aiConnectState.createBusy ? 'Gerando…' : 'Gerar chave',
+            }),
+            h('button', {
+              type: 'button',
+              id: 'p6-ai-cancel-btn',
+              class: 'btn-text p6-ai-btn',
+              disabled: aiConnectState.createBusy,
+              text: 'Cancelar',
+              onclick: function () {
+                aiConnectState.formOpen = false;
+                aiConnectState.createError = '';
+                aiConnectState.pendingFocusId = 'p6-ai-new-btn';
+                rerenderProfile();
+              },
+            })));
+      } else {
+        formOrTrigger = h('div', { class: 'p6-ai-toolbar' },
+          h('button', {
+            type: 'button',
+            id: 'p6-ai-new-btn',
+            class: 'btn-soft p6-ai-btn',
+            text: '+ Gerar chave',
+            onclick: function () {
+              aiConnectState.formOpen = true;
+              aiConnectState.createError = '';
+              aiConnectState.notice = '';
+              aiConnectState.pendingFocusId = 'p6-ai-name';
+              rerenderProfile();
+            },
+          }),
+          h('span', {
+            class: 'p6-ai-count',
+            text: aiConnectState.tokens.length + '/' + aiConnectState.maxActive + ' ativas',
+          }));
+      }
+
+      var listBody = null;
+      if (aiConnectState.status === 'loading' && aiConnectState.tokens.length === 0) {
+        listBody = h('p', { class: 'hint', role: 'status', 'aria-busy': 'true', text: 'Carregando chaves…' });
+      } else if (aiConnectState.status === 'error' && aiConnectState.tokens.length === 0) {
+        listBody = h('div', { class: 'p6-ai-error-state', role: 'alert' },
+          h('p', { class: 'p6-error', text: aiConnectState.error }),
+          h('button', {
+            type: 'button',
+            id: 'p6-ai-retry-btn',
+            class: 'btn-soft p6-ai-btn',
+            text: 'Tentar novamente',
+            onclick: function () { loadAiTokens(true); },
+          }));
+      } else if (aiConnectState.tokens.length === 0) {
+        listBody = h('p', { class: 'p6-ai-empty', text: 'Nenhuma chave ativa ainda.' });
+      } else {
+        listBody = h('ul', { class: 'p6-ai-list', 'aria-label': 'Chaves de IA ativas' },
+          aiConnectState.tokens.map(function (tok) {
+            var id = String(tok.id || '');
+            var isConfirming = aiConnectState.confirmRevokeId === id;
+            var isBusy = !!aiConnectState.busyRevokeIds[id];
+            var lastUsed = tok.lastUsedAt
+              ? ('Último uso: ' + formatTokenDate(tok.lastUsedAt))
+              : 'Nunca usada';
+
+            var actionNode = isConfirming
+              ? h('div', { class: 'p6-ai-confirm-row' },
+                h('button', {
+                  type: 'button',
+                  id: 'p6-ai-revoke-confirm-' + id,
+                  class: 'btn-soft p6-danger-btn p6-ai-btn',
+                  disabled: isBusy,
+                  'aria-busy': isBusy ? 'true' : null,
+                  text: isBusy ? 'Revogando…' : 'Confirmar',
+                  onclick: function () { confirmRevokeToken(id); },
+                }),
+                h('button', {
+                  type: 'button',
+                  id: 'p6-ai-revoke-cancel-' + id,
+                  class: 'btn-text p6-ai-btn',
+                  disabled: isBusy,
+                  text: 'Cancelar',
+                  onclick: function () {
+                    aiConnectState.confirmRevokeId = '';
+                    aiConnectState.pendingFocusId = 'p6-ai-revoke-btn-' + id;
+                    rerenderProfile();
+                  },
+                }))
+              : h('button', {
+                type: 'button',
+                id: 'p6-ai-revoke-btn-' + id,
+                class: 'btn-text p6-danger-btn p6-ai-btn',
+                disabled: isBusy,
+                text: 'Revogar',
+                onclick: function () {
+                  aiConnectState.confirmRevokeId = id;
+                  aiConnectState.actionError = '';
+                  aiConnectState.pendingFocusId = 'p6-ai-revoke-confirm-' + id;
+                  rerenderProfile();
+                },
+              });
+
+            return h('li', { class: 'p6-ai-row', 'data-token-id': id },
+              h('div', { class: 'p6-ai-row-main' },
+                h('div', { class: 'p6-ai-row-top' },
+                  h('strong', { class: 'p6-ai-row-name', text: String(tok.name || '') }),
+                  h('span', { class: 'p6-ai-scope-badge', text: scopeLabel(tok.scope) })),
+                h('div', { class: 'p6-ai-row-meta' },
+                  h('code', { class: 'p6-ai-prefix', text: String(tok.tokenPrefix || '') + '…' }),
+                  h('span', { class: 'p6-ai-last-used', text: lastUsed }))),
+              actionNode);
+          }));
+      }
+
+      schedulePendingFocus();
+
+      return h('div', {
+        class: 'profile-section p6-ai-section',
+        id: 'p6-ai-connect-section',
+        'aria-label': 'Conectar minha IA',
+      },
+        head,
+        endpointRow,
+        secretBanner,
+        copyFeedbackEl,
+        noticeEl,
+        actionErrEl,
+        formOrTrigger,
+        listBody);
+    }
+
     return {
       resetState: resetState,
       isTemplatesOpen: isTemplatesOpen,
@@ -1471,6 +2005,9 @@
       renderTemplatesPanel: renderTemplatesPanel,
       openLeaguesScreen: openLeaguesScreen,
       renderLeagues: renderLeagues,
+      clearAiConnectSecret: clearAiConnectSecret,
+      loadAiTokens: loadAiTokens,
+      renderAiConnectSection: renderAiConnectSection,
     };
   }
 

@@ -32,13 +32,19 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
 LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
+
+API_TOKEN_PREFIX = "shp_pat_"
+API_TOKEN_MAX_ACTIVE = 10
+API_TOKEN_SCOPES = frozenset({"read", "read_write"})
+API_TOKEN_RATE_WINDOW = 60
+API_TOKEN_RATE_LIMIT = 20
 
 LEAGUE_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 LEAGUE_INVITE_LEN = 8
@@ -458,6 +464,14 @@ class _IncompatibleFoodUnitError(Exception):
     """Raised when a food exists in user_foods or taco_foods but the given unit is incompatible."""
 
 
+class ApiTokenLimitError(Exception):
+    """Raised when a user already has the maximum number of active API tokens."""
+
+
+class ApiTokenValidationError(ValueError):
+    """Raised when API token creation parameters fail validation."""
+
+
 class FoodValidationError(ValueError):
     """Raised when food, favorite, or meal nutrition calculations fail validation."""
 
@@ -800,6 +814,29 @@ class SqliteShapeStore:
                     """
                 )
                 db.execute("CREATE INDEX IF NOT EXISTS idx_league_members_user ON league_members(user_id)")
+            if version < 4:
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS api_tokens (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        name TEXT NOT NULL,
+                        token_prefix TEXT NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        scope TEXT NOT NULL CHECK (scope IN ('read', 'read_write')),
+                        created_at INTEGER NOT NULL,
+                        last_used_at INTEGER,
+                        expires_at INTEGER,
+                        revoked_at INTEGER
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_api_tokens_user_active
+                        ON api_tokens(user_id, revoked_at, created_at DESC)
+                    """
+                )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -4344,4 +4381,376 @@ class SqliteShapeStore:
                 "meals": meals,
                 "water_logs": water,
                 "body_checkins": checkins,
+            }
+
+    # ---- Personal Access Tokens (Phase 6 · MCP Connect AI) -------------------------------------
+
+    def check_rate_limit(
+        self,
+        scope_key: str,
+        *,
+        window: int,
+        limit: int,
+        now: int | None = None,
+    ) -> bool:
+        """Return True and record the event if under the limit; False if rate-limited."""
+        ts = int(time.time()) if now is None else now
+        cutoff = ts - window
+        with self.connect(write=True) as db:
+            db.execute(
+                "DELETE FROM login_attempts WHERE scope_key = ? AND attempted_at <= ?",
+                (scope_key, cutoff),
+            )
+            attempts = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM login_attempts WHERE scope_key = ?",
+                    (scope_key,),
+                ).fetchone()[0]
+            )
+            if attempts >= limit:
+                return False
+            db.execute(
+                "INSERT INTO login_attempts (scope_key, attempted_at) VALUES (?, ?)",
+                (scope_key, ts),
+            )
+            return True
+
+    def create_api_token(
+        self,
+        user_id: str,
+        name: str,
+        scope: str = "read",
+        expires_at: int | None = None,
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Create a revocable Personal Access Token (PAT) for *user_id*."""
+        if not isinstance(name, str):
+            raise ApiTokenValidationError("name must be a string")
+        clean_name = name.strip()
+        if not 1 <= len(clean_name) <= 48 or not clean_name.isprintable():
+            raise ApiTokenValidationError("name must be 1-48 printable characters")
+        if not isinstance(scope, str) or scope not in API_TOKEN_SCOPES:
+            raise ApiTokenValidationError("scope must be 'read' or 'read_write'")
+        ts = int(time.time()) if now is None else now
+        if expires_at is not None and (type(expires_at) is not int or expires_at <= ts):
+            raise ApiTokenValidationError("expires_at must be a future unix timestamp")
+
+        secret_part = secrets.token_urlsafe(32)
+        raw_token = f"{API_TOKEN_PREFIX}{secret_part}"
+        token_prefix = f"{API_TOKEN_PREFIX}{secret_part[:8]}"
+        token_hash = hash_session_token(raw_token, self._pepper)
+        token_id = str(uuid.uuid4())
+
+        with self.connect(write=True) as db:
+            user = db.execute("SELECT id, is_active FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None or not user["is_active"]:
+                raise KeyError(f"unknown or inactive user_id: {user_id}")
+            active_count = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM api_tokens
+                    WHERE user_id = ?
+                      AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (user_id, ts),
+                ).fetchone()[0]
+            )
+            if active_count >= API_TOKEN_MAX_ACTIVE:
+                raise ApiTokenLimitError("maximum active API tokens reached")
+
+            db.execute(
+                """
+                INSERT INTO api_tokens (
+                    id, user_id, name, token_prefix, token_hash, scope,
+                    created_at, last_used_at, expires_at, revoked_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+                """,
+                (token_id, user_id, clean_name, token_prefix, token_hash, scope, ts, expires_at),
+            )
+
+        info: dict[str, Any] = {
+            "id": token_id,
+            "name": clean_name,
+            "tokenPrefix": token_prefix,
+            "scope": scope,
+            "createdAt": ts,
+            "lastUsedAt": None,
+            "expiresAt": expires_at,
+        }
+        return raw_token, info
+
+    def list_api_tokens(self, user_id: str, *, now: int | None = None) -> list[dict[str, Any]]:
+        """List active (non-revoked, non-expired) PATs for *user_id*, newest first."""
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT id, name, token_prefix, scope, created_at, last_used_at, expires_at
+                FROM api_tokens
+                WHERE user_id = ?
+                  AND revoked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (user_id, ts),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "name": str(r["name"]),
+                "tokenPrefix": str(r["token_prefix"]),
+                "scope": str(r["scope"]),
+                "createdAt": int(r["created_at"]),
+                "lastUsedAt": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
+                "expiresAt": int(r["expires_at"]) if r["expires_at"] is not None else None,
+            }
+            for r in rows
+        ]
+
+    def revoke_api_token(
+        self,
+        user_id: str,
+        token_id: str,
+        *,
+        now: int | None = None,
+    ) -> bool:
+        """Revoke an active PAT owned by *user_id*. Returns True if revoked."""
+        if not isinstance(token_id, str) or not token_id:
+            return False
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                """
+                UPDATE api_tokens
+                SET revoked_at = ?
+                WHERE id = ?
+                  AND user_id = ?
+                  AND revoked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (ts, token_id, user_id, ts),
+            )
+            return cur.rowcount > 0
+
+    def authenticate_api_token(
+        self,
+        raw_token: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Authenticate a raw PAT, update last_used_at, and return (user_dict, token_info)."""
+        if (
+            not isinstance(raw_token, str)
+            or not raw_token.startswith(API_TOKEN_PREFIX)
+            or len(raw_token) < len(API_TOKEN_PREFIX) + 16
+            or len(raw_token) > 256
+        ):
+            return None
+        ts = int(time.time()) if now is None else now
+        digest = hash_session_token(raw_token, self._pepper)
+        with self.connect(write=True) as db:
+            row = db.execute(
+                """
+                SELECT t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.scope,
+                       t.created_at, t.last_used_at, t.expires_at,
+                       u.slug, u.display_name, u.timezone, u.is_active
+                FROM api_tokens t
+                JOIN users u ON u.id = t.user_id
+                WHERE t.token_hash = ?
+                  AND t.revoked_at IS NULL
+                  AND (t.expires_at IS NULL OR t.expires_at > ?)
+                  AND u.is_active = 1
+                """,
+                (digest, ts),
+            ).fetchone()
+            if row is None:
+                return None
+            if not hmac.compare_digest(str(row["token_hash"]), digest):
+                return None
+            db.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (ts, row["id"]))
+            user_dict: dict[str, Any] = {
+                "user_id": str(row["user_id"]),
+                "slug": str(row["slug"]),
+                "display_name": str(row["display_name"]),
+                "timezone": str(row["timezone"]),
+            }
+            token_info: dict[str, Any] = {
+                "id": str(row["id"]),
+                "name": str(row["name"]),
+                "tokenPrefix": str(row["token_prefix"]),
+                "scope": str(row["scope"]),
+                "createdAt": int(row["created_at"]),
+                "lastUsedAt": ts,
+                "expiresAt": int(row["expires_at"]) if row["expires_at"] is not None else None,
+            }
+            return user_dict, token_info
+
+    def get_day_summary(
+        self,
+        user_id: str,
+        day_str: str | None = None,
+        *,
+        today: date | None = None,
+    ) -> dict[str, Any]:
+        """Return civil-day summary (water, meals, workouts, checkin, active goal) for *user_id*."""
+        with self.connect() as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            tz_name = str(user["timezone"])
+            target_day = day_str or _today_for_tz(tz_name, today).isoformat()
+
+            goal_row = db.execute(
+                """
+                SELECT kcal, protein_g, carbs_g, fat_g, water_l
+                FROM user_goals
+                WHERE user_id = ? AND start_date <= ?
+                ORDER BY start_date DESC, created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (user_id, target_day),
+            ).fetchone()
+            goal = (
+                {
+                    "kcal": _clean_num(goal_row["kcal"]),
+                    "proteinG": _clean_num(goal_row["protein_g"]),
+                    "carbsG": _clean_num(goal_row["carbs_g"]),
+                    "fatG": _clean_num(goal_row["fat_g"]),
+                    "waterL": _clean_num(goal_row["water_l"]),
+                }
+                if goal_row is not None
+                else None
+            )
+
+            water_l = self._compute_day_water(db, user_id, target_day)
+            water = {
+                "totalL": water_l,
+                "totalMl": round(water_l * 1000),
+                "goalL": goal["waterL"] if goal is not None else None,
+            }
+
+            meal_rows = db.execute(
+                """
+                SELECT meal_name, items_json, kcal, protein_g, carbs_g, fat_g
+                FROM meal_logs
+                WHERE user_id = ? AND meal_date = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (user_id, target_day),
+            ).fetchall()
+            meals_list: list[dict[str, Any]] = []
+            tot_kcal = 0.0
+            tot_prot = 0.0
+            tot_carbs = 0.0
+            tot_fat = 0.0
+            for mr in meal_rows:
+                kcal = float(mr["kcal"])
+                prot = float(mr["protein_g"])
+                carbs = float(mr["carbs_g"])
+                fat = float(mr["fat_g"])
+                tot_kcal += kcal
+                tot_prot += prot
+                tot_carbs += carbs
+                tot_fat += fat
+                try:
+                    items = json.loads(mr["items_json"])
+                except ValueError:
+                    items = []
+                meals_list.append(
+                    {
+                        "meal": str(mr["meal_name"]),
+                        "kcal": _clean_num(kcal),
+                        "proteinG": _clean_num(prot),
+                        "carbsG": _clean_num(carbs),
+                        "fatG": _clean_num(fat),
+                        "items": items,
+                    }
+                )
+
+            workout_rows = db.execute(
+                """
+                SELECT id, session_name, complete
+                FROM workout_logs
+                WHERE user_id = ? AND workout_date = ? AND undone_at IS NULL
+                ORDER BY created_at ASC, id ASC
+                """,
+                (user_id, target_day),
+            ).fetchall()
+            workouts_list: list[dict[str, Any]] = []
+            for wr in workout_rows:
+                ex_rows = db.execute(
+                    """
+                    SELECT exercise_name, muscle_group, work_json, best_kg, best_e1rm, work_sets_count
+                    FROM workout_exercises
+                    WHERE workout_log_id = ?
+                    ORDER BY position ASC, id ASC
+                    """,
+                    (wr["id"],),
+                ).fetchall()
+                ex_list: list[dict[str, Any]] = []
+                for er in ex_rows:
+                    try:
+                        work_sets = json.loads(er["work_json"])
+                    except ValueError:
+                        work_sets = []
+                    ex_list.append(
+                        {
+                            "name": str(er["exercise_name"]),
+                            "muscleGroup": str(er["muscle_group"]),
+                            "workSetsCount": int(er["work_sets_count"]),
+                            "bestKg": _clean_num(er["best_kg"]),
+                            "bestE1rm": _clean_num(er["best_e1rm"]),
+                            "setsText": format_sets_text(work_sets) if isinstance(work_sets, list) else "",
+                        }
+                    )
+                workouts_list.append(
+                    {
+                        "session": str(wr["session_name"]),
+                        "complete": bool(wr["complete"]),
+                        "exercises": ex_list,
+                    }
+                )
+
+            ck_row = db.execute(
+                """
+                SELECT checkin_date, weight_kg, waist_cm, hip_cm, chest_cm, arm_cm, thigh_cm
+                FROM body_checkins
+                WHERE user_id = ? AND checkin_date = ?
+                """,
+                (user_id, target_day),
+            ).fetchone()
+            checkin = (
+                {
+                    "date": str(ck_row["checkin_date"]),
+                    "weightKg": _clean_num(ck_row["weight_kg"]),
+                    "waistCm": _clean_num(ck_row["waist_cm"]),
+                    "hipCm": _clean_num(ck_row["hip_cm"]),
+                    "chestCm": _clean_num(ck_row["chest_cm"]),
+                    "armCm": _clean_num(ck_row["arm_cm"]),
+                    "thighCm": _clean_num(ck_row["thigh_cm"]),
+                }
+                if ck_row is not None
+                else None
+            )
+
+            return {
+                "date": target_day,
+                "timezone": tz_name,
+                "goal": goal,
+                "water": water,
+                "meals": {
+                    "count": len(meals_list),
+                    "totals": {
+                        "kcal": _clean_num(tot_kcal),
+                        "proteinG": _clean_num(tot_prot),
+                        "carbsG": _clean_num(tot_carbs),
+                        "fatG": _clean_num(tot_fat),
+                    },
+                    "entries": meals_list,
+                },
+                "workouts": workouts_list,
+                "checkin": checkin,
             }

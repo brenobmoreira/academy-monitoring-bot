@@ -1309,3 +1309,260 @@ test('11. Footer Opções menu, light hub header actions, and Shaping mascot con
   findBtn(p.view, 'Usar esta ficha').click();
   assert.equal(p.say(), 'Ficha pronta carregada! Agora é só revisar e salvar.');
 });
+
+const AI_CONNECT_CAPS = {
+  authMode: 'multi',
+  features: {
+    plan: true,
+    progress: true,
+    checkins: true,
+    customFoods: true,
+    planTemplates: true,
+    leagues: true,
+    aiConnect: true,
+  },
+};
+
+const SAMPLE_PROFILE = {
+  today: '2026-04-10',
+  profile: { name: 'Luan', heightCm: 178, weightKg: 80.5 },
+  objective: { analysisType: 'recomposicao', name: 'Recomposição corporal' },
+  routine: { strengthPerWeek: 4, cardioPerWeek: 2 },
+  goals: { kcal: 2400, protein: 180, waterL: 3.0 },
+  onboarding: { needsOnboarding: false, completed: true, dismissed: false, missingFields: [] },
+};
+
+test('8. AI Connect (MCP): feature gating (hidden in Sheet mode, visible in SQLite)', async () => {
+  // Sheet mode -> aiConnect: false
+  const pSheet = await bootPhase6({
+    fetch: async (url) => {
+      if (url === '/api/capabilities') return jsonRes(200, Object.assign({}, SHEET_CAPS, { features: Object.assign({}, SHEET_CAPS.features, { aiConnect: false }) }));
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+  pSheet.doc.getElementById('btn-profile').click();
+  await flush();
+  assert.equal(pSheet.doc.getElementById('p6-ai-connect-section'), null, 'AI Connect hidden in Sheet mode');
+  assert.equal(pSheet.calls.some((c) => c.url === '/api/tokens'), false, 'never fetches /api/tokens when gated off');
+
+  // SQLite mode -> aiConnect: true
+  const pSqlite = await bootPhase6({
+    fetch: async (url) => {
+      if (url === '/api/capabilities') return jsonRes(200, AI_CONNECT_CAPS);
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/tokens') return jsonRes(200, { tokens: [], mcpPath: '/mcp', maxActive: 10 });
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+  pSqlite.doc.getElementById('btn-profile').click();
+  await flush();
+  assert.ok(pSqlite.doc.getElementById('p6-ai-connect-section'), 'AI Connect visible in SQLite mode');
+  assert.match(pSqlite.view.textContent, /Conectar minha IA \(MCP\)/);
+  assert.match(pSqlite.view.textContent, /Nenhuma chave ativa ainda\./);
+});
+
+test('9. AI Connect (MCP): create, one-time secret, copy, dismiss, 2-step revoke, 409 limit & Shaping', async () => {
+  let tokens = [
+    {
+      id: 'tok-existing-1',
+      name: 'ChatGPT Desktop',
+      tokenPrefix: 'shp_pat_abcd1234',
+      scope: 'read',
+      createdAt: 1712700000,
+      lastUsedAt: 1712703600,
+      expiresAt: null,
+    },
+  ];
+  let failLimit = false;
+
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, AI_CONNECT_CAPS);
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/tokens' && (!init || init.method === 'GET')) {
+        return jsonRes(200, { tokens: tokens.slice(), mcpPath: '/mcp', maxActive: 10 });
+      }
+      if (url === '/api/tokens' && init.method === 'POST') {
+        if (failLimit) {
+          return jsonRes(409, { status: 'rejected', code: 'limit_reached' });
+        }
+        const body = JSON.parse(init.body);
+        const created = {
+          id: 'tok-new-2',
+          name: body.name,
+          tokenPrefix: 'shp_pat_zzzz9999',
+          scope: body.scope,
+          createdAt: 1712710000,
+          lastUsedAt: null,
+          expiresAt: null,
+        };
+        tokens = [created].concat(tokens);
+        return jsonRes(201, { token: 'shp_pat_zzzz9999_full_secret_once', tokenInfo: created });
+      }
+      if (url === '/api/tokens/tok-existing-1' && init.method === 'DELETE') {
+        tokens = tokens.filter((t) => t.id !== 'tok-existing-1');
+        return jsonRes(200, { revoked: true, id: 'tok-existing-1' });
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+
+  // Existing token rendered
+  assert.match(p.view.textContent, /ChatGPT Desktop/);
+  assert.match(p.view.textContent, /shp_pat_abcd1234…/);
+  assert.match(p.view.textContent, /1\/10 ativas/);
+
+  // Copy endpoint URL
+  p.doc.getElementById('p6-ai-copy-url').click();
+  await flush();
+  assert.ok(p.copiedTexts.some((t) => t.endsWith('/mcp')), 'endpoint URL copied');
+
+  // Open create form, select read_write, submit
+  p.doc.getElementById('p6-ai-new-btn').click();
+  p.doc.getElementById('p6-ai-name').input('Claude Code');
+  p.doc.getElementById('p6-ai-scope-write').click();
+  p.doc.getElementById('p6-ai-form').submit();
+  await flush();
+
+  // One-time secret shown + Shaping reacts
+  assert.equal(p.doc.getElementById('p6-ai-secret-value').textContent, 'shp_pat_zzzz9999_full_secret_once');
+  assert.equal(p.say(), 'Chave gerada! Copie agora — ela só aparece uma vez.');
+
+  // Copy key & copy MCP config
+  p.doc.getElementById('p6-ai-copy-secret').click();
+  await flush();
+  assert.ok(p.copiedTexts.includes('shp_pat_zzzz9999_full_secret_once'));
+
+  p.doc.getElementById('p6-ai-copy-config').click();
+  await flush();
+  const cfgText = p.copiedTexts[p.copiedTexts.length - 1];
+  const cfg = JSON.parse(cfgText);
+  assert.equal(cfg.mcpServers.shape.headers.Authorization, 'Bearer shp_pat_zzzz9999_full_secret_once');
+
+  // Dismiss one-time secret ("Já salvei") clears it from DOM
+  p.doc.getElementById('p6-ai-dismiss-secret').click();
+  assert.equal(p.doc.getElementById('p6-ai-secret-box'), null);
+  assert.equal(p.view.textContent.includes('shp_pat_zzzz9999_full_secret_once'), false);
+
+  // 2-step revoke: Revogar -> Cancelar -> Revogar -> Confirmar
+  p.doc.getElementById('p6-ai-revoke-btn-tok-existing-1').click();
+  assert.ok(p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1'));
+  p.doc.getElementById('p6-ai-revoke-cancel-tok-existing-1').click();
+  assert.equal(p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1'), null);
+
+  p.doc.getElementById('p6-ai-revoke-btn-tok-existing-1').click();
+  p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1').click();
+  await flush();
+  assert.equal(p.view.textContent.includes('ChatGPT Desktop'), false);
+  assert.equal(p.say(), 'Chave revogada. O acesso dessa IA foi encerrado.');
+
+  // 409 limit_reached shows friendly inline error
+  failLimit = true;
+  p.doc.getElementById('p6-ai-new-btn').click();
+  p.doc.getElementById('p6-ai-name').input('Overflow Key');
+  p.doc.getElementById('p6-ai-form').submit();
+  await flush();
+  assert.match(p.view.textContent, /Limite de 10 chaves ativas atingido/);
+});
+
+test('10. AI Connect (MCP): sessionGen race, leaving profile/logout clears secret & XSS safety', async () => {
+  const xss = '<img src=x onerror=alert(1)>';
+  let currentAccount = 'luan';
+  let resolveSlowTokens;
+
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, AI_CONNECT_CAPS);
+      if (url === '/api/profile') return jsonRes(200, SAMPLE_PROFILE);
+      if (url === '/api/catalog') return jsonRes(200, { account: currentAccount, catalog: baseCatalog() });
+      if (url === '/api/session' && init.method === 'DELETE') return jsonRes(200, { ok: true });
+      if (url === '/api/session' && init.method === 'POST') {
+        currentAccount = JSON.parse(init.body).user;
+        return jsonRes(200, { ok: true });
+      }
+      if (url === '/api/tokens' && (!init || init.method === 'GET')) {
+        if (currentAccount === 'luan') {
+          return new Promise((resolve) => { resolveSlowTokens = resolve; });
+        }
+        return jsonRes(200, {
+          tokens: [{
+            id: 'tok-breno',
+            name: xss,
+            tokenPrefix: 'shp_pat_xss12345',
+            scope: 'read',
+            createdAt: 1712700000,
+            lastUsedAt: null,
+            expiresAt: null,
+          }],
+          mcpPath: '/mcp',
+          maxActive: 10,
+        });
+      }
+      if (url === '/api/tokens' && init.method === 'POST') {
+        return jsonRes(201, {
+          token: 'shp_pat_ephemeral_secret_abc',
+          tokenInfo: {
+            id: 'tok-ephem',
+            name: 'Temp',
+            tokenPrefix: 'shp_pat_ephemera',
+            scope: 'read',
+            createdAt: 1712700000,
+            lastUsedAt: null,
+            expiresAt: null,
+          },
+        });
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+
+  // Start slow GET /api/tokens as Luan
+  p.doc.getElementById('btn-profile').click();
+  await flush(3);
+
+  // Logout & login as Breno before Luan's slow response resolves
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.querySelector('input[type="text"]').input('breno');
+  p.doc.querySelector('input[type="password"]').input('secret');
+  p.doc.querySelector('form').submit();
+  await flush();
+
+  // Open Profile as Breno
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+
+  // Now resolve Luan's stale response -> must be ignored!
+  resolveSlowTokens(jsonRes(200, {
+    tokens: [{ id: 'tok-stale-luan', name: 'STALE LUAN KEY', tokenPrefix: 'shp_pat_stale000', scope: 'read', createdAt: 1, lastUsedAt: null, expiresAt: null }],
+    mcpPath: '/mcp',
+    maxActive: 10,
+  }));
+  await flush();
+  assert.equal(p.view.textContent.includes('STALE LUAN KEY'), false, 'stale sessionGen response ignored');
+
+  // XSS rendered purely as textContent (no <img> element created)
+  assert.equal(p.view.querySelectorAll('img').length, 0, 'XSS payload must not inject HTML');
+  assert.ok(p.view.textContent.includes(xss), 'XSS string safely escaped as text');
+
+  // Generate secret, then leave Profile ("Voltar") -> secret wiped from memory
+  p.doc.getElementById('p6-ai-new-btn').click();
+  p.doc.getElementById('p6-ai-name').input('Temp');
+  p.doc.getElementById('p6-ai-form').submit();
+  await flush();
+  assert.equal(p.doc.getElementById('p6-ai-secret-value').textContent, 'shp_pat_ephemeral_secret_abc');
+
+  findBtn(p.view, 'Voltar').click();
+  await flush();
+  p.doc.getElementById('btn-profile').click();
+  await flush();
+  assert.equal(p.doc.getElementById('p6-ai-secret-box'), null, 'one-time secret cleared upon leaving Profile');
+  assert.equal(p.view.textContent.includes('shp_pat_ephemeral_secret_abc'), false);
+});

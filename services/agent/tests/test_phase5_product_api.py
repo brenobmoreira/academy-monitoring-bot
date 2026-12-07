@@ -73,6 +73,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "customFoods": True,
                 "planTemplates": True,
                 "leagues": True,
+                "aiConnect": True,
             },
         }
 
@@ -99,6 +100,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "customFoods": False,
                 "planTemplates": False,
                 "leagues": False,
+                "aiConnect": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

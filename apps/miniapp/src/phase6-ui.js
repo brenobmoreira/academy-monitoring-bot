@@ -1344,6 +1344,12 @@
               leaguesState.actionError = '';
             }
             renderLeagues();
+            var nextBtn = els.view && typeof els.view.querySelector === 'function'
+              ? els.view.querySelector('#p6-league-options')
+              : null;
+            if (nextBtn && typeof nextBtn.focus === 'function') {
+              try { nextBtn.focus({ preventScroll: true }); } catch (_) { nextBtn.focus(); }
+            }
           },
         }));
 

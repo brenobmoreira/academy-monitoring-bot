@@ -1246,10 +1246,23 @@ test('11. Footer Opções menu, light hub header actions, and Shaping mascot con
   assert.equal(p.doc.getElementById('p6-leave-league'), null, 'Sair hidden by default');
   assert.equal(p.doc.getElementById('p6-rotate-code'), null, 'Novo código hidden by default');
   assert.equal(p.doc.getElementById('p6-delete-league'), null, 'Excluir hidden by default');
-  p.doc.getElementById('p6-league-options').click();
+  const optBtnInitial = p.doc.getElementById('p6-league-options');
+  optBtnInitial.focus();
+  optBtnInitial.click();
+  const optBtnAfterOpen = p.doc.getElementById('p6-league-options');
+  assert.equal(p.doc.activeElement, optBtnAfterOpen, 'focus restored to Opções button on open');
+  assert.notEqual(optBtnAfterOpen, optBtnInitial, 'newly rendered Opções button holds focus');
+  assert.equal(optBtnAfterOpen.getAttribute('aria-expanded'), 'true');
   assert.ok(p.doc.getElementById('p6-leave-league'), 'Sair revealed');
   assert.ok(p.doc.getElementById('p6-rotate-code'), 'Novo código revealed for owner');
   assert.ok(p.doc.getElementById('p6-delete-league'), 'Excluir revealed for owner');
+  optBtnAfterOpen.click();
+  const optBtnAfterClose = p.doc.getElementById('p6-league-options');
+  assert.equal(p.doc.activeElement, optBtnAfterClose, 'focus restored to Opções button on close');
+  assert.equal(optBtnAfterClose.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.doc.getElementById('p6-leave-league'), null, 'Sair hidden again on close');
+  optBtnAfterClose.click();
+  assert.equal(p.doc.activeElement, p.doc.getElementById('p6-league-options'), 'focus restored on reopen');
 
   // Copy invite code -> Shaping celebrates
   p.doc.getElementById('p6-copy-code').click();

@@ -2326,9 +2326,7 @@ async def delete_league(request: Request) -> JSONResponse:
     return _json({"ok": True, "deleted": True})
 
 
-_API_TOKEN_ID_RE = re.compile(
-    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-)
+_API_TOKEN_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _has_pat_authorization(request: Request) -> bool:

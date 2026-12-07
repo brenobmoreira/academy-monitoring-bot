@@ -96,8 +96,7 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "get_day_summary",
         "scope": "read",
         "description": (
-            "Retorna o resumo de um dia civil (água, refeições, treinos e check-in) "
-            "na timezone da conta."
+            "Retorna o resumo de um dia civil (água, refeições, treinos e check-in) na timezone da conta."
         ),
         "inputSchema": {
             "type": "object",
@@ -136,8 +135,7 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "log_water",
         "scope": "read_write",
         "description": (
-            "Registra consumo de água (delta em mL) para o dia civil informado ou hoje "
-            "na timezone da conta."
+            "Registra consumo de água (delta em mL) para o dia civil informado ou hoje na timezone da conta."
         ),
         "inputSchema": {
             "type": "object",

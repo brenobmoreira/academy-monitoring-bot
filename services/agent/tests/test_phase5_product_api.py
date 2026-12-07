@@ -55,6 +55,8 @@ def _login(client: TestClient, slug: str, code: str) -> dict[str, str]:
 
 
 def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in ("TRANSCRIBE_API_KEY", "LLM_API_KEY", "VOICE_API_ENABLED"):
+        monkeypatch.delenv(name, raising=False)  # features.voice is env-driven
     _make_sqlite_env(monkeypatch, tmp_path)
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
         health = client.get("/api/healthz")
@@ -76,6 +78,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "aiConnect": True,
                 "signup": True,
                 "changePassword": True,
+                "voice": False,
             },
         }
 
@@ -105,6 +108,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "aiConnect": False,
                 "signup": False,
                 "changePassword": False,
+                "voice": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

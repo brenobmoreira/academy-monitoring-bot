@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -18,12 +19,12 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Protocol, TypeGuard
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
@@ -32,9 +33,11 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from agent.budget import MemoryBudget
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
+from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.auth import hash_ip
 from agent.storage.plan_templates import list_plan_templates
@@ -62,6 +65,38 @@ from agent.storage.sqlite_store import (
     SqliteShapeStore,
     exercise_norm,
     normalize_muscle_group,
+)
+from agent.transcribe import (
+    AUDIO_TOKENS_PER_SECOND,
+    MIN_BODY_BYTES,
+    Audio,
+    TranscribeError,
+    Transcript,
+    audio_format,
+    build_transcriber,
+    implied_audio_tokens,
+)
+from agent.voice_api import seconds_until_midnight
+from agent.voice_limits import (
+    CachedResponse,
+    ConcurrencyGate,
+    ConcurrencyLimitError,
+    IdempotencyCache,
+    IdempotencyConflictError,
+    NoSpeechError,
+    OwnerAborted,
+)
+from agent.voice_parser import (
+    MAX_TEXT_CHARS,
+    FoodContext,
+    VoiceParseError,
+    VoiceParser,
+    WorkoutContext,
+    build_messages,
+    load_food_context,
+    load_workout_context,
+    sanitize_food,
+    sanitize_workout,
 )
 
 log = logging.getLogger(__name__)
@@ -112,6 +147,134 @@ _SECURITY_HEADERS = {
 }
 
 
+def _env_number(name: str, default: float, low: float, high: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"Invalid {name}") from None
+    if not math.isfinite(value) or not low <= value <= high:
+        raise RuntimeError(f"Invalid {name}")
+    return value
+
+
+def _provider(model: str) -> str:
+    return model.split("/", 1)[0].strip().lower() if "/" in model else ""
+
+
+def _same_provider(model_a: str, model_b: str) -> bool:
+    provider_a = _provider(model_a)
+    return bool(provider_a) and provider_a == _provider(model_b)
+
+
+@dataclass(frozen=True)
+class VoiceConfig:
+    """Optional voice for the PWA (sqlite backend only). Absent keys = voice disabled, never an error."""
+
+    enabled: bool = False
+    transcribe_api_key: str = field(default="", repr=False)
+    transcribe_model: str = "gemini/gemini-3.7-flash"
+    transcribe_fallback_model: str = ""
+    transcribe_fallback_api_key: str = field(default="", repr=False)
+    transcribe_timeout_s: float = 25.0
+    parse_api_key: str = field(default="", repr=False)
+    parse_model: str = "gemini/gemini-3.8-flash"
+    parse_fallback_model: str = ""
+    parse_fallback_api_key: str = field(default="", repr=False)
+    parse_timeout_s: float = 20.0
+    max_bytes: int = 1_500_000
+    max_seconds: int = 90
+    daily_token_budget: int = 500_000
+    user_daily_tokens: int = 120_000
+
+    @classmethod
+    def from_env(cls, backend: str) -> VoiceConfig:
+        llm_key = os.getenv("LLM_API_KEY", "").strip()
+        llm_model = os.getenv("LLM_MODEL", "").strip()
+        llm_fb_model = os.getenv("LLM_FALLBACK_MODEL", "").strip()
+        llm_fb_key = os.getenv("LLM_FALLBACK_API_KEY", "").strip()
+
+        raw_tx_key = os.getenv("TRANSCRIBE_API_KEY", "").strip()
+        raw_tx_fb_key = os.getenv("TRANSCRIBE_FALLBACK_API_KEY", "").strip()
+        raw_parse_key = os.getenv("VOICE_PARSE_API_KEY", "").strip()
+        raw_parse_fb_key = os.getenv("VOICE_PARSE_FALLBACK_API_KEY", "").strip()
+
+        # Register every secret read from env for log masking even if voice ends up disabled.
+        register_secrets((raw_tx_key, raw_tx_fb_key, raw_parse_key, raw_parse_fb_key, llm_key, llm_fb_key))
+
+        transcribe_model = os.getenv("TRANSCRIBE_MODEL", "").strip() or "gemini/gemini-3.7-flash"
+        if raw_tx_key:
+            transcribe_key = raw_tx_key
+        elif llm_key and llm_model and _same_provider(transcribe_model, llm_model):
+            transcribe_key = llm_key
+        else:
+            transcribe_key = ""
+
+        tx_fb_model = os.getenv("TRANSCRIBE_FALLBACK_MODEL", "").strip()
+        tx_fb_key = raw_tx_fb_key
+        if tx_fb_model and not tx_fb_key:
+            if transcribe_key and _same_provider(tx_fb_model, transcribe_model):
+                tx_fb_key = transcribe_key
+            else:
+                tx_fb_model = ""
+
+        parse_model = (
+            os.getenv("VOICE_PARSE_MODEL", "").strip()
+            or llm_model
+            or transcribe_model
+            or "gemini/gemini-3.8-flash"
+        )
+        if raw_parse_key:
+            parse_key = raw_parse_key
+        elif llm_key and llm_model and _same_provider(parse_model, llm_model):
+            parse_key = llm_key
+        elif transcribe_key and _same_provider(parse_model, transcribe_model):
+            parse_key = transcribe_key
+        else:
+            parse_key = ""
+
+        parse_fb_model = os.getenv("VOICE_PARSE_FALLBACK_MODEL", "").strip() or llm_fb_model
+        parse_fb_key = ""
+        if parse_fb_model:
+            if raw_parse_fb_key:
+                parse_fb_key = raw_parse_fb_key
+            elif llm_fb_key and llm_fb_model and _same_provider(parse_fb_model, llm_fb_model):
+                parse_fb_key = llm_fb_key
+            elif parse_key and _same_provider(parse_fb_model, parse_model):
+                parse_fb_key = parse_key
+            elif llm_key and llm_model and _same_provider(parse_fb_model, llm_model):
+                parse_fb_key = llm_key
+            elif transcribe_key and _same_provider(parse_fb_model, transcribe_model):
+                parse_fb_key = transcribe_key
+            else:
+                parse_fb_model = ""
+
+        switch = os.getenv("VOICE_API_ENABLED", "").strip().lower()
+        max_bytes = int(_env_number("VOICE_MAX_BYTES", 1_500_000, 2048, 20_000_000))
+        return cls(
+            enabled=backend == "sqlite"
+            and bool(transcribe_key)
+            and bool(parse_key)
+            and switch not in ("false", "0", "no", "off"),
+            transcribe_api_key=transcribe_key,
+            transcribe_model=transcribe_model,
+            transcribe_fallback_model=tx_fb_model,
+            transcribe_fallback_api_key=tx_fb_key,
+            transcribe_timeout_s=_env_number("TRANSCRIBE_TIMEOUT_S", 25.0, 1.0, 120.0),
+            parse_api_key=parse_key,
+            parse_model=parse_model,
+            parse_fallback_model=parse_fb_model,
+            parse_fallback_api_key=parse_fb_key,
+            parse_timeout_s=_env_number("VOICE_PARSE_TIMEOUT_S", 20.0, 1.0, 120.0),
+            max_bytes=max_bytes,
+            max_seconds=int(_env_number("VOICE_MAX_SECONDS", 90, 5, 600)),
+            daily_token_budget=int(_env_number("VOICE_DAILY_TOKEN_BUDGET", 500_000, 1000, 1_000_000_000)),
+            user_daily_tokens=int(_env_number("VOICE_USER_DAILY_TOKENS", 120_000, 1000, 1_000_000_000)),
+        )
+
+
 @dataclass(frozen=True)
 class PilotConfig:
     origin: str
@@ -124,6 +287,7 @@ class PilotConfig:
     session_pepper: str = field(default="", repr=False)
     default_user: str | None = None
     trust_proxy_headers: bool = False
+    voice: VoiceConfig = field(default_factory=VoiceConfig)
 
     @classmethod
     def from_env(cls) -> PilotConfig:
@@ -174,6 +338,7 @@ class PilotConfig:
                 session_pepper=pepper,
                 default_user=default_user,
                 trust_proxy_headers=trust_proxy_headers,
+                voice=VoiceConfig.from_env("sqlite"),
             )
 
         raw_code = os.getenv("SHAPE_PILOT_ACCESS_CODE", "")
@@ -828,6 +993,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "aiConnect": is_sqlite,
                 "signup": is_sqlite,
                 "changePassword": is_sqlite,
+                "voice": is_sqlite and _voice_services(request).available,
             },
         }
     )
@@ -2615,6 +2781,407 @@ async def delete_api_token(request: Request) -> JSONResponse:
     return _json({"revoked": True, "id": token_id})
 
 
+# ---------------------------------------------------------------------------------------------
+# Voice for the PWA: /api/voice/transcribe and /api/voice/parse (sqlite backend, web session only)
+# Nothing below logs audio, transcripts, typed text, prompts, model output or secrets.
+# ---------------------------------------------------------------------------------------------
+
+VOICE_TX_MIN_LIMIT = 6
+VOICE_TX_DAY_LIMIT = 30
+VOICE_PARSE_MIN_LIMIT = 10
+VOICE_PARSE_DAY_LIMIT = 50
+VOICE_MINUTE = 60
+VOICE_DAY = 86_400
+VOICE_GLOBAL_CONCURRENCY = 4
+VOICE_PARSE_MAX_BYTES = 8192
+VOICE_BODY_READ_TIMEOUT_S = 15.0
+_VOICE_IDEMPOTENCY_RE = re.compile(r"[0-9a-f]{32}")
+_VOICE_DIGITS_RE = re.compile(r"[0-9]{1,12}")
+_VOICE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+_VOICE_ERRORS: dict[str, tuple[int, bool, str]] = {
+    "bad_request": (400, False, "Requisição inválida."),
+    "unauthenticated": (401, False, "Sua sessão expirou. Entre de novo."),
+    "origin_forbidden": (403, False, "Origem não permitida."),
+    "pat_forbidden": (403, False, "Tokens de IA não podem usar a voz."),
+    "account_mismatch": (409, False, "A conta mudou. Recarregue o app."),
+    "idempotency_conflict": (409, False, "Esta chave de envio já foi usada com outro áudio. Grave de novo."),
+    "too_large": (413, False, "O envio passou do tamanho máximo. Grave um trecho mais curto."),
+    "too_long": (413, False, "O áudio ficou longo demais. Grave um trecho mais curto."),
+    "unsupported_format": (415, False, "Formato de áudio não suportado."),
+    "unsupported_media_type": (415, False, "Envie JSON."),
+    "invalid_request": (422, False, "Texto inválido: envie de 1 a 2000 caracteres."),
+    "no_speech": (422, False, "Não ouvi nada. Fale mais perto do microfone."),
+    "rate_limited": (429, True, "Muitas tentativas seguidas. Aguarde um pouco e tente de novo."),
+    "budget_exhausted": (429, True, "Limite diário de voz atingido. Tente amanhã ou digite."),
+    "not_supported": (501, False, "Voz disponível só no modo multiusuário."),
+    "transcription_failed": (502, True, "Não consegui transcrever agora. Tente de novo."),
+    "parse_failed": (502, True, "Não consegui entender o texto agora. Tente de novo ou preencha à mão."),
+    "disabled": (503, False, "A voz está desativada neste servidor."),
+    "timeout": (504, True, "Demorou demais. Tente de novo."),
+    "internal": (500, True, "Erro interno. Tente de novo."),
+}
+
+
+class _VoiceError(Exception):
+    def __init__(self, code: str, *, retry_after: int | None = None) -> None:
+        super().__init__(code)
+        self.code = code
+        self.retry_after = retry_after
+
+
+def _voice_error(code: str, *, retry_after: int | None = None) -> JSONResponse:
+    if code not in _VOICE_ERRORS:
+        code = "internal"
+    status, retryable, message = _VOICE_ERRORS[code]
+    response = _json(
+        {
+            "status": "rejected",
+            "code": code,
+            "error": {"code": code, "message": message, "retryable": retryable},
+        },
+        status,
+    )
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(max(1, int(retry_after)))
+    return response
+
+
+class TranscriberLike(Protocol):
+    async def transcribe(
+        self, audio: Audio, *, principal_key: str, deadline_s: float | None = None
+    ) -> Transcript: ...
+
+
+@dataclass
+class VoiceServices:
+    transcriber: TranscriberLike | None = None
+    parser: VoiceParser | None = None
+    idempotency: IdempotencyCache = field(
+        default_factory=lambda: IdempotencyCache(error_code=_voice_idempotency_code)
+    )
+    gate: ConcurrencyGate = field(default_factory=lambda: ConcurrencyGate(VOICE_GLOBAL_CONCURRENCY))
+    inflight_users: set[str] = field(default_factory=set)
+
+    @property
+    def available(self) -> bool:
+        return self.transcriber is not None and self.parser is not None
+
+
+def _voice_idempotency_code(exc: BaseException) -> str | None:
+    if isinstance(exc, TranscribeError | _VoiceError | NoSpeechError):
+        return exc.code
+    return None
+
+
+def _voice_services(request: Request) -> VoiceServices:
+    services = getattr(request.app.state, "voice", None)
+    return services if isinstance(services, VoiceServices) else VoiceServices()
+
+
+def build_voice_services(
+    config: PilotConfig,
+    *,
+    transcriber: TranscriberLike | None = None,
+    voice_parser: VoiceParser | None = None,
+) -> VoiceServices:
+    """Voice collaborators for the app; injected ones win (tests run without network). Voice stays
+    off unless the backend is sqlite and VoiceConfig is enabled."""
+    voice = config.voice
+    if config.backend != "sqlite" or not voice.enabled:
+        return VoiceServices()
+    budget = MemoryBudget(
+        principal_daily=min(voice.user_daily_tokens, voice.daily_token_budget),
+        global_daily=voice.daily_token_budget,
+        timezone=str(config.timezone),
+    )
+    if transcriber is None:
+        try:
+            settings = TranscribeSettings(
+                TRANSCRIBE_MODEL=voice.transcribe_model,
+                TRANSCRIBE_API_KEY=SecretStr(voice.transcribe_api_key) if voice.transcribe_api_key else None,
+                TRANSCRIBE_FALLBACK_MODEL=voice.transcribe_fallback_model or None,
+                TRANSCRIBE_FALLBACK_API_KEY=(
+                    SecretStr(voice.transcribe_fallback_api_key)
+                    if voice.transcribe_fallback_api_key
+                    else None
+                ),
+                TRANSCRIBE_TIMEOUT_S=voice.transcribe_timeout_s,
+                TRANSCRIBE_DEADLINE_S=max(45.0, voice.transcribe_timeout_s),
+                VOICE_MAX_SECONDS=voice.max_seconds,
+                VOICE_DAILY_TOKENS=min(voice.user_daily_tokens, voice.daily_token_budget),
+                VOICE_GLOBAL_DAILY_TOKENS=voice.daily_token_budget,
+            )
+            transcriber = build_transcriber(settings, budget)
+        except (ValidationError, ValueError) as exc:
+            log.warning("PWA voice disabled: invalid transcription settings (%s)", describe(exc))
+            return VoiceServices()
+    if voice_parser is None:
+        voice_parser = VoiceParser(
+            model=voice.parse_model,
+            fallback_model=voice.parse_fallback_model,
+            api_key=voice.parse_api_key or None,
+            fallback_api_key=voice.parse_fallback_api_key or None,
+            timeout_s=voice.parse_timeout_s,
+            budget=budget,
+        )
+    return VoiceServices(transcriber=transcriber, parser=voice_parser)
+
+
+async def _voice_preflight(
+    request: Request, services: VoiceServices, *, need: str
+) -> tuple[SqliteShapeStore, str]:
+    """Shared order: sqlite (501) -> enabled (503) -> PAT (403) -> Origin (403) -> session (401)."""
+    if not _is_sqlite(request):
+        raise _VoiceError("not_supported")
+    if (need == "transcribe" and services.transcriber is None) or (
+        need == "parse" and services.parser is None
+    ):
+        raise _VoiceError("disabled")
+    if _has_pat_authorization(request):
+        raise _VoiceError("pat_forbidden")
+    if request.headers.getlist("origin") != [request.app.state.config.origin]:
+        raise _VoiceError("origin_forbidden")
+    try:
+        store, user = await _authorize_sqlite(request, check_account_if_present=True)
+    except RequestError as exc:
+        raise _VoiceError("account_mismatch" if exc.status_code == 409 else "unauthenticated") from None
+    return store, user.user_id
+
+
+async def _voice_check_limit(
+    store: SqliteShapeStore, user_id: str, scope: str, window: int, limit: int
+) -> None:
+    allowed = await run_in_threadpool(
+        store.check_rate_limit, f"{scope}:{user_id}", window=window, limit=limit, now=int(time.time())
+    )
+    if not allowed:
+        raise _VoiceError("rate_limited", retry_after=window)
+
+
+def _single_header(request: Request, name: str) -> str | None:
+    values = request.headers.getlist(name)
+    if not values:
+        return None
+    if len(values) != 1 or any(ord(ch) < 32 or ord(ch) == 127 for ch in values[0]):
+        raise _VoiceError("bad_request")
+    return values[0].strip(" \t")
+
+
+async def _read_audio(
+    request: Request, *, max_bytes: int, declared: int | None, timeout_s: float | None = None
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    deadline = VOICE_BODY_READ_TIMEOUT_S if timeout_s is None else timeout_s
+    try:
+        async with asyncio.timeout(deadline):
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    chunks.clear()
+                    raise _VoiceError("too_large")
+                chunks.append(bytes(chunk))
+    except TimeoutError:
+        chunks.clear()
+        raise _VoiceError("timeout") from None
+    except ClientDisconnect:
+        chunks.clear()
+        raise _VoiceError("bad_request") from None
+    if declared is not None and total != declared:
+        chunks.clear()
+        raise _VoiceError("bad_request")
+    data = b"".join(chunks)
+    chunks.clear()
+    return data
+
+
+def _log_voice(route: str, code: str, status: int, started: float) -> None:
+    latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+    log.info("pwa voice %s: status=%d code=%s latency_ms=%d", route, status, code, latency_ms)
+
+
+async def voice_transcribe(request: Request) -> JSONResponse:
+    started = time.perf_counter()
+    services = _voice_services(request)
+    config: PilotConfig = request.app.state.config
+    user_key: str | None = None
+    try:
+        store, user_id = await _voice_preflight(request, services, need="transcribe")
+        transcriber = services.transcriber
+        if transcriber is None:
+            raise _VoiceError("disabled")
+
+        # Headers before a single body byte.
+        content_type = _single_header(request, "content-type")
+        base_mime = (content_type or "").split(";", 1)[0].strip().lower()
+        if not base_mime or audio_format(base_mime) is None:
+            raise _VoiceError("unsupported_format")
+        raw_length = _single_header(request, "content-length")
+        declared: int | None = None
+        if raw_length is not None:
+            if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+                raise _VoiceError("bad_request")
+            declared = int(raw_length)
+            if declared > config.voice.max_bytes:
+                raise _VoiceError("too_large")
+        idempotency_key = _single_header(request, "idempotency-key")
+        if idempotency_key is not None and _VOICE_IDEMPOTENCY_RE.fullmatch(idempotency_key) is None:
+            raise _VoiceError("bad_request")
+        duration_ms: int | None = None
+        raw_duration = _single_header(request, "x-audio-duration-ms")
+        if raw_duration is not None:
+            if _VOICE_DIGITS_RE.fullmatch(raw_duration) is None:
+                raise _VoiceError("bad_request")
+            duration_ms = int(raw_duration)
+            if duration_ms > config.voice.max_seconds * 1000:
+                raise _VoiceError("too_long")
+
+        await _voice_check_limit(store, user_id, "voice_tx_min", VOICE_MINUTE, VOICE_TX_MIN_LIMIT)
+
+        if user_id in services.inflight_users:
+            raise _VoiceError("rate_limited", retry_after=2)
+        services.inflight_users.add(user_id)
+        user_key = user_id
+        principal_key = f"shape:{user_id}"
+        async with services.gate.slot():
+            audio_bytes = await _read_audio(request, max_bytes=config.voice.max_bytes, declared=declared)
+            if len(audio_bytes) < MIN_BODY_BYTES:
+                raise _VoiceError("bad_request")
+            digest = hashlib.sha256(audio_bytes).hexdigest()
+
+            async def run() -> CachedResponse:
+                nonlocal audio_bytes
+                # Daily quota applies only to new audio reaching the provider (not replays or rejects).
+                await _voice_check_limit(store, user_id, "voice_tx_day", VOICE_DAY, VOICE_TX_DAY_LIMIT)
+                audio = Audio(mime_type=base_mime, data=audio_bytes)
+                audio_bytes = b""
+                transcript = await transcriber.transcribe(audio, principal_key=principal_key)
+                implied = implied_audio_tokens(transcript.usage)
+                if (
+                    implied is not None
+                    and implied * 100 > AUDIO_TOKENS_PER_SECOND * config.voice.max_seconds * 115
+                ):
+                    raise TranscribeError("too_long")
+                return CachedResponse(
+                    status=200,
+                    body={"text": transcript.text, "durationMs": duration_ms, "model": transcript.model},
+                )
+
+            try:
+                if idempotency_key is None:
+                    cached = await run()
+                else:
+                    cached = await services.idempotency.run(principal_key, idempotency_key, digest, run)
+            finally:
+                audio_bytes = b""
+        _log_voice("transcribe", "ok", 200, started)
+        return _json(dict(cached.body))
+    except _VoiceError as exc:
+        code, retry_after = exc.code, exc.retry_after
+    except ConcurrencyLimitError as exc:
+        code, retry_after = "rate_limited", exc.retry_after
+    except IdempotencyConflictError:
+        code, retry_after = "idempotency_conflict", None
+    except NoSpeechError:
+        code, retry_after = "no_speech", None
+    except OwnerAborted:
+        code, retry_after = "transcription_failed", None
+    except TranscribeError as exc:
+        retry_after = None
+        if exc.code == "budget_exhausted":
+            code = "budget_exhausted"
+            retry_after = seconds_until_midnight(datetime.now(config.timezone), config.timezone)
+        elif exc.code in ("no_speech", "too_long", "timeout", "disabled", "unsupported_format"):
+            code = exc.code
+        else:
+            code = "transcription_failed"
+    except Exception as exc:
+        log.warning("pwa voice transcribe failed: cause=%s", describe(exc))
+        code, retry_after = "internal", None
+    finally:
+        if user_key is not None:
+            services.inflight_users.discard(user_key)
+    response = _voice_error(code, retry_after=retry_after)
+    _log_voice("transcribe", code, response.status_code, started)
+    return response
+
+
+def _validate_parse_body(data: dict[str, Any]) -> tuple[str, str, str | None]:
+    if not set(data) <= {"text", "view", "date"}:
+        raise _VoiceError("invalid_request")
+    text = data.get("text")
+    view = data.get("view")
+    raw_date = data.get("date")
+    if not isinstance(text, str) or view not in ("workout", "food"):
+        raise _VoiceError("invalid_request")
+    text = text.strip()
+    if not 1 <= len(text) <= MAX_TEXT_CHARS or any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
+        raise _VoiceError("invalid_request")
+    day: str | None = None
+    if raw_date is not None:
+        if not isinstance(raw_date, str) or _VOICE_DATE_RE.fullmatch(raw_date) is None:
+            raise _VoiceError("invalid_request")
+        try:
+            date.fromisoformat(raw_date)
+        except ValueError:
+            raise _VoiceError("invalid_request") from None
+        day = raw_date
+    return text, str(view), day
+
+
+async def voice_parse(request: Request) -> JSONResponse:
+    started = time.perf_counter()
+    services = _voice_services(request)
+    try:
+        store, user_id = await _voice_preflight(request, services, need="parse")
+        parser = services.parser
+        if parser is None:
+            raise _VoiceError("disabled")
+        await _voice_check_limit(store, user_id, "voice_parse_min", VOICE_MINUTE, VOICE_PARSE_MIN_LIMIT)
+        try:
+            async with asyncio.timeout(VOICE_BODY_READ_TIMEOUT_S):
+                data = await _body(request, max_bytes=VOICE_PARSE_MAX_BYTES)
+        except TimeoutError:
+            raise _VoiceError("timeout") from None
+        except RequestError as exc:
+            code = {413: "too_large", 415: "unsupported_media_type"}.get(exc.status_code, "bad_request")
+            raise _VoiceError(code) from None
+        text, view, day = _validate_parse_body(data)
+        await _voice_check_limit(store, user_id, "voice_parse_day", VOICE_DAY, VOICE_PARSE_DAY_LIMIT)
+
+        context: WorkoutContext | FoodContext
+        if view == "workout":
+            context = await run_in_threadpool(load_workout_context, store, user_id, text)
+        else:
+            context = await run_in_threadpool(load_food_context, store, user_id, text)
+        messages = build_messages("workout" if view == "workout" else "food", text, context)
+        raw = await parser.complete(messages, principal_key=f"shape:{user_id}")
+        if isinstance(context, WorkoutContext):
+            result = sanitize_workout(raw, context)
+        else:
+            result = sanitize_food(raw, context)
+        if day is not None:
+            result["date"] = day
+        _log_voice("parse", "ok", 200, started)
+        return _json(result)
+    except _VoiceError as exc:
+        code, retry_after = exc.code, exc.retry_after
+    except VoiceParseError as exc:
+        code, retry_after = exc.code, None
+        if exc.code == "budget_exhausted":
+            tz: ZoneInfo = request.app.state.config.timezone
+            retry_after = seconds_until_midnight(datetime.now(tz), tz)
+    except Exception as exc:
+        log.warning("pwa voice parse failed: cause=%s", describe(exc))
+        code, retry_after = "internal", None
+    response = _voice_error(code, retry_after=retry_after)
+    _log_voice("parse", code, response.status_code, started)
+    return response
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -2630,6 +3197,8 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
+    if request.url.path.startswith("/api/voice/"):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -2641,6 +3210,12 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     config = PilotConfig.from_env()
     app.state.config = config
+    overrides = getattr(app.state, "voice_overrides", None) or {}
+    app.state.voice = build_voice_services(
+        config,
+        transcriber=overrides.get("transcriber"),
+        voice_parser=overrides.get("voice_parser"),
+    )
     if config.backend == "sqlite":
         app.state.store = await run_in_threadpool(SqliteShapeStore, config.db, config.session_pepper)
         app.state.journal = None
@@ -2657,8 +3232,8 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
         yield
 
 
-app = Starlette(
-    routes=[
+def _routes() -> list[Route]:
+    return [
         Route("/api/healthz", healthz, methods=["GET"]),
         Route("/api/capabilities", capabilities, methods=["GET"]),
         Route("/api/session", sign_in, methods=["POST"]),
@@ -2696,10 +3271,28 @@ app = Starlette(
         Route("/api/tokens", list_api_tokens, methods=["GET"]),
         Route("/api/tokens", create_api_token, methods=["POST"]),
         Route("/api/tokens/{token_id}", delete_api_token, methods=["DELETE"]),
+        Route("/api/voice/transcribe", voice_transcribe, methods=["POST"]),
+        Route("/api/voice/parse", voice_parse, methods=["POST"]),
         Route("/mcp", handle_mcp_get, methods=["GET"]),
         Route("/mcp", handle_mcp_post, methods=["POST"]),
-    ],
-    exception_handlers={RequestError: request_error},
-    middleware=[Middleware(BaseHTTPMiddleware, dispatch=server_error)],
-    lifespan=lifespan,
-)
+    ]
+
+
+def create_pilot_app(
+    *,
+    transcriber: TranscriberLike | None = None,
+    voice_parser: VoiceParser | None = None,
+) -> Starlette:
+    """The pilot app; `transcriber`/`voice_parser` replace the network-backed voice collaborators
+    (tests). They are used only when the backend is sqlite and voice is enabled by configuration."""
+    pilot = Starlette(
+        routes=_routes(),
+        exception_handlers={RequestError: request_error},
+        middleware=[Middleware(BaseHTTPMiddleware, dispatch=server_error)],
+        lifespan=lifespan,
+    )
+    pilot.state.voice_overrides = {"transcriber": transcriber, "voice_parser": voice_parser}
+    return pilot
+
+
+app = create_pilot_app()

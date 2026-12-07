@@ -324,3 +324,83 @@ python3 scripts/shape_admin.py revoke-invite --db /var/lib/shape/shape.sqlite3 -
 - Exige `Origin` válido, rate limit por conta (8 tentativas / 15 min → `429`), validação da senha atual via `scrypt` (`401 invalid_credentials` sem derrubar a sessão atual) e nova senha de 8 a 128 caracteres não-espaços (`422 invalid_password`), sem espaços no início ou no fim (`422 password_whitespace`).
 - A sessão que autorizou a troca é revalidada dentro da transação: se um "Sair" concorrente a revogou durante o `scrypt`, nada é alterado e a resposta é `401 session_revoked`. Na UI, "Sair" fica bloqueado e o reload automático do service worker é adiado enquanto a troca está em andamento.
 - Em caso de sucesso (`200`, `Cache-Control: no-store`), atualiza o hash da senha, revoga todas as sessões antigas do usuário e emite um novo cookie de sessão rotacionado para o dispositivo atual.
+
+## Voz na PWA — backend (`/api/voice/transcribe` e `/api/voice/parse`)
+
+Só no modo `SHAPE_BACKEND=sqlite`. A voz é **opcional**: sem chave configurada ela fica desligada
+(`features.voice: false` em `GET /api/capabilities`) e o restante do app funciona normalmente. No
+modo `sheet` as duas rotas respondem `501 not_supported`.
+
+### Variáveis em `/etc/shape/pilot.env` (todas opcionais)
+
+```dotenv
+# Liga a voz. Sem esta chave, só herda LLM_API_KEY se LLM_MODEL for do mesmo provedor;
+# sem chave compatível, a voz fica desligada.
+TRANSCRIBE_API_KEY=<chave-gemini>
+# Desliga explicitamente mesmo com chave ("false" ou "0").
+VOICE_API_ENABLED=true
+TRANSCRIBE_MODEL=gemini/gemini-3.7-flash        # só gemini/ ou vertex_ai/ (modelos que aceitam áudio)
+TRANSCRIBE_FALLBACK_MODEL=
+TRANSCRIBE_FALLBACK_API_KEY=                    # obrigatório se fallback for de outro provedor
+TRANSCRIBE_TIMEOUT_S=25
+# Texto -> rascunho estruturado. Padrão: LLM_MODEL, senão TRANSCRIBE_MODEL.
+VOICE_PARSE_MODEL=
+VOICE_PARSE_FALLBACK_MODEL=                     # padrão: LLM_FALLBACK_MODEL (descartado se outro provedor sem chave)
+VOICE_PARSE_API_KEY=                            # só herda LLM_API_KEY ou TRANSCRIBE_API_KEY do mesmo provedor
+VOICE_PARSE_FALLBACK_API_KEY=                   # padrão: LLM_FALLBACK_API_KEY (mesmo provedor)
+VOICE_PARSE_TIMEOUT_S=20
+VOICE_MAX_BYTES=1500000                         # 1,5 MiB por áudio
+VOICE_MAX_SECONDS=90
+VOICE_DAILY_TOKEN_BUDGET=500000                 # orçamento diário do processo (em memória, aproximado)
+VOICE_USER_DAILY_TOKENS=120000                  # orçamento diário por conta
+```
+
+Valores numéricos inválidos impedem o serviço de subir (erro de configuração explícito). Configuração
+de transcrição inconsistente (ex.: modelo que não é `gemini/`/`vertex_ai/`) só desliga a voz, com um
+aviso no log sem valores.
+
+### Regras comuns às duas rotas
+
+- Exigem **sessão web** (cookie `__Secure-shape_pilot_session`) e `Origin` igual a `SHAPE_PILOT_ORIGIN`;
+  PATs `shp_pat_...` são recusados com `403 pat_forbidden` (nunca via `/mcp` ou token de IA).
+- Ordem de checagem: backend (`501`) → voz ligada (`503 disabled`) → PAT (`403`) → `Origin` (`403
+  origin_forbidden`) → sessão (`401 unauthenticated`).
+- Toda resposta leva `Cache-Control: no-store`. Erros têm o formato
+  `{"status": "rejected", "code": "...", "error": {"code", "message", "retryable"}}` (lido por
+  `ShapeCore.voiceError`), com `Retry-After` quando houver espera.
+- Nada de áudio, transcrição, texto digitado, prompt, resposta do modelo ou chave vai para log, disco
+  ou SQLite: o log registra só rota, status, código fechado e latência.
+
+### `POST /api/voice/transcribe`
+
+- Corpo: o áudio cru. `Content-Type` aceito: `audio/webm`, `audio/mp4`, `audio/ogg`, `audio/mpeg`,
+  `audio/wav`, `audio/aac` e afins (`415 unsupported_format` antes de ler o corpo).
+- `Content-Length` acima de `VOICE_MAX_BYTES` → `413 too_large` antes de ler; leitura em streaming com
+  teto rígido (`413`); menos de 1 KiB → `400 bad_request`. `X-Audio-Duration-Ms` opcional (acima de
+  `VOICE_MAX_SECONDS` → `413 too_long`).
+- Limites por conta: 6/min e 30/dia (`429 rate_limited`), 1 transcrição simultânea por conta e 4 no
+  processo (`429`).
+- `Idempotency-Key` opcional (`[0-9a-f]{32}`): repetir com o mesmo áudio devolve a mesma resposta sem nova
+  chamada ao modelo; com áudio diferente → `409 idempotency_conflict`. O cache (5 min, em memória) é
+  separado por conta.
+- Erros do modelo: `422 no_speech`, `413 too_long`, `429 budget_exhausted`, `504 timeout`, `503 disabled`,
+  `502 transcription_failed`.
+- Sucesso `200`: `{"text": "...", "durationMs": 4200 | null, "model": "gemini/..."}`.
+
+### `POST /api/voice/parse`
+
+- Corpo JSON (máx. 8 KiB, `413 too_large`): `{"text": "1..2000 caracteres", "view": "workout" | "food",
+  "date"?: "YYYY-MM-DD"}`; fora disso → `422 invalid_request`. Limites por conta: 10/min e 50/dia.
+- Contexto enviado ao modelo, sempre da própria conta: em `workout`, sessões e exercícios da ficha ativa
+  mais nomes do catálogo relevantes (até 80); em `food`, até 40 alimentos pré-filtrados pelo texto entre
+  TACO, alimentos próprios e itens dos favoritos (nunca o catálogo inteiro).
+- Uma chamada LiteLLM em modo JSON, temperatura 0, com fallback e contabilizada no mesmo orçamento da
+  transcrição. O prompt proíbe inventar números; o servidor revalida tudo:
+  - `workout`: `{"view", "session", "exercises": [{"name", "matched", "work": [{"kg", "reps", "rir"}],
+    "warmup": [{"kg", "reps"}]}], "warnings"}`. `matched` só quando o nome existe na ficha/catálogo
+    (nome oficial devolvido). Faixas: kg 0–600, reps 1–200, RIR 0–10; até 20 exercícios e 15 séries.
+  - `food`: `{"view", "meal", "items": [{"name", "foodId", "source": "taco" | "custom", "grams",
+    "matched"}], "waterMl", "warnings"}`. `meal` só entre as refeições do app (ou `null`). Todo `foodId`
+    é conferido no servidor: TACO, ou alimento próprio **do mesmo usuário** — alimento de outra conta
+    vira `matched: false` com aviso. grams 1–3000, água 50–5000 ml, até 25 itens.
+- Falhas: `502 parse_failed` (JSON inválido ou erro do provedor), `504 timeout`, `429 budget_exhausted`.

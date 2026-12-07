@@ -5,15 +5,21 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from starlette.testclient import TestClient
 
 from agent import workout_asgi
 from agent.storage.sqlite_store import SCHEMA_VERSION, FoodValidationError, SqliteShapeStore
+
+
+def _today_sp() -> date:
+    return datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+
 
 ORIGIN = "https://shape.example.test"
 PEPPER = "phase5-product-api-test-pepper-0123456789"
@@ -117,7 +123,7 @@ def test_plan_and_exercises_crud_idempotency_catalog_and_history_preservation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _make_sqlite_env(monkeypatch, tmp_path)
-    today_str = date.today().isoformat()
+    today_str = _today_sp().isoformat()
 
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
         headers = _login(client, "luan", LUAN_CODE)
@@ -336,7 +342,7 @@ def test_progress_checkins_and_performance(monkeypatch: pytest.MonkeyPatch, tmp_
     _db_path, store = _make_sqlite_env(monkeypatch, tmp_path)
     luan = store.get_user_by_slug("luan")
     assert luan is not None
-    today_dt = date.today()
+    today_dt = _today_sp()
     d0 = today_dt.isoformat()
     d1 = (today_dt - timedelta(days=1)).isoformat()
     d2 = (today_dt - timedelta(days=2)).isoformat()
@@ -530,7 +536,7 @@ def test_custom_foods_favorites_and_multiuser_isolation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _make_sqlite_env(monkeypatch, tmp_path)
-    today_str = date.today().isoformat()
+    today_str = _today_sp().isoformat()
 
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
         luan_headers = _login(client, "luan", LUAN_CODE)
@@ -1109,6 +1115,6 @@ def test_custom_food_rejects_tiny_base_qty_and_overflow_delete_ids(
             luan.id,
             "f" * 32,
             "digest-inf",
-            {"date": date.today().isoformat(), "meal": "Almoço", "items": []},
+            {"date": _today_sp().isoformat(), "meal": "Almoço", "items": []},
             precomputed_macros=(float("inf"), 0.0, 0.0, 0.0),
         )

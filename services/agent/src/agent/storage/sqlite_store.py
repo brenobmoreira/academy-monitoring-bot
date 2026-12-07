@@ -3832,7 +3832,7 @@ class SqliteShapeStore:
                 FROM league_members lm
                 JOIN users u ON u.id = lm.user_id
                 WHERE lm.league_id = ? AND u.is_active = 1
-                ORDER BY lm.joined_at ASC, lm.user_id ASC
+                ORDER BY lm.joined_at ASC, lm.rowid ASC
                 LIMIT 1
                 """,
                 (league_id,),

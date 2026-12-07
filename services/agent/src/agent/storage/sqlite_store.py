@@ -3406,11 +3406,11 @@ class SqliteShapeStore:
             ).fetchall()
         }
 
-        month_sessions_by_norm: dict[str, list[float]] = {}
+        month_days_by_norm: dict[str, list[tuple[str, float]]] = {}
         for r in db.execute(
             """
-            SELECT we.exercise_norm, wl.id AS log_id, wl.workout_date,
-                   MAX(we.best_e1rm) AS session_e1rm
+            SELECT we.exercise_norm, wl.workout_date,
+                   MAX(we.best_e1rm) AS day_e1rm
             FROM workout_exercises we
             JOIN workout_logs wl ON wl.id = we.workout_log_id
             WHERE wl.user_id = ?
@@ -3419,21 +3419,23 @@ class SqliteShapeStore:
               AND wl.workout_date <= ?
               AND we.best_e1rm IS NOT NULL
               AND we.best_e1rm > 0
-            GROUP BY we.exercise_norm, wl.id
-            ORDER BY wl.workout_date ASC, wl.id ASC
+            GROUP BY we.exercise_norm, wl.workout_date
+            ORDER BY wl.workout_date ASC
             """,
             (user_id, month_start, month_end),
         ).fetchall():
-            month_sessions_by_norm.setdefault(str(r["exercise_norm"]), []).append(float(r["session_e1rm"]))
+            month_days_by_norm.setdefault(str(r["exercise_norm"]), []).append(
+                (str(r["workout_date"]), float(r["day_e1rm"]))
+            )
 
         pr_count = 0
-        for norm, session_e1rms in month_sessions_by_norm.items():
+        for norm, day_entries in month_days_by_norm.items():
             if norm in prior_max_by_norm:
-                if max(session_e1rms) > prior_max_by_norm[norm]:
+                if max(val for _d, val in day_entries) > prior_max_by_norm[norm]:
                     pr_count += 1
-            elif len(session_e1rms) >= 2:
-                first_e1rm = session_e1rms[0]
-                if any(val > first_e1rm for val in session_e1rms[1:]):
+            elif len(day_entries) >= 2:
+                first_date, first_e1rm = day_entries[0]
+                if any(d > first_date and val > first_e1rm for d, val in day_entries[1:]):
                     pr_count += 1
         pr_pts = pr_count * LEAGUE_SEASON_RULES["personalPr"]
 
@@ -3522,43 +3524,48 @@ class SqliteShapeStore:
         today: date | None = None,
     ) -> list[dict[str, Any]]:
         with self.connect() as db:
-            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
-            if user is None:
-                raise KeyError(f"unknown user_id: {user_id}")
-            month_str = month or _today_for_tz(user["timezone"], today).strftime("%Y-%m")
-            month_start, month_end = self._month_bounds(month_str)
+            db.execute("BEGIN")
+            try:
+                user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+                if user is None:
+                    raise KeyError(f"unknown user_id: {user_id}")
+                month_str = month or _today_for_tz(user["timezone"], today).strftime("%Y-%m")
+                month_start, month_end = self._month_bounds(month_str)
 
-            rows = db.execute(
-                """
-                SELECT l.id, l.name, l.invite_code, lm.role, lm.joined_at
-                FROM league_members lm
-                JOIN leagues l ON l.id = lm.league_id
-                WHERE lm.user_id = ?
-                ORDER BY lm.joined_at ASC, l.created_at ASC, l.id ASC
-                """,
-                (user_id,),
-            ).fetchall()
+                rows = db.execute(
+                    """
+                    SELECT l.id, l.name, l.invite_code, lm.role, lm.joined_at
+                    FROM league_members lm
+                    JOIN leagues l ON l.id = lm.league_id
+                    WHERE lm.user_id = ?
+                    ORDER BY lm.joined_at ASC, l.created_at ASC, l.id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
 
-            result: list[dict[str, Any]] = []
-            for r in rows:
-                lid = str(r["id"])
-                board = self._build_league_leaderboard(db, lid, user_id, month_start, month_end)
-                me = next((item for item in board if item["isMe"]), None)
-                leader_pts = board[0]["totalPoints"] if board else 0
-                result.append(
-                    {
-                        "id": lid,
-                        "name": str(r["name"]),
-                        "inviteCode": str(r["invite_code"]),
-                        "role": str(r["role"]),
-                        "memberCount": len(board),
-                        "month": month_str,
-                        "myRank": me["rank"] if me is not None else None,
-                        "myPoints": me["totalPoints"] if me is not None else 0,
-                        "leaderPoints": leader_pts,
-                    }
-                )
-            return result
+                result: list[dict[str, Any]] = []
+                for r in rows:
+                    lid = str(r["id"])
+                    board = self._build_league_leaderboard(db, lid, user_id, month_start, month_end)
+                    me = next((item for item in board if item["isMe"]), None)
+                    leader_pts = board[0]["totalPoints"] if board else 0
+                    result.append(
+                        {
+                            "id": lid,
+                            "name": str(r["name"]),
+                            "inviteCode": str(r["invite_code"]),
+                            "role": str(r["role"]),
+                            "memberCount": len(board),
+                            "month": month_str,
+                            "myRank": me["rank"] if me is not None else None,
+                            "myPoints": me["totalPoints"] if me is not None else 0,
+                            "leaderPoints": leader_pts,
+                        }
+                    )
+                return result
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
 
     def create_league(
         self,
@@ -3571,7 +3578,14 @@ class SqliteShapeStore:
         clean_name = name.strip()
         with self.connect(write=True) as db:
             current_count = db.execute(
-                "SELECT COUNT(*) FROM league_members WHERE user_id = ?", (user_id,)
+                """
+                SELECT COUNT(*)
+                FROM league_members lm
+                JOIN leagues l ON l.id = lm.league_id
+                JOIN users u ON u.id = lm.user_id
+                WHERE lm.user_id = ? AND u.is_active = 1
+                """,
+                (user_id,),
             ).fetchone()[0]
             if current_count >= LEAGUE_MAX_PER_USER:
                 return "user_limit", None
@@ -3614,6 +3628,38 @@ class SqliteShapeStore:
         scope = f"league_join:{user_id}"
         cutoff = ts - LEAGUE_JOIN_WINDOW
         with self.connect(write=True) as db:
+            existing_league = db.execute(
+                """
+                SELECT l.id, l.name, l.invite_code, l.created_at, lm.role
+                FROM leagues l
+                JOIN league_members lm ON lm.league_id = l.id AND lm.user_id = ?
+                WHERE l.invite_code = ?
+                """,
+                (user_id, invite_code),
+            ).fetchone()
+            if existing_league is not None:
+                league_id = str(existing_league["id"])
+                member_count = db.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM league_members lm
+                    JOIN users u ON u.id = lm.user_id
+                    WHERE lm.league_id = ? AND u.is_active = 1
+                    """,
+                    (league_id,),
+                ).fetchone()[0]
+                return (
+                    "already_member",
+                    {
+                        "id": league_id,
+                        "name": str(existing_league["name"]),
+                        "inviteCode": str(existing_league["invite_code"]),
+                        "role": str(existing_league["role"]),
+                        "memberCount": int(member_count),
+                        "createdAt": int(existing_league["created_at"]),
+                    },
+                )
+
             db.execute(
                 "DELETE FROM login_attempts WHERE scope_key = ? AND attempted_at <= ?",
                 (scope, cutoff),
@@ -3636,40 +3682,27 @@ class SqliteShapeStore:
                 return "not_found", None
 
             league_id = str(league["id"])
-            existing = db.execute(
-                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
-                (league_id, user_id),
-            ).fetchone()
-            if existing is not None:
-                member_count = db.execute(
-                    """
-                    SELECT COUNT(*)
-                    FROM league_members lm
-                    JOIN users u ON u.id = lm.user_id
-                    WHERE lm.league_id = ? AND u.is_active = 1
-                    """,
-                    (league_id,),
-                ).fetchone()[0]
-                return (
-                    "already_member",
-                    {
-                        "id": league_id,
-                        "name": str(league["name"]),
-                        "inviteCode": str(league["invite_code"]),
-                        "role": str(existing["role"]),
-                        "memberCount": int(member_count),
-                        "createdAt": int(league["created_at"]),
-                    },
-                )
-
-            total_members = db.execute(
-                "SELECT COUNT(*) FROM league_members WHERE league_id = ?", (league_id,)
+            active_members = db.execute(
+                """
+                SELECT COUNT(*)
+                FROM league_members lm
+                JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.is_active = 1
+                """,
+                (league_id,),
             ).fetchone()[0]
-            if total_members >= LEAGUE_MAX_MEMBERS:
+            if active_members >= LEAGUE_MAX_MEMBERS:
                 return "league_full", None
 
             user_leagues = db.execute(
-                "SELECT COUNT(*) FROM league_members WHERE user_id = ?", (user_id,)
+                """
+                SELECT COUNT(*)
+                FROM league_members lm
+                JOIN leagues l ON l.id = lm.league_id
+                JOIN users u ON u.id = lm.user_id
+                WHERE lm.user_id = ? AND u.is_active = 1
+                """,
+                (user_id,),
             ).fetchone()[0]
             if user_leagues >= LEAGUE_MAX_PER_USER:
                 return "user_limit", None
@@ -3711,41 +3744,46 @@ class SqliteShapeStore:
         today: date | None = None,
     ) -> dict[str, Any] | None:
         with self.connect() as db:
-            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
-            if user is None:
-                raise KeyError(f"unknown user_id: {user_id}")
-            row = db.execute(
-                """
-                SELECT l.id, l.name, l.invite_code, l.created_at, lm.role
-                FROM league_members lm
-                JOIN leagues l ON l.id = lm.league_id
-                WHERE lm.league_id = ? AND lm.user_id = ?
-                """,
-                (league_id, user_id),
-            ).fetchone()
-            if row is None:
-                return None
+            db.execute("BEGIN")
+            try:
+                user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+                if user is None:
+                    raise KeyError(f"unknown user_id: {user_id}")
+                row = db.execute(
+                    """
+                    SELECT l.id, l.name, l.invite_code, l.created_at, lm.role
+                    FROM league_members lm
+                    JOIN leagues l ON l.id = lm.league_id
+                    WHERE lm.league_id = ? AND lm.user_id = ?
+                    """,
+                    (league_id, user_id),
+                ).fetchone()
+                if row is None:
+                    return None
 
-            month_str = month or _today_for_tz(user["timezone"], today).strftime("%Y-%m")
-            month_start, month_end = self._month_bounds(month_str)
-            leaderboard = self._build_league_leaderboard(db, league_id, user_id, month_start, month_end)
-            return {
-                "league": {
-                    "id": str(row["id"]),
-                    "name": str(row["name"]),
-                    "inviteCode": str(row["invite_code"]),
-                    "role": str(row["role"]),
-                    "memberCount": len(leaderboard),
-                    "createdAt": int(row["created_at"]),
-                },
-                "season": {
-                    "month": month_str,
-                    "startDate": month_start,
-                    "endDate": month_end,
-                    "rules": dict(LEAGUE_SEASON_RULES),
-                },
-                "leaderboard": leaderboard,
-            }
+                month_str = month or _today_for_tz(user["timezone"], today).strftime("%Y-%m")
+                month_start, month_end = self._month_bounds(month_str)
+                leaderboard = self._build_league_leaderboard(db, league_id, user_id, month_start, month_end)
+                return {
+                    "league": {
+                        "id": str(row["id"]),
+                        "name": str(row["name"]),
+                        "inviteCode": str(row["invite_code"]),
+                        "role": str(row["role"]),
+                        "memberCount": len(leaderboard),
+                        "createdAt": int(row["created_at"]),
+                    },
+                    "season": {
+                        "month": month_str,
+                        "startDate": month_start,
+                        "endDate": month_end,
+                        "rules": dict(LEAGUE_SEASON_RULES),
+                    },
+                    "leaderboard": leaderboard,
+                }
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
 
     def leave_league(
         self,
@@ -3769,9 +3807,11 @@ class SqliteShapeStore:
             )
             next_member = db.execute(
                 """
-                SELECT user_id FROM league_members
-                WHERE league_id = ?
-                ORDER BY joined_at ASC, user_id ASC
+                SELECT lm.user_id
+                FROM league_members lm
+                JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.is_active = 1
+                ORDER BY lm.joined_at ASC, lm.user_id ASC
                 LIMIT 1
                 """,
                 (league_id,),

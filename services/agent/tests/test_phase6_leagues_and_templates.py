@@ -795,3 +795,310 @@ def test_league_monthly_scoring_engine_privacy_and_month_reset(
         assert may_data["season"]["endDate"] == "2026-05-31"
         assert all(row["totalPoints"] == 0 for row in may_data["leaderboard"])
         assert all(row["rank"] == 1 for row in may_data["leaderboard"])
+
+
+def test_beginner_pr_grouped_by_distinct_day(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _db_path, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    breno = store.get_user_by_slug("breno")
+    assert luan is not None and breno is not None
+
+    st, created = store.create_league(luan.id, "Liga PR Iniciante", now=100)
+    assert st == "created" and created is not None
+    lid = created["id"]
+    st_j, _ = store.join_league(breno.id, created["inviteCode"], now=110)
+    assert st_j == "joined"
+
+    # Luan: 2 sessions of the same exercise on the SAME day (2028-02-29) with e1RM 80 and 90
+    # Must result in 0 PRs (30 pts workout only, NOT 55)
+    store.upsert_workout(
+        luan.id,
+        "a" * 32,
+        "dl1",
+        {
+            "date": "2028-02-29",
+            "session": "A",
+            "complete": True,
+            "exercises": [{"name": "Supino Reto", "work": [{"kg": 80, "reps": 1}]}],
+        },
+        now=200,
+    )
+    store.upsert_workout(
+        luan.id,
+        "b" * 32,
+        "dl2",
+        {
+            "date": "2028-02-29",
+            "session": "B",
+            "complete": True,
+            "exercises": [{"name": "Supino Reto", "work": [{"kg": 90, "reps": 1}]}],
+        },
+        now=210,
+    )
+
+    # Breno: 2 sessions on first day (2028-02-10: e1RM 80 & 90 -> baseline 90),
+    # then a later day (2028-02-15: e1RM 85 <= 90 -> still 0 PRs)
+    store.upsert_workout(
+        breno.id,
+        "c" * 32,
+        "db1",
+        {
+            "date": "2028-02-10",
+            "session": "A",
+            "complete": True,
+            "exercises": [{"name": "Agachamento", "work": [{"kg": 80, "reps": 1}]}],
+        },
+        now=220,
+    )
+    store.upsert_workout(
+        breno.id,
+        "d" * 32,
+        "db2",
+        {
+            "date": "2028-02-10",
+            "session": "B",
+            "complete": True,
+            "exercises": [{"name": "Agachamento", "work": [{"kg": 90, "reps": 1}]}],
+        },
+        now=230,
+    )
+    store.upsert_workout(
+        breno.id,
+        "e" * 32,
+        "db3",
+        {
+            "date": "2028-02-15",
+            "session": "A",
+            "complete": True,
+            "exercises": [{"name": "Agachamento", "work": [{"kg": 85, "reps": 1}]}],
+        },
+        now=240,
+    )
+
+    detail_before = store.get_league_detail(luan.id, lid, month="2028-02")
+    assert detail_before is not None
+    by_slug = {row["slug"]: row for row in detail_before["leaderboard"]}
+    assert by_slug["luan"]["prCount"] == 0
+    assert by_slug["luan"]["breakdown"]["prs"] == 0
+    assert by_slug["luan"]["totalPoints"] == 30
+    assert by_slug["breno"]["prCount"] == 0
+    assert by_slug["breno"]["breakdown"]["prs"] == 0
+    assert by_slug["breno"]["totalPoints"] == 60
+
+    # Breno beats his first-day max (90) on a strictly later day (2028-02-20: e1RM 95) -> +25 pts
+    store.upsert_workout(
+        breno.id,
+        "f" * 32,
+        "db4",
+        {
+            "date": "2028-02-20",
+            "session": "A",
+            "complete": True,
+            "exercises": [{"name": "Agachamento", "work": [{"kg": 95, "reps": 1}]}],
+        },
+        now=250,
+    )
+    detail_after = store.get_league_detail(luan.id, lid, month="2028-02")
+    assert detail_after is not None
+    by_slug_after = {row["slug"]: row for row in detail_after["leaderboard"]}
+    assert by_slug_after["breno"]["prCount"] == 1
+    assert by_slug_after["breno"]["breakdown"]["prs"] == 25
+    assert by_slug_after["breno"]["totalPoints"] == 115
+
+
+def test_join_league_idempotent_before_rate_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _make_sqlite_env(monkeypatch, tmp_path)
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        luan_h = _login(client, "luan", LUAN_CODE)
+        own_league = client.post("/api/leagues", json={"name": "Liga Propria"}, headers=luan_h).json()[
+            "league"
+        ]
+        own_code = own_league["inviteCode"]
+
+        vitor_h = _login(client, "vitor", VITOR_CODE)
+        other_league = client.post("/api/leagues", json={"name": "Liga Outra"}, headers=vitor_h).json()[
+            "league"
+        ]
+        other_code = other_league["inviteCode"]
+
+        breno_h = _login(client, "breno", BRENO_CODE)
+        j1 = client.post("/api/leagues/join", json={"inviteCode": own_code}, headers=breno_h)
+        assert j1.status_code == 200
+        assert j1.json()["alreadyMember"] is False
+
+        # Accumulate LEAGUE_JOIN_LIMIT (10) invalid attempts in 60s
+        for idx in range(LEAGUE_JOIN_LIMIT):
+            bad_code = f"WWWW234{idx % 8 + 2}"
+            r = client.post("/api/leagues/join", json={"inviteCode": bad_code}, headers=breno_h)
+            assert r.status_code == 404
+
+        # Sending own league's valid invite code MUST still return 200 alreadyMember: true
+        replay = client.post("/api/leagues/join", json={"inviteCode": own_code}, headers=breno_h)
+        assert replay.status_code == 200
+        assert replay.json()["alreadyMember"] is True
+        assert replay.json()["league"]["id"] == own_league["id"]
+
+        # Sending another league's valid invite code MUST return 429
+        other_res = client.post("/api/leagues/join", json={"inviteCode": other_code}, headers=breno_h)
+        assert other_res.status_code == 429
+        assert other_res.json()["code"] == "attempt_limit"
+
+        # Sending an invalid invite code MUST also return 429
+        bad_res = client.post("/api/leagues/join", json={"inviteCode": "WWWW9999"}, headers=breno_h)
+        assert bad_res.status_code == 429
+        assert bad_res.json()["code"] == "attempt_limit"
+
+
+def test_deactivated_accounts_owner_promotion_orphan_deletion_and_capacity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _db_path, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    breno = store.get_user_by_slug("breno")
+    vitor = store.get_user_by_slug("vitor")
+    assert luan is not None and breno is not None and vitor is not None
+
+    # 1. Owner leaves league with older deactivated member (Breno) + newer active member (Vitor)
+    st, league1 = store.create_league(luan.id, "Liga Promocao Ativa", now=100)
+    assert st == "created" and league1 is not None
+    lid1 = league1["id"]
+    assert store.join_league(breno.id, league1["inviteCode"], now=200)[0] == "joined"
+    assert store.join_league(vitor.id, league1["inviteCode"], now=300)[0] == "joined"
+
+    with store.connect(write=True) as db:
+        db.execute("UPDATE users SET is_active = 0 WHERE id = ?", (breno.id,))
+
+    leave_st, leave_body = store.leave_league(luan.id, lid1, now=400)
+    assert leave_st == "left"
+    assert leave_body == {"ok": True, "leagueDeleted": False}
+
+    vitor_detail = store.get_league_detail(vitor.id, lid1)
+    assert vitor_detail is not None
+    assert vitor_detail["league"]["role"] == "owner"
+    assert vitor_detail["league"]["memberCount"] == 1
+
+    # Vitor can rotate invite code and delete the league as the new owner
+    rot_st, new_code = store.rotate_league_code(vitor.id, lid1, now=410)
+    assert rot_st == "rotated" and new_code is not None
+    assert store.delete_league(vitor.id, lid1) == "deleted"
+
+    # 2. Owner leaves league where ONLY a deactivated member remains -> league deleted atomically
+    st2, league2 = store.create_league(luan.id, "Liga Orfa", now=500)
+    assert st2 == "created" and league2 is not None
+    lid2 = league2["id"]
+    assert store.join_league(breno.id, league2["inviteCode"], now=510)[0] == "joined"
+
+    leave_st2, leave_body2 = store.leave_league(luan.id, lid2, now=520)
+    assert leave_st2 == "left"
+    assert leave_body2 == {"ok": True, "leagueDeleted": True}
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM leagues WHERE id = ?", (lid2,)).fetchone()[0] == 0
+        assert (
+            db.execute("SELECT COUNT(*) FROM league_members WHERE league_id = ?", (lid2,)).fetchone()[0] == 0
+        )
+
+    # 3. Capacity consistency: deactivated members do NOT occupy slots against LEAGUE_MAX_MEMBERS
+    st3, league3 = store.create_league(vitor.id, "Liga Lotacao Ativa", now=600)
+    assert st3 == "created" and league3 is not None
+    lid3 = league3["id"]
+    code3 = league3["inviteCode"]
+    joined_users: list[str] = []
+    for i in range(LEAGUE_MAX_MEMBERS - 1):
+        u = store.create_user(f"cap{i}", f"Cap {i}", f"secret-cap-{i:04d}-xxxx")
+        assert store.join_league(u.id, code3, now=601 + i)[0] == "joined"
+        joined_users.append(u.id)
+
+    extra1 = store.create_user("cap_extra1", "Cap Extra 1", "secret-cap-extra1-xxxx")
+    assert store.join_league(extra1.id, code3, now=700)[0] == "league_full"
+
+    # Deactivate one existing member -> active memberCount drops to 29, allowing extra1 to join
+    with store.connect(write=True) as db:
+        db.execute("UPDATE users SET is_active = 0 WHERE id = ?", (joined_users[0],))
+
+    detail_29 = store.get_league_detail(vitor.id, lid3)
+    assert detail_29 is not None
+    assert detail_29["league"]["memberCount"] == LEAGUE_MAX_MEMBERS - 1
+
+    st_join_extra1, body_extra1 = store.join_league(extra1.id, code3, now=710)
+    assert st_join_extra1 == "joined" and body_extra1 is not None
+    assert body_extra1["memberCount"] == LEAGUE_MAX_MEMBERS
+
+    # Now 30 active members again -> next active user gets league_full
+    extra2 = store.create_user("cap_extra2", "Cap Extra 2", "secret-cap-extra2-xxxx")
+    assert store.join_league(extra2.id, code3, now=720)[0] == "league_full"
+
+
+def test_list_and_detail_leagues_use_consistent_read_transaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _db_path, store = _make_sqlite_env(monkeypatch, tmp_path)
+    luan = store.get_user_by_slug("luan")
+    assert luan is not None
+
+    st, league = store.create_league(luan.id, "Liga Snapshot", now=100)
+    assert st == "created" and league is not None
+    lid = league["id"]
+    store.upsert_workout(
+        luan.id,
+        "a" * 32,
+        "ds1",
+        {
+            "date": "2026-04-01",
+            "session": "A",
+            "complete": True,
+            "exercises": [{"name": "Supino Reto", "work": [{"kg": 100, "reps": 5}]}],
+        },
+        now=150,
+    )
+
+    orig_connect = SqliteShapeStore.connect
+
+    def _run_with_read_spy(fn: Any) -> tuple[list[tuple[str, bool]], bool]:
+        observed: list[tuple[str, bool]] = []
+        end_in_tx: list[bool] = []
+
+        class _ReadTxSpy:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+                observed.append((" ".join(sql.split()), bool(self._inner.in_transaction)))
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        @contextmanager
+        def _wrapped_connect(self: SqliteShapeStore, *, write: bool = False):  # type: ignore[no-untyped-def]
+            with orig_connect(self, write=write) as inner:
+                if not write:
+                    yield _ReadTxSpy(inner)
+                    end_in_tx.append(bool(inner.in_transaction))
+                else:
+                    yield inner
+
+        monkeypatch.setattr(SqliteShapeStore, "connect", _wrapped_connect)
+        try:
+            fn()
+        finally:
+            monkeypatch.setattr(SqliteShapeStore, "connect", orig_connect)
+        return observed, any(end_in_tx)
+
+    list_ops, list_left_open = _run_with_read_spy(lambda: store.list_leagues(luan.id, month="2026-04"))
+    assert not list_left_open
+    assert list_ops[0] == ("BEGIN", False)
+    list_selects = [(sql, in_tx) for sql, in_tx in list_ops if sql.startswith("SELECT ")]
+    assert len(list_selects) >= 5
+    assert all(in_tx for _sql, in_tx in list_selects)
+    assert list_ops[-1][0] in {"ROLLBACK", "COMMIT"}
+
+    detail_ops, detail_left_open = _run_with_read_spy(
+        lambda: store.get_league_detail(luan.id, lid, month="2026-04")
+    )
+    assert not detail_left_open
+    assert detail_ops[0] == ("BEGIN", False)
+    detail_selects = [(sql, in_tx) for sql, in_tx in detail_ops if sql.startswith("SELECT ")]
+    assert len(detail_selects) >= 5
+    assert all(in_tx for _sql, in_tx in detail_selects)
+    assert detail_ops[-1][0] in {"ROLLBACK", "COMMIT"}

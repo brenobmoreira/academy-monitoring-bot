@@ -13,10 +13,17 @@ import pytest
 from starlette.testclient import TestClient
 
 from agent import workout_asgi
+from agent.storage import sqlite_store as sqlite_store_module
 from agent.storage.sqlite_store import (
+    PASSWORD_CHANGE_RATE_LIMIT,
+    PASSWORD_CHANGE_RATE_WINDOW,
+    PASSWORD_WHITESPACE_MESSAGE,
     SCHEMA_VERSION,
     SIGNUP_RATE_LIMIT,
+    SIGNUP_RATE_WINDOW,
     BetaInviteError,
+    PasswordWhitespaceError,
+    SessionRevokedError,
     SqliteShapeStore,
 )
 
@@ -144,7 +151,8 @@ def test_beta_invite_store_and_cli_lifecycle(
     created = json.loads(capsys.readouterr().out)
     assert created["action"] == "create-invite"
     assert created["code"].startswith("SHAPE-")
-    assert created["link"] == f"/shape/?invite={created['code']}"
+    # Fragment link: the code never reaches server/proxy HTTP logs.
+    assert created["link"] == f"/shape/#invite={created['code']}"
     assert created["uses"] == "0/2"
     assert created["note"] == "Turma Academia"
     assert "code_hash" not in created
@@ -155,21 +163,25 @@ def test_beta_invite_store_and_cli_lifecycle(
     listed = json.loads(capsys.readouterr().out)["invites"]
     assert len(listed) == 1
     assert listed[0]["id"] == created["id"]
-    assert listed[0]["prefix"] == created["code"][:10]
+    # Stored prefix reveals at most "SHAPE-" + 2 random chars.
+    assert listed[0]["prefix"] == created["code"][:8]
+    assert len(listed[0]["prefix"]) == 8
     assert "code" not in listed[0]
     assert "code_hash" not in listed[0]
 
     # Store-level case-insensitive redemption + max_uses enforcement
     store = SqliteShapeStore(db_path, PEPPER)
-    u1 = store.redeem_beta_invite_and_create_user(
+    u1, u1_token = store.redeem_beta_invite_and_create_user(
         created["code"].lower(),
         "joao",
         "João",
         "senha-forte-123",
     )
     assert u1.slug == "joao"
+    session_user = store.active_session(u1_token)
+    assert session_user is not None and session_user.user_id == u1.id
 
-    u2 = store.redeem_beta_invite_and_create_user(
+    u2, _u2_token = store.redeem_beta_invite_and_create_user(
         f"  {created['code']}  ",
         "maria",
         "Maria",
@@ -452,3 +464,229 @@ def test_sheet_mode_returns_501_for_signup_and_change_password(
             headers={"Origin": ORIGIN},
         )
         assert r_pw.status_code == 501
+
+
+def test_invite_prefix_lengths_and_custom_code_minimum(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "prefix.sqlite3", PEPPER)
+
+    generated, gen_info = store.create_beta_invite(max_uses=1)
+    assert generated.startswith("SHAPE-")
+    assert gen_info["codePrefix"] == generated[:8]
+
+    custom, custom_info = store.create_beta_invite(max_uses=1, custom_code="turma-academia-27")
+    assert custom == "TURMA-ACADEMIA-27"
+    assert custom_info["codePrefix"] == "TUR"
+    with store.connect() as db:
+        prefixes = {r["code_prefix"] for r in db.execute("SELECT code_prefix FROM beta_invites")}
+    assert prefixes == {generated[:8], "TUR"}
+
+    # Custom codes need 10..32 chars of [A-Z0-9_-].
+    for bad in ("SHORT-123", "A" * 33, "COM ESPACO1"):
+        with pytest.raises(BetaInviteError) as exc_info:
+            store.create_beta_invite(max_uses=1, custom_code=bad)
+        assert exc_info.value.code == "invalid_invite_params"
+    _ten, ten_info = store.create_beta_invite(max_uses=1, custom_code="ABCDEFGHIJ")
+    assert ten_info["codePrefix"] == "ABC"
+
+
+def test_cli_custom_code_requires_ten_chars(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "cli_custom.sqlite3"
+    monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
+    cli = _load_shape_admin_module()
+    rc = cli.main(["create-invite", "--db", str(db_path), "--code", "TURMA-ACADEMIA-27"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["link"] == "/shape/#invite=TURMA-ACADEMIA-27"
+    assert out["prefix"] == "TUR"
+
+
+def test_login_prune_keeps_long_window_rate_limits(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "prune.sqlite3", PEPPER)
+    user = store.create_user("luan", "Luan", LUAN_PASS)
+    now = int(time.time())
+    signup_scope = "signup_ip:abc123"
+    pw_scope = f"pw_change:{user.id}"
+    for _ in range(SIGNUP_RATE_LIMIT):
+        assert store.check_rate_limit(
+            signup_scope, window=SIGNUP_RATE_WINDOW, limit=SIGNUP_RATE_LIMIT, now=now
+        )
+    for _ in range(PASSWORD_CHANGE_RATE_LIMIT):
+        assert store.check_rate_limit(
+            pw_scope, window=PASSWORD_CHANGE_RATE_WINDOW, limit=PASSWORD_CHANGE_RATE_LIMIT, now=now
+        )
+
+    # A login 62s later (past the 60s login window) prunes only its own scopes.
+    later = now + 62
+    result = store.login("luan", LUAN_PASS, "203.0.113.7", now=later)
+    assert result.ok
+    store.login("luan", "wrong-password-x", "203.0.113.7", now=later)
+    store.login("nobody-here", "wrong-password-x", "203.0.113.8", now=later)
+
+    assert not store.check_rate_limit(
+        signup_scope, window=SIGNUP_RATE_WINDOW, limit=SIGNUP_RATE_LIMIT, now=later
+    )
+    assert not store.check_rate_limit(
+        pw_scope, window=PASSWORD_CHANGE_RATE_WINDOW, limit=PASSWORD_CHANGE_RATE_LIMIT, now=later
+    )
+    with store.connect() as db:
+        counts = {
+            r["scope_key"]: r["n"]
+            for r in db.execute("SELECT scope_key, COUNT(*) AS n FROM login_attempts GROUP BY scope_key")
+        }
+    assert counts[signup_scope] == SIGNUP_RATE_LIMIT
+    assert counts[pw_scope] == PASSWORD_CHANGE_RATE_LIMIT
+
+    # Login's own expired attempts are still pruned.
+    store.login("luan", LUAN_PASS, "203.0.113.7", now=later + 120)
+    with store.connect() as db:
+        stale = db.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE (scope_key LIKE 'slug%' OR scope_key LIKE 'invalid%')"
+            " AND attempted_at <= ?",
+            (later + 120 - 60,),
+        ).fetchone()[0]
+    assert stale == 0
+
+
+def test_password_edge_whitespace_rejected_on_store(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "ws.sqlite3", PEPPER)
+    user = store.create_user("luan", "Luan", LUAN_PASS)
+    code, _ = store.create_beta_invite(max_uses=5)
+
+    for bad in (" senha-com-espaco", "senha-com-espaco ", "\tsenha-com-tab1"):
+        with pytest.raises(BetaInviteError) as exc_info:
+            store.redeem_beta_invite_and_create_user(code, "joao", "João", bad)
+        assert exc_info.value.code == "password_whitespace"
+        assert str(exc_info.value) == PASSWORD_WHITESPACE_MESSAGE
+        with pytest.raises(PasswordWhitespaceError):
+            store.change_user_password(user.id, LUAN_PASS, bad)
+
+    # Inner spaces are fine; nothing was consumed by the rejected attempts.
+    joao, _token = store.redeem_beta_invite_and_create_user(code, "joao", "João", "senha com espaco")
+    assert joao.slug == "joao"
+    assert store.list_beta_invites()[0]["usesCount"] == 1
+    assert store.login("luan", LUAN_PASS).ok
+
+
+def test_http_password_edge_whitespace_returns_422(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _db_path, store = _make_sqlite_env(monkeypatch, tmp_path)
+    code, _ = store.create_beta_invite(max_uses=1)
+    expected = {"status": "rejected", "code": "password_whitespace", "message": PASSWORD_WHITESPACE_MESSAGE}
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        signup = client.post(
+            "/api/signup",
+            json={"inviteCode": code, "user": "joao", "displayName": "João", "password": "senha-segura-1 "},
+            headers={"Origin": ORIGIN},
+        )
+        assert signup.status_code == 422
+        assert signup.json() == expected
+        assert store.get_user_by_slug("joao") is None
+
+        headers = _login(client, "luan", LUAN_PASS)
+        change = client.post(
+            "/api/account/password",
+            json={"currentPassword": LUAN_PASS, "newPassword": " nova-senha-segura"},
+            headers=headers,
+        )
+        assert change.status_code == 422
+        assert change.json() == expected
+        assert client.get("/api/catalog").status_code == 200
+    assert store.login("luan", LUAN_PASS).ok
+
+
+def test_change_password_aborts_when_session_revoked_concurrently(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "race.sqlite3", PEPPER)
+    user = store.create_user("luan", "Luan", LUAN_PASS)
+    login = store.login("luan", LUAN_PASS)
+    assert login.ok and login.token is not None
+    session_hash = store.session_token_hash(login.token)
+
+    # "Sair" lands while scrypt runs: the session row is gone before BEGIN IMMEDIATE.
+    store.logout(login.token)
+    with pytest.raises(SessionRevokedError):
+        store.change_user_password(
+            user.id, LUAN_PASS, "nova-senha-segura-1", current_session_hash=session_hash
+        )
+
+    assert store.login("luan", LUAN_PASS).ok
+    assert not store.login("luan", "nova-senha-segura-1").ok
+    with store.connect() as db:
+        # Only the session from the verification login above; no rotated session was issued.
+        assert db.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (user.id,)).fetchone()[0] == 1
+
+    # Expired sessions count as revoked too.
+    login2 = store.login("luan", LUAN_PASS)
+    assert login2.token is not None
+    with pytest.raises(SessionRevokedError):
+        store.change_user_password(
+            user.id,
+            LUAN_PASS,
+            "nova-senha-segura-1",
+            current_session_hash=store.session_token_hash(login2.token),
+            now=int(time.time()) + store.session_seconds + 5,
+        )
+    assert store.login("luan", LUAN_PASS).ok
+
+
+def test_http_change_password_returns_401_when_logout_races_scrypt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path, store = _make_sqlite_env(monkeypatch, tmp_path)
+    real_verify = sqlite_store_module.verify_secret
+
+    def verify_then_concurrent_logout(code: str, stored: str) -> bool:
+        ok = real_verify(code, stored)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("DELETE FROM sessions")
+        return ok
+
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = _login(client, "luan", LUAN_PASS)
+        monkeypatch.setattr(sqlite_store_module, "verify_secret", verify_then_concurrent_logout)
+        res = client.post(
+            "/api/account/password",
+            json={"currentPassword": LUAN_PASS, "newPassword": "nova-senha-segura-2027"},
+            headers=headers,
+        )
+        assert res.status_code == 401
+        assert res.json() == {"status": "rejected", "code": "session_revoked"}
+        monkeypatch.setattr(sqlite_store_module, "verify_secret", real_verify)
+
+    assert store.login("luan", LUAN_PASS).ok
+    assert not store.login("luan", "nova-senha-segura-2027").ok
+    with store.connect() as db:
+        luan = store.get_user_by_slug("luan")
+        assert luan is not None
+        assert db.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (luan.id,)).fetchone()[0] == 1
+
+
+def test_signup_session_is_created_in_the_same_transaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = SqliteShapeStore(tmp_path / "atomic.sqlite3", PEPPER)
+    code, info = store.create_beta_invite(max_uses=2)
+
+    def boom(_nbytes: int | None = None) -> str:
+        raise RuntimeError("session token generation failed")
+
+    monkeypatch.setattr(sqlite_store_module.secrets, "token_urlsafe", boom)
+    with pytest.raises(RuntimeError):
+        store.redeem_beta_invite_and_create_user(code, "joao", "João", "senha-segura-123")
+    monkeypatch.undo()
+
+    # All or nothing: no user, no profile, no invite use, no session.
+    assert store.get_user_by_slug("joao") is None
+    with store.connect() as db:
+        assert (
+            db.execute("SELECT uses_count FROM beta_invites WHERE id = ?", (info["id"],)).fetchone()[0] == 0
+        )
+        assert db.execute("SELECT COUNT(*) FROM profiles").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+
+    joao, token = store.redeem_beta_invite_and_create_user(code, "joao", "João", "senha-segura-123")
+    active = store.active_session(token)
+    assert active is not None and active.user_id == joao.id

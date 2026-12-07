@@ -47,6 +47,7 @@ from agent.storage.sqlite_store import (
     LEAGUE_JOIN_WINDOW,
     PASSWORD_CHANGE_RATE_LIMIT,
     PASSWORD_CHANGE_RATE_WINDOW,
+    PASSWORD_WHITESPACE_MESSAGE,
     SIGNUP_RATE_LIMIT,
     SIGNUP_RATE_WINDOW,
     ApiTokenLimitError,
@@ -55,6 +56,8 @@ from agent.storage.sqlite_store import (
     FoodValidationError,
     InvalidCredentialsError,
     PasswordValidationError,
+    PasswordWhitespaceError,
+    SessionRevokedError,
     SessionUser,
     SqliteShapeStore,
     exercise_norm,
@@ -659,6 +662,13 @@ async def sign_out(request: Request) -> JSONResponse:
 MAX_AUTH_PAYLOAD_BYTES = 4096
 
 
+def _reject_password_whitespace() -> JSONResponse:
+    return _json(
+        {"status": "rejected", "code": "password_whitespace", "message": PASSWORD_WHITESPACE_MESSAGE},
+        422,
+    )
+
+
 async def sign_up(request: Request) -> JSONResponse:
     if not _is_sqlite(request):
         return _unsupported_sqlite_only()
@@ -699,7 +709,8 @@ async def sign_up(request: Request) -> JSONResponse:
         return _reject(422, "invalid_signup")
 
     try:
-        created = await run_in_threadpool(
+        # User, invite use and first web session are committed in one transaction.
+        created, token = await run_in_threadpool(
             store.redeem_beta_invite_and_create_user,
             invite_code,
             raw_user,
@@ -713,9 +724,10 @@ async def sign_up(request: Request) -> JSONResponse:
             return _reject(403, "invalid_invite")
         if exc.code == "slug_taken":
             return _reject(409, "slug_taken")
+        if exc.code == "password_whitespace":
+            return _reject_password_whitespace()
         return _reject(422, "invalid_signup")
 
-    token = await run_in_threadpool(store.create_session, created.id, now=now)
     response = _json({"ok": True, "account": created.slug, "displayName": created.display_name}, 201)
     response.set_cookie(
         COOKIE_NAME,
@@ -760,18 +772,28 @@ async def change_password(request: Request) -> JSONResponse:
     if not isinstance(current_password, str) or not isinstance(new_password, str):
         return _reject(422, "invalid_password")
 
+    raw_token = _raw_session_token(request)
+    current_session_hash = store.session_token_hash(raw_token) if raw_token is not None else ""
     try:
         rotated_token = await run_in_threadpool(
             store.change_user_password,
             user.user_id,
             current_password,
             new_password,
+            current_session_hash=current_session_hash,
             now=now,
         )
+    except PasswordWhitespaceError:
+        return _reject_password_whitespace()
     except PasswordValidationError:
         return _reject(422, "invalid_password")
     except InvalidCredentialsError:
         return _reject(401, "invalid_credentials")
+    except SessionRevokedError:
+        # A concurrent "Sair" revoked this session during scrypt: nothing was changed.
+        response = _reject(401, "session_revoked")
+        response.delete_cookie(COOKIE_NAME, path="/api", secure=True, httponly=True, samesite="strict")
+        return response
 
     response = _json({"ok": True})
     if rotated_token is not None:

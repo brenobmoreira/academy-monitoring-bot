@@ -10,6 +10,7 @@
     'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
     'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO',
   ];
+  var PASSWORD_WHITESPACE_MSG = 'A senha não pode começar nem terminar com espaços.';
 
   function create(ctx) {
     var h = ctx.h;
@@ -2132,6 +2133,12 @@
         rerenderProfile();
         return;
       }
+      if (next !== next.trim()) {
+        passwordState.error = PASSWORD_WHITESPACE_MSG;
+        passwordState.pendingFocusId = 'p6-pw-new';
+        rerenderProfile();
+        return;
+      }
       if (next !== conf) {
         passwordState.error = 'As novas senhas não conferem.';
         passwordState.pendingFocusId = 'p6-pw-confirm';
@@ -2142,9 +2149,18 @@
       var gen = currentGen();
       var owner = ctx.getAccount();
       var visit = passwordState.visitSeq;
-      passwordState.busy = true;
+      setPasswordBusy(true);
       passwordState.error = '';
       rerenderProfile();
+
+      // Re-render after the response: same visit shows the outcome; a later visit to
+      // Profile only gets the unlocked form (never a stale error from the earlier visit).
+      function settle(applyOutcome) {
+        var sameVisit = passwordState.visitSeq === visit;
+        if (sameVisit) applyOutcome();
+        else passwordState.error = '';
+        if (S.screen === 'profile') rerenderProfile();
+      }
 
       ctx.standaloneRequest(
         'account/password',
@@ -2152,45 +2168,60 @@
         JSON.stringify({ currentPassword: cur, newPassword: next }),
         owner
       ).then(function () {
-        if (!isCurrentSession(gen, owner)) return;
-        passwordState.busy = false;
+        if (!isCurrentSession(gen, owner)) { notifyBusyChange(); return; }
+        setPasswordBusy(false);
         passwordState.currentPassword = '';
         passwordState.newPassword = '';
         passwordState.confirmPassword = '';
         passwordState.formOpen = false;
         passwordState.error = '';
-        passwordState.pendingFocusId = 'p6-pw-open-btn';
         if (typeof ctx.toast === 'function') {
           ctx.toast('Senha atualizada. Outras sessões foram desconectadas.');
         }
-        setMascot('happy', 'Senha atualizada! Suas outras sessões foram desconectadas.', { screen: 'profile' });
-        if (S.screen === 'profile' && passwordState.visitSeq === visit) {
-          rerenderProfile();
-        }
+        speakMascot('happy', 'Senha atualizada! Suas outras sessões foram desconectadas.', 'profile');
+        settle(function () { passwordState.pendingFocusId = 'p6-pw-open-btn'; });
       }).catch(function (err) {
-        if (!isCurrentSession(gen, owner)) return;
-        passwordState.busy = false;
+        if (!isCurrentSession(gen, owner)) { notifyBusyChange(); return; }
+        setPasswordBusy(false);
         if (err && err.status === 401 && err.code === 'invalid_credentials') {
           passwordState.currentPassword = '';
-          passwordState.error = 'Senha atual incorreta.';
-          passwordState.pendingFocusId = 'p6-pw-current';
-          if (S.screen === 'profile' && passwordState.visitSeq === visit) {
-            rerenderProfile();
-          }
+          settle(function () {
+            passwordState.error = 'Senha atual incorreta.';
+            passwordState.pendingFocusId = 'p6-pw-current';
+          });
           return;
         }
         if (handleAuthOrAccountError(err, owner, gen)) return;
-        if (err && err.status === 429) {
-          passwordState.error = 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
-        } else if (err && (err.status === 400 || err.status === 422)) {
-          passwordState.error = 'Nova senha inválida. Use pelo menos 8 caracteres.';
+        var msg;
+        if (!err || typeof err.status !== 'number') {
+          // Network error / timeout: the server may or may not have applied the change.
+          msg = 'Não foi possível confirmar a alteração. Se a senha tiver sido atualizada, tente entrar com a nova senha.';
+        } else if (err.status === 429) {
+          msg = 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
+        } else if (err.status === 422 && err.code === 'password_whitespace') {
+          msg = PASSWORD_WHITESPACE_MSG;
+        } else if (err.status === 400 || err.status === 422) {
+          msg = 'Nova senha inválida. Use pelo menos 8 caracteres.';
         } else {
-          passwordState.error = 'Não foi possível atualizar a senha agora. Tente novamente.';
+          msg = 'Não foi possível atualizar a senha agora. Tente novamente.';
         }
-        if (S.screen === 'profile' && passwordState.visitSeq === visit) {
-          rerenderProfile();
-        }
+        settle(function () { passwordState.error = msg; });
       });
+    }
+
+    function notifyBusyChange() {
+      if (typeof ctx.onBusyChange === 'function') {
+        try { ctx.onBusyChange(); } catch (e) { /* ignore */ }
+      }
+    }
+
+    function setPasswordBusy(value) {
+      passwordState.busy = !!value;
+      notifyBusyChange();
+    }
+
+    function isBusy() {
+      return !!passwordState.busy;
     }
 
     function renderSecuritySection() {
@@ -2295,8 +2326,11 @@
             id: 'p6-pw-open-btn',
             type: 'button',
             class: 'btn-soft p6-ai-btn',
-            text: 'Alterar senha',
+            disabled: passwordState.busy,
+            'aria-busy': passwordState.busy ? 'true' : null,
+            text: passwordState.busy ? 'Salvando…' : 'Alterar senha',
             onclick: function () {
+              if (passwordState.busy) return;
               passwordState.formOpen = true;
               passwordState.currentPassword = '';
               passwordState.newPassword = '';
@@ -2332,6 +2366,7 @@
       loadAiTokens: loadAiTokens,
       renderAiConnectSection: renderAiConnectSection,
       renderSecuritySection: renderSecuritySection,
+      isBusy: isBusy,
     };
   }
 

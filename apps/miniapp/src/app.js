@@ -39,6 +39,7 @@
   // comes from the platform the SDK detected or from Telegram's tgWebApp* launch params.
   var inTelegram = !standalone && !!((tg && tg.platform && tg.platform !== 'unknown') || launch.telegram);
   var LEGACY_DRAFT_KEY = 'shape-miniapp:draft:v1';
+  var PASSWORD_WHITESPACE_MSG = 'A senha não pode começar nem terminar com espaços.';
   var storage = null;
   try { storage = window.localStorage; } catch (e) { storage = null; }
   var store = null; // C.draftStore, once the catalog (client) is known
@@ -2907,7 +2908,10 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
+  }
+  function isPhase6Busy() {
+    return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
   }
   function notifyUpdateGuard() {
     var busy = isMutationInFlight();
@@ -4330,7 +4334,16 @@
         },
       }));
     }
-    actions.push(h('button', { type: 'button', class: 'btn-text', text: 'Sair', onclick: logoutStandalone }));
+    var logoutBlocked = isPhase6Busy();
+    actions.push(h('button', {
+      type: 'button',
+      class: 'btn-text',
+      id: 'btn-logout',
+      text: 'Sair',
+      disabled: logoutBlocked,
+      'aria-disabled': logoutBlocked ? 'true' : null,
+      onclick: logoutStandalone,
+    }));
     sessionControls.replaceChildren(
       h('span', { class: 'standalone-connection', role: 'status', text: standaloneOffline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino') }),
       h('div', { class: 'standalone-control-actions' }, actions));
@@ -6074,6 +6087,10 @@
       hasPlanDraftSessions: function () { return phase5 ? phase5.hasPlanSessions() : false; },
       isPlanBusy: function () { return phase5 ? phase5.isPlanBusy() : false; },
       renderPlanEditor: function () { if (phase5) phase5.renderPlanEditor(); },
+      onBusyChange: function () {
+        notifyUpdateGuard();
+        if (account) renderSessionControls();
+      },
     })
     : null;
 
@@ -6138,42 +6155,54 @@
     return null;
   }
 
-  function consumeInviteFromUrl() {
-    if (typeof window === 'undefined' || !window.location || !window.location.search) return;
-    var search = String(window.location.search || '');
-    if (!search || search === '?') return;
-    var inviteVal = '';
-    var hasInvite = false;
-    var nextSearch = '';
-    if (typeof URLSearchParams === 'function') {
-      try {
-        var params = new URLSearchParams(search);
-        if (params.has('invite')) {
-          hasInvite = true;
-          inviteVal = String(params.get('invite') || '').trim().toUpperCase().slice(0, 64);
-          params.delete('invite');
-          var rest = params.toString();
-          nextSearch = rest ? '?' + rest : '';
+  // Extracts `invite` from a `?a=b&...` query or `#a=b&...` fragment string.
+  // Returns null when absent, else { value, rest } where rest keeps the other params (with its marker).
+  function extractInviteParam(raw, marker) {
+    var body = String(raw || '');
+    if (body.charAt(0) === marker) body = body.slice(1);
+    if (!body) return null;
+    var pairs = body.split('&');
+    var value = null;
+    var kept = [];
+    pairs.forEach(function (pair) {
+      if (!pair) return;
+      var i = pair.indexOf('=');
+      var key = i < 0 ? pair : pair.slice(0, i);
+      var decodedKey = key;
+      try { decodedKey = decodeURIComponent(key.replace(/\+/g, ' ')); } catch (e) { /* keep raw */ }
+      if (decodedKey === 'invite') {
+        if (value === null) {
+          var rawVal = i < 0 ? '' : pair.slice(i + 1);
+          try { value = decodeURIComponent(rawVal.replace(/\+/g, ' ')); }
+          catch (e) { value = rawVal; }
         }
-      } catch (e) { /* ignore malformed search */ }
-    } else {
-      var m = /[?&]invite=([^&#]*)/.exec(search);
-      if (m) {
-        hasInvite = true;
-        try { inviteVal = decodeURIComponent(m[1]).trim().toUpperCase().slice(0, 64); }
-        catch (e) { inviteVal = String(m[1] || '').trim().toUpperCase().slice(0, 64); }
-        nextSearch = search.replace(/([?&])invite=[^&#]*(&?)/, function (_, pre, post) {
-          if (pre === '?' && post === '&') return '?';
-          if (pre === '&' && post === '&') return '&';
-          return '';
-        });
+        return;
       }
-    }
-    if (!hasInvite) return;
+      kept.push(pair);
+    });
+    if (value === null) return null;
+    return {
+      value: String(value).trim().toUpperCase().slice(0, 64),
+      rest: kept.length ? marker + kept.join('&') : '',
+    };
+  }
+
+  function consumeInviteFromUrl() {
+    if (typeof window === 'undefined' || !window.location) return;
+    var search = String(window.location.search || '');
+    var hash = String(window.location.hash || '');
+    // Preferred link format is the fragment (#invite=), which never reaches server/proxy logs;
+    // ?invite= is still accepted for older links.
+    var fromHash = extractInviteParam(hash, '#');
+    var fromSearch = extractInviteParam(search, '?');
+    if (!fromHash && !fromSearch) return;
+    var inviteVal = (fromHash && fromHash.value) || (fromSearch && fromSearch.value) || '';
     if (inviteVal) pendingInviteCode = inviteVal;
     if (window.history && typeof window.history.replaceState === 'function') {
       try {
-        var cleanUrl = (window.location.pathname || '/') + nextSearch + (window.location.hash || '');
+        var cleanUrl = (window.location.pathname || '/') +
+          (fromSearch ? fromSearch.rest : search) +
+          (fromHash ? fromHash.rest : hash);
         window.history.replaceState(null, '', cleanUrl);
       } catch (e) { /* ignore restricted history */ }
     }
@@ -6296,6 +6325,10 @@
           setErr('A senha deve ter pelo menos 8 caracteres.', passInput);
           return;
         }
+        if (password !== password.trim()) {
+          setErr(PASSWORD_WHITESPACE_MSG, passInput);
+          return;
+        }
         if (password !== confirmPassword) {
           setErr('As senhas não conferem.', confirmInput);
           return;
@@ -6321,8 +6354,15 @@
           pendingInviteCode = '';
           return loadStandalone(true).then(function () {
             motion('toast', 'Conta criada! Bem-vindo ao Shape.');
+          }, function () {
+            // The account exists (201); only loading the ficha failed. Never report a failed
+            // signup here: send the person to "Entrar" with the user pre-filled.
+            if (account) return;
+            lockStandalone('Conta criada! Entre com seu usuário e senha.', false);
+            var loginUser = els.view.querySelector('#standalone-user');
+            if (loginUser) loginUser.value = userSlug;
           });
-        }).catch(function (err) {
+        }, function (err) {
           if (account || !form.parentNode) return;
           setStandaloneBusy(false);
           submitBtn.disabled = false;
@@ -6337,6 +6377,9 @@
             target = userInput;
           } else if (err && err.status === 429) {
             msg = 'Muitas tentativas. Aguarde alguns minutos e tente novamente.';
+          } else if (err && err.status === 422 && err.code === 'password_whitespace') {
+            msg = PASSWORD_WHITESPACE_MSG;
+            target = passInput;
           } else if (err && (err.status === 400 || err.status === 422)) {
             msg = 'Revise os dados preenchidos (usuário e senha de pelo menos 8 caracteres).';
           }
@@ -6521,7 +6564,8 @@
   }
 
   function logoutStandalone() {
-    if (standaloneBusy || profileSubmitting) return;
+    // A password change in flight must finish first (it rotates the session cookie).
+    if (standaloneBusy || profileSubmitting || isPhase6Busy()) return;
     saveDraft();
     clearProfileDraftLocal();
     clearPendingDismissLocal();
@@ -6577,6 +6621,9 @@
 
   function openStandalone(snapshot, offline) {
     sessionGen++;
+    // Already authenticated: a pending invite must not resurface after a later logout/expiry
+    // (it would open "Criar conta" and hide the "session ended" notice).
+    pendingInviteCode = '';
     if (!document.hidden) restPageSuspended = false;
     var catalog = C.normalizeCatalog(snapshot.catalog);
     catalog.view = '';

@@ -157,7 +157,7 @@ def cmd_create_invite(args: argparse.Namespace) -> int:
         "action": "create-invite",
         "id": info["id"],
         "code": raw_code,
-        "link": f"/shape/?invite={raw_code}",
+        "link": f"/shape/#invite={raw_code}",
         "prefix": info["codePrefix"],
         "uses": f"{info['usesCount']}/{info['maxUses']}",
         "max_uses": info["maxUses"],
@@ -255,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--days", type=int, default=30, help="Expiration in days (default: 30, 0 for no expiration)"
     )
     p_create_inv.add_argument("--note", default="", help="Optional admin note (up to 80 chars)")
-    p_create_inv.add_argument("--code", default=None, help="Optional custom code (6-32 [A-Z0-9_-])")
+    p_create_inv.add_argument("--code", default=None, help="Optional custom code (10-32 [A-Z0-9_-])")
     p_create_inv.set_defaults(func=cmd_create_invite)
 
     p_list_inv = sub.add_parser("list-invites", parents=[common], help="List closed-beta invites")

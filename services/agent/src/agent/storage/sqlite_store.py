@@ -43,7 +43,18 @@ RECENT_GROUP_DAYS = 7
 BETA_INVITE_PREFIX = "SHAPE-"
 BETA_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 BETA_INVITE_RANDOM_LEN = 8
-BETA_INVITE_CUSTOM_RE = re.compile(r"^[A-Z0-9_-]{6,32}$")
+BETA_INVITE_CUSTOM_RE = re.compile(r"^[A-Z0-9_-]{10,32}$")
+# Stored display prefixes never reveal enough of the code to narrow a guess meaningfully:
+# generated codes keep "SHAPE-" + 2 random chars; custom codes keep only 3 chars.
+BETA_INVITE_GENERATED_PREFIX_LEN = 8
+BETA_INVITE_CUSTOM_PREFIX_LEN = 3
+# Rate-limit scopes owned by login(); its pruning must never touch other (longer-window) scopes.
+LOGIN_SCOPE_PRUNE_SQL = (
+    "DELETE FROM login_attempts WHERE attempted_at <= ? AND ("
+    "scope_key LIKE 'slug\\_ip:%' ESCAPE '\\' "
+    "OR scope_key LIKE 'slug:%' "
+    "OR scope_key LIKE 'invalid\\_ip:%' ESCAPE '\\')"
+)
 BETA_INVITE_MAX_USES_LIMIT = 1000
 BETA_INVITE_NOTE_MAX_LEN = 80
 PASSWORD_MIN_LEN = 8
@@ -499,6 +510,22 @@ class InvalidCredentialsError(Exception):
 
 class PasswordValidationError(ValueError):
     """Raised when a password fails policy validation."""
+
+
+class PasswordWhitespaceError(PasswordValidationError):
+    """Raised when a new password starts or ends with whitespace."""
+
+
+class SessionRevokedError(Exception):
+    """Raised when the session authorizing an account action was revoked mid-request."""
+
+
+PASSWORD_WHITESPACE_MESSAGE = "A senha não pode começar nem terminar com espaços."
+
+
+def password_has_edge_whitespace(password: str) -> bool:
+    """True when *password* starts or ends with whitespace (rejected for new passwords)."""
+    return password != password.strip()
 
 
 class FoodValidationError(ValueError):
@@ -1084,7 +1111,7 @@ class SqliteShapeStore:
         # Check rate limits first (before scrypt work) and prune old attempts.
         with self.connect(write=True) as db:
             cutoff = ts - self.login_window
-            db.execute("DELETE FROM login_attempts WHERE attempted_at <= ?", (cutoff,))
+            db.execute(LOGIN_SCOPE_PRUNE_SQL, (cutoff,))
             for scope, limit in scope_limits:
                 count = db.execute(
                     "SELECT COUNT(*) FROM login_attempts WHERE scope_key = ?", (scope,)
@@ -1112,7 +1139,7 @@ class SqliteShapeStore:
         with self.connect(write=True) as db:
             # Re-check rate limits inside the write transaction to prevent concurrent bypasses.
             cutoff = ts - self.login_window
-            db.execute("DELETE FROM login_attempts WHERE attempted_at <= ?", (cutoff,))
+            db.execute(LOGIN_SCOPE_PRUNE_SQL, (cutoff,))
             for scope, limit in scope_limits:
                 count = db.execute(
                     "SELECT COUNT(*) FROM login_attempts WHERE scope_key = ?", (scope,)
@@ -1187,6 +1214,10 @@ class SqliteShapeStore:
         with self.connect(write=True) as db:
             db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
+    def session_token_hash(self, token: str) -> str:
+        """Return the peppered hash under which *token* is stored in ``sessions``."""
+        return hash_session_token(token, self._pepper)
+
     def create_session(self, user_id: str, *, now: int | None = None) -> str:
         """Create and persist a fresh web session token for an active user."""
         ts = int(time.time()) if now is None else now
@@ -1210,6 +1241,7 @@ class SqliteShapeStore:
         new_password: str,
         keep_session_hash: str | None = None,
         *,
+        current_session_hash: str | None = None,
         now: int | None = None,
     ) -> str | None:
         """Verify *current_password*, update password hash, and revoke other web sessions.
@@ -1217,6 +1249,10 @@ class SqliteShapeStore:
         When *keep_session_hash* is None (recommended), revokes all prior sessions and
         issues a fresh rotated session token in the same transaction, returning it.
         When *keep_session_hash* is provided, preserves only that session and returns None.
+
+        When *current_session_hash* is provided (the session that authorized the request),
+        it is re-validated inside ``BEGIN IMMEDIATE``; if a concurrent logout revoked it
+        during the slow scrypt work, nothing is written and ``SessionRevokedError`` is raised.
         """
         if (
             not isinstance(new_password, str)
@@ -1226,6 +1262,8 @@ class SqliteShapeStore:
             raise PasswordValidationError(
                 f"new_password must be {PASSWORD_MIN_LEN}-{PASSWORD_MAX_LEN} non-whitespace characters"
             )
+        if password_has_edge_whitespace(new_password):
+            raise PasswordWhitespaceError(PASSWORD_WHITESPACE_MESSAGE)
         ts = int(time.time()) if now is None else now
         with self.connect() as db:
             user_row = db.execute(
@@ -1255,6 +1293,13 @@ class SqliteShapeStore:
                 or not hmac.compare_digest(str(fresh["secret_hash"]), verified_hash)
             ):
                 raise InvalidCredentialsError("invalid_credentials")
+            if current_session_hash is not None:
+                live_session = db.execute(
+                    "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+                    (current_session_hash, user_id, ts),
+                ).fetchone()
+                if live_session is None:
+                    raise SessionRevokedError("session_revoked")
             db.execute(
                 "UPDATE users SET secret_hash = ?, updated_at = ? WHERE id = ?",
                 (new_hash, ts, user_id),
@@ -1336,7 +1381,7 @@ class SqliteShapeStore:
             normalized = custom_code.strip().upper()
             if not BETA_INVITE_CUSTOM_RE.fullmatch(normalized):
                 raise BetaInviteError(
-                    "custom_code must be 6-32 chars matching [A-Z0-9_-]",
+                    "custom_code must be 10-32 chars matching [A-Z0-9_-]",
                     code="invalid_invite_params",
                 )
             candidates.append(normalized)
@@ -1345,11 +1390,14 @@ class SqliteShapeStore:
                 suffix = "".join(secrets.choice(BETA_INVITE_ALPHABET) for _ in range(BETA_INVITE_RANDOM_LEN))
                 candidates.append(f"{BETA_INVITE_PREFIX}{suffix}")
 
+        prefix_len = (
+            BETA_INVITE_CUSTOM_PREFIX_LEN if custom_code is not None else BETA_INVITE_GENERATED_PREFIX_LEN
+        )
         invite_id = str(uuid.uuid4())
         with self.connect(write=True) as db:
             for raw_code in candidates:
                 code_hash = hash_session_token(raw_code, self._pepper)
-                code_prefix = raw_code[:10]
+                code_prefix = raw_code[:prefix_len]
                 try:
                     db.execute(
                         """
@@ -1432,8 +1480,12 @@ class SqliteShapeStore:
         tz: str = "America/Sao_Paulo",
         *,
         now: int | None = None,
-    ) -> UserRecord:
-        """Atomically redeem a beta invite and create a new user account inside BEGIN IMMEDIATE.
+    ) -> tuple[UserRecord, str]:
+        """Atomically redeem a beta invite, create the user and its first web session.
+
+        Everything (user, profile, ``uses_count`` and the session row) is written inside one
+        ``BEGIN IMMEDIATE`` transaction: if any step fails, nothing is persisted. Returns the
+        new user record and the raw session token.
 
         Always validates the invite before checking slug availability so uninvited callers
         cannot enumerate existing user slugs.
@@ -1488,6 +1540,8 @@ class SqliteShapeStore:
                     f"password must be {PASSWORD_MIN_LEN}-{PASSWORD_MAX_LEN} non-whitespace characters",
                     code="invalid_signup",
                 )
+            if password_has_edge_whitespace(password):
+                raise BetaInviteError(PASSWORD_WHITESPACE_MESSAGE, code="password_whitespace")
 
             try:
                 ZoneInfo(tz)
@@ -1520,7 +1574,14 @@ class SqliteShapeStore:
             if cur.rowcount != 1:
                 raise BetaInviteError("invalid or unavailable beta invite", code="invalid_invite")
 
-        return UserRecord(
+            token = secrets.token_urlsafe(32)
+            db.execute("DELETE FROM sessions WHERE expires_at <= ?", (ts,))
+            db.execute(
+                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                (hash_session_token(token, self._pepper), user_id, ts + self.session_seconds, ts),
+            )
+
+        record = UserRecord(
             id=user_id,
             slug=norm_slug,
             display_name=clean_name,
@@ -1529,6 +1590,7 @@ class SqliteShapeStore:
             created_at=ts,
             updated_at=ts,
         )
+        return record, token
 
     # ---- Catalog & Exercise History ------------------------------------------------------------
 

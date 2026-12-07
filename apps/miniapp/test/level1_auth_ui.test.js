@@ -548,3 +548,257 @@ test('Profile change password: 401 invalid_credentials keeps session, success cl
   await flush(16);
   assert.ok(env.doc.querySelector('form.standalone-login'));
 });
+
+const PROFILE_OK = {
+  profile: { name: 'Luan', objective: { analysisType: 'manutencao' }, goals: { kcal: 2400, protein: 150 } },
+  onboarding: { needsOnboarding: false },
+  supportsProfileWrite: true,
+};
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function bootProfile(onPassword, extra = {}) {
+  const env = await bootLevel1({
+    ...extra,
+    onFetch(url, method, body) {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'acc-luan', catalog: SAMPLE });
+      if (url === '/api/profile') return jsonRes(200, PROFILE_OK);
+      if (url === '/api/tokens') return jsonRes(200, { tokens: [], mcpPath: '/mcp', maxActive: 10 });
+      if (url === '/api/account/password' && method === 'POST') return onPassword(body);
+      if (url === '/api/session' && method === 'DELETE') return jsonRes(200, { status: 'signed_out' });
+      return jsonRes(404, {});
+    },
+  });
+  findBtn(env.doc.body, 'Meu perfil').click();
+  await flush(16);
+  env.doc.getElementById('p6-pw-open-btn').click();
+  await flush();
+  env.setVal = (id, val) => {
+    const el = env.doc.getElementById(id);
+    el.value = val;
+    el.dispatchEvent({ type: 'input' });
+  };
+  env.submitPw = async (cur, next, conf = next) => {
+    env.setVal('p6-pw-current', cur);
+    env.setVal('p6-pw-new', next);
+    env.setVal('p6-pw-confirm', conf);
+    env.doc.querySelector('form.p6-pw-form').dispatchEvent({ type: 'submit' });
+    await flush(16);
+  };
+  env.pwCalls = () => env.calls.filter((c) => c.url === '/api/account/password');
+  env.pwError = () => {
+    const el = env.doc.querySelector('#p6-security-section .p6-error');
+    return el ? el.textContent : '';
+  };
+  return env;
+}
+
+test('signup rejects a password with leading/trailing spaces (client and server 422)', async () => {
+  let serverReply = null;
+  const env = await bootLevel1({
+    hash: '#invite=SHAPE-TEST1234',
+    onFetch(url, method) {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      if (url === '/api/signup' && method === 'POST') return serverReply;
+      return jsonRes(404, {});
+    },
+  });
+  const form = env.doc.querySelector('form.standalone-signup');
+  env.doc.getElementById('standalone-signup-user').value = 'joao';
+  env.doc.getElementById('standalone-display-name').value = 'João';
+  for (const pw of [' senha-forte-123', 'senha-forte-123 ']) {
+    env.doc.getElementById('standalone-password').value = pw;
+    env.doc.getElementById('standalone-password-confirm').value = pw;
+    form.dispatchEvent({ type: 'submit' });
+    await flush();
+    const errEl = env.doc.querySelector('form.standalone-signup .standalone-profile-error');
+    assert.equal(errEl.textContent, 'A senha não pode começar nem terminar com espaços.');
+  }
+  assert.equal(env.calls.filter((c) => c.url === '/api/signup').length, 0);
+
+  // Server-side rejection maps to the same clear message.
+  serverReply = jsonRes(422, { status: 'rejected', code: 'password_whitespace' });
+  env.doc.getElementById('standalone-password').value = 'senha-forte-123';
+  env.doc.getElementById('standalone-password-confirm').value = 'senha-forte-123';
+  form.dispatchEvent({ type: 'submit' });
+  await flush(20);
+  assert.equal(env.calls.filter((c) => c.url === '/api/signup').length, 1);
+  const errEl = env.doc.querySelector('form.standalone-signup .standalone-profile-error');
+  assert.equal(errEl.textContent, 'A senha não pode começar nem terminar com espaços.');
+});
+
+test('#invite= fragment opens signup and is removed (with ?invite=) preserving path and other params', async () => {
+  const env = await bootLevel1({
+    search: '?utm=x&invite=SHAPE-OLDQUERY',
+    hash: '#invite=shape-frag1234&tab=1',
+    onFetch(url) {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      return jsonRes(404, {});
+    },
+  });
+  assert.deepEqual(env.replacedUrls, ['/shape/?utm=x#tab=1']);
+  assert.equal(env.win.location.search, '?utm=x');
+  assert.equal(env.win.location.hash, '#tab=1');
+  // Fragment (preferred format) wins and is normalized.
+  assert.equal(env.doc.getElementById('standalone-invite').value, 'SHAPE-FRAG1234');
+
+  const plain = await bootLevel1({
+    hash: '#invite=SHAPE-ONLYHASH',
+    onFetch(url) {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      return jsonRes(404, {});
+    },
+  });
+  assert.deepEqual(plain.replacedUrls, ['/shape/']);
+  assert.equal(plain.doc.getElementById('standalone-invite').value, 'SHAPE-ONLYHASH');
+});
+
+test('signup 201 followed by a failed catalog load goes to Entrar with user filled, not a signup error', async () => {
+  let signedUp = false;
+  const env = await bootLevel1({
+    hash: '#invite=SHAPE-TEST1234',
+    onFetch(url, method, body) {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') {
+        if (signedUp) throw new TypeError('Failed to fetch');
+        return jsonRes(401, { code: 'session' });
+      }
+      if (url === '/api/signup' && method === 'POST') {
+        signedUp = true;
+        return jsonRes(201, { ok: true, account: body.user, displayName: body.displayName });
+      }
+      return jsonRes(404, {});
+    },
+  });
+  env.doc.getElementById('standalone-signup-user').value = 'joao';
+  env.doc.getElementById('standalone-display-name').value = 'João';
+  env.doc.getElementById('standalone-password').value = 'senha-forte-123';
+  env.doc.getElementById('standalone-password-confirm').value = 'senha-forte-123';
+  env.doc.querySelector('form.standalone-signup').dispatchEvent({ type: 'submit' });
+  await flush(30);
+
+  assert.equal(env.calls.filter((c) => c.url === '/api/signup').length, 1);
+  assert.equal(env.doc.querySelector('form.standalone-signup'), null);
+  assert.ok(env.doc.querySelector('form.standalone-login'), 'expected the Entrar form');
+  assert.equal(env.doc.querySelector('.standalone-panel .view-sub').textContent, 'Conta criada! Entre com seu usuário e senha.');
+  assert.equal(env.doc.getElementById('standalone-user').value, 'joao');
+  assert.ok(!env.doc.body.textContent.includes('Não foi possível criar a conta'));
+});
+
+test('a pending invite is discarded once authenticated: logout shows Entrar with the session notice', async () => {
+  const env = await bootLevel1({
+    hash: '#invite=SHAPE-TEST1234',
+    onFetch(url, method) {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'acc-luan', catalog: SAMPLE });
+      if (url === '/api/profile') return jsonRes(200, PROFILE_OK);
+      if (url === '/api/session' && method === 'DELETE') return jsonRes(200, { status: 'signed_out' });
+      return jsonRes(404, {});
+    },
+  });
+  findBtn(env.doc.body, 'Sair').click();
+  await flush(16);
+  assert.equal(env.doc.querySelector('form.standalone-signup'), null);
+  assert.ok(env.doc.querySelector('form.standalone-login'));
+  assert.equal(env.doc.querySelector('.standalone-panel .view-sub').textContent, 'Sessão encerrada neste dispositivo.');
+});
+
+test('password change in flight blocks Sair and the SW reload guard until it settles', async () => {
+  const pending = deferred();
+  const env = await bootProfile(() => pending.promise);
+  const guardStates = [];
+  env.win.__shapeUpdateGuard.subscribe((busy) => guardStates.push(busy));
+  assert.equal(env.win.__shapeUpdateGuard.isBusy(), false);
+
+  await env.submitPw('senha-atual-ok', 'nova-senha-segura');
+  assert.equal(env.pwCalls().length, 1);
+  assert.equal(env.win.__shapeUpdateGuard.isBusy(), true);
+  assert.ok(guardStates.includes(true));
+
+  const sair = findBtn(env.doc.body, 'Sair');
+  assert.ok(sair.hasAttribute('disabled'), 'Sair must be disabled while busy');
+  // Even a forced click (FakeElement.click ignores the attribute) must be a no-op while busy.
+  sair.click();
+  await flush();
+  assert.equal(env.calls.filter((c) => c.url === '/api/session' && c.method === 'DELETE').length, 0);
+  assert.ok(env.doc.getElementById('p6-security-section'), 'still on Profile');
+
+  pending.resolve(jsonRes(200, { ok: true }));
+  await flush(16);
+  assert.equal(env.win.__shapeUpdateGuard.isBusy(), false);
+  assert.equal(guardStates[guardStates.length - 1], false);
+  assert.equal(findBtn(env.doc.body, 'Sair').hasAttribute('disabled'), false);
+  assert.ok(env.toasts.includes('Senha atualizada. Outras sessões foram desconectadas.'));
+});
+
+test('leaving and returning to Profile during a password change never leaves the form stuck', async () => {
+  for (const outcome of ['error', 'success']) {
+    const pending = deferred();
+    const env = await bootProfile(() => pending.promise);
+    await env.submitPw('senha-atual-ok', 'nova-senha-segura');
+    assert.equal(env.win.__shapeUpdateGuard.isBusy(), true);
+
+    // Leave Profile and come back (new visit) while the request is pending.
+    findBtn(env.doc.body, 'Meu perfil').click();
+    await flush();
+    assert.equal(env.doc.getElementById('p6-security-section'), null);
+    findBtn(env.doc.body, 'Meu perfil').click();
+    await flush(16);
+    assert.ok(env.doc.getElementById('p6-security-section'));
+
+    pending.resolve(outcome === 'error'
+      ? jsonRes(422, { status: 'rejected', code: 'invalid_password' })
+      : jsonRes(200, { ok: true }));
+    await flush(16);
+
+    const openBtn = env.doc.getElementById('p6-pw-open-btn');
+    assert.ok(openBtn, outcome + ': expected the unlocked Alterar senha button');
+    assert.equal(openBtn.hasAttribute('disabled'), false);
+    assert.equal(openBtn.textContent, 'Alterar senha');
+    assert.equal(env.pwError(), '', outcome + ': no stale error from the previous visit');
+    openBtn.click();
+    await flush();
+    const saveBtn = findBtn(env.doc.body, 'Salvar nova senha');
+    assert.ok(saveBtn && !saveBtn.hasAttribute('disabled'), outcome + ': form must not stay in "Salvando…"');
+  }
+});
+
+test('password change: edge whitespace and network errors show clear guidance', async () => {
+  let mode = 'network';
+  const env = await bootProfile(() => {
+    if (mode === 'network') throw new TypeError('Failed to fetch');
+    return jsonRes(422, { status: 'rejected', code: 'password_whitespace' });
+  });
+
+  await env.submitPw('senha-atual-ok', ' nova-senha-segura');
+  assert.equal(env.pwCalls().length, 0);
+  assert.equal(env.pwError(), 'A senha não pode começar nem terminar com espaços.');
+
+  await env.submitPw('senha-atual-ok', 'nova-senha-segura');
+  assert.equal(env.pwCalls().length, 1);
+  assert.equal(
+    env.pwError(),
+    'Não foi possível confirmar a alteração. Se a senha tiver sido atualizada, tente entrar com a nova senha.'
+  );
+  assert.equal(env.win.__shapeUpdateGuard.isBusy(), false);
+
+  mode = 'server';
+  await env.submitPw('senha-atual-ok', 'nova-senha-segura');
+  assert.equal(env.pwError(), 'A senha não pode começar nem terminar com espaços.');
+});
+
+test('password change 401 session_revoked (concurrent logout) locks the app', async () => {
+  const env = await bootProfile(() => jsonRes(401, { status: 'rejected', code: 'session_revoked' }));
+  await env.submitPw('senha-atual-ok', 'nova-senha-segura');
+  assert.ok(env.doc.querySelector('form.standalone-login'));
+  assert.equal(env.win.__shapeUpdateGuard.isBusy(), false);
+});

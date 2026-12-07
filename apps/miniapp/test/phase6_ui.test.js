@@ -1028,3 +1028,110 @@ test('9. 404 on leave, rotate-code, and DELETE clears stale detail, reloads list
     assert.match(p.view.textContent, /Esta liga não está mais disponível\./, `${scenario.name}: shows unavailability notice`);
   }
 });
+
+test('10. Reopening league A while rotate-code or 404/delete is in flight updates or exits reopened detail', async () => {
+  // Part A: rotate-code on league A -> back to list -> reopen A before response -> code refreshes to NEWCODEA
+  let codeA = 'AAAA1111';
+  let resolveRotate;
+  const pRot = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          leagues: [
+            { id: 'lg-a', name: 'Liga A', inviteCode: codeA, role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 100, leaderPoints: 100 },
+          ],
+        });
+      }
+      if (url === '/api/leagues/lg-a' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          league: { id: 'lg-a', name: 'Liga A', inviteCode: codeA, role: 'owner', memberCount: 2, createdAt: 1700000000 },
+          season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+          leaderboard: [
+            { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 100, breakdown: { workouts: 100, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 3, activeDays: 3, prCount: 0 },
+          ],
+        });
+      }
+      if (url === '/api/leagues/lg-a/rotate-code' && init.method === 'POST') {
+        return new Promise((r) => {
+          resolveRotate = () => {
+            codeA = 'NEWCODEA';
+            r(jsonRes(200, { ok: true, inviteCode: 'NEWCODEA' }));
+          };
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  pRot.doc.getElementById('btn-leagues').click();
+  await flush();
+  pRot.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  pRot.doc.getElementById('p6-rotate-code').click();
+  pRot.doc.getElementById('p6-confirm-rotate').click();
+  await flush();
+  // Navigate back to list and reopen league A before rotate-code resolves
+  findBtn(pRot.view, 'Voltar').click();
+  await flush();
+  pRot.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.match(pRot.doc.getElementById('p6-copy-code').textContent, /AAAA1111/);
+  resolveRotate();
+  await flush();
+  assert.match(pRot.doc.getElementById('p6-copy-code').textContent, /NEWCODEA/, 'reopened detail A shows rotated invite code');
+
+  // Part B: 404 on rotate-code after reopening A -> exits reopened detail to list with unavailability notice
+  let exists = true;
+  let resolveGone;
+  const pGone = await bootPhase6({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          leagues: exists
+            ? [{ id: 'lg-a', name: 'Liga A', inviteCode: 'AAAA1111', role: 'owner', memberCount: 1, month: '2026-04', myRank: 1, myPoints: 50, leaderPoints: 50 }]
+            : [],
+        });
+      }
+      if (url === '/api/leagues/lg-a' && (!init || init.method === 'GET')) {
+        return jsonRes(200, {
+          league: { id: 'lg-a', name: 'Liga A', inviteCode: 'AAAA1111', role: 'owner', memberCount: 1, createdAt: 1700000000 },
+          season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+          leaderboard: [
+            { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 50, breakdown: { workouts: 50, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 1, activeDays: 1, prCount: 0 },
+          ],
+        });
+      }
+      if (url === '/api/leagues/lg-a/rotate-code' && init.method === 'POST') {
+        return new Promise((r) => {
+          resolveGone = () => {
+            exists = false;
+            r(jsonRes(404, { code: 'not_found', error: 'not_found' }));
+          };
+        });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  pGone.doc.getElementById('btn-leagues').click();
+  await flush();
+  pGone.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  pGone.doc.getElementById('p6-rotate-code').click();
+  pGone.doc.getElementById('p6-confirm-rotate').click();
+  await flush();
+  findBtn(pGone.view, 'Voltar').click();
+  await flush();
+  pGone.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  resolveGone();
+  await flush();
+  assert.equal(pGone.doc.getElementById('p6-copy-code'), null, 'reopened detail cleared after 404');
+  assert.match(pGone.view.textContent, /Esta liga não está mais disponível\./);
+});

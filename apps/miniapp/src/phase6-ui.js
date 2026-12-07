@@ -670,10 +670,11 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         setLeagueActionBusy(lid, -1);
         var sameView = isSameDetailView(gen, owner, lid, viewSeq);
+        var viewingSameLeague = leaguesState.mode === 'detail' && leaguesState.detailId === lid;
         if (!res.ok) {
           if (res.err && res.err.status === 404) {
             removeLeagueFromListMemory(lid);
-            if (sameView) {
+            if (sameView || viewingSameLeague) {
               leaveDetailToList('Esta liga não está mais disponível.');
             } else {
               loadLeaguesList(true);
@@ -683,13 +684,13 @@
           if (sameView) {
             leaguesState.actionError = formatApiError(res.err, 'Não foi possível sair da liga.');
             if (S.screen === 'leagues') renderLeagues();
-          } else if (leaguesState.mode === 'detail' && leaguesState.detailId === lid && S.screen === 'leagues') {
+          } else if (viewingSameLeague && S.screen === 'leagues') {
             renderLeagues();
           }
           return;
         }
         removeLeagueFromListMemory(lid);
-        if (sameView) {
+        if (sameView || viewingSameLeague) {
           leaveDetailToList('Você saiu da liga.');
         } else {
           loadLeaguesList(true);
@@ -711,10 +712,11 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         setLeagueActionBusy(lid, -1);
         var sameView = isSameDetailView(gen, owner, lid, viewSeq);
+        var viewingSameLeague = leaguesState.mode === 'detail' && leaguesState.detailId === lid;
         if (!res.ok) {
           if (res.err && res.err.status === 404) {
             removeLeagueFromListMemory(lid);
-            if (sameView) {
+            if (sameView || viewingSameLeague) {
               leaveDetailToList('Esta liga não está mais disponível.');
             } else {
               loadLeaguesList(true);
@@ -724,7 +726,7 @@
           if (sameView) {
             leaguesState.actionError = formatApiError(res.err, 'Não foi possível gerar um novo código.');
             if (S.screen === 'leagues') renderLeagues();
-          } else if (leaguesState.mode === 'detail' && leaguesState.detailId === lid && S.screen === 'leagues') {
+          } else if (viewingSameLeague && S.screen === 'leagues') {
             renderLeagues();
           }
           return;
@@ -743,8 +745,14 @@
           leaguesState.copyFeedback = '';
           leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
           if (S.screen === 'leagues') renderLeagues();
-        } else if (leaguesState.mode === 'detail' && leaguesState.detailId === lid && S.screen === 'leagues') {
-          renderLeagues();
+        } else if (viewingSameLeague) {
+          if (newCode && leaguesState.detail && leaguesState.detail.league) {
+            leaguesState.detail.league.inviteCode = newCode;
+          }
+          leaguesState.confirmAction = '';
+          leaguesState.copyFeedback = '';
+          leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
+          openLeagueDetail(lid, leaguesState.detailNotice, leaguesState.detailMonth || '');
         }
       });
     }
@@ -763,10 +771,11 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         setLeagueActionBusy(lid, -1);
         var sameView = isSameDetailView(gen, owner, lid, viewSeq);
+        var viewingSameLeague = leaguesState.mode === 'detail' && leaguesState.detailId === lid;
         if (!res.ok) {
           if (res.err && res.err.status === 404) {
             removeLeagueFromListMemory(lid);
-            if (sameView) {
+            if (sameView || viewingSameLeague) {
               leaveDetailToList('Esta liga não está mais disponível.');
             } else {
               loadLeaguesList(true);
@@ -776,13 +785,13 @@
           if (sameView) {
             leaguesState.actionError = formatApiError(res.err, 'Não foi possível excluir a liga.');
             if (S.screen === 'leagues') renderLeagues();
-          } else if (leaguesState.mode === 'detail' && leaguesState.detailId === lid && S.screen === 'leagues') {
+          } else if (viewingSameLeague && S.screen === 'leagues') {
             renderLeagues();
           }
           return;
         }
         removeLeagueFromListMemory(lid);
-        if (sameView) {
+        if (sameView || viewingSameLeague) {
           leaveDetailToList('Liga excluída.');
         } else {
           loadLeaguesList(true);

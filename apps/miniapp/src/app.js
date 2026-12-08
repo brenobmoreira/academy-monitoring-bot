@@ -700,13 +700,16 @@
         });
         controls.push(rest.wakeBtn);
       }
+      rest.progressFillEl = h('span', { class: 'rest-progress-fill', style: 'width:100%' });
+      var progressBar = h('div', { class: 'rest-progress', 'aria-hidden': 'true' }, rest.progressFillEl);
       bar.replaceChildren(
         h('div', { class: 'rest-bar-main' }, icon('clock'), rest.timeEl, rest.labelEl),
         h('div', { class: 'rest-actions' },
           h('button', { type: 'button', class: 'rest-btn rest-minus', 'aria-label': 'Tirar 15 segundos de descanso', text: '−15s', onclick: function () { adjustRest(-C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-plus', 'aria-label': 'Somar 15 segundos de descanso', text: '+15s', onclick: function () { adjustRest(C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-skip', text: 'Pular', onclick: function () { stopRest(false); } })),
-        h('div', { class: 'rest-controls' }, controls));
+        h('div', { class: 'rest-controls' }, controls),
+        progressBar);
     }
     syncRestToggleButtons();
     bar.hidden = !rest.active;
@@ -716,8 +719,12 @@
   }
 
   function syncRestRing(remMs) {
+    var frac = C.restProgress(remMs, rest.totalMs);
     if (Avatar && Avatar.setProgress) {
-      Avatar.setProgress(C.restProgress(remMs, rest.totalMs));
+      Avatar.setProgress(frac);
+    }
+    if (rest.progressFillEl) {
+      rest.progressFillEl.style.width = Math.round(frac * 1000) / 10 + '%';
     }
   }
 
@@ -851,7 +858,16 @@
       return;
     }
     if (!Avatar || !Avatar.setProgress) return;
-    if (S.view !== 'workout') { Avatar.setProgress(Math.min(S.food.items.length / 3, 1)); return; }
+    if (S.view !== 'workout') {
+      var hasTodaySnap = isFoodToday() && !(S.catalog.today && S.catalog.today !== S.today);
+      var bal = C.dailyBalance(S.catalog, S.food.items, { isToday: hasTodaySnap, waterAddL: S.food.waterAdd });
+      if (bal.targets.kcal && bal.targets.kcal > 0) {
+        Avatar.setProgress(bal.ratio.kcal);
+      } else {
+        Avatar.setProgress(Math.min(S.food.items.length / 3, 1));
+      }
+      return;
+    }
     var list = cards();
     var planned = C.pulsoPlan(list, currentPlan());
     // Unknown prescriptions retain the old exercise meter; explicit plans count every set.
@@ -988,6 +1004,32 @@
 
   /* Telegram buttons / dock ------------------------------------------------------------------ */
 
+  function isDockQuiet() {
+    if (S.screen !== 'form' || isVoiceActive()) return false;
+    if (S.view === 'workout') {
+      var list = cards();
+      if (!list.length) return true;
+      var planned = C.pulsoPlan(list, currentPlan());
+      var allDone = planned.known
+        ? planned.complete
+        : list.every(function (c) { return !C.cardIsEmpty(c); });
+      if (allDone || form().complete) return false;
+      var hasOpen = list.some(function (c) { return !!c.open; });
+      var hasFilled = filledCount() > 0;
+      return hasOpen || !hasFilled;
+    }
+    if (S.view === 'food') {
+      return S.food.items.length === 0 && !(S.food.waterAdd > 0) && S.food.waterLegacyL === null;
+    }
+    return false;
+  }
+
+  function syncDockQuiet() {
+    if (els.dockPrimary) {
+      els.dockPrimary.classList.toggle('is-quiet', isDockQuiet());
+    }
+  }
+
   var mainHandler = null;
   function setMain(text, handler) {
     mainHandler = handler;
@@ -1004,6 +1046,7 @@
       els.dockPrimary.hidden = false;
       els.dockPrimary.disabled = false;
       els.dockPrimary.textContent = text;
+      syncDockQuiet();
       syncVoiceDock();
     }
   }
@@ -1395,6 +1438,185 @@
     }).join('  ');
   }
 
+  function formatSetPillValue(set) {
+    var kg = C.parseDecimal(set && set.kg);
+    var reps = C.parseDecimal(set && set.reps);
+    if (!Number.isFinite(kg) || !Number.isFinite(reps)) return '';
+    return C.formatBR(kg) + '×' + reps;
+  }
+
+  function focusCardSetInput(cardIndex, kind, setIndex) {
+    var root = cardEls[cardIndex];
+    if (!root) return;
+    var target = null;
+    if (kind === 'warmup') {
+      target = root.querySelector('.set-warmup .step-input');
+    } else if (kind === 'feeder') {
+      target = root.querySelector('.set-feeder .step-input');
+    } else {
+      var workSets = Array.prototype.filter.call(root.querySelectorAll('.set'), function (node) {
+        return !node.classList.contains('warm');
+      });
+      var row = workSets[setIndex];
+      target = row ? row.querySelector('.step-input') : null;
+    }
+    if (target) {
+      if (typeof target.focus === 'function') target.focus();
+      scrollInto(target);
+    }
+  }
+
+  function nextWorkSetIndex(card) {
+    for (var j = 0; j < card.sets.length; j++) {
+      if (!C.workSetDone(card.sets[j])) return j;
+    }
+    var planned = C.plannedSets(card.p);
+    if (planned !== null && card.sets.length < planned) return card.sets.length;
+    return -1;
+  }
+
+  function renderSetTrail(trailEl, card, i) {
+    if (!trailEl) return;
+    var pills = [];
+    [['warmup', 'Aq'], ['feeder', 'Fd']].forEach(function (pair) {
+      var k = pair[0];
+      var s = card[k];
+      if (!s) return;
+      var val = formatSetPillValue(s);
+      pills.push(h('button', {
+        type: 'button',
+        class: 'set-pill' + (val ? ' is-done' : ''),
+        text: val ? pair[1] + ' ' + val : pair[1],
+        onclick: function () { focusCardSetInput(i, k, 0); },
+      }));
+    });
+    var planned = C.plannedSets(card.p);
+    var total = Math.max(card.sets.length, planned || 0);
+    var curIdx = nextWorkSetIndex(card);
+    for (var j = 0; j < total; j++) {
+      (function (idx) {
+        var set = card.sets[idx];
+        var done = !!(set && C.workSetDone(set));
+        var isCur = idx === curIdx;
+        var val = done ? formatSetPillValue(set) : '';
+        var label = val ? 'S' + (idx + 1) + ' ' + val : 'S' + (idx + 1);
+        pills.push(h('button', {
+          type: 'button',
+          class: 'set-pill' + (done ? ' is-done' : isCur ? ' is-current' : ''),
+          text: label,
+          onclick: function () {
+            if (idx >= card.sets.length) {
+              while (card.sets.length <= idx && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+                card.sets.push(C.newSet());
+              }
+              haptic('light');
+              replaceCard(i);
+              changed(true);
+            }
+            focusCardSetInput(i, 'work', idx);
+          },
+        }));
+      })(j);
+    }
+    trailEl.replaceChildren.apply(trailEl, pills);
+  }
+
+  function syncConfirmSetBtn(btn, card) {
+    if (!btn) return;
+    var restInfo = C.restPresetsFor(card.p);
+    var restClock = C.formatRestClock(restInfo.prescribed);
+    var planned = C.plannedSets(card.p);
+    var doneCount = card.sets.filter(C.workSetDone).length;
+    if (planned !== null && doneCount >= planned) {
+      btn.textContent = 'Concluir exercício';
+      return;
+    }
+    var nextIdx = nextWorkSetIndex(card);
+    var nextNum = nextIdx >= 0 ? nextIdx + 1 : card.sets.length + 1;
+    var isLastPlanned = planned !== null && (doneCount + 1) >= planned;
+    btn.textContent = isLastPlanned
+      ? 'Concluir exercício'
+      : 'Confirmar série ' + nextNum + ' · inicia ' + restClock;
+  }
+
+  function confirmCardSet(i) {
+    var card = cards()[i];
+    if (!card) return;
+    userInteractedSinceBoot = true;
+    wake();
+    clearRestAlert();
+    var planned = C.plannedSets(card.p);
+    var last = C.parseLastWork(card.l) || [];
+    var targetIdx = -1;
+    for (var j = 0; j < card.sets.length; j++) {
+      if (!C.workSetDone(card.sets[j])) { targetIdx = j; break; }
+    }
+    var mutated = false;
+    if (targetIdx < 0 && planned !== null && card.sets.length < planned && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+      card.sets.push(C.newSet());
+      targetIdx = card.sets.length - 1;
+      mutated = true;
+    }
+    if (targetIdx >= 0) {
+      var s = card.sets[targetIdx];
+      var prev = targetIdx > 0 && C.workSetDone(card.sets[targetIdx - 1]) ? card.sets[targetIdx - 1] : null;
+      var hint = prev || last[targetIdx] || last[last.length - 1] || null;
+      if (isBlank(s.kg) && hint && !isBlank(hint.kg)) {
+        var kgNum = C.parseDecimal(hint.kg);
+        s.kg = Number.isFinite(kgNum) ? C.formatBR(kgNum) : String(hint.kg);
+        mutated = true;
+      }
+      if (isBlank(s.reps) && hint && !isBlank(hint.reps)) {
+        s.reps = String(hint.reps);
+        mutated = true;
+      }
+      if (isBlank(s.rir) && hint && hint.rir !== undefined && !isBlank(hint.rir)) {
+        s.rir = String(hint.rir);
+        mutated = true;
+      }
+      if (!C.workSetDone(s)) {
+        focusCardSetInput(i, 'work', targetIdx);
+        haptic('light');
+        say('focused', 'Preencha carga e reps da série ' + (targetIdx + 1) + ' para confirmar.');
+        return;
+      }
+    } else if (!card.sets.some(C.workSetDone)) {
+      focusCardSetInput(i, 'work', 0);
+      haptic('light');
+      return;
+    }
+
+    var allPlannedDone = plannedDone(card);
+    if (!allPlannedDone && planned !== null && card.sets.length < planned && card.sets.every(C.workSetDone) && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+      card.sets.push(C.newSet());
+      mutated = true;
+    }
+
+    if (mutated) {
+      replaceCard(i);
+      changed(false, { cardIndex: i, setIndex: targetIdx >= 0 ? targetIdx : card.sets.length - 1 });
+    } else {
+      var el = cardEls[i];
+      if (el && el._trail) renderSetTrail(el._trail, card, i);
+      if (el && el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
+      syncProgress();
+      updateMainForForm();
+    }
+
+    if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+
+    if (allPlannedDone) {
+      var activeField = focusedField();
+      if (activeField && typeof activeField.blur === 'function') activeField.blur();
+      strollDisarm();
+      strollPending = { card: card, timer: null };
+      strollFire();
+    } else {
+      var restInfo = C.restPresetsFor(card.p);
+      startRest(restInfo.prescribed, card.name);
+    }
+  }
+
   function renderCard(card, i, errors) {
     var errs = errors.filter(function (e) { return e.card === i; });
     var status = errs.length ? 'error' : C.cardIsEmpty(card) ? 'empty' : 'filled';
@@ -1410,6 +1632,7 @@
         replaceCard(i);
         perch(card.open ? cardEls[i] : null, { mode: 'card' });
         if (card.open) choreograph('notice', cardEls[i]);
+        syncDockQuiet();
         scheduleSave();
       },
     },
@@ -1417,7 +1640,7 @@
     h('span', {}, h('span', { class: 'card-name', text: card.name }), card.group ? h('span', { class: 'card-group', text: card.group }) : null),
     h('span', {}, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron'))));
 
-    var el = h('article', { class: 'card', 'data-status': status, 'data-card-index': i }, headBtn);
+    var el = h('article', { class: 'card' + (card.open ? ' is-open' : ''), 'data-status': status, 'data-card-index': i }, headBtn);
     el._summary = summary;
     el._done = doneSets(card);
     if (!card.open) return el;
@@ -1455,6 +1678,11 @@
       body.appendChild(h('div', { class: 'ref-actions' }, refActions));
     }
 
+    var trail = h('div', { class: 'set-trail', role: 'group', 'aria-label': 'Séries de ' + card.name });
+    renderSetTrail(trail, card, i);
+    el._trail = trail;
+    body.appendChild(trail);
+
     card.sets.forEach(function (s, j) {
       var hint = last[j] || last[last.length - 1] || null;
       body.appendChild(h('div', { class: 'set' },
@@ -1469,6 +1697,15 @@
           stepper({ value: s.rir, step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint && hint.rir !== undefined ? hint.rir : null, label: 'RIR da série ' + (j + 1), caption: 'RIR (opcional)',
             path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', onChange: function (v) { s.rir = v; liveCard(i); } }))));
     });
+
+    var confirmBtn = h('button', {
+      type: 'button',
+      class: 'confirm-set-btn',
+      onclick: function () { confirmCardSet(i); },
+    });
+    syncConfirmSetBtn(confirmBtn, card);
+    el._confirmBtn = confirmBtn;
+    body.appendChild(confirmBtn);
 
     var restInfo = C.restPresetsFor(card.p);
     body.appendChild(h('div', { class: 'rest-row' },
@@ -1489,7 +1726,7 @@
       var k = pair[0];
       var set = card[k];
       if (!set) return;
-      body.appendChild(h('div', { class: 'set warm' },
+      body.appendChild(h('div', { class: 'set warm set-' + k },
         h('div', { class: 'set-head' },
           h('span', { class: 'set-label' }, h('span', { class: 'kind-dot' }), pair[1]),
           h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover ' + pair[1].toLowerCase(), text: '×', onclick: function (e) { card[k] = null; replaceCard(i, e.currentTarget.closest('.set')); changed(true); } })),
@@ -1590,6 +1827,8 @@
         motion('pop', el._summary);
         if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       }
+      if (el._trail) renderSetTrail(el._trail, card, i);
+      if (el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
       strollWatch(i, card, el._done, done, j);
       el._done = done;
     }
@@ -1715,6 +1954,7 @@
       replaceCard(i, null, true);
       replaceCard(k, null, true);
       focusedCard = k;
+      syncDockQuiet();
       scheduleSave();
       return { chip: cardEls[i], card: cardEls[k] };
     };
@@ -1747,6 +1987,7 @@
     list[i].open = false;
     replaceCard(i, null, true);
     focusedCard = null;
+    syncDockQuiet();
     scheduleSave();
     glance(null);
     perch(null);
@@ -2054,6 +2295,7 @@
     var cur = S.food.waterAdd || 0;
     var next = Math.round(Math.max(0, Math.min(maxAdd, cur + deltaL)) * 100) / 100;
     if (next === cur) return;
+    var actualDelta = Math.round((next - cur) * 100) / 100;
     var hasSnap = hasTodaySnapshot();
     var balBefore = C.dailyBalance(S.catalog, S.food.items, { isToday: hasSnap, waterAddL: cur });
     S.food.waterAdd = next;
@@ -2072,6 +2314,12 @@
             ? C.formatWaterDelta(next) + ' de água (' + C.formatLiters(balAfter.total.water) + ' no dia).'
             : C.formatWaterDelta(next) + ' de água para somar na planilha.')
           : 'Água zerada para este envio.');
+    }
+    if (deltaL > 0 && actualDelta > 0) {
+      motion('toast', 'Água · ' + C.formatLiters(balAfter.total.water), {
+        actionLabel: 'Desfazer',
+        onAction: function () { stepWater(-actualDelta); },
+      });
     }
     syncDailyBalance();
     updateMainForForm();
@@ -2096,11 +2344,16 @@
       ? h('span', { class: 'balance-delta', text: '+' + plateKcal + ' no prato' })
       : null;
 
+    var pctOf = function (v, t) {
+      if (!(t > 0)) return 0;
+      return Math.round(Math.max(0, Math.min(1, v / t)) * 100);
+    };
     var remEl = null;
     var kcalBar = null;
     if (bal.targets.kcal) {
       var diff = Math.round(bal.targets.kcal - bal.total.kcal);
-      var pct = Math.round(bal.ratio.kcal * 100);
+      var loggedPct = pctOf(bal.logged.kcal, bal.targets.kcal);
+      var ghostPct = bal.plate.kcal > 0 ? Math.round(bal.ratio.kcal * 100) : 0;
       var okBand = bal.total.kcal >= bal.targets.kcal * 0.9 && bal.total.kcal <= bal.targets.kcal * 1.05;
       var overCap = bal.total.kcal > bal.targets.kcal * 1.05;
       var cls = overCap ? ' is-over' : okBand ? ' is-ok' : '';
@@ -2108,24 +2361,29 @@
         class: 'balance-rem' + cls,
         text: diff >= 0 ? 'Faltam ' + diff + ' kcal' : '+' + Math.abs(diff) + ' kcal',
       });
-      kcalBar = h('div', { class: 'balance-track' }, h('i', { class: 'balance-fill' + cls, style: 'width:' + pct + '%' }));
+      kcalBar = h('div', { class: 'balance-track' },
+        h('span', { class: 'balance-fill-ghost' + cls, 'aria-hidden': 'true', style: 'width:' + ghostPct + '%' }),
+        h('i', { class: 'balance-fill' + cls, style: 'width:' + loggedPct + '%' }));
     }
 
     var macroSpecs = [
       ['protein', 'Proteína', ' is-protein'],
-      ['carbs', 'Carbo', ''],
-      ['fat', 'Gordura', ''],
+      ['carbs', 'Carbo', ' is-carbs'],
+      ['fat', 'Gordura', ' is-fat'],
     ];
     var macrosGrid = h('div', { class: 'balance-macros' }, macroSpecs.map(function (spec) {
       var key = spec[0];
       var val = C.formatBR(Math.round(bal.total[key] * 10) / 10);
       var target = bal.targets[key];
       var valText = target ? val + ' / ' + C.formatBR(target) + ' g' : val + ' g';
-      var pct = target ? Math.round(bal.ratio[key] * 100) : 0;
+      var loggedPct = target ? pctOf(bal.logged[key], target) : 0;
+      var ghostPct = target && bal.plate[key] > 0 ? Math.round(bal.ratio[key] * 100) : 0;
       return h('div', { class: 'macro-cell' + spec[2] + (bal.over[key] ? ' is-over' : '') },
         h('div', { class: 'macro-head' }, h('span', { text: spec[1] })),
         h('span', { class: 'macro-val', text: valText }),
-        target ? h('div', { class: 'balance-track' }, h('i', { class: 'balance-fill', style: 'width:' + pct + '%' })) : null);
+        target ? h('div', { class: 'balance-track' },
+          h('span', { class: 'balance-fill-ghost', 'aria-hidden': 'true', style: 'width:' + ghostPct + '%' }),
+          h('i', { class: 'balance-fill', style: 'width:' + loggedPct + '%' })) : null);
     }));
 
     var waterPct = Math.round(bal.ratio.water * 100);
@@ -2154,7 +2412,7 @@
       h('div', { class: 'water-track' }, h('i', { class: 'water-fill' + (bal.over.water ? ' is-done' : ''), style: 'width:' + waterPct + '%' })),
       h('div', { class: 'water-actions' }, waterActions));
 
-    box.replaceChildren(
+    var balanceParts = [
       h('div', { class: 'balance-head' },
         h('div', { class: 'balance-title-wrap' },
           h('span', { class: 'balance-title', text: bal.isToday ? 'Hoje vs. meta' : 'Nesta refeição' }),
@@ -2163,8 +2421,9 @@
         remEl),
       kcalBar,
       macrosGrid,
-      waterBox
-    );
+      waterBox,
+    ].filter(function (node) { return !!node; });
+    box.replaceChildren.apply(box, balanceParts);
   }
 
   function syncDailyBalance() {

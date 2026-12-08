@@ -1945,6 +1945,8 @@
   /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
   function loadSuggestionRow(card, i) {
     if (!standalone || !account) return null;
+    // Logging a past date: the suggestion may come from a session that happened after it.
+    if (S.workout.date !== S.today) return null;
     var row = planRowFor(card.name);
     var next = row && row.next;
     if (!next || suggestionDismissed(card.name, next.date)) return null;

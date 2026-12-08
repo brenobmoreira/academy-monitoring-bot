@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from agent import workout_csv_import as csv_import
+from agent.storage.sqlite_store import exercise_norm
 from agent.workout_csv_import import WorkoutCsvError, parse_workout_csv
 
 USER = "user-synthetic-1"
@@ -349,3 +350,37 @@ def test_header_only_and_blank_lines():
     assert (result["workouts"], result["sets"]) == ([], 0)
     assert result["skipped"] == {"cardio": 0, "invalid": 0}
     assert parse(hevy(hevy_row()), fmt="hevy")["sets"] == 1
+
+
+def test_strong_distance_in_meters_is_cardio():
+    data = (
+        "Date,Workout Name,Exercise Name,Set Order,Weight,Reps,Distance (meters)\n"
+        "2025-01-15 18:00:00,A,Remo Ergômetro,1,0,0,2000\n"
+    )
+    result = parse(data)
+    assert result["skipped"] == {"cardio": 1, "invalid": 0}
+    assert result["workouts"] == []
+
+
+def test_same_exercise_in_another_case_or_accent_is_one_entry_with_the_first_name():
+    result = parse(
+        hevy(
+            hevy_row(exercise="Elevação  Pélvica"),
+            hevy_row(exercise="Bench"),
+            hevy_row(exercise="elevacao pelvica"),
+            hevy_row(exercise="BENCH "),
+            hevy_row(exercise="bench", start="11 Jun 2024, 08:15"),
+        )
+    )
+    first, second = result["workouts"]
+    assert [(e["name"], e["work_sets_count"]) for e in first["exercises"]] == [
+        ("Elevação Pélvica", 2),
+        ("Bench", 2),
+    ]
+    assert [e["name"] for e in second["exercises"]] == ["bench"]
+
+
+@pytest.mark.parametrize("name", ["Elevação  Pélvica", " SUPINO Inclinado ", "Tríceps\tCorda"])
+def test_grouping_key_matches_the_store_normalisation(name):
+    cleaned = csv_import._clean_name(name)
+    assert csv_import._name_key(cleaned) == exercise_norm(name)

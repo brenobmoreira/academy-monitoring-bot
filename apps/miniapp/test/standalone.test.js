@@ -2942,3 +2942,22 @@ test('the Telegram page ignores a suggestion in its catalog', async () => {
   const p = await boot({ catalog: suggestionCatalog({ date: daysAgo(3), next: NEXT }) });
   assert.equal(p.doc.querySelector('.suggest'), null);
 });
+
+test('no chip while logging a past date; it comes back on today', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const chips = () => p.doc.querySelectorAll('.date-chip');
+  const openFirstCard = () => {
+    if (!p.view.querySelector('.card.is-open')) p.view.querySelector('.card-head').click();
+    assert.ok(p.view.querySelector('.card.is-open'), 'the first exercise card is open');
+  };
+  openFirstCard();
+  assert.ok(p.view.querySelector('.suggest'));
+
+  chips()[1].click(); // yesterday
+  openFirstCard();
+  assert.equal(p.view.querySelector('.suggest'), null);
+
+  chips()[0].click();
+  openFirstCard();
+  assert.ok(p.view.querySelector('.suggest'));
+});

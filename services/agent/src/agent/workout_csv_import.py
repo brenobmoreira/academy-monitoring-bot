@@ -11,6 +11,7 @@ import hashlib
 import io
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, TypedDict
@@ -61,7 +62,7 @@ _WEIGHT_COLUMNS: dict[Format, tuple[tuple[str, str | None], ...]] = {
 }
 _CARDIO_COLUMNS: dict[Format, tuple[str, ...]] = {
     "hevy": ("distance_km", "distance_miles", "duration_seconds"),
-    "strong": ("distance", "distance (km)", "distance (miles)", "seconds"),
+    "strong": ("distance", "distance (km)", "distance (miles)", "distance (meters)", "seconds"),
 }
 _UNITS = {"kg": "kg", "kgs": "kg", "lb": "lb", "lbs": "lb"}
 # English and Portuguese: the first three letters are enough, full names included.
@@ -155,7 +156,9 @@ class _Group:
     start_time: str
     title: str
     started: datetime
+    # Both keyed by _name_key; `names` keeps the spelling seen first.
     exercises: dict[str, list[SetEntry]] = field(default_factory=dict)
+    names: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -312,7 +315,9 @@ def _add_row(
         if len(groups) >= MAX_WORKOUTS:
             raise WorkoutCsvError("too_many_workouts", f"more than {MAX_WORKOUTS} workouts", 413)
         group = groups[(start_time, title)] = _Group(start_time, title, started)
-    group.exercises.setdefault(name, []).append(
+    key = _name_key(name)
+    group.names.setdefault(key, name)
+    group.exercises.setdefault(key, []).append(
         {
             "kg": kg,
             "reps": int(reps),
@@ -369,6 +374,12 @@ def _clean_name(raw: str) -> str:
     return " ".join(printable.split())[:MAX_NAME_CHARS].rstrip()
 
 
+def _name_key(name: str) -> str:
+    """Same result as the store's `exercise_norm`: no accents, lower case, single spaces."""
+    plain = re.sub(r"[̀-ͯ]", "", unicodedata.normalize("NFD", name))
+    return " ".join(plain.lower().split())
+
+
 def _workout(group: _Group, source: Format, user_id: str) -> Workout:
     return {
         "submission_id": submission_id(source, group.start_time, group.title, user_id),
@@ -376,7 +387,7 @@ def _workout(group: _Group, source: Format, user_id: str) -> Workout:
         "start_time": group.start_time,
         "date": group.started.date().isoformat(),
         "session_name": _clean_name(group.title) or "Treino",
-        "exercises": [_exercise(name, sets) for name, sets in group.exercises.items()],
+        "exercises": [_exercise(group.names[key], sets) for key, sets in group.exercises.items()],
     }
 
 

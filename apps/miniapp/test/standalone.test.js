@@ -2800,3 +2800,58 @@ test('standalone login awaits in-flight /api/capabilities before submitting POST
   await flush(8);
   assert.deepEqual(loginBodies[0], { user: 'luan', code: 'secret-luan' });
 });
+
+test('standalone food portions: alias and typo search, portion chips fill grams, gated by features.foodPortions', async () => {
+  const acct = 'luan';
+  const fx = [
+    [0, 'arroz|arroz cozido', [['1 colher de sopa cheia', 25], ['4 colheres de sopa', 100]]],
+    [1, 'galeto|frango', []],
+  ];
+  for (const foodPortions of [true, false]) {
+    const mealCalls = [];
+    const p = await bootStandalone({
+      fetch: async (url, init) => {
+        if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { foodPortions } });
+        if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+        if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+        if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog({ fx }) });
+        if (url === '/api/meals' && init.method === 'POST') {
+          mealCalls.push(JSON.parse(init.body));
+          return jsonRes(200, { status: 'saved' });
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+    p.doc.getElementById('tab-food').click();
+    await flush();
+    button(p.view, 'Almoço').click();
+    const search = p.view.querySelector('input[type="search"]');
+    typeInput(search, 'galeto'); // alias
+    assert.ok(button(p.view, 'Peito de frango grelhado'), 'alias finds the food');
+    typeInput(search, 'frnago'); // one swapped letter, 6 letters
+    assert.ok(button(p.view, 'Peito de frango grelhado'), 'one typo still finds the food');
+    typeInput(search, 'arroz');
+    button(p.view, 'Arroz branco cozido').click();
+
+    const chip = button(p.view, '1 colher de sopa cheia · 25 g');
+    if (!foodPortions) {
+      assert.equal(chip, undefined, 'no portion chips without features.foodPortions');
+      continue;
+    }
+    assert.ok(chip, 'portion chip rendered with its grams');
+    assert.equal(chip.getAttribute('aria-pressed'), 'false');
+    chip.click();
+    assert.equal(p.view.querySelector('.qty-row input').value, '25', 'chip fills the grams');
+    assert.equal(button(p.view, '1 colher de sopa cheia · 25 g').getAttribute('aria-pressed'), 'true');
+    // The grams field stays editable after a chip.
+    typeInput(p.view.querySelector('.qty-row input'), '30');
+    button(p.view, 'Pôr no prato').click();
+    p.press();
+    p.timers.run(400);
+    p.press();
+    await flush(8);
+    assert.equal(mealCalls.length, 1);
+    assert.deepEqual(mealCalls[0].args.items, [{ food: 'Arroz branco cozido', qty: 30, unit: 'g' }]);
+    assert.equal('source' in mealCalls[0].args, false, 'typed plate is manual (field omitted)');
+  }
+});

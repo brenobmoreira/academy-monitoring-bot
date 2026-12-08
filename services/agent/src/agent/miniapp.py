@@ -256,6 +256,9 @@ class FoodArgs(_Model):
     date: Day
     meal: Meal
     items: Annotated[list[Item], Field(min_length=1, max_length=20)]
+    # How the plate was filled; absent means typed by hand ("manual"). Optional so old clients and
+    # queued submissions keep the same canonical digest.
+    source: Literal["manual", "voice", "photo", "barcode"] | None = None
 
     @field_validator("meal")
     @classmethod
@@ -866,6 +869,42 @@ def _food_values(result: dict[str, Any], out: dict[str, Any], *, inline_foods: b
         out["fh"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+FOOD_ALIASES_MAX = 300
+FOOD_PORTIONS_MAX = 6
+PORTION_LABEL_MAX = 40
+PORTION_GRAMS_MAX = 2000
+
+
+def _food_extras(result: dict[str, Any], out: dict[str, Any]) -> None:
+    """`foodExtras` ([name, "alias|alias", [[label, grams]]]) → `fx` ([[index in foods, aliases,
+    portions]]). Only with inline food names: the indices point into `out["foods"]`."""
+    names = out.get("foods")
+    if not isinstance(names, list):
+        return
+    index = {}
+    for i, name in enumerate(names):
+        index.setdefault(name, i)
+    rows: list[list[Any]] = []
+    for row in result.get("foodExtras") or []:
+        if not isinstance(row, list) or len(row) != 3 or row[0] not in index:
+            continue
+        aliases = row[1] if isinstance(row[1], str) and len(row[1]) <= FOOD_ALIASES_MAX else ""
+        portions = [
+            [p[0], _finite_num(p[1], positive=True)]
+            for p in (row[2] if isinstance(row[2], list) else [])[:FOOD_PORTIONS_MAX]
+            if isinstance(p, list)
+            and len(p) == 2
+            and isinstance(p[0], str)
+            and 0 < len(p[0]) <= PORTION_LABEL_MAX
+            and _finite_num(p[1], positive=True) is not None
+            and p[1] <= PORTION_GRAMS_MAX
+        ]
+        if aliases or portions:
+            rows.append([index[row[0]], aliases, portions])
+    if rows:
+        out["fx"] = rows
+
+
 def _week(values: Any) -> list[list[Any]]:
     """`recentGroups` as [[group, work sets]] for the body map; anything malformed is left out."""
     out: list[list[Any]] = []
@@ -968,6 +1007,8 @@ def catalog_v1(result: dict[str, Any], *, inline_foods: bool = False) -> dict[st
         if value:
             out[key] = value
     _food_values(result, out, inline_foods=inline_foods)
+    if inline_foods:
+        _food_extras(result, out)
     goal = _daily_goal(result)
     if goal:
         out["goal"] = goal

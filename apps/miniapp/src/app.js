@@ -1184,7 +1184,13 @@
     if (S.view === 'workout') {
       return C.buildWorkout({ date: S.workout.date, session: S.workout.session, complete: S.workout.session ? form().complete : false, cards: cards() }, S.catalog, opts);
     }
-    return C.buildFood({ date: S.food.date, meal: S.food.meal, items: S.food.items }, S.catalog, opts);
+    return C.buildFood({ date: S.food.date, meal: S.food.meal, items: S.food.items, source: foodSource() }, S.catalog, opts);
+  }
+  /** "voice" when the plate holds items the voice draft filled in (they carry its `foodId`). Only
+   *  sent to a backend that knows the field (it advertises foodPortions with it). */
+  function foodSource() {
+    if (!hasFeature('foodPortions')) return '';
+    return S.food.items.some(function (it) { return it && it.kind === 'food' && it.foodId; }) ? 'voice' : '';
   }
 
   /** After any edit: draft, button label, live errors once they were shown. */
@@ -2913,7 +2919,10 @@
           results.replaceChildren(h('li', { class: 'hint', text: S.catalog.foods.length + ' alimentos no catálogo. Digite parte do nome.' }));
           return;
         }
-        var found = C.search(c.query, S.catalog.foods, 7);
+        var found = C.search(c.query, S.catalog.foods, 7, null, {
+          aliases: function (name) { return C.foodAliases(name, S.catalog); },
+          typos: true,
+        });
         results.replaceChildren.apply(results, found.length ? found.map(function (name) {
           return h('li', {}, h('button', {
             type: 'button', class: 'result', text: name,
@@ -2936,6 +2945,8 @@
     } else {
       parts.push(h('div', { class: 'picked' }, h('span', { text: c.food }),
         h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Trocar alimento', text: '×', onclick: function () { c.food = ''; renderFood(); } })));
+      var portionRow = portionChips(c);
+      if (portionRow) parts.push(h('p', { class: 'sub-label', text: 'Porções' }), portionRow);
     }
     var qty = qtyField(c.qty, 'Quantidade com vírgula vale: 82,5.', function (v) { c.qty = v; }, function () { return c.unit; });
     parts.push(h('p', { class: 'sub-label', text: 'Quantidade' }), qty,
@@ -2957,6 +2968,22 @@
         },
       }, icon('plus'), 'Pôr no prato'));
     return h('div', {}, parts);
+  }
+
+  /** Household portions of the picked food (Shape BR catalog): a tap fills the grams. */
+  function portionChips(c) {
+    if (!hasFeature('foodPortions')) return null;
+    var portions = C.foodPortions(c.food, S.catalog);
+    if (!portions.length) return null;
+    var picked = C.parseDecimal(c.qty);
+    return h('div', { class: 'chip-wrap portion-chips', role: 'group', 'aria-label': 'Porções' }, portions.map(function (p) {
+      var grams = C.formatBR(p.g);
+      return h('button', {
+        type: 'button', class: 'chip', text: p.label + ' · ' + grams + ' g',
+        'aria-pressed': String(c.unit === 'g' && picked === p.g),
+        onclick: function () { c.qty = grams; c.unit = 'g'; haptic('select'); renderFood(); },
+      });
+    }));
   }
 
   function renderUnitsOnly() { renderFood(); }
@@ -7389,7 +7416,7 @@
       standaloneCapabilities.features[name] !== true) {
       return false;
     }
-    if (name === 'signup') return true;
+    if (name === 'signup' || name === 'foodPortions') return true;
     if (name === 'voice') return !!V;
     if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;

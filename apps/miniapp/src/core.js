@@ -46,23 +46,82 @@
     return fold(a) === fold(b);
   }
 
+  /** 0 exact, 1 prefix, 2 word start, 3 anywhere; null when a query word is missing. */
+  function matchScore(f, q, words) {
+    if (!words.every(function (w) { return f.indexOf(w) >= 0; })) return null;
+    return f === q ? 0 : f.indexOf(q) === 0 ? 1 : (' ' + f).indexOf(' ' + words[0]) >= 0 ? 2 : 3;
+  }
+
+  /** Damerau-Levenshtein (adjacent swap) distance of `a` and `b` is at most 1. */
+  function withinOneEdit(a, b) {
+    var la = a.length, lb = b.length;
+    if (Math.abs(la - lb) > 1) return false;
+    var i = 0;
+    while (i < la && i < lb && a[i] === b[i]) i++;
+    if (i === la || i === lb) return true; // equal, or one extra letter at the end
+    if (la === lb) {
+      if (a.slice(i + 1) === b.slice(i + 1)) return true; // one substitution
+      return a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2); // swap
+    }
+    return la > lb ? a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1); // one insertion
+  }
+
+  var TYPO_MIN_LETTERS = 5;
+
+  /** Every query word appears as is, or (words of >= 5 letters) one edit away from a word of `f`
+   *  or from the start of one (the user may still be typing). */
+  function typoMatch(f, words) {
+    var tokens = f.split(/[^a-z0-9]+/).filter(Boolean);
+    return words.every(function (w) {
+      if (f.indexOf(w) >= 0) return true;
+      if (w.length < TYPO_MIN_LETTERS) return false;
+      return tokens.some(function (t) {
+        if (withinOneEdit(w, t)) return true;
+        for (var n = w.length - 1; n <= w.length + 1; n++) {
+          if (t.length > n && withinOneEdit(w, t.slice(0, n))) return true;
+        }
+        return false;
+      });
+    });
+  }
+
   /**
    * Accent- and case-insensitive search. Every word of the query must appear; exact match first,
    * then prefix, then word start, then anywhere; ties keep the list order.
    * `key` extracts the text of an item (default: the item itself).
+   * `opts.aliases(item)` gives other names of the item: a hit on an alias ranks right after the
+   * same kind of hit on the name. `opts.typos` also accepts one typo (Damerau-Levenshtein <= 1) in
+   * query words of 5+ letters, ranked below every exact hit.
    */
-  function search(query, list, limit, key) {
+  function search(query, list, limit, key, opts) {
     var get = key || function (x) { return x; };
+    var aliasesOf = opts && typeof opts.aliases === 'function' ? opts.aliases : null;
+    var typos = !!(opts && opts.typos);
     var max = limit === undefined ? Infinity : limit;
     var q = fold(query);
     if (!q) return list.slice(0, max);
     var words = q.split(' ');
     var hits = [];
     list.forEach(function (item, i) {
-      var f = fold(get(item));
-      if (!words.every(function (w) { return f.indexOf(w) >= 0; })) return;
-      var score = f === q ? 0 : f.indexOf(q) === 0 ? 1 : (' ' + f).indexOf(' ' + words[0]) >= 0 ? 2 : 3;
-      hits.push({ item: item, score: score, i: i });
+      var texts = [fold(get(item))];
+      if (aliasesOf) {
+        var extra = aliasesOf(item);
+        (Array.isArray(extra) ? extra : []).forEach(function (a) {
+          var fa = fold(a);
+          if (fa) texts.push(fa);
+        });
+      }
+      var best = Infinity;
+      texts.forEach(function (f, t) {
+        var score = matchScore(f, q, words);
+        if (score !== null) best = Math.min(best, score + (t ? 0.5 : 0));
+      });
+      if (best === Infinity && typos) {
+        texts.forEach(function (f, t) {
+          if (typoMatch(f, words)) best = Math.min(best, 4 + (t ? 0.5 : 0));
+        });
+      }
+      if (best !== Infinity) hits.push({ item: item, score: best, i: i });
     });
     hits.sort(function (a, b) { return a.score - b.score || a.i - b.i; });
     return hits.slice(0, max).map(function (h) { return h.item; });
@@ -441,6 +500,7 @@
       vc: hasVoice ? raw.vc : '',
       vx: hasVoice ? raw.vx : null,
       nutrition: ownNutrition(raw.foods, raw.fv, raw.fu),
+      extras: foodExtras(raw.foods, raw.fx),
       freeFoods: !Array.isArray(raw.foods),
       tableStatus: raw.ft === 'taco4' ? 'loading' : '',
       today: isDateKey(raw.today) ? raw.today : '',
@@ -579,6 +639,35 @@
       if (value) out[k] = value;
     });
     return out;
+  }
+
+  var FOOD_ALIASES_MAX = 12, FOOD_PORTIONS_MAX = 6, PORTION_LABEL_MAX = 40, PORTION_GRAMS_MAX = 2000;
+
+  /** `fx` ([[index in foods, "alias|alias", [[label, grams]]]]) → {foodKey: {aliases, portions}}. */
+  function foodExtras(names, rows) {
+    var out = Object.create(null);
+    if (!Array.isArray(names) || !Array.isArray(rows)) return out;
+    rows.forEach(function (r) {
+      if (!Array.isArray(r) || r.length !== 3 || !Number.isInteger(r[0]) || typeof names[r[0]] !== 'string') return;
+      var aliases = typeof r[1] === 'string'
+        ? r[1].split('|').map(function (a) { return a.trim(); }).filter(Boolean).slice(0, FOOD_ALIASES_MAX)
+        : [];
+      var portions = (Array.isArray(r[2]) ? r[2] : []).filter(function (p) {
+        return Array.isArray(p) && p.length === 2 && typeof p[0] === 'string' && p[0].trim() &&
+          p[0].length <= PORTION_LABEL_MAX && typeof p[1] === 'number' && isFinite(p[1]) &&
+          p[1] > 0 && p[1] <= PORTION_GRAMS_MAX;
+      }).slice(0, FOOD_PORTIONS_MAX).map(function (p) { return { label: p[0].trim(), g: p[1] }; });
+      if (aliases.length || portions.length) out[foodKey(names[r[0]])] = { aliases: aliases, portions: portions };
+    });
+    return out;
+  }
+  function foodAliases(name, catalog) {
+    var x = catalog && catalog.extras && catalog.extras[foodKey(name)];
+    return x ? x.aliases.slice() : [];
+  }
+  function foodPortions(name, catalog) {
+    var x = catalog && catalog.extras && catalog.extras[foodKey(name)];
+    return x ? x.portions.map(function (p) { return { label: p.label, g: p.g }; }) : [];
   }
 
   /** Returns null whenever the sheet's calculation cannot be reproduced. Never uses search fold. */
@@ -950,7 +1039,9 @@
     return { value: e.length ? null : out, errors: e };
   }
 
-  /** Food state {date, meal, items} → food.add args. Errors carry `item` (index). */
+  var MEAL_SOURCES = ['manual', 'voice', 'photo', 'barcode'];
+
+  /** Food state {date, meal, items, source?} → food.add args. Errors carry `item` (index). */
   function buildFood(state, catalog, opts) {
     var errors = [];
     checkDate(errors, state.date, opts && opts.today);
@@ -969,6 +1060,8 @@
       if (r.value) items.push(r.value);
     });
     var args = { date: state.date, meal: meal, items: items };
+    // How the plate was filled (voice/photo/barcode); typed by hand is the server default.
+    if (MEAL_SOURCES.indexOf(state.source) > 0) args.source = state.source;
     return { args: errors.length ? null : args, errors: errors };
   }
 
@@ -2157,6 +2250,11 @@
     computeSwap: computeSwap,
     swapSuggestions: swapSuggestions,
     parsePrefillFood: parsePrefillFood,
+    withinOneEdit: withinOneEdit,
+    foodExtras: foodExtras,
+    foodAliases: foodAliases,
+    foodPortions: foodPortions,
+    MEAL_SOURCES: MEAL_SOURCES,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

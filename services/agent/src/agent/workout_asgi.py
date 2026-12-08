@@ -994,6 +994,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "signup": is_sqlite,
                 "changePassword": is_sqlite,
                 "voice": is_sqlite and _voice_services(request).available,
+                "foodPortions": is_sqlite,
             },
         }
     )

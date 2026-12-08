@@ -70,12 +70,14 @@ def test_schema_wal_version_and_taco_seed(tmp_path):
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-        assert conn.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0] == 575
+        assert conn.execute("SELECT COUNT(*) FROM taco_foods WHERE source = 'taco'").fetchone()[0] == 575
+        total = conn.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
+        assert total > 575  # plus the Shape BR rows (test_shape_br_foods.py)
 
     # Re-opening is idempotent and does not duplicate TACO rows
     SqliteShapeStore(db_path, PEPPER)
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0] == 575
+        assert conn.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0] == total
     assert store.list_users() == []
 
 

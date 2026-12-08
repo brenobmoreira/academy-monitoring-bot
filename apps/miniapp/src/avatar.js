@@ -555,6 +555,7 @@
     x: 0, y: 0, vx: 0, vy: 0,
     size: 44, vs: 0,
     history: [],
+    historyAccumMs: 0,
     scrollBound: false,
     doc: null,
     borrowed: false, // true while src/stroll.js drives the body (the spring is paused)
@@ -682,6 +683,7 @@
     flight.target = null;
     flight.mode = 'home';
     flight.history = [];
+    flight.historyAccumMs = 0;
     flight.borrowed = false;
     if (host) { host.removeAttribute('data-vacant'); host.removeAttribute('data-handoff'); }
     if (flight.layer && flight.layer.parentNode) {
@@ -780,9 +782,13 @@
       'scale(' + round2(scale * (1 + stretch)) + ',' + round2(scale * (1 - stretch * 0.58)) + ') ' +
       'rotate(' + round2(-deg) + 'deg)';
 
-    // Subtle ember trail when gliding fast
-    flight.history.unshift({ x: flight.x, y: flight.y, s: scale });
-    if (flight.history.length > 9) flight.history.pop();
+    // Subtle ember trail when gliding fast (sampled at ~60 Hz cadence regardless of refresh rate)
+    flight.historyAccumMs += dt;
+    if (!flight.history.length || flight.historyAccumMs >= FRAME_MS - 0.5) {
+      flight.history.unshift({ x: flight.x, y: flight.y, s: scale });
+      if (flight.history.length > 9) flight.history.pop();
+      flight.historyAccumMs = Math.max(0, flight.historyAccumMs - FRAME_MS);
+    }
     for (var i = 0; i < flight.trails.length; i++) {
       var h = flight.history[(i + 1) * 2];
       var tr = flight.trails[i];
@@ -808,12 +814,14 @@
         flight.glider = null;
         flight.trails = [];
         flight.lastTs = null;
+        flight.historyAccumMs = 0;
         return;
       }
       // Card perch settled: snap crisp & wait for scroll/next move
       flight.glider.style.transform = 'translate3d(' + round2(goal.x - 22) + 'px,' + round2(goal.y - 22) + 'px,0) scale(' + round2(goal.size / 44) + ')';
       for (var j = 0; j < flight.trails.length; j++) flight.trails[j].style.opacity = '0';
       flight.lastTs = null;
+      flight.historyAccumMs = 0;
       return;
     }
 
@@ -887,6 +895,7 @@
       flight.x = home.x; flight.y = home.y; flight.size = home.size;
       flight.vx = 0; flight.vy = 0; flight.vs = 0;
       flight.history = [];
+      flight.historyAccumMs = 0;
     }
     flight.target = targetEl;
     flight.mode = mode;
@@ -935,6 +944,7 @@
       if (!start || !ensureFlightLayer(doc)) return null;
       flight.x = start.x; flight.y = start.y; flight.size = start.size;
       flight.history = [];
+      flight.historyAccumMs = 0;
     }
     if (flight.raf && typeof w.cancelAnimationFrame === 'function') w.cancelAnimationFrame(flight.raf);
     flight.raf = 0;
@@ -963,6 +973,7 @@
     }
     flight.vx = 0; flight.vy = 0; flight.vs = 0;
     flight.history = [];
+    flight.historyAccumMs = 0;
     placeGlider(flight.x, flight.y, flight.size);
     flight.target = null;
     flight.mode = 'home';
@@ -1256,7 +1267,7 @@
       return applyLevel(host, levelOrEl);
     },
 
-    setProgress: function (p) {
+    setProgress: function (p, opts) {
       var v = clampProgress(p);
       if (v === hostProgress && host && host.hasAttribute('data-progress')) return v;
       var gained = litTicks(v) > litTicks(hostProgress);
@@ -1264,7 +1275,7 @@
       if (host) paintProgress(host, v);
       paintBar();
       syncGliderFromHost();
-      if (gained) pulse(v === 1 ? 'full' : 'tick');
+      if (gained && !(opts && opts.silent)) pulse(v === 1 ? 'full' : 'tick');
       return v;
     },
 

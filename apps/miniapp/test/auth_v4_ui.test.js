@@ -898,8 +898,8 @@ test('Auth V4 CSS sizes .shape (92px/62px), disables duplicate .dt-anim/.dt-eyes
   );
   assert.match(
     css,
-    /\.auth-v4-mascot-anim \.shape \.dt-anim,\s*\.auth-v4-mascot-anim \.shape \.dt-eyes\s*\{\s*animation:\s*none;\s*\}/,
-    'Auth V4 must disable internal .dt-anim and .dt-eyes CSS animations to avoid double breathe/blink'
+    /\.auth-v4 \.auth-v4-mascot-anim \.shape \.dt-anim,\s*\.auth-v4 \.auth-v4-mascot-anim \.shape \.dt-eyes\s*\{\s*animation:\s*none;\s*\}/,
+    'Auth V4 must disable internal .dt-anim and .dt-eyes CSS animations with (0,4,0) specificity to beat avatar.js style'
   );
 
   const grainMatch = /\.auth-v4-grain\s*\{([^}]*)\}/.exec(css);

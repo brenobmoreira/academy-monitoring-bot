@@ -731,7 +731,7 @@
   function syncRestRing(remMs) {
     var frac = C.restProgress(remMs, rest.totalMs);
     if (Avatar && Avatar.setProgress) {
-      Avatar.setProgress(frac);
+      Avatar.setProgress(frac, { silent: true });
     }
     if (rest.progressFillEl) {
       rest.progressFillEl.style.width = Math.round(frac * 1000) / 10 + '%';

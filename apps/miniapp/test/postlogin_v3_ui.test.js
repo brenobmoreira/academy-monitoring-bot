@@ -460,11 +460,21 @@ test('confirmCardSet calls Avatar.pulse("nod") before syncProgress/changed so ti
   assert.ok(progIdx > nodIdx, `expected setProgress after pulse:nod, got ${JSON.stringify(events)}`);
   const pose = app.doc.getElementById('shape').querySelector('.dt-pose');
   const lastAnim = pose._animations.at(-1);
-  assert.ok(
-    lastAnim && (lastAnim.options.duration === 260 || lastAnim.options.duration === 400),
-    `tick (260ms) or full (400ms) pulse must remain active instead of nod (240ms), got ${lastAnim && lastAnim.options.duration}`
+  assert.equal(
+    lastAnim && lastAnim.options.duration,
+    260,
+    `partial set confirmation with auto-rest must keep tick (260ms) active without silent rest ring firing full (400ms), got ${lastAnim && lastAnim.options.duration}`
   );
-  assert.notEqual(lastAnim.playState, 'idle', 'progress pulse must not be cancelled');
+  assert.notEqual(lastAnim.playState, 'idle', 'tick pulse must not be cancelled');
+
+  // Verify full (400ms) still fires when reaching 100% without { silent: true }
+  avatar.setProgress(0.5, { silent: true });
+  const countAfterSilent = pose._animations.length;
+  avatar.setProgress(1, { silent: true });
+  assert.equal(pose._animations.length, countAfterSilent, 'setProgress(..., { silent: true }) must not trigger pulse');
+  avatar.setProgress(0.5, { silent: true });
+  avatar.setProgress(1);
+  assert.equal(pose._animations.at(-1).options.duration, 400, 'setProgress(1) without silent must still fire full (400ms)');
 
   // 2. confirm_filled path (typing valid kg/reps then confirming)
   const card1 = cardEls(app)[1];

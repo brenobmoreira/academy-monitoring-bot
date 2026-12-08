@@ -605,10 +605,14 @@ test('stepFlight normalizes spring physics by dt (60Hz vs 120Hz equivalence, 32m
     }
     const m = /^translate3d\(([-\d.]+)px,([-\d.]+)px,0\)/.exec(glider.style.transform);
     assert.ok(m, `expected finite translate3d transform, got: ${glider.style.transform}`);
-    return { x: Number(m[1]), y: Number(m[2]), rafCount: rafs.size };
+    const trails = doc.body.querySelectorAll('.orb-trail').map((tr) => {
+      const tm = /^translate3d\(([-\d.]+)px,([-\d.]+)px,0\)/.exec(tr.style.transform || '');
+      return { opacity: Number(tr.style.opacity || 0), x: tm ? Number(tm[1]) : null, y: tm ? Number(tm[2]) : null };
+    });
+    return { x: Number(m[1]), y: Number(m[2]), rafCount: rafs.size, trails };
   }
 
-  // 1. Over ~100ms, 60Hz (dt=16.6667ms) and 120Hz (dt=8.3333ms) cover equivalent displacement
+  // 1. Over ~100ms, 60Hz (dt=16.6667ms) and 120Hz (dt=8.3333ms) cover equivalent displacement & trail temporal span
   const ts60 = [1000, 1016.6667, 1033.3334, 1050.0001, 1066.6668, 1083.3335, 1100.0002];
   const ts120 = [];
   for (let i = 0; i <= 12; i++) ts120.push(1000 + i * 8.3333);
@@ -616,6 +620,10 @@ test('stepFlight normalizes spring physics by dt (60Hz vs 120Hz equivalence, 32m
   const pos120 = runFlight(ts120);
   assert.ok(Math.abs(pos60.x - pos120.x) < 12, `60Hz x=${pos60.x} vs 120Hz x=${pos120.x}`);
   assert.ok(Math.abs(pos60.y - pos120.y) < 12, `60Hz y=${pos60.y} vs 120Hz y=${pos120.y}`);
+  // Trail #0 and #1 should both be visible and temporally aligned (not half-span on 120Hz)
+  assert.ok(pos60.trails[0].opacity > 0 && pos120.trails[0].opacity > 0, 'trail 0 visible on both 60Hz and 120Hz');
+  assert.ok(Math.abs(pos60.trails[0].x - pos120.trails[0].x) < 16, `trail0 x 60Hz=${pos60.trails[0].x} vs 120Hz=${pos120.trails[0].x}`);
+  assert.ok(Math.abs(pos60.trails[1].x - pos120.trails[1].x) < 20, `trail1 x 60Hz=${pos60.trails[1].x} vs 120Hz=${pos120.trails[1].x}`);
 
   // 2. Large dt (250ms) is clamped to 32ms
   const clamped = runFlight([1000, 1250]);

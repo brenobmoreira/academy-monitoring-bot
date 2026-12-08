@@ -4309,8 +4309,8 @@ body.is-auth-v4 #view {
   height: 92px;
   display: block;
 }
-.auth-v4-mascot-anim .shape .dt-anim,
-.auth-v4-mascot-anim .shape .dt-eyes {
+.auth-v4 .auth-v4-mascot-anim .shape .dt-anim,
+.auth-v4 .auth-v4-mascot-anim .shape .dt-eyes {
   animation: none;
 }
 .auth-v4-mascot-anim.is-landing {

@@ -32,7 +32,7 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
@@ -726,14 +726,17 @@ def _load_taco_rows() -> list[tuple[str, str, float, float, float, float, float]
     return rows
 
 
+def _zone_or_default(tz_name: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name or "America/Sao_Paulo")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("America/Sao_Paulo")
+
+
 def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     if override is not None:
         return override
-    try:
-        tz = ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        tz = ZoneInfo("America/Sao_Paulo")
-    return datetime.now(tz).date()
+    return datetime.now(_zone_or_default(tz_name)).date()
 
 
 def _missing_onboarding_fields(profile_data: dict[str, Any]) -> list[str]:
@@ -915,6 +918,13 @@ class SqliteShapeStore:
                         ON beta_invites(created_at DESC)
                     """
                 )
+            if version < 6:
+                # Which beta invite (if any) a user signed up with; NULL for users
+                # created directly (create_user / demo). No FK: invites may be pruned.
+                user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+                if "signup_invite_id" not in user_cols:
+                    db.execute("ALTER TABLE users ADD COLUMN signup_invite_id TEXT")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_users_signup_invite ON users(signup_invite_id)")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -1459,6 +1469,106 @@ class SqliteShapeStore:
                 ).fetchall()
         return [self._row_to_beta_invite(r, ts) for r in rows]
 
+    def beta_funnel(self, *, now: int | None = None) -> list[dict[str, object]]:
+        """Per-invite signup/activation/retention counts (aggregates only, no user data).
+
+        The invite's free-text ``note`` is deliberately left out: it is admin-written and
+        may contain personal data, while this report is published world-readable.
+
+        Lists invites with at least one signup, plus unused ones that are still active.
+        """
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            return self._funnel_from(db, ts)
+
+    @classmethod
+    def read_beta_funnel(cls, path: Path, *, now: int | None = None) -> list[dict[str, object]]:
+        """Same report as ``beta_funnel`` but on one read-only connection.
+
+        Never creates or migrates the database: raises ``FileNotFoundError`` if it is
+        missing and ``ValueError`` if its schema is not the current one.
+        """
+        if not path.is_file():
+            raise FileNotFoundError(f"database not found: {path}")
+        ts = int(time.time()) if now is None else now
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout = 5000")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise ValueError(
+                    f"database schema is v{version}, expected v{SCHEMA_VERSION}; "
+                    "restart the app to migrate first"
+                )
+            return cls._funnel_from(db, ts)
+        finally:
+            db.close()
+
+    @classmethod
+    def _funnel_from(cls, db: sqlite3.Connection, ts: int) -> list[dict[str, object]]:
+        invites = db.execute(
+            """
+            SELECT id, code_prefix, note, max_uses, uses_count,
+                   created_at, expires_at, revoked_at
+            FROM beta_invites
+            ORDER BY created_at DESC, rowid DESC
+            """
+        ).fetchall()
+        users = db.execute(
+            """
+            SELECT id, created_at, timezone, signup_invite_id
+            FROM users
+            WHERE signup_invite_id IS NOT NULL
+            """
+        ).fetchall()
+        logged = db.execute(
+            """
+            SELECT w.user_id, w.workout_date AS day
+            FROM workout_logs w JOIN users u ON u.id = w.user_id
+            WHERE u.signup_invite_id IS NOT NULL AND w.undone_at IS NULL
+            UNION
+            SELECT m.user_id, m.meal_date AS day
+            FROM meal_logs m JOIN users u ON u.id = m.user_id
+            WHERE u.signup_invite_id IS NOT NULL
+            """
+        ).fetchall()
+
+        dates_by_user: dict[str, set[str]] = {}
+        for row in logged:
+            dates_by_user.setdefault(row["user_id"], set()).add(row["day"])
+
+        counters = ("signups", "eligible_7d", "activated_7d", "eligible_week3", "active_week3")
+        counts_by_invite: dict[str, dict[str, int]] = {}
+        for user in users:
+            counts = counts_by_invite.setdefault(user["signup_invite_id"], dict.fromkeys(counters, 0))
+            counts["signups"] += 1
+            # Log dates are already local to the user, so the signup date must be too.
+            signup_day = datetime.fromtimestamp(user["created_at"], _zone_or_default(user["timezone"])).date()
+            offsets = [(date.fromisoformat(d) - signup_day).days for d in dates_by_user.get(user["id"], ())]
+            elapsed = ts - user["created_at"]
+            if elapsed >= 7 * 86400:
+                counts["eligible_7d"] += 1
+                counts["activated_7d"] += sum(0 <= n <= 6 for n in offsets) >= 3
+            if elapsed >= 21 * 86400:
+                counts["eligible_week3"] += 1
+                counts["active_week3"] += any(14 <= n <= 20 for n in offsets)
+
+        funnel: list[dict[str, object]] = []
+        for row in invites:
+            invite = cls._row_to_beta_invite(row, ts)
+            counts = counts_by_invite.get(invite["id"])
+            if counts is None and not invite["active"]:
+                continue
+            funnel.append(
+                {
+                    "invite_id": invite["id"],
+                    "code_prefix": invite["codePrefix"],
+                    **(counts or dict.fromkeys(counters, 0)),
+                }
+            )
+        return funnel
+
     def revoke_beta_invite(self, invite_id: str, *, now: int | None = None) -> bool:
         """Mark a beta invite as revoked. Returns True if an active invite was revoked."""
         if not isinstance(invite_id, str) or not invite_id.strip():
@@ -1557,11 +1667,12 @@ class SqliteShapeStore:
             db.execute(
                 """
                 INSERT INTO users (
-                    id, slug, display_name, secret_hash, timezone, is_active, created_at, updated_at
+                    id, slug, display_name, secret_hash, timezone, is_active, created_at, updated_at,
+                    signup_invite_id
                 )
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
-                (user_id, norm_slug, clean_name, secret_hash, tz, ts, ts),
+                (user_id, norm_slug, clean_name, secret_hash, tz, ts, ts, invite["id"]),
             )
             db.execute(
                 "INSERT INTO profiles (user_id, updated_at) VALUES (?, ?)",

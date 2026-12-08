@@ -6,6 +6,8 @@ import importlib.util
 import json
 import sqlite3
 import time
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -104,7 +106,7 @@ def test_atomic_migration_v4_to_v5_preserves_users_leagues_and_tokens(tmp_path: 
 
     store = SqliteShapeStore(db_path, PEPPER)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         tables = {
             r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
@@ -122,6 +124,55 @@ def test_atomic_migration_v4_to_v5_preserves_users_leagues_and_tokens(tmp_path: 
     # Idempotent re-open.
     store2 = SqliteShapeStore(db_path, PEPPER)
     assert store2.get_user_by_slug("luan") is not None
+
+
+def test_migration_v5_to_v6_adds_signup_invite_id_and_preserves_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "v5_upgrade.sqlite3"
+    store_initial = SqliteShapeStore(db_path, PEPPER)
+    user = store_initial.create_user("luan", "Luan", LUAN_PASS)
+    _code, invite_info = store_initial.create_beta_invite(max_uses=5, note="Turma v5")
+
+    # Simulate a v5 database: users without signup_invite_id, user_version = 5.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_users_signup_invite")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "signup_invite_id" in cols:
+            conn.execute("ALTER TABLE users DROP COLUMN signup_invite_id")
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+
+    store = SqliteShapeStore(db_path, PEPPER)
+    with store.connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        user_cols = {r["name"] for r in db.execute("PRAGMA table_info(users)").fetchall()}
+        assert "signup_invite_id" in user_cols
+        indexes = {
+            r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+        assert "idx_users_signup_invite" in indexes
+        row = db.execute("SELECT slug, signup_invite_id FROM users WHERE id = ?", (user.id,)).fetchone()
+        assert row["slug"] == "luan"
+        assert row["signup_invite_id"] is None
+        invite_ids = {r["id"] for r in db.execute("SELECT id FROM beta_invites").fetchall()}
+        assert invite_info["id"] in invite_ids
+
+    # Existing login still works and re-open is idempotent.
+    assert store.login("luan", LUAN_PASS).ok
+    store2 = SqliteShapeStore(db_path, PEPPER)
+    assert store2.get_user_by_slug("luan") is not None
+
+
+def test_signup_records_invite_id(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "signup_invite.sqlite3", PEPPER)
+    code, info = store.create_beta_invite(max_uses=5, note="Turma Academia")
+    joao, _token = store.redeem_beta_invite_and_create_user(code, "joao", "João", "senha-segura-123")
+    plain = store.create_user("luan", "Luan", LUAN_PASS)
+
+    with store.connect() as db:
+        invited = db.execute("SELECT signup_invite_id FROM users WHERE slug = ?", (joao.slug,)).fetchone()
+        assert invited["signup_invite_id"] == info["id"]
+        direct = db.execute("SELECT signup_invite_id FROM users WHERE id = ?", (plain.id,)).fetchone()
+        assert direct["signup_invite_id"] is None
 
 
 def test_beta_invite_store_and_cli_lifecycle(
@@ -690,3 +741,171 @@ def test_signup_session_is_created_in_the_same_transaction(
     joao, token = store.redeem_beta_invite_and_create_user(code, "joao", "João", "senha-segura-123")
     active = store.active_session(token)
     assert active is not None and active.user_id == joao.id
+
+
+FUNNEL_KEYS = {
+    "invite_id",
+    "code_prefix",
+    "signups",
+    "eligible_7d",
+    "activated_7d",
+    "eligible_week3",
+    "active_week3",
+}
+FUNNEL_DAY = 86400
+# 2026-03-10 15:00 UTC, midday in America/Sao_Paulo (same calendar date in both).
+FUNNEL_SIGNUP = int(datetime(2026, 3, 10, 15, 0, tzinfo=UTC).timestamp())
+
+
+def _funnel_signup(store: SqliteShapeStore, code: str, slug: str, *, now: int) -> str:
+    user, _token = store.redeem_beta_invite_and_create_user(code, slug, "Pessoa", "senha-segura-123", now=now)
+    return user.id
+
+
+def _log_workouts(store: SqliteShapeStore, user_id: str, *dates: str, undone_at: int | None = None) -> None:
+    with store.connect(write=True) as db:
+        for day in dates:
+            db.execute(
+                "INSERT INTO workout_logs (user_id, submission_id, workout_date, session_name,"
+                " complete, undone_at, created_at) VALUES (?, ?, ?, 'Upper', 1, ?, 0)",
+                (user_id, uuid.uuid4().hex, day, undone_at),
+            )
+
+
+def _log_meals(store: SqliteShapeStore, user_id: str, *dates: str) -> None:
+    with store.connect(write=True) as db:
+        for day in dates:
+            db.execute(
+                "INSERT INTO meal_logs (user_id, submission_id, meal_date, meal_name, items_json,"
+                " created_at) VALUES (?, ?, ?, 'Almoço', '[]', 0)",
+                (user_id, uuid.uuid4().hex, day),
+            )
+
+
+def test_beta_funnel_counts_signups_activation_and_week3(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "funnel.sqlite3", PEPPER)
+    code, info = store.create_beta_invite(max_uses=5, note="Turma A", now=FUNNEL_SIGNUP)
+    now = FUNNEL_SIGNUP + 25 * FUNNEL_DAY
+
+    first = _funnel_signup(store, code, "pessoa-um", now=FUNNEL_SIGNUP)
+    _log_workouts(store, first, "2026-03-10", "2026-03-12", "2026-03-15")  # days 0, 2, 5
+    _log_meals(store, first, "2026-03-25")  # day 15
+    second = _funnel_signup(store, code, "pessoa-dois", now=FUNNEL_SIGNUP)
+    _log_meals(store, second, "2026-03-11", "2026-03-11", "2026-03-11")  # one distinct date
+    # Signed up 2 days before `now`: activated already, but too young to count in any rate.
+    third = _funnel_signup(store, code, "pessoa-tres", now=now - 2 * FUNNEL_DAY)
+    _log_workouts(store, third, "2026-04-02", "2026-04-03", "2026-04-04")
+    demo = store.create_user("demo", "Demo", LUAN_PASS, now=FUNNEL_SIGNUP)
+    _log_workouts(store, demo.id, "2026-03-10", "2026-03-11", "2026-03-12", "2026-03-25")
+
+    assert store.beta_funnel(now=now) == [
+        {
+            "invite_id": info["id"],
+            "code_prefix": info["codePrefix"],
+            "signups": 3,
+            "eligible_7d": 2,
+            "activated_7d": 1,
+            "eligible_week3": 2,
+            "active_week3": 1,
+        }
+    ]
+
+
+def test_beta_funnel_window_edges_and_undone_workouts(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "edges.sqlite3", PEPPER)
+    code, _info = store.create_beta_invite(max_uses=5, now=FUNNEL_SIGNUP)
+    # Day 7 is outside the first week; days 13 and 21 are outside week 3.
+    outside = _funnel_signup(store, code, "fora", now=FUNNEL_SIGNUP)
+    _log_workouts(store, outside, "2026-03-10", "2026-03-11", "2026-03-17", "2026-03-23", "2026-03-31")
+    undone = _funnel_signup(store, code, "desfeito", now=FUNNEL_SIGNUP)
+    _log_workouts(store, undone, "2026-03-10", "2026-03-11")
+    _log_workouts(store, undone, "2026-03-12", "2026-03-24", undone_at=FUNNEL_SIGNUP)
+    # Days 6 and 14/20 are inside; a workout and a meal on one date count once.
+    inside = _funnel_signup(store, code, "dentro", now=FUNNEL_SIGNUP)
+    _log_workouts(store, inside, "2026-03-10", "2026-03-16")
+    _log_meals(store, inside, "2026-03-10", "2026-03-13", "2026-03-30")
+
+    (row,) = store.beta_funnel(now=FUNNEL_SIGNUP + 21 * FUNNEL_DAY)
+    assert (row["eligible_7d"], row["activated_7d"]) == (3, 1)
+    assert (row["eligible_week3"], row["active_week3"]) == (3, 1)
+
+    (just_before,) = store.beta_funnel(now=FUNNEL_SIGNUP + 7 * FUNNEL_DAY - 1)
+    assert (just_before["eligible_7d"], just_before["activated_7d"]) == (0, 0)
+    assert (just_before["eligible_week3"], just_before["active_week3"]) == (0, 0)
+
+
+def test_beta_funnel_uses_user_local_date(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "tz.sqlite3", PEPPER)
+    # 02:30 UTC on 03-10 is still 23:30 on 03-09 in America/Sao_Paulo.
+    signup = int(datetime(2026, 3, 10, 2, 30, tzinfo=UTC).timestamp())
+    code, _info = store.create_beta_invite(max_uses=2, now=signup)
+    user_id = _funnel_signup(store, code, "noturno", now=signup)
+    # Local day 0 is 03-09 (UTC dating would drop it) and local day 14 is 03-23.
+    _log_workouts(store, user_id, "2026-03-09", "2026-03-10", "2026-03-11")
+    _log_meals(store, user_id, "2026-03-23")
+
+    (row,) = store.beta_funnel(now=signup + 25 * FUNNEL_DAY)
+    assert row["activated_7d"] == 1
+    assert row["active_week3"] == 1
+
+
+def test_beta_funnel_keeps_revoked_invites_and_has_no_personal_fields(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "revoked.sqlite3", PEPPER)
+    revoked_code, revoked = store.create_beta_invite(max_uses=5, now=FUNNEL_SIGNUP)
+    expired_code, expired = store.create_beta_invite(max_uses=5, expires_in_days=1, now=FUNNEL_SIGNUP + 1)
+    _unused_code, unused_revoked = store.create_beta_invite(max_uses=5, now=FUNNEL_SIGNUP + 2)
+    _active_code, unused_active = store.create_beta_invite(max_uses=5, now=FUNNEL_SIGNUP + 3)
+    _funnel_signup(store, revoked_code, "saiu", now=FUNNEL_SIGNUP + 10)
+    _funnel_signup(store, expired_code, "antigo", now=FUNNEL_SIGNUP + 10)
+    assert store.revoke_beta_invite(revoked["id"])
+    assert store.revoke_beta_invite(unused_revoked["id"])
+
+    rows = store.beta_funnel(now=FUNNEL_SIGNUP + 25 * FUNNEL_DAY)
+
+    # Newest first; an invite nobody used drops out once it is no longer active.
+    assert [(r["invite_id"], r["signups"]) for r in rows] == [
+        (unused_active["id"], 0),
+        (expired["id"], 1),
+        (revoked["id"], 1),
+    ]
+    assert all(set(r) == FUNNEL_KEYS for r in rows)
+
+
+def test_beta_funnel_counts_deactivated_users(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "inactive.sqlite3", PEPPER)
+    code, _info = store.create_beta_invite(max_uses=2, now=FUNNEL_SIGNUP)
+    user_id = _funnel_signup(store, code, "pausado", now=FUNNEL_SIGNUP)
+    _log_workouts(store, user_id, "2026-03-10", "2026-03-11", "2026-03-12", "2026-03-24")
+    store.set_user_active("pausado", False)
+
+    (row,) = store.beta_funnel(now=FUNNEL_SIGNUP + 25 * FUNNEL_DAY)
+    assert (row["signups"], row["activated_7d"], row["active_week3"]) == (1, 1, 1)
+
+
+def test_beta_funnel_survives_invalid_user_timezone(tmp_path: Path) -> None:
+    # One bad timezone row must not abort the whole export; it falls back to Sao Paulo.
+    store = SqliteShapeStore(tmp_path / "badtz.sqlite3", PEPPER)
+    code, _info = store.create_beta_invite(max_uses=3, now=FUNNEL_SIGNUP)
+    bad = _funnel_signup(store, code, "fuso-ruim", now=FUNNEL_SIGNUP)
+    empty = _funnel_signup(store, code, "fuso-vazio", now=FUNNEL_SIGNUP)
+    with store.connect(write=True) as db:
+        db.execute("UPDATE users SET timezone = 'Not/AZone' WHERE id = ?", (bad,))
+        db.execute("UPDATE users SET timezone = '' WHERE id = ?", (empty,))
+    _log_workouts(store, bad, "2026-03-10", "2026-03-11", "2026-03-12")
+
+    (row,) = store.beta_funnel(now=FUNNEL_SIGNUP + 8 * FUNNEL_DAY)
+    assert (row["signups"], row["eligible_7d"], row["activated_7d"]) == (2, 2, 1)
+
+
+def test_read_beta_funnel_is_read_only_and_matches(tmp_path: Path) -> None:
+    db_path = tmp_path / "ro.sqlite3"
+    store = SqliteShapeStore(db_path, PEPPER)
+    code, _info = store.create_beta_invite(max_uses=3, now=FUNNEL_SIGNUP)
+    _funnel_signup(store, code, "leitura", now=FUNNEL_SIGNUP)
+    now = FUNNEL_SIGNUP + 8 * FUNNEL_DAY
+    assert SqliteShapeStore.read_beta_funnel(db_path, now=now) == store.beta_funnel(now=now)
+
+    missing = tmp_path / "nao-existe.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        SqliteShapeStore.read_beta_funnel(missing)
+    assert not missing.exists()

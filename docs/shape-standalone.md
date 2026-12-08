@@ -309,6 +309,47 @@ python3 scripts/shape_admin.py revoke-invite --db /var/lib/shape/shape.sqlite3 -
 - O link usa **fragmento** (`/shape/#invite=<CODE>`): fragmentos não são enviados ao servidor, então o código não aparece em logs HTTP de proxy/Caddy.
 - O banco guarda só um prefixo visual curto para identificar o convite em `list-invites`: códigos gerados guardam no máximo 8 caracteres (`SHAPE-AB`, só 2 aleatórios); códigos customizados guardam só os 3 primeiros.
 
+#### Funil por convite
+
+```bash
+# Imprime o JSON; com --output grava o arquivo de forma atômica (0644). A pasta precisa existir.
+python3 scripts/shape_admin.py funnel --db /var/lib/shape/shape.sqlite3 [--output funnel.json]
+```
+
+A saída é `{"generated_at": "<ISO-8601 UTC>", "invites": [...]}` e traz **apenas agregados** (nenhum dado pessoal). Aparecem os convites com pelo menos um cadastro, mesmo revogados ou expirados, e os convites ainda ativos sem cadastro.
+
+| Campo | Significado |
+| --- | --- |
+| `invite_id`, `code_prefix` | Identificação do convite (a mesma de `list-invites`). O `note` **não** é exportado, porque é texto livre e pode conter dado pessoal; quem precisa saber o canal de cada convite guarda essa relação fora do repositório |
+| `signups` | Contas criadas com o convite, inclusive as desativadas depois |
+| `eligible_7d` | Cadastros com 7 dias completos (7 × 24 h) |
+| `activated_7d` | Dos elegíveis, quem registrou treino ou refeição em **3 datas locais distintas** entre o dia do cadastro e o 6º dia seguinte |
+| `eligible_week3` | Cadastros com 21 dias completos |
+| `active_week3` | Dos elegíveis, quem registrou ao menos um treino ou refeição entre o 14º e o 20º dia após o cadastro |
+
+Datas são as do fuso do usuário. Treinos desfeitos não contam, nem contas criadas sem convite (`create-user`, demonstração).
+
+O comando só lê: se o banco não existir ou não estiver no schema atual, ele sai com erro (código 1) e não cria nem migra nada.
+
+#### Exportação diária na VPS (timer `systemd`)
+
+O `shape-funnel-export.timer` atualiza `/srv/shape/metrics/funnel.json` (0644, somente agregados) todos os dias às **23:30 America/Sao_Paulo**, para leitura pelos agentes de operação.
+
+> **A instalação na VPS exige o OK explícito do Luan.** Faça um backup manual do banco antes de reiniciar o app nesta versão: a migração para o schema v6 roda no primeiro start.
+
+> **Voltar para a versão anterior (v5):** o app antigo continua funcionando com o banco v6, mas não registra o convite de quem se cadastrar. Antes do rollback, revogue os convites em uso (`shape_admin.py list-invites` e `revoke-invite`) para que nenhum link já divulgado aceite cadastro enquanto o v5 estiver no ar; ao voltar para o v6, crie convites novos para os canais. Os cadastros feitos durante o rollback ficam fora do funil.
+
+O `ExecStart=` lê o caminho do banco de `SHAPE_SQLITE_DB` em `/etc/shape/pilot.env`. O serviço só pode escrever em `/var/lib/shape-pilot` (arquivos `-wal`/`-shm` do SQLite) e `/srv/shape/metrics`; se o banco estiver em outra pasta, acrescente essa pasta com `sudo systemctl edit shape-funnel-export.service` (`[Service]` + `ReadWritePaths=<pasta do banco>`). Confira que `/srv/shape/app` já está nesta versão e que o app já reiniciou (banco no v6). Depois:
+
+```sh
+sudo install -d -o shape -g shape -m 0755 /srv/shape/metrics
+sudo install -m 0644 scripts/systemd/shape-funnel-export.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start shape-funnel-export.service && cat /srv/shape/metrics/funnel.json
+sudo systemctl enable --now shape-funnel-export.timer
+sudo systemctl list-timers shape-funnel-export.timer
+```
+
 ### 2. Fluxo de Auto-cadastro (`/shape/#invite=<CODE>` e `POST /api/signup`)
 
 - Ao abrir `/shape/#invite=<CODE>` (ou o formato antigo `/shape/?invite=<CODE>`, aceito por compatibilidade), o app entra direto no modo **Criar conta**, pré-preenche o código e remove `invite=...` da URL (fragmento e query) via `history.replaceState`, preservando o path, para não expor o código no histórico do navegador.

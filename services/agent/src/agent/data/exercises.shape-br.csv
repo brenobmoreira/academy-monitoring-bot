@@ -1,0 +1,284 @@
+slug,nome,apelidos_pt,apelidos_en,primario,secundarios,equipamento,ref
+supino-reto-barra,Supino Reto Barra,supino reto|supino com barra|supino reto com barra,barbell bench press|bench press|bench press (barbell)|flat bench press,Peito,Tríceps|Ombros,barra,Barbell_Bench_Press_-_Medium_Grip
+supino-reto-halter,Supino Reto Halter,supino com halteres|supino reto com halteres|supino halter,dumbbell bench press|bench press (dumbbell)|flat dumbbell press,Peito,Tríceps|Ombros,halter,Dumbbell_Bench_Press
+supino-reto-halter-pegada-neutra,Supino Reto Halter Pegada Neutra,supino neutro|supino halter neutro|supino martelo,neutral grip dumbbell bench press|bench press (neutral grip dumbbell),Peito,Tríceps|Ombros,halter,Dumbbell_Bench_Press_with_Neutral_Grip
+supino-unilateral-halter,Supino Unilateral Halter,supino unilateral|supino com um halter,single arm dumbbell bench press|one arm dumbbell bench press,Peito,Tríceps|Abdômen,halter,One_Arm_Dumbbell_Bench_Press
+supino-inclinado-barra,Supino Inclinado Barra,supino inclinado|supino inclinado com barra,incline bench press|incline bench press (barbell)|barbell incline bench press,Peito,Ombros|Tríceps,barra,Barbell_Incline_Bench_Press_-_Medium_Grip
+supino-inclinado-halter,Supino Inclinado Halter,supino inclinado com halteres|supino inclinado halteres,incline dumbbell press|incline bench press (dumbbell)|incline dumbbell bench press,Peito,Ombros|Tríceps,halter,Incline_Dumbbell_Press
+supino-declinado-barra,Supino Declinado Barra,supino declinado|supino declinado com barra,decline bench press|decline bench press (barbell)|barbell decline bench press,Peito,Tríceps|Ombros,barra,Decline_Barbell_Bench_Press
+supino-declinado-halter,Supino Declinado Halter,supino declinado com halteres,decline dumbbell press|decline bench press (dumbbell),Peito,Tríceps|Ombros,halter,Decline_Dumbbell_Bench_Press
+supino-maquina,Supino Máquina,supino na maquina|supino reto maquina|supino articulado|supino reto articulado,chest press|machine chest press|chest press (machine)|machine bench press,Peito,Tríceps|Ombros,maquina,Machine_Bench_Press
+supino-inclinado-maquina,Supino Inclinado Máquina,supino inclinado na maquina|supino inclinado articulado,incline chest press (machine)|incline machine press|incline chest press,Peito,Ombros|Tríceps,maquina,
+supino-declinado-maquina,Supino Declinado Máquina,supino declinado na maquina|supino declinado articulado,decline chest press (machine)|decline machine press,Peito,Tríceps,maquina,
+supino-reto-smith,Supino Reto Smith,supino no smith|supino smith|supino reto no smith,smith machine bench press|bench press (smith machine),Peito,Tríceps|Ombros,smith,Smith_Machine_Bench_Press
+supino-inclinado-smith,Supino Inclinado Smith,supino inclinado no smith,incline bench press (smith machine)|smith machine incline bench press,Peito,Ombros|Tríceps,smith,Smith_Machine_Incline_Bench_Press
+supino-declinado-smith,Supino Declinado Smith,supino declinado no smith,decline bench press (smith machine)|smith machine decline press,Peito,Tríceps,smith,Smith_Machine_Decline_Press
+supino-polia,Supino na Polia,supino no cabo|supino em pe na polia,cable chest press|chest press (cable),Peito,Tríceps|Ombros,polia,Cable_Chest_Press
+supino-elastico,Supino com Elástico,supino elastico|empurrar com elastico,band chest press|chest press (band),Peito,Tríceps,elastico,
+crucifixo-reto-halter,Crucifixo Reto Halter,crucifixo|crucifixo reto|crucifixo com halteres,dumbbell fly|dumbbell flyes|chest fly (dumbbell)|flat dumbbell fly,Peito,Ombros,halter,Dumbbell_Flyes
+crucifixo-inclinado-halter,Crucifixo Inclinado Halter,crucifixo inclinado|crucifixo inclinado com halteres,incline dumbbell fly|incline chest fly (dumbbell)|incline dumbbell flyes,Peito,Ombros,halter,Incline_Dumbbell_Flyes
+crucifixo-declinado-halter,Crucifixo Declinado Halter,crucifixo declinado,decline dumbbell fly|decline chest fly (dumbbell),Peito,,halter,Decline_Dumbbell_Flyes
+crucifixo-maquina,Crucifixo Máquina,voador|crucifixo na maquina|fly maquina|peitoral na maquina,pec deck|butterfly|chest fly (machine)|machine fly|pec deck fly,Peito,Ombros,maquina,Butterfly
+crossover,Crossover,crossover polia alta|crucifixo polia alta|cross over|crucifixo no cabo,cable crossover|cable fly|chest fly (cable)|high to low cable fly,Peito,Ombros,polia,Cable_Crossover
+crossover-polia-baixa,Crossover Polia Baixa,crucifixo polia baixa|crossover de baixo para cima|crossover baixo,low cable crossover|low to high cable fly|low cable fly,Peito,Ombros,polia,Low_Cable_Crossover
+crucifixo-polia-media,Crucifixo Polia Média,crossover polia media|crucifixo polia na altura do peito,mid cable fly|standing cable fly,Peito,Ombros,polia,
+crucifixo-reto-polia,Crucifixo Reto Polia,crucifixo deitado na polia|crucifixo no banco com cabo,flat bench cable fly|lying cable fly,Peito,Ombros,polia,Flat_Bench_Cable_Flyes
+crucifixo-inclinado-polia,Crucifixo Inclinado Polia,crucifixo inclinado no cabo|crucifixo inclinado na polia,incline cable fly|incline cable flyes,Peito,Ombros,polia,Incline_Cable_Flye
+flexao-de-bracos,Flexão de Braços,flexao|flexao de braco|apoio|flexao no solo,push up|push-up|pushup|push ups,Peito,Tríceps|Ombros,peso_corporal,Pushups
+flexao-inclinada,Flexão Inclinada,flexao com maos elevadas|flexao no banco,incline push up|incline push-up,Peito,Tríceps|Ombros,peso_corporal,Incline_Push-Up
+flexao-declinada,Flexão Declinada,flexao com pes elevados|flexao pes no banco,decline push up|decline push-up,Peito,Ombros|Tríceps,peso_corporal,Decline_Push-Up
+flexao-ajoelhada,Flexão Ajoelhada,flexao de joelhos|flexao com joelhos no chao,knee push up|kneeling push up,Peito,Tríceps,peso_corporal,
+flexao-com-palmas,Flexão com Palmas,flexao explosiva|flexao pliometrica,clap push up|plyometric push up,Peito,Tríceps|Ombros,peso_corporal,Plyo_Push-up
+mergulho-paralelas,Mergulho nas Paralelas,paralelas|paralela|mergulho|mergulho paralelas,dips|dip|chest dip|parallel bar dip|triceps dip,Peito,Tríceps|Ombros,peso_corporal,Dips_-_Chest_Version
+mergulho-assistido,Mergulho Assistido,paralela no graviton|paralela assistida|mergulho no graviton,assisted dip|assisted dip (machine),Peito,Tríceps|Ombros,maquina,
+pullover-halter,Pullover Halter,pullover|pull over|pullover com halter,dumbbell pullover|pullover (dumbbell)|straight arm dumbbell pullover,Peito,Costas|Tríceps,halter,Straight-Arm_Dumbbell_Pullover
+puxada-alta-pronada,Puxada Alta Pronada,puxada frontal|puxador|pulley frente|puxada aberta|puxada alta|puxada pela frente,lat pulldown|pulldown|lat pulldown (cable)|wide grip lat pulldown,Costas,Bíceps|Ombros,polia,Wide-Grip_Lat_Pulldown
+puxada-neutra,Puxada Neutra,puxada triangulo|puxada pegada neutra|puxada com triangulo|puxada fechada,close grip lat pulldown|neutral grip lat pulldown|lat pulldown (neutral grip)|v bar pulldown,Costas,Bíceps,polia,Close-Grip_Front_Lat_Pulldown
+puxada-supinada,Puxada Supinada,puxada pegada invertida|puxada inversa|puxada pegada supinada,reverse grip lat pulldown|underhand lat pulldown|lat pulldown (underhand),Costas,Bíceps,polia,Underhand_Cable_Pulldowns
+puxada-unilateral-polia,Puxada Unilateral Polia,puxada unilateral|puxada com uma mao,single arm lat pulldown|one arm lat pulldown,Costas,Bíceps,polia,
+puxada-atras-da-nuca,Puxada Atrás da Nuca,puxada por tras|puxada nuca|puxada atras,behind the neck lat pulldown|behind the neck pulldown,Costas,Bíceps|Ombros,polia,Wide-Grip_Pulldown_Behind_The_Neck
+puxada-maquina,Puxada Máquina,puxada articulada|pulldown articulado|puxada na maquina,machine lat pulldown|lat pulldown (machine),Costas,Bíceps,maquina,
+puxada-elastico,Puxada com Elástico,puxada elastico|puxador com elastico,band lat pulldown|lat pulldown (band),Costas,Bíceps,elastico,
+barra-fixa,Barra Fixa,barra fixa pronada|barra pronada|barra fixa aberta|barra livre,pull up|pull-up|pullup|pull ups|wide grip pull up,Costas,Bíceps|Ombros,peso_corporal,Pullups
+barra-fixa-supinada,Barra Fixa Supinada,barra supinada|barra pegada supinada|barra fixa invertida,chin up|chin-up|chinup|chin ups,Costas,Bíceps,peso_corporal,Chin-Up
+barra-fixa-neutra,Barra Fixa Neutra,barra pegada neutra|barra neutra,neutral grip pull up|neutral grip pull-up|hammer grip pull up,Costas,Bíceps,peso_corporal,
+barra-fixa-assistida,Barra Fixa Assistida,barra no graviton|graviton|gravitron|barra assistida,assisted pull up|assisted pull up (machine)|assisted chin up,Costas,Bíceps,maquina,
+remada-curvada-barra,Remada Curvada Barra,remada curvada|remada curvada pronada|remada com barra|remada curvada com barra,bent over row|barbell row|bent over row (barbell)|barbell bent over row,Costas,Bíceps|Lombar|Ombros,barra,Bent_Over_Barbell_Row
+remada-curvada-supinada,Remada Curvada Supinada,remada supinada|remada curvada pegada invertida|remada yates,reverse grip barbell row|underhand barbell row|yates row,Costas,Bíceps|Lombar,barra,Reverse_Grip_Bent-Over_Rows
+remada-curvada-halter,Remada Curvada Halter,remada curvada com halteres|remada curvada halteres,bent over row (dumbbell)|dumbbell bent over row|bent over dumbbell row,Costas,Bíceps|Ombros,halter,Bent_Over_Two-Dumbbell_Row
+remada-pendlay,Remada Pendlay,pendlay|remada pendlay barra,pendlay row|pendlay row (barbell),Costas,Bíceps|Lombar,barra,
+remada-curvada-smith,Remada Curvada Smith,remada no smith|remada curvada no smith,smith machine row|bent over row (smith machine),Costas,Bíceps,smith,Smith_Machine_Bent_Over_Row
+remada-unilateral-halter,Remada Unilateral Halter,serrote|remada serrote|remada unilateral|remada com halter|remada unilateral com halter,one arm dumbbell row|dumbbell row|single arm dumbbell row|dumbbell row (single arm),Costas,Bíceps|Ombros,halter,One-Arm_Dumbbell_Row
+remada-apoiada-halter,Remada Apoiada Halter,remada no banco inclinado|remada inclinada com halteres|remada apoiada,chest supported row|chest supported dumbbell row|incline dumbbell row,Costas,Bíceps|Ombros,halter,
+remada-baixa-triangulo,Remada Baixa Triângulo,remada baixa|remada sentada|remada no triangulo|remada baixa com triangulo,seated cable row|seated row|cable row|seated cable row (v grip),Costas,Bíceps|Trapézio,polia,Seated_Cable_Rows
+remada-baixa-pegada-aberta,Remada Baixa Pegada Aberta,remada baixa barra|remada baixa pronada|remada baixa aberta,wide grip seated cable row|seated cable row (wide grip),Costas,Ombros|Bíceps,polia,
+remada-unilateral-polia,Remada Unilateral Polia,remada unilateral no cabo|remada baixa unilateral|remada unilateral sentada,single arm cable row|one arm cable row,Costas,Bíceps,polia,Seated_One-arm_Cable_Pulley_Rows
+remada-maquina,Remada Máquina,remada articulada|remada sentada maquina|remada na maquina,machine row|seated machine row|seated row (machine)|row (machine),Costas,Bíceps|Ombros,maquina,
+remada-unilateral-maquina,Remada Unilateral Máquina,remada articulada unilateral|remada maquina unilateral,single arm machine row|one arm machine row,Costas,Bíceps,maquina,
+remada-cavalinho,Remada Cavalinho,cavalinho|remada t|remada no cavalinho|remada barra t,t bar row|t-bar row|t bar row (machine)|landmine row,Costas,Bíceps|Lombar,maquina,T-Bar_Row_with_Handle
+remada-invertida,Remada Invertida,remada australiana|remada no smith com peso corporal,inverted row|australian pull up|bodyweight row,Costas,Bíceps,peso_corporal,Inverted_Row
+remada-trx,Remada no TRX,remada trx|remada suspensa,trx row|suspension row|ring row,Costas,Bíceps,outro,
+remada-elastico,Remada com Elástico,remada elastico|remada sentada com elastico,band row|resistance band row|seated band row,Costas,Bíceps,elastico,
+pulldown-braco-estendido,Pulldown Braço Estendido,pullover na polia|pullover polia|puxada braco estendido|pulldown bracos estendidos|pulldown corda,straight arm pulldown|straight arm lat pulldown|straight arm pulldown (cable)|rope straight arm pulldown,Costas,,polia,Straight-Arm_Pulldown
+pullover-maquina,Pullover Máquina,pullover na maquina|pullover articulado,machine pullover|pullover (machine),Costas,Peito,maquina,
+hiperextensao-lombar,Hiperextensão Lombar,extensao lombar|hiperextensao|banco romano|lombar no banco romano|lombar no banco,back extension|hyperextension|hyperextensions|back extension (bodyweight),Lombar,Glúteos|Posteriores,peso_corporal,Hyperextensions_Back_Extensions
+extensao-lombar-maquina,Extensão Lombar Máquina,lombar maquina|lombar na maquina|extensora lombar,back extension (machine)|machine back extension,Lombar,Glúteos,maquina,
+superman,Superman,super homem|extensao lombar no solo,superman hold|prone back extension,Lombar,Glúteos,peso_corporal,Superman
+levantamento-terra-parcial,Levantamento Terra Parcial,terra no rack|terra parcial|terra parcial no rack,rack pull|rack pulls|rack pull (barbell),Lombar,Glúteos|Posteriores|Trapézio,barra,Rack_Pulls
+desenvolvimento-halter,Desenvolvimento Halter,desenvolvimento com halteres|desenvolvimento sentado halter|desenvolvimento halteres,dumbbell shoulder press|shoulder press (dumbbell)|seated dumbbell press|dumbbell overhead press,Ombros,Tríceps,halter,Dumbbell_Shoulder_Press
+desenvolvimento-barra,Desenvolvimento Barra,desenvolvimento com barra|desenvolvimento militar|desenvolvimento pela frente|militar|desenvolvimento em pe,overhead press|military press|overhead press (barbell)|barbell shoulder press|ohp,Ombros,Tríceps|Trapézio,barra,Barbell_Shoulder_Press
+desenvolvimento-atras-da-nuca,Desenvolvimento Atrás da Nuca,desenvolvimento por tras|desenvolvimento nuca,behind the neck press|behind the neck shoulder press,Ombros,Tríceps|Trapézio,barra,
+desenvolvimento-maquina,Desenvolvimento Máquina,desenvolvimento articulado|desenvolvimento na maquina,shoulder press (machine)|machine shoulder press,Ombros,Tríceps,maquina,Machine_Shoulder_Military_Press
+desenvolvimento-smith,Desenvolvimento Smith,desenvolvimento no smith,shoulder press (smith machine)|smith machine shoulder press|smith machine overhead press,Ombros,Tríceps,smith,Smith_Machine_Overhead_Shoulder_Press
+desenvolvimento-arnold,Desenvolvimento Arnold,arnold|desenvolvimento arnold com halteres,arnold press|arnold press (dumbbell)|arnold dumbbell press,Ombros,Tríceps,halter,Arnold_Dumbbell_Press
+desenvolvimento-kettlebell,Desenvolvimento Kettlebell,desenvolvimento com kettlebell|desenvolvimento unilateral kettlebell,kettlebell press|kettlebell shoulder press|overhead press (kettlebell),Ombros,Tríceps,kettlebell,
+desenvolvimento-landmine,Desenvolvimento Landmine,desenvolvimento na barra t|landmine,landmine press|single arm landmine press,Ombros,Peito|Tríceps,barra,
+push-press,Push Press,desenvolvimento com impulso|desenvolvimento com impulsao,push press (barbell)|barbell push press,Ombros,Tríceps|Quadríceps,barra,Push_Press
+elevacao-lateral-halter,Elevação Lateral Halter,elevacao lateral|lateral|elevacao lateral com halteres|elevacao lateral unilateral halter,lateral raise|dumbbell lateral raise|lateral raise (dumbbell)|side lateral raise,Ombros,Trapézio,halter,Side_Lateral_Raise
+elevacao-lateral-polia,Elevação Lateral Polia,elevacao lateral no cabo|elevacao lateral unilateral polia|lateral na polia,cable lateral raise|lateral raise (cable)|single arm cable lateral raise,Ombros,,polia,
+elevacao-lateral-maquina,Elevação Lateral Máquina,lateral na maquina|elevacao lateral articulada,lateral raise (machine)|machine lateral raise,Ombros,,maquina,
+elevacao-lateral-elastico,Elevação Lateral com Elástico,lateral com elastico|elevacao lateral elastico,band lateral raise|lateral raise (band),Ombros,,elastico,
+elevacao-em-y,Elevação em Y,elevacao y|y no banco inclinado,y raise|incline y raise,Ombros,Trapézio,halter,
+elevacao-frontal-halter,Elevação Frontal Halter,elevacao frontal|frontal|frontal com halteres|elevacao frontal alternada,front raise|dumbbell front raise|front raise (dumbbell),Ombros,Peito,halter,Front_Dumbbell_Raise
+elevacao-frontal-barra,Elevação Frontal Barra,frontal com barra|elevacao frontal com barra,front raise (barbell)|barbell front raise,Ombros,Peito,barra,
+elevacao-frontal-polia,Elevação Frontal Polia,frontal na polia|frontal no cabo|elevacao frontal corda,cable front raise|front raise (cable),Ombros,Peito,polia,Front_Cable_Raise
+elevacao-frontal-anilha,Elevação Frontal Anilha,frontal com anilha|frontal anilha|elevacao frontal com anilha,plate front raise|front raise (plate),Ombros,Peito,anilha,Front_Plate_Raise
+crucifixo-invertido-maquina,Crucifixo Invertido Máquina,voador invertido|peck deck invertido|crucifixo invertido|posterior na maquina|deltoide posterior maquina,reverse pec deck|reverse fly (machine)|rear delt fly machine|reverse machine fly,Ombros,Costas|Trapézio,maquina,Reverse_Machine_Flyes
+crucifixo-invertido-halter,Crucifixo Invertido Halter,crucifixo inverso halter|posterior com halteres|crucifixo invertido curvado|posterior de ombro com halter,reverse dumbbell fly|rear delt fly (dumbbell)|bent over reverse fly|rear delt raise,Ombros,Costas|Trapézio,halter,Reverse_Flyes
+crucifixo-invertido-polia,Crucifixo Invertido Polia,crucifixo inverso polia|posterior na polia|crossover invertido,reverse cable fly|rear delt fly (cable)|cable reverse fly,Ombros,Costas|Trapézio,polia,
+face-pull,Face Pull,puxada para o rosto|puxada na altura do rosto|face pull corda,face pull (cable)|rope face pull|cable face pull,Ombros,Trapézio|Costas,polia,Face_Pull
+remada-alta-barra,Remada Alta Barra,remada alta|remada alta com barra,upright row|barbell upright row|upright row (barbell),Ombros,Trapézio|Bíceps,barra,Upright_Barbell_Row
+remada-alta-polia,Remada Alta Polia,remada alta no cabo|remada alta na polia,cable upright row|upright row (cable),Ombros,Trapézio,polia,Upright_Cable_Row
+remada-alta-halter,Remada Alta Halter,remada alta com halteres,dumbbell upright row|upright row (dumbbell),Ombros,Trapézio,halter,Standing_Dumbbell_Upright_Row
+rotacao-externa-polia,Rotação Externa Polia,rotacao externa|manguito rotador|rotador externo na polia,cable external rotation|external rotation (cable),Ombros,,polia,External_Rotation_with_Cable
+rotacao-externa-halter,Rotação Externa Halter,rotacao externa deitado|rotador externo com halter,dumbbell external rotation|lying external rotation,Ombros,,halter,External_Rotation
+rotacao-interna-polia,Rotação Interna Polia,rotacao interna|rotador interno na polia,cable internal rotation|internal rotation (cable),Ombros,Peito,polia,Cable_Internal_Rotation
+flexao-pike,Flexão Pike,flexao em v|flexao pike para ombro,pike push up|pike push-up,Ombros,Tríceps,peso_corporal,
+flexao-parada-de-mao,Flexão Parada de Mão,parada de mao|flexao de cabeca para baixo|flexao invertida na parede,handstand push up|handstand push-up|hspu,Ombros,Tríceps|Trapézio,peso_corporal,Handstand_Push-Ups
+encolhimento-halter,Encolhimento Halter,encolhimento|encolhimento com halteres|encolhimento de ombros,dumbbell shrug|shrug (dumbbell)|shrug|shrugs,Trapézio,,halter,Dumbbell_Shrug
+encolhimento-barra,Encolhimento Barra,encolhimento com barra,barbell shrug|shrug (barbell),Trapézio,,barra,Barbell_Shrug
+encolhimento-smith,Encolhimento Smith,encolhimento no smith,smith machine shrug|shrug (smith machine),Trapézio,,smith,
+encolhimento-maquina,Encolhimento Máquina,encolhimento na maquina|encolhimento articulado,machine shrug|shrug (machine),Trapézio,,maquina,
+encolhimento-polia,Encolhimento Polia,encolhimento no cabo|encolhimento na polia,cable shrug|shrug (cable),Trapézio,,polia,Cable_Shrugs
+rosca-direta-barra,Rosca Direta Barra,rosca direta|rosca direta com barra|rosca barra reta,barbell curl|bicep curl (barbell)|biceps curl (barbell)|standing barbell curl,Bíceps,Antebraços,barra,Barbell_Curl
+rosca-direta-barra-w,Rosca Direta Barra W,rosca w|rosca barra w|rosca direta w,ez bar curl|ez-bar curl|ez curl|ez bar biceps curl,Bíceps,Antebraços,barra,EZ-Bar_Curl
+rosca-direta-halter,Rosca Direta Halter,rosca direta com halteres|rosca com halter|rosca simultanea,dumbbell curl|bicep curl (dumbbell)|biceps curl (dumbbell)|dumbbell biceps curl,Bíceps,Antebraços,halter,Dumbbell_Bicep_Curl
+rosca-alternada-halter,Rosca Alternada Halter,rosca alternada|rosca alternada com halteres,alternating dumbbell curl|alternate bicep curl|alternating bicep curl (dumbbell),Bíceps,Antebraços,halter,Dumbbell_Alternate_Bicep_Curl
+rosca-martelo-halter,Rosca Martelo Halter,rosca martelo|martelo|rosca martelo com halteres|rosca martelo alternada,hammer curl|hammer curl (dumbbell)|dumbbell hammer curl,Bíceps,Antebraços,halter,Hammer_Curls
+rosca-martelo-cruzada,Rosca Martelo Cruzada,martelo cruzado|rosca cruzada,cross body hammer curl|crossbody hammer curl,Bíceps,Antebraços,halter,Cross_Body_Hammer_Curl
+rosca-martelo-polia,Rosca Martelo Polia,rosca martelo corda|martelo na corda|rosca corda,cable hammer curl|rope hammer curl|hammer curl (cable),Bíceps,Antebraços,polia,Cable_Hammer_Curls_-_Rope_Attachment
+rosca-scott-barra,Rosca Scott Barra,rosca scott|scott|rosca scott barra w,preacher curl|preacher curl (barbell)|barbell preacher curl|ez bar preacher curl,Bíceps,Antebraços,barra,Preacher_Curl
+rosca-scott-halter,Rosca Scott Halter,scott unilateral|rosca scott unilateral|scott com halter,dumbbell preacher curl|preacher curl (dumbbell)|single arm preacher curl,Bíceps,,halter,One_Arm_Dumbbell_Preacher_Curl
+rosca-scott-maquina,Rosca Scott Máquina,scott maquina|rosca scott articulada|scott na maquina,machine preacher curl|preacher curl (machine),Bíceps,,maquina,Machine_Preacher_Curls
+rosca-concentrada,Rosca Concentrada,concentrada|rosca concentrada com halter,concentration curl|concentration curl (dumbbell),Bíceps,,halter,Concentration_Curls
+rosca-inclinada-halter,Rosca Inclinada Halter,rosca inclinada|rosca no banco inclinado,incline dumbbell curl|incline curl|incline curl (dumbbell),Bíceps,,halter,Incline_Dumbbell_Curl
+rosca-direta-polia,Rosca Direta Polia,rosca na polia|rosca polia baixa|rosca direta no cabo|rosca barra na polia,cable curl|bicep curl (cable)|biceps curl (cable)|standing cable curl,Bíceps,Antebraços,polia,Standing_Biceps_Cable_Curl
+rosca-unilateral-polia,Rosca Unilateral Polia,rosca unilateral no cabo|rosca polia unilateral,single arm cable curl|one arm cable curl,Bíceps,,polia,
+rosca-polia-alta,Rosca Polia Alta,rosca duplo biceps|rosca crucifixo|biceps no crossover|rosca no crossover,overhead cable curl|high cable curl|double biceps cable curl,Bíceps,,polia,Overhead_Cable_Curl
+rosca-bayesiana,Rosca Bayesiana,rosca polia por tras|rosca atras do corpo|rosca bayesian,bayesian curl|behind the body cable curl,Bíceps,,polia,
+rosca-21,Rosca 21,rosca vinte e um|rosca 7 7 7,21s|21s curl|bicep 21s,Bíceps,Antebraços,barra,
+rosca-spider,Rosca Spider,rosca aranha|spider,spider curl|spider curl (dumbbell),Bíceps,,halter,Spider_Curl
+rosca-drag,Rosca Drag,rosca arrastada|drag curl barra,drag curl|barbell drag curl,Bíceps,,barra,Drag_Curl
+rosca-zottman,Rosca Zottman,zottman,zottman curl,Bíceps,Antebraços,halter,Zottman_Curl
+rosca-maquina,Rosca Bíceps Máquina,rosca na maquina|biceps maquina|rosca articulada,bicep curl (machine)|machine bicep curl|machine curl,Bíceps,,maquina,
+rosca-elastico,Rosca com Elástico,rosca elastico|biceps com elastico,band curl|bicep curl (band),Bíceps,,elastico,
+triceps-pulley-corda,Tríceps Pulley Corda,triceps corda|triceps na corda|triceps pushdown corda|pulley corda,rope pushdown|triceps rope pushdown|triceps pushdown (rope),Tríceps,,polia,Triceps_Pushdown_-_Rope_Attachment
+triceps-pulley-barra,Tríceps Pulley Barra,triceps pulley|pulley|triceps barra reta|triceps na barra|triceps polia,triceps pushdown|cable pushdown|triceps pushdown (bar)|tricep pushdown,Tríceps,,polia,Triceps_Pushdown
+triceps-pulley-barra-v,Tríceps Pulley Barra V,triceps barra v|triceps v|pulley barra v,v bar pushdown|triceps pushdown (v bar),Tríceps,,polia,Triceps_Pushdown_-_V-Bar_Attachment
+triceps-pulley-inverso,Tríceps Pulley Inverso,triceps supinado|pulley inverso|triceps pegada invertida|triceps pulley supinado,reverse grip pushdown|reverse grip triceps pushdown,Tríceps,,polia,Reverse_Grip_Triceps_Pushdown
+triceps-pulley-unilateral,Tríceps Pulley Unilateral,triceps unilateral polia|pulley unilateral,single arm pushdown|one arm cable pushdown|single arm triceps pushdown,Tríceps,,polia,
+triceps-testa-barra-w,Tríceps Testa Barra W,triceps testa|testa|testa barra w|triceps testa w,skull crusher|skullcrusher|lying triceps extension|skull crusher (ez bar)|ez bar skull crusher,Tríceps,,barra,EZ-Bar_Skullcrusher
+triceps-testa-barra-reta,Tríceps Testa Barra Reta,testa barra reta|triceps testa com barra,skull crusher (barbell)|barbell skull crusher,Tríceps,,barra,
+triceps-testa-halter,Tríceps Testa Halter,testa com halteres|triceps testa com halter,dumbbell skull crusher|skull crusher (dumbbell)|lying dumbbell triceps extension,Tríceps,,halter,Lying_Dumbbell_Tricep_Extension
+triceps-testa-polia,Tríceps Testa Polia,testa na polia|triceps testa no cabo,cable skull crusher|lying cable triceps extension,Tríceps,,polia,
+triceps-frances-halter,Tríceps Francês Halter,triceps frances|frances com halter|triceps frances sentado|frances,overhead triceps extension (dumbbell)|dumbbell overhead triceps extension|seated triceps press|overhead dumbbell extension,Tríceps,,halter,Seated_Triceps_Press
+triceps-frances-unilateral,Tríceps Francês Unilateral,frances unilateral|triceps unilateral acima da cabeca,single arm overhead triceps extension|one arm overhead extension,Tríceps,,halter,Dumbbell_One-Arm_Triceps_Extension
+triceps-frances-barra-w,Tríceps Francês Barra W,frances barra w|triceps frances com barra,overhead triceps extension (ez bar)|ez bar overhead triceps extension,Tríceps,,barra,
+triceps-frances-polia,Tríceps Francês Polia,triceps frances corda|triceps overhead corda|triceps acima da cabeca na polia,overhead cable triceps extension|triceps extension (cable)|cable overhead triceps extension|overhead rope extension,Tríceps,,polia,Cable_Rope_Overhead_Triceps_Extension
+triceps-coice-halter,Tríceps Coice Halter,coice|triceps coice|kickback|coice com halter,triceps kickback|dumbbell kickback|triceps kickback (dumbbell),Tríceps,,halter,Tricep_Dumbbell_Kickback
+triceps-coice-polia,Tríceps Coice Polia,triceps coice na polia|coice triceps polia,cable triceps kickback|triceps kickback (cable),Tríceps,,polia,
+triceps-maquina,Tríceps Máquina,triceps articulado|extensao de triceps maquina|triceps na maquina,triceps extension (machine)|machine triceps extension,Tríceps,,maquina,
+mergulho-maquina,Mergulho Máquina,paralela maquina|paralela na maquina|mergulho sentado maquina,seated dip machine|dip (machine)|machine dip,Tríceps,Peito|Ombros,maquina,
+mergulho-no-banco,Mergulho no Banco,triceps banco|mergulho banco|triceps no banco|mergulho entre bancos,bench dip|bench dips|triceps dip (bench),Tríceps,Peito|Ombros,peso_corporal,Bench_Dips
+supino-pegada-fechada,Supino Pegada Fechada,supino fechado|supino pegada fechada barra|supino fechado barra,close grip bench press|close-grip bench press|bench press (close grip),Tríceps,Peito|Ombros,barra,Close-Grip_Barbell_Bench_Press
+flexao-diamante,Flexão Diamante,flexao fechada|flexao triangulo|flexao para triceps,diamond push up|close grip push up|diamond push-up,Tríceps,Peito|Ombros,peso_corporal,
+jm-press,JM Press,supino jm|jm press barra,jm press (barbell)|barbell jm press,Tríceps,Peito,barra,JM_Press
+rosca-punho,Rosca Punho,rosca de punho|flexao de punho|rosca punho barra,wrist curl|barbell wrist curl|wrist curl (barbell),Antebraços,,barra,Palms-Up_Barbell_Wrist_Curl_Over_A_Bench
+rosca-punho-inversa,Rosca Punho Inversa,extensao de punho|rosca punho invertida|rosca punho pronada,reverse wrist curl|wrist extension|reverse wrist curl (barbell),Antebraços,,barra,Palms-Down_Wrist_Curl_Over_A_Bench
+rosca-punho-halter,Rosca Punho Halter,rosca de punho com halter|punho com halter,dumbbell wrist curl|wrist curl (dumbbell),Antebraços,,halter,Palms-Up_Dumbbell_Wrist_Curl_Over_A_Bench
+rosca-punho-atras,Rosca Punho por Trás,rosca punho atras do corpo|punho por tras,behind the back wrist curl|behind the back barbell wrist curl,Antebraços,,barra,Standing_Palms-Up_Barbell_Behind_The_Back_Wrist_Curl
+rosca-inversa-barra,Rosca Inversa Barra,rosca inversa|rosca invertida|rosca pronada|rosca inversa barra w,reverse curl|reverse barbell curl|reverse curl (barbell)|reverse ez bar curl,Antebraços,Bíceps,barra,Reverse_Barbell_Curl
+rosca-inversa-polia,Rosca Inversa Polia,rosca inversa no cabo|rosca pronada polia,reverse cable curl|reverse curl (cable),Antebraços,Bíceps,polia,Reverse_Cable_Curl
+rolo-de-punho,Rolo de Punho,enrolador de punho|rolo para antebraco,wrist roller|forearm roller,Antebraços,Ombros,outro,Wrist_Roller
+pinca-com-anilha,Pinça com Anilha,pinca anilha|segurar anilhas,plate pinch|plate pinch hold,Antebraços,,anilha,Plate_Pinch
+caminhada-do-fazendeiro,Caminhada do Fazendeiro,passeio do fazendeiro|carregar halteres|fazendeiro,farmer walk|farmers walk|farmer's walk|farmer carry,Antebraços,Trapézio|Abdômen,halter,Farmers_Walk
+suspensao-na-barra,Suspensão na Barra,pendurar na barra|suspensao barra fixa|isometria na barra,dead hang|bar hang|passive hang,Antebraços,Costas,peso_corporal,
+hand-grip,Hand Grip,flexor de dedos|aperto de mao com mola|handgrip,hand gripper|grip trainer|gripper,Antebraços,,outro,
+abdominal-supra,Abdominal Supra,supra|abdominal reto|abdominal tradicional|abdominal curto,crunch|crunches|crunch (bodyweight)|abdominal crunch,Abdômen,,peso_corporal,Crunches
+abdominal-infra,Abdominal Infra,infra|elevacao de pernas deitado|abdominal inferior|infra no solo,lying leg raise|leg raise|lying leg raises|flat bench leg raise,Abdômen,,peso_corporal,Flat_Bench_Lying_Leg_Raise
+abdominal-infra-banco,Abdominal Reverso,infra banco|abdominal infra no banco|infra com quadril,reverse crunch|reverse crunches,Abdômen,,peso_corporal,Reverse_Crunch
+abdominal-prancha,Abdominal Prancha,prancha|prancha frontal|prancha abdominal|prancha isometrica,plank|front plank|forearm plank,Abdômen,Ombros,peso_corporal,Plank
+prancha-lateral,Prancha Lateral,prancha de lado|prancha lateral isometrica,side plank|side bridge,Abdômen,Glúteos,peso_corporal,Side_Bridge
+abdominal-crunch-polia,Abdominal Crunch Polia,abdominal na polia|abdominal ajoelhado polia|crunch polia|abdominal corda,cable crunch|kneeling cable crunch|crunch (cable),Abdômen,,polia,Cable_Crunch
+abdominal-maquina,Abdominal Máquina,abdominal na maquina|crunch maquina|abdominal articulado,ab crunch machine|crunch (machine)|machine crunch,Abdômen,,maquina,Ab_Crunch_Machine
+abdominal-declinado,Abdominal Declinado,abdominal no banco declinado|abdominal rampa|abdominal na rampa,decline crunch|decline sit up|decline sit-up,Abdômen,,peso_corporal,Decline_Crunch
+abdominal-com-peso,Abdominal com Anilha,abdominal com peso|abdominal supra com anilha,weighted crunch|crunch (weighted),Abdômen,,anilha,Weighted_Crunches
+abdominal-completo,Abdominal Completo,abdominal inteiro|abdominal ate sentar,sit up|sit-up|situp|sit ups,Abdômen,,peso_corporal,Sit-Up
+abdominal-remador,Abdominal Remador,remador|abdominal remadinha|remador no solo,tuck up|seated tuck|knee tuck sit up,Abdômen,,peso_corporal,
+abdominal-canivete,Abdominal Canivete,canivete|abdominal v|v up abdominal,v up|v-up|jackknife sit up,Abdômen,,peso_corporal,Jackknife_Sit-Up
+abdominal-bicicleta,Abdominal Bicicleta,bicicleta no solo|abdominal bicicletinha|bicicletinha,bicycle crunch|bicycle crunches|air bike crunch,Abdômen,,peso_corporal,Air_Bike
+abdominal-obliquo,Abdominal Oblíquo,obliquo|abdominal lateral|abdominal obliquo cruzado|abdominal cruzado,oblique crunch|oblique crunches|cross body crunch,Abdômen,,peso_corporal,Oblique_Crunches
+abdominal-vela,Abdominal Vela,vela|abdominal com pernas para cima,vertical leg crunch|legs up crunch,Abdômen,,peso_corporal,
+abdominal-tesoura,Abdominal Tesoura,tesoura|tesourinha|abdominal tesourinha,flutter kicks|scissor kicks|flutter kick,Abdômen,,peso_corporal,Flutter_Kicks
+abdominal-canoa,Abdominal Canoa,canoa|canoinha|prancha canoa,hollow hold|hollow body hold|hollow rock,Abdômen,,peso_corporal,
+elevacao-de-pernas-na-barra,Elevação de Pernas na Barra,abdominal na barra|infra na barra|elevacao de pernas suspenso|abdominal pendurado,hanging leg raise|hanging leg raises,Abdômen,Antebraços,peso_corporal,Hanging_Leg_Raise
+elevacao-de-joelhos-na-barra,Elevação de Joelhos na Barra,infra joelhos na barra|joelhos ao peito na barra,hanging knee raise|hanging knee raises,Abdômen,Antebraços,peso_corporal,
+elevacao-de-pernas-no-apoio,Elevação de Pernas no Apoio,infra na paralela|abdominal paralela|cadeira do capitao|infra no apoio,captain's chair leg raise|captains chair knee raise|knee raise (captain's chair),Abdômen,,peso_corporal,
+pes-na-barra,Pés na Barra,pe na barra|pes ate a barra,toes to bar|toes-to-bar|t2b,Abdômen,Antebraços|Costas,peso_corporal,
+abdominal-roda,Abdominal Roda,roda abdominal|rodinha|rolinho abdominal|rodinha abdominal,ab wheel rollout|ab rollout|ab wheel,Abdômen,Ombros|Costas,outro,Ab_Roller
+abdominal-na-bola,Abdominal na Bola,abdominal bola suica|abdominal na bola suica,exercise ball crunch|stability ball crunch|swiss ball crunch,Abdômen,,outro,Exercise_Ball_Crunch
+dead-bug,Dead Bug,inseto morto|besouro morto,deadbug|dead bugs,Abdômen,,peso_corporal,Dead_Bug
+giro-russo,Giro Russo,rotacao russa|torcao russa|abdominal russo,russian twist|russian twists,Abdômen,,peso_corporal,Russian_Twist
+lenhador-polia,Lenhador Polia,lenhador|rotacao com cabo|lenhador no cabo,cable woodchopper|wood chop|woodchop|cable wood chop,Abdômen,Ombros,polia,Standing_Cable_Wood_Chop
+pallof-press,Pallof Press,antirrotacao na polia|pallof|press antirrotacao,pallof press (cable)|cable pallof press,Abdômen,,polia,Pallof_Press
+escalador,Escalador,alpinista|escalada no solo,mountain climber|mountain climbers,Abdômen,Ombros|Quadríceps,peso_corporal,Mountain_Climbers
+flexao-lateral-halter,Flexão Lateral com Halter,inclinacao lateral com halter|obliquo com halter|flexao lateral de tronco,dumbbell side bend|side bend (dumbbell)|side bend,Abdômen,,halter,Dumbbell_Side_Bend
+rotacao-de-tronco-maquina,Rotação de Tronco Máquina,rotacao de tronco|torcao na maquina|obliquo na maquina,torso rotation (machine)|rotary torso machine|torso rotation,Abdômen,,maquina,
+agachamento-livre,Agachamento Livre,agachamento|agachamento com barra|agachamento livre com barra|agacho|agachamento costas,back squat|barbell squat|squat (barbell)|squat|barbell back squat,Quadríceps,Glúteos|Posteriores|Lombar,barra,Barbell_Squat
+agachamento-frontal,Agachamento Frontal,agachamento front|agachamento frontal com barra|agachamento pela frente,front squat|front squat (barbell)|barbell front squat,Quadríceps,Glúteos|Abdômen,barra,Front_Barbell_Squat
+agachamento-smith,Agachamento Smith,agachamento no smith|agachamento guiado,smith machine squat|squat (smith machine),Quadríceps,Glúteos|Posteriores,smith,Smith_Machine_Squat
+agachamento-hack,Agachamento Hack,hack|hack machine|hack squat maquina|agachamento no hack,hack squat|hack squat (machine)|machine hack squat,Quadríceps,Glúteos,maquina,Hack_Squat
+agachamento-pendulo,Agachamento Pêndulo,pendulo|agachamento no pendulo,pendulum squat|pendulum squat (machine),Quadríceps,Glúteos,maquina,
+agachamento-goblet,Agachamento Goblet,goblet|agachamento taca|agachamento com halter na frente,goblet squat|goblet squat (dumbbell)|goblet squat (kettlebell),Quadríceps,Glúteos,halter,Goblet_Squat
+agachamento-peso-corporal,Agachamento Peso Corporal,agachamento sem peso|agachamento livre sem carga|agachamento sem carga,bodyweight squat|air squat|squat (bodyweight),Quadríceps,Glúteos,peso_corporal,Bodyweight_Squat
+agachamento-com-salto,Agachamento com Salto,agachamento saltando|salto agachado|agachamento pliometrico,jump squat|squat jump|jump squats,Quadríceps,Glúteos|Panturrilhas,peso_corporal,Freehand_Jump_Squat
+agachamento-sissy,Agachamento Sissy,sissy|sissy na maquina,sissy squat|sissy squats,Quadríceps,,peso_corporal,Weighted_Sissy_Squat
+agachamento-pistol,Agachamento Pistol,pistol|agachamento unilateral|agachamento pistola,pistol squat|single leg squat|one leg squat,Quadríceps,Glúteos,peso_corporal,
+agachamento-isometrico,Agachamento Isométrico,cadeirinha|agachamento na parede|isometria na parede,wall sit|wall squat hold,Quadríceps,Glúteos,peso_corporal,
+leg-press-45,Leg Press 45,leg 45|leg press inclinado|leg press 45 graus,leg press|leg press (machine)|45 degree leg press|incline leg press,Quadríceps,Glúteos|Posteriores,maquina,Leg_Press
+leg-press-horizontal,Leg Press Horizontal,leg horizontal|leg press sentado|leg sentado,horizontal leg press|seated leg press,Quadríceps,Glúteos|Posteriores,maquina,
+leg-press-unilateral,Leg Press Unilateral,leg unilateral|leg press uma perna,single leg press|single leg leg press,Quadríceps,Glúteos,maquina,
+cadeira-extensora,Cadeira Extensora,extensora|extensao de pernas|extensao de joelhos|cadeira extensora bilateral,leg extension|leg extension (machine)|leg extensions,Quadríceps,,maquina,Leg_Extensions
+cadeira-extensora-unilateral,Cadeira Extensora Unilateral,extensora unilateral|extensora uma perna,single leg extension|single leg extension (machine),Quadríceps,,maquina,
+afundo,Afundo,afundo com halteres|afundo halter|avanco parado|afundo parado,lunge|dumbbell lunge|lunge (dumbbell)|static lunge,Quadríceps,Glúteos|Posteriores,halter,Dumbbell_Lunges
+afundo-barra,Afundo Barra,afundo com barra|passada com barra,barbell lunge|lunge (barbell),Quadríceps,Glúteos|Posteriores,barra,Barbell_Lunge
+afundo-smith,Afundo Smith,afundo no smith|avanco no smith,smith machine lunge|split squat (smith machine)|smith machine split squat,Quadríceps,Glúteos,smith,
+passada,Passada,avanco|passada andando|passada com halteres|avanco andando,walking lunge|walking lunge (dumbbell)|walking lunges,Quadríceps,Glúteos|Posteriores,halter,
+recuo,Recuo,afundo reverso|passada para tras|afundo para tras,reverse lunge|reverse lunge (dumbbell)|dumbbell reverse lunge,Quadríceps,Glúteos|Posteriores,halter,
+afundo-lateral,Afundo Lateral,passada lateral|agachamento lateral|avanco lateral,lateral lunge|side lunge|cossack squat,Quadríceps,Adutores|Glúteos,peso_corporal,
+subida-no-banco,Subida no Banco,subida no step|subida no caixote|step up com halteres,step up|step-up|dumbbell step up|step up (dumbbell),Quadríceps,Glúteos|Posteriores,halter,Dumbbell_Step_Ups
+thruster,Thruster,agachamento com desenvolvimento|thruster barra,barbell thruster|thruster (barbell)|thrusters,Quadríceps,Ombros|Glúteos|Tríceps,barra,
+wall-ball,Wall Ball,arremesso de bola na parede|bola na parede,wall ball shot|wall balls|wall ball shots,Quadríceps,Ombros|Glúteos,outro,
+empurrar-treno,Empurrar Trenó,treno|empurrada de treno|treno empurrado,sled push|prowler push,Quadríceps,Glúteos|Panturrilhas,outro,Sled_Push
+mesa-flexora,Mesa Flexora,flexora deitada|flexora deitado|mesa flexora deitada,lying leg curl|leg curl (lying)|lying leg curl (machine)|lying hamstring curl,Posteriores,Panturrilhas,maquina,Lying_Leg_Curls
+cadeira-flexora,Cadeira Flexora,flexora sentada|flexora sentado|cadeira flexora sentada,seated leg curl|seated leg curl (machine)|leg curl (seated),Posteriores,,maquina,Seated_Leg_Curl
+flexora-em-pe,Flexora em Pé,flexora unilateral em pe|flexora vertical|flexora de pe,standing leg curl|single leg curl|standing leg curl (machine),Posteriores,,maquina,Standing_Leg_Curl
+flexora-na-bola,Flexora na Bola,flexao de joelhos na bola|flexora com bola suica,stability ball leg curl|ball hamstring curl|swiss ball leg curl,Posteriores,Glúteos,outro,Ball_Leg_Curl
+stiff-barra,Stiff Barra,stiff|stiff com barra|levantamento terra stiff|stiff pernas estendidas,stiff leg deadlift|stiff-legged deadlift|stiff leg deadlift (barbell)|straight leg deadlift,Posteriores,Glúteos|Lombar,barra,Stiff-Legged_Barbell_Deadlift
+stiff-halter,Stiff Halter,stiff com halteres|stiff halteres,dumbbell stiff leg deadlift|stiff leg deadlift (dumbbell)|stiff-legged dumbbell deadlift,Posteriores,Glúteos|Lombar,halter,Stiff-Legged_Dumbbell_Deadlift
+stiff-unilateral,Stiff Unilateral,stiff uma perna|terra romeno unilateral|stiff unipodal,single leg romanian deadlift|single leg deadlift|single leg rdl,Posteriores,Glúteos|Lombar,halter,
+levantamento-terra-romeno,Levantamento Terra Romeno,terra romeno|terra romeno com barra,romanian deadlift|romanian deadlift (barbell)|rdl|barbell romanian deadlift,Posteriores,Glúteos|Lombar,barra,Romanian_Deadlift
+terra-romeno-halter,Terra Romeno Halter,terra romeno com halteres|rdl com halter,romanian deadlift (dumbbell)|dumbbell romanian deadlift|dumbbell rdl,Posteriores,Glúteos|Lombar,halter,
+levantamento-terra,Levantamento Terra,terra|terra convencional|levantamento terra com barra|terra com barra,deadlift|deadlift (barbell)|barbell deadlift|conventional deadlift,Posteriores,Glúteos|Lombar|Costas,barra,Barbell_Deadlift
+levantamento-terra-sumo,Levantamento Terra Sumô,terra sumo|terra pegada sumo,sumo deadlift|sumo deadlift (barbell)|barbell sumo deadlift,Glúteos,Adutores|Posteriores|Lombar,barra,Sumo_Deadlift
+levantamento-terra-hexagonal,Levantamento Terra Barra Hexagonal,terra hexagonal|terra trap bar|terra barra hex,trap bar deadlift|hex bar deadlift|deadlift (trap bar),Quadríceps,Glúteos|Posteriores|Lombar,barra,Trap_Bar_Deadlift
+bom-dia,Bom Dia,good morning barra|bom dia com barra,good morning|good morning (barbell)|good mornings,Posteriores,Lombar|Glúteos,barra,Good_Morning
+flexao-nordica,Flexão Nórdica,nordico|flexora nordica|nordica,nordic hamstring curl|nordic curl|nordic ham curl,Posteriores,,peso_corporal,
+swing-kettlebell,Swing com Kettlebell,swing|balanco com kettlebell,kettlebell swing|kettlebell swings|russian kettlebell swing,Posteriores,Glúteos|Lombar,kettlebell,One-Arm_Kettlebell_Swings
+power-clean,Power Clean,clean|arremesso de forca|levantamento olimpico clean,power clean (barbell)|barbell power clean|hang power clean,Posteriores,Glúteos|Trapézio|Quadríceps,barra,Power_Clean
+arranco,Arranco,arranco com barra|arranco olimpico,snatch|power snatch|barbell snatch,Posteriores,Ombros|Trapézio|Quadríceps,barra,
+elevacao-pelvica,Elevação Pélvica,elevacao de quadril|elevacao pelvica com barra|pelvica|elevacao pelvica no banco,hip thrust|barbell hip thrust|hip thrust (barbell),Glúteos,Posteriores,barra,Barbell_Hip_Thrust
+elevacao-pelvica-maquina,Elevação Pélvica Máquina,hip thrust maquina|elevacao pelvica na maquina|pelvica na maquina,hip thrust (machine)|machine hip thrust,Glúteos,Posteriores,maquina,
+elevacao-pelvica-smith,Elevação Pélvica Smith,hip thrust no smith|pelvica no smith,hip thrust (smith machine)|smith machine hip thrust,Glúteos,Posteriores,smith,
+elevacao-pelvica-unilateral,Elevação Pélvica Unilateral,pelvica unilateral|hip thrust unilateral|elevacao pelvica uma perna,single leg hip thrust|single leg hip thrust (bodyweight),Glúteos,Posteriores,peso_corporal,
+ponte-de-gluteo,Ponte de Glúteo,ponte|ponte gluteo|elevacao pelvica no solo|ponte no solo,glute bridge|hip bridge|glute bridge (bodyweight),Glúteos,Posteriores,peso_corporal,Butt_Lift_Bridge
+agachamento-bulgaro,Agachamento Búlgaro,bulgaro|split squat bulgaro|afundo bulgaro|bulgaro com halteres,bulgarian split squat|bulgarian split squat (dumbbell)|rear foot elevated split squat,Glúteos,Quadríceps|Posteriores,halter,
+agachamento-sumo,Agachamento Sumô,sumo com halter|agachamento sumo com halter|agachamento sumo kettlebell,sumo squat|dumbbell sumo squat|sumo squat (dumbbell)|plie squat,Glúteos,Adutores|Quadríceps,halter,
+gluteo-coice-polia,Glúteo Coice Polia,gluteo na polia|coice gluteo polia|gluteo coice|extensao de quadril na polia,cable glute kickback|glute kickback (cable)|cable hip extension,Glúteos,Posteriores,polia,
+gluteo-maquina,Glúteo Máquina,gluteo no aparelho|coice maquina|gluteo articulado|gluteo na maquina,glute kickback (machine)|machine glute kickback|glute machine,Glúteos,Posteriores,maquina,
+gluteo-quatro-apoios,Glúteo Quatro Apoios,quatro apoios|coice no solo|gluteo caneleira|gluteo 4 apoios,donkey kick|donkey kicks|quadruped hip extension,Glúteos,Posteriores,peso_corporal,Glute_Kickback
+pull-through-polia,Pull Through Polia,pull through|puxada entre as pernas|extensao de quadril com corda,cable pull through|pull through (cable),Glúteos,Posteriores,polia,Pull_Through
+cadeira-abdutora,Cadeira Abdutora,abdutora|abducao maquina|abducao de quadril|abdutora sentada,hip abduction (machine)|hip abductor machine|abductor machine|hip abduction,Glúteos,,maquina,Thigh_Abductor
+abducao-polia,Abdução de Quadril Polia,abducao na polia|abducao em pe polia|abducao no cabo,cable hip abduction|hip abduction (cable)|standing cable abduction,Glúteos,,polia,
+ostra,Ostra,ostra com elastico|abducao deitada com elastico|concha,clamshell|clamshells|clam shell,Glúteos,,elastico,
+caminhada-lateral-elastico,Caminhada Lateral com Elástico,caminhada lateral|andar de lado com elastico|caminhada lateral miniband,lateral band walk|band side walk|monster walk,Glúteos,,elastico,
+cadeira-adutora,Cadeira Adutora,adutora|aducao maquina|aducao de quadril|adutora sentada,hip adduction (machine)|hip adductor machine|adductor machine|hip adduction,Adutores,,maquina,Thigh_Adductor
+aducao-polia,Adução de Quadril Polia,aducao na polia|aducao no cabo|aducao em pe polia,cable hip adduction|hip adduction (cable)|standing cable adduction,Adutores,,polia,Cable_Hip_Adduction
+prancha-copenhagen,Prancha Copenhagen,prancha copenhague|copenhagen|prancha lateral adutor,copenhagen plank|copenhagen side plank|copenhagen adductor plank,Adutores,Abdômen,peso_corporal,
+panturrilha-em-pe,Panturrilha em Pé,panturrilha|gemeos|panturrilha em pe maquina|elevacao de panturrilha em pe,standing calf raise|standing calf raise (machine)|calf raise|calf raises,Panturrilhas,,maquina,Standing_Calf_Raises
+panturrilha-sentado,Panturrilha Sentado,panturrilha sentada|soleo|banco de panturrilha|gemeos sentado,seated calf raise|seated calf raise (machine)|seated calf raises,Panturrilhas,,maquina,Seated_Calf_Raise
+panturrilha-leg-press,Panturrilha no Leg Press,panturrilha leg|gemeos no leg|panturrilha no leg,calf press|calf press on leg press|leg press calf raise|calf press (machine),Panturrilhas,,maquina,Calf_Press_On_The_Leg_Press_Machine
+panturrilha-smith,Panturrilha no Smith,gemeos no smith|panturrilha smith,smith machine calf raise|calf raise (smith machine),Panturrilhas,,smith,Smith_Machine_Calf_Raise
+panturrilha-unilateral-halter,Panturrilha Unilateral Halter,panturrilha unilateral|panturrilha no degrau|panturrilha com halter,single leg calf raise|dumbbell calf raise|calf raise (dumbbell),Panturrilhas,,halter,
+panturrilha-burrinho,Panturrilha Burrinho,burrinho|gemeos burrinho|panturrilha no burrinho,donkey calf raise|donkey calf raises,Panturrilhas,,maquina,Donkey_Calf_Raises
+panturrilha-peso-corporal,Panturrilha Peso Corporal,panturrilha sem peso|panturrilha no step|elevacao de calcanhar,bodyweight calf raise|calf raise (bodyweight),Panturrilhas,,peso_corporal,
+elevacao-de-tibial,Elevação de Tibial,tibial|tibial anterior|dorsiflexao,tibialis raise|tib raise|tibialis anterior raise,Panturrilhas,,peso_corporal,
+levantamento-turco,Levantamento Turco,levantamento turco kettlebell,turkish get up|turkish get-up|tgu,Ombros,Abdômen|Glúteos,kettlebell,
+supino-inclinado-halter-pegada-neutra,Supino Inclinado Halter Pegada Neutra,supino inclinado neutro|supino inclinado martelo,incline neutral grip dumbbell press|incline dumbbell press (neutral grip),Peito,Tríceps|Ombros,halter,Incline_Dumbbell_Bench_With_Palms_Facing_In
+supino-fechado-halter,Supino Fechado Halter,supino com halteres juntos|supino squeeze,squeeze press|close grip dumbbell press|dumbbell squeeze press,Peito,Tríceps,halter,Close-Grip_Dumbbell_Press
+crucifixo-unilateral-polia,Crucifixo Unilateral Polia,crossover unilateral|crucifixo unilateral no cabo,single arm cable crossover|single arm cable fly,Peito,Ombros,polia,Single-Arm_Cable_Crossover
+pullover-barra,Pullover Barra,pullover com barra|pullover barra w,barbell pullover|pullover (barbell),Peito,Costas|Tríceps,barra,Bent-Arm_Barbell_Pullover
+supino-fechado-smith,Supino Fechado Smith,supino fechado no smith|supino pegada fechada smith,smith machine close grip bench press|close grip bench press (smith machine),Tríceps,Peito|Ombros,smith,Smith_Machine_Close-Grip_Bench_Press
+barra-fixa-com-peso,Barra Fixa com Peso,barra com cinto de carga|barra fixa com carga|barra lastrada,weighted pull up|weighted pull-up|pull up (weighted),Costas,Bíceps,outro,
+muscle-up,Muscle Up,muscle-up na barra|subida na barra,muscle up (bar)|bar muscle up|ring muscle up,Costas,Tríceps|Peito,peso_corporal,
+remada-meadows,Remada Meadows,remada cavalinho unilateral|remada unilateral barra t|meadows,meadows row|one arm landmine row|single arm t bar row,Costas,Bíceps|Ombros,barra,One-Arm_Long_Bar_Row
+remada-renegada,Remada Renegada,remada em prancha|remada com halter na prancha,renegade row|renegade rows|plank row,Costas,Abdômen|Bíceps,halter,
+desenvolvimento-unilateral-halter,Desenvolvimento Unilateral Halter,desenvolvimento unilateral|desenvolvimento com um halter,single arm dumbbell shoulder press|one arm dumbbell press,Ombros,Tríceps|Abdômen,halter,Dumbbell_One-Arm_Shoulder_Press
+elevacao-lateral-inclinada,Elevação Lateral Inclinada,lateral inclinada|lateral deitado no banco inclinado|elevacao lateral deitado,incline lateral raise|lean away lateral raise|one arm incline lateral raise,Ombros,,halter,One-Arm_Incline_Lateral_Raise
+remada-alta-smith,Remada Alta Smith,remada alta no smith,smith machine upright row|upright row (smith machine),Ombros,Trapézio,smith,Smith_Machine_Upright_Row
+rosca-martelo-inclinada,Rosca Martelo Inclinada,martelo inclinado|rosca martelo no banco inclinado,incline hammer curl|incline hammer curls,Bíceps,Antebraços,halter,Incline_Hammer_Curls
+rosca-scott-polia,Rosca Scott Polia,scott na polia|scott no cabo,cable preacher curl|preacher curl (cable),Bíceps,,polia,Cable_Preacher_Curl
+rosca-scott-martelo,Rosca Scott Martelo,scott martelo|martelo no scott,preacher hammer curl|hammer preacher curl,Bíceps,Antebraços,halter,Preacher_Hammer_Dumbbell_Curl
+rosca-inversa-halter,Rosca Inversa Halter,rosca inversa com halteres|rosca pronada halter,dumbbell reverse curl|reverse curl (dumbbell),Antebraços,Bíceps,halter,Standing_Dumbbell_Reverse_Curl
+rosca-punho-polia,Rosca Punho Polia,rosca de punho na polia|punho no cabo,cable wrist curl|wrist curl (cable),Antebraços,,polia,Cable_Wrist_Curl
+abdominal-borboleta,Abdominal Borboleta,borboleta|abdominal borboletinha|abdominal com pes juntos,butterfly sit up|butterfly crunch|frog sit up,Abdômen,,peso_corporal,Frog_Sit-Ups
+prancha-alta,Prancha Alta,prancha com bracos estendidos|prancha de maos|prancha em apoio,high plank|straight arm plank|push up plank,Abdômen,Ombros|Peito,peso_corporal,
+burpee,Burpee,burpees|burpi,burpee (bodyweight)|burpees with push up|burpee jump,Quadríceps,Peito|Ombros,peso_corporal,
+agachamento-com-halteres,Agachamento com Halteres,agachamento halteres|agachamento livre com halteres,dumbbell squat|squat (dumbbell),Quadríceps,Glúteos|Posteriores,halter,Dumbbell_Squat
+agachamento-no-banco,Agachamento no Banco,agachamento no caixote|agachamento box|agachamento sentando no banco,box squat|box squat (barbell)|bench squat,Quadríceps,Glúteos|Posteriores,barra,
+agachamento-bulgaro-smith,Agachamento Búlgaro Smith,bulgaro no smith|bulgaro smith,bulgarian split squat (smith machine)|smith machine bulgarian split squat,Glúteos,Quadríceps|Posteriores,smith,Smith_Single-Leg_Split_Squat
+stiff-smith,Stiff Smith,stiff no smith,stiff leg deadlift (smith machine)|smith machine stiff leg deadlift|smith machine rdl,Posteriores,Glúteos|Lombar,smith,Smith_Machine_Stiff-Legged_Deadlift
+cadeira-flexora-unilateral,Cadeira Flexora Unilateral,flexora sentada unilateral|flexora sentado uma perna,single leg seated leg curl|seated leg curl (single leg),Posteriores,,maquina,
+mesa-flexora-unilateral,Mesa Flexora Unilateral,flexora deitada unilateral|mesa flexora uma perna,single leg lying leg curl|lying leg curl (single leg),Posteriores,,maquina,
+abducao-quatro-apoios,Abdução Quatro Apoios,abducao de quadril no solo|hidrante|abducao 4 apoios,fire hydrant|fire hydrants|quadruped hip abduction,Glúteos,,peso_corporal,
+panturrilha-no-hack,Panturrilha no Hack,gemeos no hack|panturrilha hack,hack squat calf raise|calf raise (hack machine),Panturrilhas,,maquina,

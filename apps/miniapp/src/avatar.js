@@ -787,7 +787,7 @@
     if (!flight.history.length || flight.historyAccumMs >= FRAME_MS - 0.5) {
       flight.history.unshift({ x: flight.x, y: flight.y, s: scale });
       if (flight.history.length > 9) flight.history.pop();
-      flight.historyAccumMs = Math.max(0, flight.historyAccumMs - FRAME_MS);
+      flight.historyAccumMs = flight.historyAccumMs >= FRAME_MS ? (flight.historyAccumMs % FRAME_MS) : 0;
     }
     for (var i = 0; i < flight.trails.length; i++) {
       var h = flight.history[(i + 1) * 2];

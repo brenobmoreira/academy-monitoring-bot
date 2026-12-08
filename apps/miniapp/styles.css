@@ -222,13 +222,13 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 54px;
+  min-height: calc(var(--safe-top) + 60px);
   margin: 0 calc(-1 * var(--pad));
   padding: calc(var(--safe-top) + 6px) var(--pad) 7px;
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-.preview-banner:not([hidden]) + .coach { padding-top: 8px; }
+.preview-banner:not([hidden]) + .coach { min-height: 60px; padding-top: 8px; }
 
 .shape { flex: 0 0 40px; width: 40px; height: 40px; margin-bottom: 0; }
 .shape svg { display: block; width: 100%; height: 100%; overflow: visible; }
@@ -337,7 +337,7 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
   overflow-x: auto;
   scrollbar-width: none;
   gap: 6px;
-  margin: 0 0 -8px;
+  margin: 6px 0 2px;
   padding: 0;
   border-radius: 0;
   background: transparent;
@@ -387,7 +387,7 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
   align-items: center;
   gap: 5px;
   min-height: 44px;
-  margin: -9px 0 -9px -4px;
+  margin: 0 0 -8px -4px;
   padding: 0 6px 0 4px;
   border-radius: 10px;
   font: inherit;
@@ -2450,7 +2450,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   margin-top: 12px;
   margin-bottom: 12px;
 }
-.p5-head > div {
+.p5-head > div:first-child {
   min-width: 0;
   flex: 1;
 }
@@ -3781,6 +3781,9 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 .p5-head-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  margin-left: auto;
   gap: 6px;
 }
 .p6-footer-left {
@@ -4461,8 +4464,8 @@ body.is-auth-v4 #view {
   height: 92px;
   display: block;
 }
-.auth-v4 .auth-v4-mascot-anim .shape .dt-anim,
-.auth-v4 .auth-v4-mascot-anim .shape .dt-eyes {
+.auth-v4 .auth-v4-mascot-anim .shape[data-state] .dt-anim,
+.auth-v4 .auth-v4-mascot-anim .shape[data-state] .dt-eyes {
   animation: none;
 }
 .auth-v4-mascot-anim.is-landing {

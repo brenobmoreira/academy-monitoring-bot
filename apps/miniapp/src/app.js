@@ -220,7 +220,15 @@
   function syncCoachHeight() {
     var rootStyle = document.documentElement && document.documentElement.style;
     if (!els.coach || !rootStyle) return;
-    var h = Math.ceil(els.coach.offsetHeight || 0);
+    var safeTopPx = 0;
+    if (!els.banner || els.banner.hidden) {
+      try {
+        var cs = typeof getComputedStyle === 'function' ? getComputedStyle(els.coach) : null;
+        var padTop = cs ? parseFloat(cs.paddingTop) : NaN;
+        if (Number.isFinite(padTop)) safeTopPx = Math.max(0, padTop - 6);
+      } catch (e) { safeTopPx = 0; }
+    }
+    var h = Math.max(60, Math.ceil((els.coach.offsetHeight || 0) - safeTopPx));
     if (h > 60) {
       if (typeof rootStyle.setProperty === 'function') rootStyle.setProperty('--coach-h', h + 'px');
     } else if (typeof rootStyle.removeProperty === 'function') {
@@ -229,8 +237,10 @@
   }
   if (typeof ResizeObserver === 'function' && els.coach) {
     try {
-      new ResizeObserver(syncCoachHeight).observe(els.coach);
-    } catch (e) { /* ignore unsupported observer */ }
+      var coachRo = new ResizeObserver(syncCoachHeight);
+      try { coachRo.observe(els.coach, { box: 'border-box' }); }
+      catch (e1) { coachRo.observe(els.coach); }
+    } catch (e2) { /* ignore unsupported observer */ }
   }
 
   function say(mood, text) {
@@ -2764,11 +2774,14 @@
       : null;
     var balanceBox = h('section', { id: 'daily-balance', class: 'balance-card', 'aria-label': 'Saldo do dia e hidratação' });
 
+    var activeMealChip = null;
     var meals = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Refeição' }, S.catalog.meals.map(function (m) {
-      return h('button', {
+      var btn = h('button', {
         type: 'button', role: 'radio', class: 'chip', 'aria-checked': String(m === f.meal), text: m,
         onclick: function () { f.meal = m; haptic('select'); renderFood(); changed(true); },
       });
+      if (m === f.meal) activeMealChip = btn;
+      return btn;
     }));
 
     var modes = [['food', 'Alimento'], ['favorite', 'Favorita'], ['description', 'Sem cálculo']];
@@ -2800,6 +2813,15 @@
     var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset]
       .filter(function (node) { return !!node; });
     els.view.replaceChildren.apply(els.view, foodNodes);
+    if (activeMealChip) {
+      var alignMealChips = function () {
+        var maxScroll = Math.max(0, (meals.scrollWidth || 0) - (meals.clientWidth || 0));
+        var target = (activeMealChip.offsetLeft || 0) - ((meals.clientWidth || 0) - (activeMealChip.offsetWidth || 0)) / 2;
+        meals.scrollLeft = Math.max(0, Math.min(maxScroll, target));
+      };
+      alignMealChips();
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(alignMealChips);
+    }
     syncNutrition();
     if (isVoiceActive()) setFormLocked(true);
   }

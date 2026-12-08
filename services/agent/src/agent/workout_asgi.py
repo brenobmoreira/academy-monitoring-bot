@@ -59,6 +59,7 @@ from agent.photo_meal import build_messages as build_photo_messages
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.auth import hash_ip
+from agent.storage.exercise_match import EQUIPMENT, MAX_SECONDARY_MUSCLES
 from agent.storage.plan_templates import list_plan_templates
 from agent.storage.sqlite_store import (
     API_TOKEN_MAX_ACTIVE,
@@ -2122,10 +2123,12 @@ def _validate_plan_put(
     return {"name": plan_name, "sessions": sessions_out}, submission_id, []
 
 
-def _validate_exercise_create(data: dict[str, Any]) -> tuple[tuple[str, str] | None, list[dict[str, str]]]:
+def _validate_exercise_create(
+    data: dict[str, Any],
+) -> tuple[tuple[str, str, str | None, list[str] | None] | None, list[dict[str, str]]]:
     errors: list[dict[str, str]] = []
     for key in data:
-        if key not in {"name", "muscleGroup"}:
+        if key not in {"name", "muscleGroup", "equipment", "secondary"}:
             errors.append({"path": key, "message": "unknown field"})
     name = _parse_text_strict(data.get("name"), 80)
     if name is None:
@@ -2133,9 +2136,24 @@ def _validate_exercise_create(data: dict[str, Any]) -> tuple[tuple[str, str] | N
     mgroup = normalize_muscle_group(data.get("muscleGroup"))
     if mgroup is None:
         errors.append({"path": "muscleGroup", "message": "invalid muscleGroup"})
+    equipment = data.get("equipment")
+    if equipment is not None and (not isinstance(equipment, str) or equipment not in EQUIPMENT):
+        errors.append({"path": "equipment", "message": "invalid equipment"})
+    secondary: list[str] | None = None
+    raw_secondary = data.get("secondary")
+    if raw_secondary is not None:
+        groups = (
+            [normalize_muscle_group(m) for m in raw_secondary] if isinstance(raw_secondary, list) else None
+        )
+        if groups is None or len(groups) > MAX_SECONDARY_MUSCLES or None in groups:
+            errors.append({"path": "secondary", "message": "expected up to 3 muscle groups"})
+        else:
+            secondary = [g for g in groups if g is not None]
+            if mgroup in secondary or len(set(secondary)) != len(secondary):
+                errors.append({"path": "secondary", "message": "repeated muscle group"})
     if errors or name is None or mgroup is None:
         return None, errors
-    return (name, mgroup), []
+    return (name, mgroup, equipment, secondary), []
 
 
 def _validate_checkin_post(
@@ -2369,12 +2387,34 @@ async def create_exercise(request: Request) -> JSONResponse:
     parsed, errors = _validate_exercise_create(data)
     if parsed is None:
         return _json({"status": "rejected", "code": "invalid_exercise", "errors": errors}, 422)
-    name, mgroup = parsed
-    outcome, ex_obj = await run_in_threadpool(store.create_custom_exercise, user.user_id, name, mgroup)
+    name, mgroup, equipment, secondary = parsed
+    outcome, ex_obj = await run_in_threadpool(
+        store.create_custom_exercise,
+        user.user_id,
+        name,
+        mgroup,
+        equipment=equipment,
+        secondary=secondary,
+    )
     if outcome == "conflict":
         return _reject(409, "exercise_conflict")
     status = 201 if outcome == "created" else 200
     return _json({"exercise": ex_obj, "created": outcome == "created"}, status)
+
+
+async def exercise_catalog(request: Request) -> Response:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    exercises = await run_in_threadpool(store.exercise_library, user.user_id)
+    response = JSONResponse({"exercises": exercises})
+    etag = f'"{hashlib.sha256(bytes(response.body)).hexdigest()[:32]}"'
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=86400", "Vary": "Cookie"}
+    seen = request.headers.get("if-none-match", "")
+    if etag in (tag.strip().removeprefix("W/") for tag in seen.split(",")):
+        return Response(status_code=304, headers=headers)
+    response.headers.update(headers)
+    return response
 
 
 async def get_progress(request: Request) -> JSONResponse:
@@ -3391,6 +3431,7 @@ def _routes() -> list[Route]:
         Route("/api/leagues/{league_id}/leave", leave_league, methods=["POST"]),
         Route("/api/leagues/{league_id}/rotate-code", rotate_league_code, methods=["POST"]),
         Route("/api/exercises", create_exercise, methods=["POST"]),
+        Route("/api/exercises/catalog", exercise_catalog, methods=["GET"]),
         Route("/api/progress", get_progress, methods=["GET"]),
         Route("/api/checkins", post_checkin, methods=["POST"]),
         Route("/api/foods/custom", get_custom_foods, methods=["GET"]),

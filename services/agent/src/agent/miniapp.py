@@ -911,8 +911,8 @@ def _week(values: Any) -> list[list[Any]]:
     for row in values if isinstance(values, list) else []:
         if not isinstance(row, dict):
             continue
-        group, sets = row.get("group"), row.get("sets")
-        if isinstance(group, str) and group and type(sets) is int and sets > 0:
+        group, sets = row.get("group"), _finite_num(row.get("sets"), positive=True)
+        if isinstance(group, str) and group and sets is not None:
             out.append([group, sets])
     return out[:WEEK_GROUPS_MAX]
 

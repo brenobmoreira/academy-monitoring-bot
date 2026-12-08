@@ -1330,6 +1330,12 @@
   var bodyNote = null; // its sentence ("Músculos trabalhados: …")
   var bodyMeta = null; // compact summary count in the collapsed row
 
+  /** The group of the card named `name`: an exercise from the full catalog is not in S.catalog.ex. */
+  function cardGroup(name) {
+    var card = S.workout.session ? cards().filter(function (c) { return C.sameName(c.name, name); })[0] : null;
+    return card ? card.group : '';
+  }
+
   /** Map levels for `items` ([{name, sets}]), on top of the last 7 days when `withWeek`. */
   function bodyLevels(items, withWeek) {
     return Body.levels(C.muscleEntries(S.catalog, items, withWeek));
@@ -1339,7 +1345,7 @@
     return count ? plural(count, 'grupo', 'grupos') : '';
   }
   function draftSets() {
-    return cards().map(function (c) { return { name: c.name, sets: doneSets(c) }; });
+    return cards().map(function (c) { return { name: c.name, sets: doneSets(c), group: c.group }; });
   }
   /** The week's map follows the form: a muscle lights up when its first valid set is typed. */
   function syncBody() {
@@ -2503,14 +2509,18 @@
 
   function openExercisePicker() {
     var present = cards().map(function (c) { return C.fold(c.name); });
-    var options = S.catalog.ex.filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
+    var options = [];
+    function build() {
+      options = C.pickerOptions(S.catalog.ex, knownExerciseLibrary())
+        .filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
+    }
     var list = h('ul', { class: 'results' });
     var input = h('input', {
       class: 'text-input', type: 'search', placeholder: 'Buscar no catálogo', autocomplete: 'off', enterkeyhint: 'search',
       'aria-label': 'Buscar exercício', oninput: function () { fill(); },
     });
     function fill() {
-      var found = C.search(input.value, options, 60, function (e) { return e.name + ' ' + e.group; });
+      var found = C.searchExercises(input.value, options, 60);
       list.replaceChildren.apply(list, found.length ? found.map(function (e) {
         return h('li', {}, h('button', {
           type: 'button', class: 'result',
@@ -2518,6 +2528,7 @@
             var row = planRowFor(e.name);
             var card = C.newCard(e.name, e.group, row);
             card.fromPlan = false;
+            if (!S.catalog.ex.some(function (x) { return x.name === e.name; })) card.library = true;
             card.open = true;
             cards().push(card);
             closeSheet();
@@ -2529,12 +2540,45 @@
             motion('enter', el);
             scrollInto(el, 'center');
           },
-        }, h('span', { text: e.name }), h('span', { class: 'tag', text: e.group })));
+        }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })));
       }) : [h('li', { class: 'hint', text: options.length ? 'Nada com esse nome no catálogo.' : 'Todos os exercícios do catálogo já estão na lista.' })]);
     }
+    build();
     fill();
     openSheet('Adicionar exercício', h('div', { class: 'sheet-col' },
       h('label', { class: 'search' }, icon('search'), input), list), input);
+    loadExerciseLibrary().then(function (library) {
+      if (!library || !S.sheetOpen || !isElementConnected(list)) return;
+      build();
+      fill();
+    });
+  }
+
+  /* full exercise catalog (standalone only; memory only, one account at a time) ----------------- */
+
+  var exerciseLib = { owner: '', list: null, pending: null };
+
+  function knownExerciseLibrary() {
+    return exerciseLib.owner && exerciseLib.owner === account ? exerciseLib.list : null;
+  }
+
+  /** Resolves to the catalog, or to what is already known (maybe null) when it cannot be fetched.
+   *  The browser revalidates by ETag, so asking on every opening is cheap. */
+  function loadExerciseLibrary() {
+    if (!standalone || !account || !hasFeature('plan')) return Promise.resolve(null);
+    if (exerciseLib.owner !== account) exerciseLib = { owner: account, list: null, pending: null };
+    var slot = exerciseLib;
+    if (slot.pending) return slot.pending;
+    var done = function (data) {
+      slot.pending = null;
+      if (slot !== exerciseLib || slot.owner !== account) return null;
+      var list = C.exerciseLibrary(data);
+      if (list.length) slot.list = list;
+      return slot.list;
+    };
+    slot.pending = standaloneRequest('exercises/catalog', 'GET', undefined, slot.owner, 'no-cache')
+      .then(done, function () { return done(null); });
+    return slot.pending;
   }
 
   /* food view -------------------------------------------------------------------------------- */
@@ -3460,7 +3504,7 @@
 
     var map = null;
     if (view === 'workout' && Body) {
-      var levels = bodyLevels(args.exercises.map(function (ex) { return { name: ex.name, sets: ex.work.length }; }), false);
+      var levels = bodyLevels(args.exercises.map(function (ex) { return { name: ex.name, sets: ex.work.length, group: cardGroup(ex.name) }; }), false);
       if (Object.keys(levels).length) {
         map = h('div', { class: 'body-review' },
           Body.create(levels, { title: 'Músculos deste treino' }),
@@ -4227,11 +4271,14 @@
       var card = f.cards.filter(function (c) { return C.sameName(c.name, rawName); })[0];
       if (!card) {
         var catEx = (S.catalog.ex || []).filter(function (e) { return C.sameName(e.name, rawName); })[0];
+        var libEx = catEx ? null : (knownExerciseLibrary() || []).filter(function (e) { return C.sameName(e.name, rawName); })[0];
         var exName = catEx ? catEx.name : rawName;
-        var exGroup = catEx ? catEx.group : '';
+        var exGroup = catEx ? catEx.group : libEx ? libEx.group : '';
         var row = planRowFor(exName);
         card = C.newCard(exName, exGroup, row);
         card.fromPlan = false;
+        // The server matched it against the full catalog, which the page's list does not carry.
+        if (standalone && !catEx) card.library = true;
         f.cards.push(card);
       }
       if (Array.isArray(ex.work) && ex.work.length > 0) {
@@ -7525,7 +7572,7 @@
     else savePending();
   }
 
-  function standaloneRequest(path, method, body, owner) {
+  function standaloneRequest(path, method, body, owner, cacheMode) {
     var headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (owner) headers['X-Shape-Account'] = owner;
@@ -7539,7 +7586,7 @@
     });
     var request = Promise.resolve().then(function () {
       return fetch('/api/' + path, {
-        method: method, credentials: 'same-origin', cache: 'no-store',
+        method: method, credentials: 'same-origin', cache: cacheMode || 'no-store',
         headers: headers, body: body, signal: abort ? abort.signal : undefined,
       });
     }).then(function (res) {
@@ -7787,7 +7834,7 @@
       if (!ex || typeof ex !== 'object') return;
       var cnt = Array.isArray(ex.work) ? ex.work.length : 0;
       validSets += cnt;
-      if (cnt > 0 && ex.name) itemsForGroups.push({ name: ex.name, sets: cnt });
+      if (cnt > 0 && ex.name) itemsForGroups.push({ name: ex.name, sets: cnt, group: cardGroup(ex.name) });
     });
     var groups = [];
     if (S.catalog && C && typeof C.muscleEntries === 'function') {
@@ -7828,6 +7875,8 @@
       showForm: showForm,
       say: say,
       openShareCard: openShareCard,
+      loadExerciseLibrary: loadExerciseLibrary,
+      getExerciseLibrary: knownExerciseLibrary,
       reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
       invalidateNutritionCatalog: invalidateNutritionCatalog,
     })
@@ -8372,6 +8421,7 @@
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+    exerciseLib = { owner: '', list: null, pending: null };
     detachSheetDrag();
     motion('clearToasts');
     // Discard all DOM and in-memory UI belonging to the old account.

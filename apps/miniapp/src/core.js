@@ -423,6 +423,60 @@
     return typeof x === 'string' ? x.trim() : '';
   }
 
+  /* exercise picker ---------------------------------------------------------------------------- */
+
+  var EQUIPMENT_LABELS = {
+    barra: 'Barra', halter: 'Halter', maquina: 'Máquina', polia: 'Polia', smith: 'Smith',
+    peso_corporal: 'Peso corporal', kettlebell: 'Kettlebell', elastico: 'Elástico', anilha: 'Anilha',
+  };
+
+  /** GET /api/exercises/catalog → [{name, group, equipment, aliases}]; malformed rows are dropped. */
+  function exerciseLibrary(raw) {
+    return (raw && Array.isArray(raw.exercises) ? raw.exercises : []).filter(function (r) {
+      return r && typeof r === 'object' && str(r.name);
+    }).map(function (r) {
+      return { name: str(r.name), group: str(r.group), equipment: str(r.equipment), aliases: strList(r.aliases) };
+    });
+  }
+
+  /**
+   * Options of "Adicionar exercício": the exercises already at hand (`base`, whose spelling and
+   * group win) enriched by the full `library`, then the rest of the library. Without a library
+   * (offline, Telegram) it is just `base`.
+   */
+  function pickerOptions(base, library) {
+    var full = Object.create(null);
+    (library || []).forEach(function (e) { full[fold(e.name)] = e; });
+    var seen = Object.create(null);
+    var out = [];
+    var add = function (e) {
+      var key = fold(e.name);
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      var known = full[key] || {};
+      out.push({
+        name: e.name,
+        group: e.group || e.muscleGroup || known.group || '',
+        equipment: known.equipment || '',
+        aliases: known.aliases || [],
+      });
+    };
+    (base || []).forEach(add);
+    (library || []).forEach(add);
+    return out;
+  }
+
+  function searchExercises(query, list, limit) {
+    return search(query, list, limit, function (e) { return e.name + ' ' + e.group; },
+      { aliases: function (e) { return e.aliases; } });
+  }
+
+  /** "Peito · Barra": the muscle group and the equipment, when known. */
+  function exerciseMeta(e) {
+    var equipment = Object.prototype.hasOwnProperty.call(EQUIPMENT_LABELS, e.equipment) ? EQUIPMENT_LABELS[e.equipment] : '';
+    return [e.group, equipment].filter(Boolean).join(' · ');
+  }
+
   /**
    * Entries for the body map ([{group, sets}]): `items` ([{name, sets}]) resolved to the group the
    * catalogue gives each exercise, after the last 7 days' sets when `withWeek`. An exercise
@@ -433,7 +487,8 @@
     (items || []).forEach(function (it) {
       if (!it || !(it.sets > 0)) return;
       var hit = catalog.ex.filter(function (e) { return sameName(e.name, it.name); })[0];
-      if (hit && hit.group) out.push({ group: hit.group, sets: it.sets });
+      var group = (hit && hit.group) || it.group;
+      if (group) out.push({ group: group, sets: it.sets });
     });
     return out;
   }
@@ -954,7 +1009,8 @@
       if (cardIsEmpty(card)) return;
       var e = [];
       var label = card.name || 'Exercício';
-      if (names.indexOf(card.name) < 0) e.push({ path: 'name', message: 'não está no catálogo de exercícios' });
+      // `library`: picked from the full exercise catalog, which the page's list does not carry.
+      if (names.indexOf(card.name) < 0 && card.library !== true) e.push({ path: 'name', message: 'não está no catálogo de exercícios' });
       if (seen.some(function (s) { return sameName(s, card.name); })) e.push({ path: 'name', message: 'repetido; junte as séries num só card' });
       seen.push(card.name);
       var ex = { name: card.name, work: [] };
@@ -2184,6 +2240,10 @@
     nutritionText: nutritionText,
     loadFoodTable: loadFoodTable,
     muscleEntries: muscleEntries,
+    exerciseLibrary: exerciseLibrary,
+    pickerOptions: pickerOptions,
+    searchExercises: searchExercises,
+    exerciseMeta: exerciseMeta,
     parseHash: parseHash,
     parseLastWork: parseLastWork,
     describeSet: describeSet,

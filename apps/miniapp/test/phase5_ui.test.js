@@ -1077,3 +1077,76 @@ test('10. Custom food mutation followed by 503 on nutrition catalog shows warnin
   assert.equal(p.doc.getElementById('p5-retry-nutrition-reload'), null, 'warning cleared after reload succeeds');
   assert.match(p.view.textContent, /Catálogo de alimentos atualizado!/);
 });
+
+/* full exercise catalog in "Adicionar exercício" ---------------------------------------------- */
+
+const LIBRARY_BODY = {
+  exercises: [
+    { id: 7, name: 'Puxada Alta Pronada', group: 'Costas', equipment: 'polia', aliases: ['puxador'] },
+  ],
+};
+
+function pickerFetch(library) {
+  return async (url) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'breno', catalog: baseCatalog() });
+    if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+    if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+    if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'breno', catalog: baseCatalog() });
+    if (url === '/api/plan') {
+      return jsonRes(200, {
+        plan: { id: 1, name: 'Ficha', sessions: [{ name: 'A', exercises: [] }] },
+        exercisesCatalog: [{ id: 1, name: 'Remada curvada', muscleGroup: 'Costas', custom: false }],
+        muscleGroups: ['Costas'],
+      });
+    }
+    if (url === '/api/exercises/catalog') return library();
+    throw new Error('unexpected ' + url);
+  };
+}
+
+const typeSearch = (root, value) => root.querySelectorAll('input')
+  .find((i) => i.getAttribute('type') === 'search').input(value);
+
+test('plan editor picker searches the full catalog by alias and shows group and equipment', async () => {
+  const p = await bootPhase5({ fetch: pickerFetch(() => jsonRes(200, LIBRARY_BODY)) });
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  findBtn(p.view, '+ Adicionar exercício').click();
+  await flush();
+  typeSearch(p.view, 'PUXADÓR');
+  const item = findBtn(p.view, 'Puxada Alta PronadaCostas · Polia');
+  assert.ok(item, 'alias hit renders name and "group · equipment"');
+  const call = p.calls.find((c) => c.url === '/api/exercises/catalog');
+  assert.equal(call.headers['X-Shape-Account'], 'breno');
+  item.click();
+  assert.match(p.view.textContent, /Puxada Alta Pronada/);
+});
+
+test('plan editor picker keeps the local exercises when the catalog cannot be fetched', async () => {
+  const p = await bootPhase5({ fetch: pickerFetch(() => { throw new Error('offline'); }) });
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  findBtn(p.view, '+ Adicionar exercício').click();
+  await flush();
+  assert.ok(findBtn(p.view, 'Remada curvadaCostas'));
+});
+
+test('workout picker adds an exercise found by alias in the full catalog', async () => {
+  const p = await bootPhase5({ fetch: pickerFetch(() => jsonRes(200, LIBRARY_BODY)) });
+  findBtn(p.view, 'Adicionar exercício').click();
+  await flush();
+  const sheet = p.doc.getElementById('sheet');
+  typeSearch(sheet, 'puxador');
+  const item = sheet.querySelectorAll('.result')[0];
+  assert.equal(item.textContent, 'Puxada Alta PronadaCostas · Polia');
+  item.click();
+  assert.match(p.view.textContent, /Puxada Alta Pronada/);
+});
+
+test('Telegram picker never asks for the full catalog', async () => {
+  const tg = await boot();
+  const add = tg.doc.querySelectorAll('button').find((b) => b.textContent.trim() === 'Adicionar exercício');
+  add.click();
+  await flush();
+  assert.ok(tg.doc.getElementById('sheet').querySelectorAll('.result').length > 0);
+});

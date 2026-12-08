@@ -13,7 +13,7 @@ import sqlite3
 import time
 import unicodedata
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -32,14 +32,17 @@ from agent.storage.auth import (
     validate_slug,
     verify_secret,
 )
+from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
 LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
+SECONDARY_SET_WEIGHT = 0.5  # a secondary muscle counts half a set on the weekly map
+CATALOG_EXERCISES_MAX = 80  # `ex` of the page's catalog travels inside the Telegram URL
 
 BETA_INVITE_PREFIX = "SHAPE-"
 BETA_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -871,6 +874,95 @@ def _seed_shape_br(db: sqlite3.Connection) -> None:
     )
 
 
+@cache
+def _load_exercise_catalog() -> tuple[dict[str, Any], ...]:
+    raw = json.loads(files("agent").joinpath("data/exercises.shape-br.json").read_text("utf-8"))
+    return tuple(raw["exercises"])
+
+
+def _split_list(value: str | None) -> list[str]:
+    return [item for item in (value or "").split("|") if item]
+
+
+def _seed_exercise_catalog(db: sqlite3.Connection) -> None:
+    """Idempotent upsert of the Shape BR exercises, by slug.
+
+    A global row that already has the same name (sheet import) is only completed: it keeps its id,
+    name and muscle group, because history and PRs are grouped by the name."""
+    rows = db.execute(
+        "SELECT id, slug, name_norm, muscle_group, aliases, muscle_secondary, equipment "
+        "FROM exercises_catalog WHERE user_id IS NULL"
+    ).fetchall()
+    by_slug = {r["slug"]: r for r in rows if r["slug"]}
+    by_norm = {r["name_norm"]: r for r in rows}
+    for item in _load_exercise_catalog():
+        norm = exercise_norm(item["name"])
+        aliases = "|".join(dict.fromkeys(exercise_norm(a) for a in item["aliasesPt"] + item["aliasesEn"]))
+        row = by_slug.get(item["slug"]) or by_norm.get(norm)
+        if row is None:
+            db.execute(
+                """
+                INSERT INTO exercises_catalog
+                    (user_id, name, name_norm, muscle_group, slug, aliases, muscle_secondary,
+                     equipment, source)
+                VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, 'shape')
+                """,
+                (
+                    item["name"],
+                    norm,
+                    item["group"],
+                    item["slug"],
+                    aliases,
+                    "|".join(item["secondary"]),
+                    item["equipment"],
+                ),
+            )
+            continue
+        group = row["muscle_group"] or item["group"]
+        primary = normalize_muscle_group(group) or group
+        secondary = "|".join(m for m in item["secondary"] if m != primary)
+        values = (item["slug"], group, aliases, secondary, item["equipment"])
+        current = tuple(
+            row[col] for col in ("slug", "muscle_group", "aliases", "muscle_secondary", "equipment")
+        )
+        if values != current:
+            db.execute(
+                "UPDATE exercises_catalog SET slug = ?, muscle_group = ?, aliases = ?, "
+                "muscle_secondary = ?, equipment = ? WHERE id = ?",
+                (*values, row["id"]),
+            )
+
+
+def _exercise_library(db: sqlite3.Connection, user_id: str) -> dict[str, dict[str, Any]]:
+    """Globals plus the user's own exercises by name_norm. A custom row wins over the global one of
+    the same name and inherits what it leaves empty (slug, secondary muscles, equipment, aliases)."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in db.execute(
+        """
+        SELECT id, user_id, slug, name, name_norm, muscle_group, aliases, muscle_secondary, equipment
+        FROM exercises_catalog
+        WHERE user_id IS NULL OR user_id = ?
+        ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
+        """,
+        (user_id,),
+    ).fetchall():
+        base = out.get(r["name_norm"])
+        group = r["muscle_group"] or (base["group"] if base else "")
+        secondary = _split_list(r["muscle_secondary"]) or (base["secondary"] if base else [])
+        primary = normalize_muscle_group(group) or group
+        out[r["name_norm"]] = {
+            "id": int(r["id"]),
+            "ids": (int(r["id"]), *(base["ids"] if base else ())),
+            "slug": r["slug"] or (base["slug"] if base else None),
+            "name": r["name"],
+            "group": group,
+            "secondary": [m for m in secondary if m != primary],
+            "equipment": r["equipment"] or (base["equipment"] if base else ""),
+            "aliases": _split_list(r["aliases"]) or (base["aliases"] if base else []),
+        }
+    return out
+
+
 def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     if override is not None:
         return override
@@ -1078,6 +1170,36 @@ class SqliteShapeStore:
                 ):
                     if col not in ml_cols:
                         db.execute(f"ALTER TABLE meal_logs ADD COLUMN {ddl}")
+            if version < 7:
+                # Exercise catalog extras and the user's own name mappings.
+                ex_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(exercises_catalog)").fetchall()
+                }
+                for col, ddl in (
+                    ("slug", "slug TEXT"),
+                    ("aliases", "aliases TEXT NOT NULL DEFAULT ''"),
+                    ("muscle_secondary", "muscle_secondary TEXT NOT NULL DEFAULT ''"),
+                    ("equipment", "equipment TEXT NOT NULL DEFAULT ''"),
+                    ("source", "source TEXT NOT NULL DEFAULT 'legacy'"),
+                ):
+                    if col not in ex_cols:
+                        db.execute(f"ALTER TABLE exercises_catalog ADD COLUMN {ddl}")
+                db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_exercises_global_slug "
+                    "ON exercises_catalog(slug) WHERE user_id IS NULL AND slug IS NOT NULL"
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_exercise_aliases (
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        alias_norm TEXT NOT NULL,
+                        exercise_id INTEGER NOT NULL
+                            REFERENCES exercises_catalog(id) ON DELETE CASCADE,
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (user_id, alias_norm)
+                    )
+                    """
+                )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -1092,6 +1214,7 @@ class SqliteShapeStore:
                     taco_rows,
                 )
             _seed_shape_br(db)
+            _seed_exercise_catalog(db)
         with suppress(OSError):
             os.chmod(self.path, 0o600)
 
@@ -1857,7 +1980,7 @@ class SqliteShapeStore:
             ex_map: dict[str, tuple[str, str]] = {}
             cat_ex_rows = db.execute(
                 """
-                SELECT name, name_norm, muscle_group, user_id
+                SELECT name, name_norm, muscle_group, user_id, source
                 FROM exercises_catalog
                 WHERE user_id IS NULL OR user_id = ?
                 ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
@@ -1872,7 +1995,34 @@ class SqliteShapeStore:
                     ex_map[norm] = (r["exercise_name"], r["muscle_group"] or "")
                 elif not ex_map[norm][1] and r["muscle_group"]:
                     ex_map[norm] = (ex_map[norm][0], r["muscle_group"])
-            exercises_list = [{"name": name, "group": grp} for name, grp in ex_map.values()]
+            # The page's list travels inside a Telegram URL: the packaged catalog only enters it
+            # through the plan or the history (the full list has its own endpoint).
+            history_norms = [
+                r["exercise_norm"]
+                for r in db.execute(
+                    """
+                    SELECT we.exercise_norm
+                    FROM workout_exercises we
+                    JOIN workout_logs wl ON wl.id = we.workout_log_id
+                    WHERE wl.user_id = ? AND wl.undone_at IS NULL
+                    GROUP BY we.exercise_norm
+                    ORDER BY MAX(wl.workout_date) DESC, MAX(wl.id) DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+            wanted = dict.fromkeys(
+                [
+                    *(exercise_norm(r["exercise_name"]) for r in plan_rows_raw),
+                    *(r["name_norm"] for r in cat_ex_rows if r["user_id"] is not None),
+                    *history_norms,
+                    *(r["name_norm"] for r in cat_ex_rows if r["source"] != "shape"),
+                ]
+            )
+            listed = set([n for n in wanted if n in ex_map][:CATALOG_EXERCISES_MAX])
+            exercises_list = [
+                {"name": name, "group": grp} for key, (name, grp) in ex_map.items() if key in listed
+            ]
 
             # nextSession from latest concluded workout
             next_session: str | None = None
@@ -1929,7 +2079,8 @@ class SqliteShapeStore:
                 """,
                 (user_id, recent_start, today_str),
             ).fetchall()
-            group_sets: dict[str, int] = {}
+            library = _exercise_library(db, user_id)
+            group_sets: dict[str, float] = {}
             for r in recent_rows:
                 sets = int(r["work_sets_count"] or 0)
                 if sets <= 0:
@@ -1941,8 +2092,12 @@ class SqliteShapeStore:
                 )
                 if grp:
                     group_sets[grp] = group_sets.get(grp, 0) + sets
+                known = library.get(r["exercise_norm"])
+                for other in known["secondary"] if known else ():
+                    if other != (normalize_muscle_group(grp) or grp):
+                        group_sets[other] = group_sets.get(other, 0) + sets * SECONDARY_SET_WEIGHT
             recent_groups = [
-                {"group": grp, "sets": sets}
+                {"group": grp, "sets": int(sets) if sets == int(sets) else sets}
                 for grp, sets in sorted(group_sets.items(), key=lambda kv: (-kv[1], kv[0]))
             ]
 
@@ -3157,11 +3312,12 @@ class SqliteShapeStore:
                 )
             plan_obj = {"id": pid, "name": plan_row["name"], "sessions": sessions_out}
 
+        # The packaged rows stay out: this list also feeds the voice prompt and the MCP tool.
         cat_rows = db.execute(
             """
             SELECT id, user_id, name, name_norm, muscle_group
             FROM exercises_catalog
-            WHERE user_id IS NULL OR user_id = ?
+            WHERE (user_id IS NULL AND source != 'shape') OR user_id = ?
             ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
             """,
             (user_id,),
@@ -3311,8 +3467,9 @@ class SqliteShapeStore:
                     if ex_norm not in global_norms:
                         db.execute(
                             """
-                            INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group)
-                            VALUES (?, ?, ?, ?)
+                            INSERT INTO exercises_catalog
+                                (user_id, name, name_norm, muscle_group, source)
+                            VALUES (?, ?, ?, ?, 'user')
                             ON CONFLICT(user_id, name_norm) DO UPDATE SET
                                 muscle_group = CASE
                                     WHEN exercises_catalog.muscle_group = '' THEN excluded.muscle_group
@@ -3342,47 +3499,134 @@ class SqliteShapeStore:
             return ProfileWriteReceipt(status="saved", body=body, replayed=False)
 
     def create_custom_exercise(
-        self, user_id: str, name: str, muscle_group: str
+        self,
+        user_id: str,
+        name: str,
+        muscle_group: str,
+        *,
+        equipment: str | None = None,
+        secondary: list[str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         clean_name = name.strip()
         norm = exercise_norm(clean_name)
+
+        def public(row_id: int, row_name: str, group: str, equip: str, others: list[str]) -> dict[str, Any]:
+            obj: dict[str, Any] = {"id": row_id, "name": row_name, "muscleGroup": group, "custom": True}
+            if equip:
+                obj["equipment"] = equip
+            if others:
+                obj["secondary"] = others
+            return obj
+
         with self.connect(write=True) as db:
             existing = db.execute(
                 """
-                SELECT id, name, muscle_group FROM exercises_catalog
+                SELECT id, name, muscle_group, equipment, muscle_secondary FROM exercises_catalog
                 WHERE user_id = ? AND name_norm = ?
                 """,
                 (user_id, norm),
             ).fetchone()
             if existing is not None:
                 existing_grp = normalize_muscle_group(existing["muscle_group"]) or existing["muscle_group"]
-                if existing_grp == muscle_group:
+                others = _split_list(existing["muscle_secondary"])
+                if (
+                    existing_grp == muscle_group
+                    and (equipment is None or equipment == existing["equipment"])
+                    and (secondary is None or secondary == others)
+                ):
                     return (
                         "exists",
-                        {
-                            "id": int(existing["id"]),
-                            "name": existing["name"],
-                            "muscleGroup": existing["muscle_group"],
-                            "custom": True,
-                        },
+                        public(
+                            int(existing["id"]),
+                            existing["name"],
+                            existing["muscle_group"],
+                            existing["equipment"],
+                            others,
+                        ),
                     )
                 return ("conflict", {})
             cur = db.execute(
                 """
-                INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO exercises_catalog
+                    (user_id, name, name_norm, muscle_group, equipment, muscle_secondary, source)
+                VALUES (?, ?, ?, ?, ?, ?, 'user')
                 """,
-                (user_id, clean_name, norm, muscle_group),
+                (user_id, clean_name, norm, muscle_group, equipment or "", "|".join(secondary or [])),
             )
             return (
                 "created",
-                {
-                    "id": int(cur.lastrowid or 0),
-                    "name": clean_name,
-                    "muscleGroup": muscle_group,
-                    "custom": True,
-                },
+                public(int(cur.lastrowid or 0), clean_name, muscle_group, equipment or "", secondary or []),
             )
+
+    def exercise_library(self, user_id: str) -> list[dict[str, Any]]:
+        """Every exercise the user can pick: the global catalog plus their own."""
+        with self.connect() as db:
+            library = _exercise_library(db, user_id)
+        keys = ("id", "slug", "name", "group", "secondary", "equipment", "aliases")
+        return [{key: item[key] for key in keys} for item in library.values()]
+
+    def exercise_matcher(self, user_id: str) -> Callable[[str], ExerciseMatch]:
+        """Load the user's names once and return a matcher for them (section 2.4 of the spec)."""
+        with self.connect() as db:
+            library = _exercise_library(db, user_id)
+            entries = [
+                ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
+                for norm, item in library.items()
+            ]
+            # Names the user already trains with count as canonical, so history is never split.
+            known = set(library)
+            for r in db.execute(
+                """
+                SELECT pe.exercise_name AS name
+                FROM plan_exercises pe
+                JOIN training_plans tp ON tp.id = pe.plan_id
+                WHERE tp.user_id = ? AND tp.is_active = 1
+                UNION ALL
+                SELECT we.exercise_name AS name
+                FROM workout_exercises we
+                JOIN workout_logs wl ON wl.id = we.workout_log_id
+                WHERE wl.user_id = ? AND wl.undone_at IS NULL
+                """,
+                (user_id, user_id),
+            ).fetchall():
+                norm = exercise_norm(r["name"])
+                if norm not in known:
+                    known.add(norm)
+                    entries.append(ExerciseEntry(r["name"], norm))
+            user_aliases = {
+                r["alias_norm"]: int(r["exercise_id"])
+                for r in db.execute(
+                    "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+            }
+        return lambda raw: match_name(exercise_norm(raw), entries, user_aliases)
+
+    def match_exercise(self, user_id: str, raw: str) -> ExerciseMatch:
+        return self.exercise_matcher(user_id)(raw)
+
+    def set_user_exercise_alias(
+        self, user_id: str, raw: str, exercise_id: int, *, now: int | None = None
+    ) -> bool:
+        """Remember that `raw` means this exercise for this user. False when the name is empty or the
+        exercise is neither global nor theirs."""
+        alias = exercise_norm(raw)
+        with self.connect(write=True) as db:
+            visible = db.execute(
+                "SELECT 1 FROM exercises_catalog WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
+                (exercise_id, user_id),
+            ).fetchone()
+            if not alias or visible is None:
+                return False
+            db.execute(
+                """
+                INSERT INTO user_exercise_aliases (user_id, alias_norm, exercise_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, alias_norm) DO UPDATE SET exercise_id = excluded.exercise_id
+                """,
+                (user_id, alias, exercise_id, int(time.time()) if now is None else now),
+            )
+        return True
 
     def get_progress(
         self,
@@ -4850,7 +5094,17 @@ class SqliteShapeStore:
             exercises = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT name, muscle_group FROM exercises_catalog WHERE user_id = ? ORDER BY id ASC",
+                    "SELECT name, muscle_group, muscle_secondary, equipment FROM exercises_catalog "
+                    "WHERE user_id = ? ORDER BY id ASC",
+                    (user_id,),
+                ).fetchall()
+            ]
+            exercise_aliases = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT a.alias_norm, e.name AS exercise, a.created_at FROM user_exercise_aliases a "
+                    "JOIN exercises_catalog e ON e.id = a.exercise_id "
+                    "WHERE a.user_id = ? ORDER BY a.alias_norm ASC",
                     (user_id,),
                 ).fetchall()
             ]
@@ -5020,6 +5274,7 @@ class SqliteShapeStore:
                 "objectives": objectives,
                 "goals": goals,
                 "exercises": exercises,
+                "exercise_aliases": exercise_aliases,
                 "training_plans": plans,
                 "workouts": workouts,
                 "user_foods": user_foods,

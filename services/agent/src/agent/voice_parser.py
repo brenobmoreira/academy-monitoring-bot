@@ -147,6 +147,8 @@ class _Store(Protocol):
 
     def connect(self, *, write: bool = False) -> Any: ...
 
+
+class _WorkoutStore(_Store, Protocol):
     def exercise_matcher(self, user_id: str) -> Callable[[str], ExerciseMatch]: ...
 
 
@@ -205,7 +207,7 @@ class FoodContext:
         return None
 
 
-def load_workout_context(store: _Store, user_id: str, text: str) -> WorkoutContext:
+def load_workout_context(store: _WorkoutStore, user_id: str, text: str) -> WorkoutContext:
     """The active plan's sessions and exercises plus the most relevant catalog names (<= 80)."""
     snapshot = store.get_plan(user_id)
     plan = snapshot.get("plan") or {}

@@ -217,14 +217,31 @@
   }
   syncForm({ intro: true });
 
+  function syncCoachHeight() {
+    var rootStyle = document.documentElement && document.documentElement.style;
+    if (!els.coach || !rootStyle) return;
+    var h = Math.ceil(els.coach.offsetHeight || 0);
+    if (h > 60) {
+      if (typeof rootStyle.setProperty === 'function') rootStyle.setProperty('--coach-h', h + 'px');
+    } else if (typeof rootStyle.removeProperty === 'function') {
+      rootStyle.removeProperty('--coach-h');
+    }
+  }
+  if (typeof ResizeObserver === 'function' && els.coach) {
+    try {
+      new ResizeObserver(syncCoachHeight).observe(els.coach);
+    } catch (e) { /* ignore unsupported observer */ }
+  }
+
   function say(mood, text) {
-    if (!Avatar) { if (text) els.say.textContent = text; return; }
+    if (!Avatar) { if (text) els.say.textContent = text; syncCoachHeight(); return; }
     var wasDozing = Avatar.dozing && Avatar.dozing();
     if (Avatar.setDozing) Avatar.setDozing(false);
     if (wasDozing) syncForm();
     Avatar.setMood(mood);
     Avatar.say(text);
     els.say.scrollTop = 0;
+    syncCoachHeight();
   }
 
   var tipTap = 0, tipKey = '', focusedCard = null, gazeTarget = null, idleTimer = null;
@@ -354,7 +371,7 @@
       return els.view.querySelectorAll('.plate-item')[error.item] || els.view;
     } else if (path === 'date') return els.dates;
     else if (path === 'session') return els.view.querySelector('.chip-row');
-    else if (path === 'meal') return els.view.querySelector('.chip-wrap');
+    else if (path === 'meal') return els.view.querySelector('.chip-row, .chip-wrap');
     if (composerOnly) container = els.view.querySelector('.panel') || els.view;
     var fields = container.querySelectorAll('input');
     var texts = container.querySelectorAll('textarea');
@@ -1202,8 +1219,11 @@
     else if (els.tabBar) els.tabBar.setAttribute('data-cols', '2');
     var current = S.view === 'workout' ? S.workout.date : S.food.date;
     els.dates.replaceChildren.apply(els.dates, S.dates.map(function (d) {
+      var shortDt = C.shortDate(d.key);
+      var fullLabel = d.label + ', ' + C.weekday(d.key) + ' ' + shortDt;
       return h('button', {
         type: 'button', role: 'radio', class: 'date-chip', 'aria-checked': String(d.key === current),
+        'aria-label': fullLabel,
         onclick: function () {
           if (isVoiceActive()) return;
           if (S.view === 'workout') {
@@ -1216,7 +1236,7 @@
           motion('settle', els.view);
           changed(true);
         },
-      }, d.label, h('small', { text: C.weekday(d.key) + ' ' + C.shortDate(d.key) }));
+      }, d.label + ' · ', h('small', { text: shortDt }));
     }));
     if (isVoiceActive()) setFormLocked(true);
   }
@@ -2744,7 +2764,7 @@
       : null;
     var balanceBox = h('section', { id: 'daily-balance', class: 'balance-card', 'aria-label': 'Saldo do dia e hidratação' });
 
-    var meals = h('div', { class: 'chip-wrap', role: 'radiogroup', 'aria-label': 'Refeição' }, S.catalog.meals.map(function (m) {
+    var meals = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Refeição' }, S.catalog.meals.map(function (m) {
       return h('button', {
         type: 'button', role: 'radio', class: 'chip', 'aria-checked': String(m === f.meal), text: m,
         onclick: function () { f.meal = m; haptic('select'); renderFood(); changed(true); },
@@ -7382,6 +7402,11 @@
     renderSessionControls();
     syncVoiceDock();
     syncForm();
+    if (screenName === 'progress') {
+      say('idle', 'Seu histórico, constância e recordes.');
+    } else if (screenName === 'leagues') {
+      say('idle', 'Suas ligas mensais por disciplina e PRs.');
+    }
     window.scrollTo(0, 0);
   }
 

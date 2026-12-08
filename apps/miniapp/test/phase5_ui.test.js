@@ -680,7 +680,6 @@ test('5. Account isolation & XSS: logout clears Phase 5 state and HTML payloads 
   assert.ok(p.view.textContent.includes(xss));
 
   // Check XSS on custom foods too
-  findBtn(p.view, 'Voltar').click();
   p.doc.getElementById('tab-food').click();
   await flush();
   p.doc.getElementById('btn-custom-foods').click();
@@ -703,7 +702,7 @@ test('5. Account isolation & XSS: logout clears Phase 5 state and HTML payloads 
   await flush();
   assert.equal(p.doc.getElementById('checkin-weight').value, '', 'old account checkin draft wiped on logout');
 
-  findBtn(p.view, 'Voltar').click();
+  p.doc.getElementById('tab-workout').click();
   p.doc.getElementById('btn-edit-plan').click();
   await flush();
   assert.equal(p.view.querySelectorAll('.p5-session-card').length, 0, 'new account has clean empty plan state');
@@ -763,8 +762,7 @@ test('6. Delayed 401 and 409 account errors from account A never lock or disturb
   assert.ok(resolveCheckinA, 'check-in POST from A is in flight');
 
   // Account A also opens Plan Editor and starts a PUT /api/plan that stays in flight
-  p.doc.getElementById('btn-edit-plan')?.click();
-  findBtn(p.view, 'Voltar').click();
+  p.doc.getElementById('tab-workout').click();
   p.doc.getElementById('btn-edit-plan').click();
   await flush();
   p.doc.getElementById('p5-save-plan').click();

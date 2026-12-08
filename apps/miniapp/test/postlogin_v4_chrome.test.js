@@ -628,3 +628,46 @@ test('V4 Offline badge: shows compact offline pill in header when running on cac
   assert.equal(pill.textContent, 'Offline');
   assert.match(doc.querySelector('.standalone-connection').textContent, /offline/i);
 });
+
+test('V4.1 Polish: slim #dates microcopy, press feedback, iOS translucency, meal chip-row and contextual Shaping copy in progress/leagues', async () => {
+  // 1. CSS contracts
+  assert.match(CSS, /\.dates\s*\{[^}]*display:\s*inline-flex;[^}]*background:\s*transparent;/);
+  assert.match(CSS, /\.dock-row > button:active/);
+  assert.match(CSS, /\.water-chip:active/);
+  assert.match(CSS, /\.water-send:active/);
+  assert.match(CSS, /\.account-menu-item:active/);
+  assert.match(CSS, /@supports\s*\(backdrop-filter:\s*blur\(16px\)\)\s*\{[\s\S]*?\.coach,\s*\.dock/);
+  assert.match(CSS, /@media\s*\(min-resolution:\s*2dppx\)\s*\{[\s\S]*?border-bottom:\s*0\.5px solid var\(--line-strong\)/);
+  assert.match(CSS, /\.water-chip\s*\{[^}]*border-radius:\s*999px;/);
+  assert.match(CSS, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.dock-row > button:active[\s\S]*?transform:\s*none;/);
+
+  // 2. Runtime: #dates microcopy (Hoje · DD/MM, Ontem · DD/MM, full weekday in aria-label)
+  const { doc, flush } = bootStandaloneV4();
+  await flush();
+
+  const dateChips = doc.getElementById('dates').querySelectorAll('.date-chip');
+  assert.equal(dateChips.length, 2);
+  assert.match(dateChips[0].textContent, /^Hoje · \d{2}\/\d{2}$/);
+  assert.match(dateChips[1].textContent, /^Ontem · \d{2}\/\d{2}$/);
+  assert.match(dateChips[0].getAttribute('aria-label') || '', /^Hoje, \S+ \d{2}\/\d{2}$/);
+  assert.match(dateChips[1].getAttribute('aria-label') || '', /^Ontem, \S+ \d{2}\/\d{2}$/);
+
+  // 3. Food tab uses horizontal .chip-row for meal chips
+  doc.getElementById('tab-food').click();
+  await flush();
+  const mealGroup = doc.getElementById('view').querySelector('[role="radiogroup"][aria-label="Refeição"]');
+  assert.ok(mealGroup && mealGroup.classList.contains('chip-row'), 'meal chips must use single-line .chip-row');
+
+  // 4. Progress & Leagues: #dates hidden, contextual Shaping copy, redundant Voltar hidden with bottom tab bar
+  doc.getElementById('btn-progress').click();
+  await flush();
+  assert.equal(doc.getElementById('dates').hidden, true);
+  assert.match(doc.getElementById('say').textContent, /constância|histórico/i);
+  assert.equal(doc.getElementById('view').querySelector('.p5-back-btn'), null, 'Voltar hidden on Progress when bottom tab bar is visible');
+
+  doc.getElementById('btn-leagues').click();
+  await flush();
+  assert.equal(doc.getElementById('dates').hidden, true);
+  assert.match(doc.getElementById('say').textContent, /ligas/i);
+  assert.equal(doc.getElementById('view').querySelector('.p6-back-btn'), null, 'Voltar hidden on Leagues hub when bottom tab bar is visible');
+});

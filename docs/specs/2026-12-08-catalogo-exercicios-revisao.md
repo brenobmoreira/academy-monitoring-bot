@@ -1,6 +1,6 @@
 # Catálogo de exercícios — folha de revisão (Luan + Breno)
 
-Data: 08/12/2026 · Fonte editável: `services/agent/src/agent/data/exercises.shape-br.csv` · 283 exercícios.
+Data: 08/12/2026 · Fonte editável: `services/agent/src/agent/data/exercises.shape-br.csv` · 284 exercícios.
 Spec: `docs/specs/2026-12-08-bloco2-exercicios-hevy-progressao.md` (PR 2A, só a parte de dados).
 
 ## Como revisar
@@ -26,20 +26,24 @@ Para corrigir: marquem nesta folha ou digam "trocar X por Y"; eu edito o CSV e r
 - Equipamento: `barra` (inclui barra W e barra hexagonal), `halter`, `maquina`, `polia`, `smith`, `peso_corporal`, `kettlebell`, `elastico`, `anilha`, `outro` (TRX, roda abdominal, bola suíça, trenó, hand grip, cinto de carga).
 - Referência: free-exercise-db (licença **The Unlicense**, domínio público, commit `1932bd8`), só para nome em inglês e músculos. wger e listas do Hevy/Strong/FitFolio **não** foram usados.
 
-## Entradas em que tenho menos certeza (revisar primeiro)
+## Entradas em que tínhamos menos certeza
 
-1. **Levantamento Terra** — primário Posteriores (a referência diz Lombar). Alternativa: Lombar ou Glúteos.
-2. **Levantamento Terra Sumô** — primário Glúteos (referência: Posteriores).
-3. **Levantamento Terra Barra Hexagonal** — primário Quadríceps; pode ser Glúteos.
-4. **Agachamento Sumô** — primário Glúteos, secundário Adutores; muitos treinadores dizem "adutor".
-5. **Mergulho nas Paralelas** — primário Peito, e os apelidos `paralelas`, `dips`, `triceps dip` apontam para ele. Na prática muita gente faz para tríceps; se for o caso, troco o primário para Tríceps.
-6. **Remada Alta** (barra/polia/halter/smith) — primário Ombros (a referência diz Trapézio).
-7. **Rosca Inversa** (barra/polia/halter) — primário Antebraços (a referência diz Bíceps).
-8. **Abdominal Remador** — apelidos em inglês (`tuck up`, `seated tuck`) são aproximados; não há nome em inglês padrão.
-9. **Apelidos curtos e genéricos** que casam sozinhos (voz e importação): `pulley` → Tríceps Pulley Barra, `terra` → Levantamento Terra, `stiff` → Stiff Barra, `lateral` → Elevação Lateral Halter, `frontal` → Elevação Frontal Halter, `crucifixo` → Crucifixo Reto Halter, `remada baixa` → Remada Baixa Triângulo, `puxada alta` → Puxada Alta Pronada, `agachamento` → Agachamento Livre, `panturrilha` → Panturrilha em Pé, `prancha` → Abdominal Prancha, `swing`, `coice`, `testa`, `frances`, `martelo`, `scott`, `concentrada`. Vale confirmar se é isso que a pessoa quer dizer na maioria das vezes.
-10. **`bench press`, `squat`, `deadlift`, `leg press`, `lat pulldown`, `chest press`** (inglês sem equipamento) apontam para a versão mais comum (barra ou máquina). A versão com parêntese — por exemplo `bench press (dumbbell)` — aponta para a variante certa.
-11. **Elevação de Tibial**, **Prancha Copenhagen**, **Rosca Bayesiana**, **Agachamento Pêndulo**, **Muscle Up**, **Arranco**, **Power Clean**, **Thruster**, **Wall Ball** e **Empurrar Trenó** — existem, mas talvez sejam raros nas academias de vocês. Dá para tirar.
-12. **Hand Grip**, **Dead Bug**, **Face Pull**, **Pallof Press**, **JM Press**, **Push Press** — mantive o nome em inglês porque é assim que se fala; confirmar.
+Revisão online feita em 08/12/2026 (ExRx.net, estudos de EMG e convenção prática BR/Hevy). ✅ = confirmado como está; 🔧 = ajustado.
+
+1. ✅ **Levantamento Terra** — primário Posteriores (a referência diz Lombar). Mantido.
+2. 🔧 **Levantamento Terra Sumô** — primário Glúteos; secundários agora **Quadríceps, Adutores, Posteriores** (EMG de Escamilla et al.). Lombar saiu porque o limite é de 3 secundários.
+3. ✅ **Levantamento Terra Barra Hexagonal** — primário Quadríceps. Mantido.
+4. ✅ **Agachamento Sumô** — primário Glúteos, secundários Adutores e Quadríceps. Mantido.
+5. 🔧 **Mergulho nas Paralelas** — continua em Peito (tronco inclinado, `chest dip`). O apelido `triceps dip` saiu daqui e foi para a nova entrada **Paralelas Tríceps** (tronco reto; primário Tríceps, secundários Peito e Ombros), com `mergulho triceps`, `paralela reta`, `tricep dip` e `triceps dip (bodyweight)`. `paralelas`, `paralela`, `mergulho` e `dips` continuam apontando para a versão de peito.
+6. ✅ **Remada Alta** (barra/polia/halter/smith) — primário Ombros. Mantido.
+7. ✅ **Rosca Inversa** (barra/polia/halter) — primário Antebraços. Mantido.
+8. 🔧 **Abdominal Remador** — apelido em inglês `bent-knee v-up` adicionado, junto de `tuck up` e `seated tuck`.
+9. ✅ **Apelidos curtos e genéricos** que casam sozinhos (voz e importação): `pulley` → Tríceps Pulley Barra, `terra` → Levantamento Terra, `stiff` → Stiff Barra, `lateral` → Elevação Lateral Halter, `frontal` → Elevação Frontal Halter, `crucifixo` → Crucifixo Reto Halter, `remada baixa` → Remada Baixa Triângulo, `puxada alta` → Puxada Alta Pronada, `agachamento` → Agachamento Livre, `panturrilha` → Panturrilha em Pé, `prancha` → Abdominal Prancha, `swing`, `coice`, `testa`, `frances`, `martelo`, `scott`, `concentrada`. Mantidos.
+10. ✅ **`bench press`, `squat`, `deadlift`, `leg press`, `lat pulldown`, `chest press`** (inglês sem equipamento) apontam para a versão mais comum (barra ou máquina); a versão com parêntese — por exemplo `bench press (dumbbell)` — aponta para a variante certa. Mantido.
+11. ✅ **Elevação de Tibial**, **Prancha Copenhagen**, **Rosca Bayesiana**, **Agachamento Pêndulo**, **Muscle Up**, **Arranco**, **Power Clean**, **Thruster**, **Wall Ball** e **Empurrar Trenó** — mantidos no catálogo.
+12. ✅ **Hand Grip**, **Dead Bug**, **Face Pull**, **Pallof Press**, **JM Press**, **Push Press** — nome em inglês mantido.
+
+Ainda falta a revisão do Luan e do Breno antes do merge.
 
 ## Contagem por grupo
 
@@ -51,9 +55,9 @@ Para corrigir: marquem nesta folha ou digam "trocar X por Y"; eu edito o CSV e r
 | Ombros | 34 | Glúteos | 18 |
 | Trapézio | 5 | Adutores | 3 |
 | Bíceps | 25 | Panturrilhas | 9 |
-| Tríceps | 22 | Antebraços | 13 |
+| Tríceps | 23 | Antebraços | 13 |
 
-A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cada item a mais é mais revisão e mais chance de nome errado. Se faltar algo, é só pedir.
+A spec previa cerca de 350. Parei em 284 para não inventar variantes raras: cada item a mais é mais revisão e mais chance de nome errado. Se faltar algo, é só pedir.
 
 ## Lista completa por músculo primário
 
@@ -89,7 +93,7 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 - **Flexão Declinada** · flexao com pes elevados, flexao pes no banco · _decline push up, decline push-up_ · peso corporal · sec.: Ombros, Tríceps
 - **Flexão Ajoelhada** · flexao de joelhos, flexao com joelhos no chao · _knee push up, kneeling push up_ · peso corporal · sec.: Tríceps
 - **Flexão com Palmas** · flexao explosiva, flexao pliometrica · _clap push up, plyometric push up_ · peso corporal · sec.: Tríceps, Ombros
-- **Mergulho nas Paralelas** · paralelas, paralela, mergulho, mergulho paralelas · _dips, dip, chest dip, parallel bar dip, triceps dip_ · peso corporal · sec.: Tríceps, Ombros
+- **Mergulho nas Paralelas** · paralelas, paralela, mergulho, mergulho paralelas · _dips, dip, chest dip, parallel bar dip_ · peso corporal · sec.: Tríceps, Ombros
 - **Mergulho Assistido** · paralela no graviton, paralela assistida, mergulho no graviton · _assisted dip, assisted dip (machine)_ · máquina · sec.: Tríceps, Ombros
 - **Pullover Halter** · pullover, pull over, pullover com halter · _dumbbell pullover, pullover (dumbbell), straight arm dumbbell pullover_ · halter · sec.: Costas, Tríceps
 - **Supino Inclinado Halter Pegada Neutra** · supino inclinado neutro, supino inclinado martelo · _incline neutral grip dumbbell press, incline dumbbell press (neutral grip)_ · halter · sec.: Tríceps, Ombros
@@ -213,7 +217,7 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 - **Rosca Scott Polia** · scott na polia, scott no cabo · _cable preacher curl, preacher curl (cable)_ · polia
 - **Rosca Scott Martelo** · scott martelo, martelo no scott · _preacher hammer curl, hammer preacher curl_ · halter · sec.: Antebraços
 
-### Tríceps (22)
+### Tríceps (23)
 
 - ★ **Tríceps Pulley Corda** · triceps corda, triceps na corda, triceps pushdown corda, pulley corda · _rope pushdown, triceps rope pushdown, triceps pushdown (rope)_ · polia
 - **Tríceps Pulley Barra** · triceps pulley, pulley, triceps barra reta, triceps na barra, triceps polia · _triceps pushdown, cable pushdown, triceps pushdown (bar), tricep pushdown_ · polia
@@ -233,6 +237,7 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 - **Tríceps Máquina** · triceps articulado, extensao de triceps maquina, triceps na maquina · _triceps extension (machine), machine triceps extension_ · máquina
 - **Mergulho Máquina** · paralela maquina, paralela na maquina, mergulho sentado maquina · _seated dip machine, dip (machine), machine dip_ · máquina · sec.: Peito, Ombros
 - **Mergulho no Banco** · triceps banco, mergulho banco, triceps no banco, mergulho entre bancos · _bench dip, bench dips, triceps dip (bench)_ · peso corporal · sec.: Peito, Ombros
+- **Paralelas Tríceps** · mergulho triceps, paralela reta · _triceps dip, tricep dip, triceps dip (bodyweight)_ · peso corporal · sec.: Peito, Ombros
 - **Supino Pegada Fechada** · supino fechado, supino pegada fechada barra, supino fechado barra · _close grip bench press, close-grip bench press, bench press (close grip)_ · barra · sec.: Peito, Ombros
 - **Flexão Diamante** · flexao fechada, flexao triangulo, flexao para triceps · _diamond push up, close grip push up, diamond push-up_ · peso corporal · sec.: Peito, Ombros
 - **JM Press** · supino jm, jm press barra · _jm press (barbell), barbell jm press_ · barra · sec.: Peito
@@ -266,7 +271,7 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 - **Abdominal Declinado** · abdominal no banco declinado, abdominal rampa, abdominal na rampa · _decline crunch, decline sit up, decline sit-up_ · peso corporal
 - **Abdominal com Anilha** · abdominal com peso, abdominal supra com anilha · _weighted crunch, crunch (weighted)_ · anilha
 - **Abdominal Completo** · abdominal inteiro, abdominal ate sentar · _sit up, sit-up, situp, sit ups_ · peso corporal
-- **Abdominal Remador** · remador, abdominal remadinha, remador no solo · _tuck up, seated tuck, knee tuck sit up_ · peso corporal
+- **Abdominal Remador** · remador, abdominal remadinha, remador no solo · _tuck up, seated tuck, bent-knee v-up, knee tuck sit up_ · peso corporal
 - **Abdominal Canivete** · canivete, abdominal v, v up abdominal · _v up, v-up, jackknife sit up_ · peso corporal
 - **Abdominal Bicicleta** · bicicleta no solo, abdominal bicicletinha, bicicletinha · _bicycle crunch, bicycle crunches, air bike crunch_ · peso corporal
 - **Abdominal Oblíquo** · obliquo, abdominal lateral, abdominal obliquo cruzado, abdominal cruzado · _oblique crunch, oblique crunches, cross body crunch_ · peso corporal
@@ -345,7 +350,7 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 
 ### Glúteos (18)
 
-- **Levantamento Terra Sumô** · terra sumo, terra pegada sumo · _sumo deadlift, sumo deadlift (barbell), barbell sumo deadlift_ · barra · sec.: Adutores, Posteriores, Lombar
+- **Levantamento Terra Sumô** · terra sumo, terra pegada sumo · _sumo deadlift, sumo deadlift (barbell), barbell sumo deadlift_ · barra · sec.: Quadríceps, Adutores, Posteriores
 - ★ **Elevação Pélvica** · elevacao de quadril, elevacao pelvica com barra, pelvica, elevacao pelvica no banco · _hip thrust, barbell hip thrust, hip thrust (barbell)_ · barra · sec.: Posteriores
 - **Elevação Pélvica Máquina** · hip thrust maquina, elevacao pelvica na maquina, pelvica na maquina · _hip thrust (machine), machine hip thrust_ · máquina · sec.: Posteriores
 - **Elevação Pélvica Smith** · hip thrust no smith, pelvica no smith · _hip thrust (smith machine), smith machine hip thrust_ · smith · sec.: Posteriores

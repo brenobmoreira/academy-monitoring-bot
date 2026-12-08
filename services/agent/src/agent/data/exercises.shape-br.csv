@@ -29,7 +29,7 @@ flexao-inclinada,Flexão Inclinada,flexao com maos elevadas|flexao no banco,incl
 flexao-declinada,Flexão Declinada,flexao com pes elevados|flexao pes no banco,decline push up|decline push-up,Peito,Ombros|Tríceps,peso_corporal,Decline_Push-Up
 flexao-ajoelhada,Flexão Ajoelhada,flexao de joelhos|flexao com joelhos no chao,knee push up|kneeling push up,Peito,Tríceps,peso_corporal,
 flexao-com-palmas,Flexão com Palmas,flexao explosiva|flexao pliometrica,clap push up|plyometric push up,Peito,Tríceps|Ombros,peso_corporal,Plyo_Push-up
-mergulho-paralelas,Mergulho nas Paralelas,paralelas|paralela|mergulho|mergulho paralelas,dips|dip|chest dip|parallel bar dip|triceps dip,Peito,Tríceps|Ombros,peso_corporal,Dips_-_Chest_Version
+mergulho-paralelas,Mergulho nas Paralelas,paralelas|paralela|mergulho|mergulho paralelas,dips|dip|chest dip|parallel bar dip,Peito,Tríceps|Ombros,peso_corporal,Dips_-_Chest_Version
 mergulho-assistido,Mergulho Assistido,paralela no graviton|paralela assistida|mergulho no graviton,assisted dip|assisted dip (machine),Peito,Tríceps|Ombros,maquina,
 pullover-halter,Pullover Halter,pullover|pull over|pullover com halter,dumbbell pullover|pullover (dumbbell)|straight arm dumbbell pullover,Peito,Costas|Tríceps,halter,Straight-Arm_Dumbbell_Pullover
 puxada-alta-pronada,Puxada Alta Pronada,puxada frontal|puxador|pulley frente|puxada aberta|puxada alta|puxada pela frente,lat pulldown|pulldown|lat pulldown (cable)|wide grip lat pulldown,Costas,Bíceps|Ombros,polia,Wide-Grip_Lat_Pulldown
@@ -140,6 +140,7 @@ triceps-coice-polia,Tríceps Coice Polia,triceps coice na polia|coice triceps po
 triceps-maquina,Tríceps Máquina,triceps articulado|extensao de triceps maquina|triceps na maquina,triceps extension (machine)|machine triceps extension,Tríceps,,maquina,
 mergulho-maquina,Mergulho Máquina,paralela maquina|paralela na maquina|mergulho sentado maquina,seated dip machine|dip (machine)|machine dip,Tríceps,Peito|Ombros,maquina,
 mergulho-no-banco,Mergulho no Banco,triceps banco|mergulho banco|triceps no banco|mergulho entre bancos,bench dip|bench dips|triceps dip (bench),Tríceps,Peito|Ombros,peso_corporal,Bench_Dips
+paralelas-triceps,Paralelas Tríceps,mergulho triceps|paralela reta,triceps dip|tricep dip|triceps dip (bodyweight),Tríceps,Peito|Ombros,peso_corporal,Dips_-_Triceps_Version
 supino-pegada-fechada,Supino Pegada Fechada,supino fechado|supino pegada fechada barra|supino fechado barra,close grip bench press|close-grip bench press|bench press (close grip),Tríceps,Peito|Ombros,barra,Close-Grip_Barbell_Bench_Press
 flexao-diamante,Flexão Diamante,flexao fechada|flexao triangulo|flexao para triceps,diamond push up|close grip push up|diamond push-up,Tríceps,Peito|Ombros,peso_corporal,
 jm-press,JM Press,supino jm|jm press barra,jm press (barbell)|barbell jm press,Tríceps,Peito,barra,JM_Press
@@ -164,7 +165,7 @@ abdominal-maquina,Abdominal Máquina,abdominal na maquina|crunch maquina|abdomin
 abdominal-declinado,Abdominal Declinado,abdominal no banco declinado|abdominal rampa|abdominal na rampa,decline crunch|decline sit up|decline sit-up,Abdômen,,peso_corporal,Decline_Crunch
 abdominal-com-peso,Abdominal com Anilha,abdominal com peso|abdominal supra com anilha,weighted crunch|crunch (weighted),Abdômen,,anilha,Weighted_Crunches
 abdominal-completo,Abdominal Completo,abdominal inteiro|abdominal ate sentar,sit up|sit-up|situp|sit ups,Abdômen,,peso_corporal,Sit-Up
-abdominal-remador,Abdominal Remador,remador|abdominal remadinha|remador no solo,tuck up|seated tuck|knee tuck sit up,Abdômen,,peso_corporal,
+abdominal-remador,Abdominal Remador,remador|abdominal remadinha|remador no solo,tuck up|seated tuck|bent-knee v-up|knee tuck sit up,Abdômen,,peso_corporal,
 abdominal-canivete,Abdominal Canivete,canivete|abdominal v|v up abdominal,v up|v-up|jackknife sit up,Abdômen,,peso_corporal,Jackknife_Sit-Up
 abdominal-bicicleta,Abdominal Bicicleta,bicicleta no solo|abdominal bicicletinha|bicicletinha,bicycle crunch|bicycle crunches|air bike crunch,Abdômen,,peso_corporal,Air_Bike
 abdominal-obliquo,Abdominal Oblíquo,obliquo|abdominal lateral|abdominal obliquo cruzado|abdominal cruzado,oblique crunch|oblique crunches|cross body crunch,Abdômen,,peso_corporal,Oblique_Crunches
@@ -220,7 +221,7 @@ stiff-unilateral,Stiff Unilateral,stiff uma perna|terra romeno unilateral|stiff 
 levantamento-terra-romeno,Levantamento Terra Romeno,terra romeno|terra romeno com barra,romanian deadlift|romanian deadlift (barbell)|rdl|barbell romanian deadlift,Posteriores,Glúteos|Lombar,barra,Romanian_Deadlift
 terra-romeno-halter,Terra Romeno Halter,terra romeno com halteres|rdl com halter,romanian deadlift (dumbbell)|dumbbell romanian deadlift|dumbbell rdl,Posteriores,Glúteos|Lombar,halter,
 levantamento-terra,Levantamento Terra,terra|terra convencional|levantamento terra com barra|terra com barra,deadlift|deadlift (barbell)|barbell deadlift|conventional deadlift,Posteriores,Glúteos|Lombar|Costas,barra,Barbell_Deadlift
-levantamento-terra-sumo,Levantamento Terra Sumô,terra sumo|terra pegada sumo,sumo deadlift|sumo deadlift (barbell)|barbell sumo deadlift,Glúteos,Adutores|Posteriores|Lombar,barra,Sumo_Deadlift
+levantamento-terra-sumo,Levantamento Terra Sumô,terra sumo|terra pegada sumo,sumo deadlift|sumo deadlift (barbell)|barbell sumo deadlift,Glúteos,Quadríceps|Adutores|Posteriores,barra,Sumo_Deadlift
 levantamento-terra-hexagonal,Levantamento Terra Barra Hexagonal,terra hexagonal|terra trap bar|terra barra hex,trap bar deadlift|hex bar deadlift|deadlift (trap bar),Quadríceps,Glúteos|Posteriores|Lombar,barra,Trap_Bar_Deadlift
 bom-dia,Bom Dia,good morning barra|bom dia com barra,good morning|good morning (barbell)|good mornings,Posteriores,Lombar|Glúteos,barra,Good_Morning
 flexao-nordica,Flexão Nórdica,nordico|flexora nordica|nordica,nordic hamstring curl|nordic curl|nordic ham curl,Posteriores,,peso_corporal,

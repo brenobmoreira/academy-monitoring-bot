@@ -354,6 +354,33 @@ def test_provider_error_uses_the_fallback_model(monkeypatch: pytest.MonkeyPatch,
     assert [c["model"] for c in completion.calls] == ["gemini/photo-model", "gemini/fallback-model"]
 
 
+@pytest.mark.parametrize("fallback_key", ["", "fake-fallback-key"])
+def test_the_photo_never_falls_back_to_another_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallback_key: str
+) -> None:
+    _sqlite_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "openai/gpt-vision")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", fallback_key)
+    completion = FakeCompletion(replies=[RuntimeError("boom")])
+    with _client(completion) as client:
+        _sign_in(client)
+        assert _code(_post(client)) == (502, "parse_failed")
+    assert len(completion.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ("arroz\x00 integral\x07", "arroz integral"),
+        ("a \u200b b\ufeff", "a b"),
+        ("\U0001f468\u200d\U0001f373 fez", "\U0001f468\u200d\U0001f373 fez"),
+        ("a" * 200 + "\x00", "a" * 200),
+    ],
+)
+def test_hint_drops_invisible_characters_but_keeps_emoji(raw: str, clean: str) -> None:
+    assert photo_meal.clean_hint([raw]) == clean
+
+
 def test_provider_error_without_fallback_is_not_retried(setup) -> None:
     _, completion, client = setup
     completion.replies = [RuntimeError("boom")]
@@ -391,6 +418,9 @@ def test_capability_requires_sqlite_model_and_key(monkeypatch: pytest.MonkeyPatc
     assert feature() == (False, 503)
     monkeypatch.setenv("LLM_API_KEY", FAKE_KEY)
     monkeypatch.delenv("LLM_MODEL")
+    assert feature() == (False, 503)
+    # Without LLM_MODEL the key's provider is unknown, so PHOTO_MODEL alone does not get it.
+    monkeypatch.setenv("PHOTO_MODEL", "gemini/photo-model")
     assert feature() == (False, 503)
     # LLM_API_KEY is never sent to another provider.
     monkeypatch.setenv("LLM_MODEL", "gemini/gemini-3.8-flash")

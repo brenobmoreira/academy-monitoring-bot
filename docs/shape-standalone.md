@@ -409,7 +409,8 @@ aviso no log sem valores.
 
 Só no modo `SHAPE_BACKEND=sqlite`. Usa `LLM_MODEL` (Gemini Flash multimodal via LiteLLM) e
 `LLM_API_KEY`; `PHOTO_MODEL` troca só o modelo da foto (mesmo provedor de `LLM_MODEL`), e
-`LLM_FALLBACK_MODEL` é a reserva. Sem modelo ou chave, `features.photoMeal` fica `false`.
+`LLM_FALLBACK_MODEL` é a reserva apenas quando é do mesmo provedor (a foto não vai para outro
+provedor). Sem `LLM_MODEL` ou chave, `features.photoMeal` fica `false`.
 
 - Só sessão web e `Origin` do app (PAT → `403 pat_forbidden`). Corpo `image/jpeg` ou `image/webp`,
   até 600 KB (`413`), conferido pelos bytes mágicos (`415`); `?hint=` opcional de até 200 caracteres.

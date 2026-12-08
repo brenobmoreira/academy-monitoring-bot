@@ -18,7 +18,7 @@
   var MAX_BYTES = 600 * 1024; // same ceiling as the server
   var HINT_MAX = 200;
   var CONSENT_KEY = 'shape-miniapp:photo-consent:v1';
-  var CONSENT_TEXT = 'Para estimar o prato, a foto é enviada ao Google Gemini (provedor de IA) para análise. ' +
+  var CONSENT_TEXT = 'Para estimar o prato, a foto é enviada a um provedor externo de IA (Google Gemini) para análise.' +
     'O Shape não salva a foto: só os itens que você revisar e salvar.';
   var SEAL_TEXT = 'Estimado pela foto — confira as quantidades';
   // Tried in order until the JPEG reaches the target size.

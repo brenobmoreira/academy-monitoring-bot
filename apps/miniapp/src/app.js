@@ -2799,7 +2799,12 @@
     var seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Tipo de item' }, modes.map(function (m) {
       return h('button', {
         type: 'button', 'aria-pressed': String(f.mode === m[0]), text: m[1],
-        onclick: function () { f.mode = m[0]; haptic('select'); renderFood(); },
+        onclick: function () {
+          if (m[0] !== f.mode) f.compose.replace = null; // leaving the swap keeps the estimated item
+          f.mode = m[0];
+          haptic('select');
+          renderFood();
+        },
       });
     }));
     var panel = h('div', { class: 'panel' }, seg, h('div', { class: 'panel-body' }, composer()));
@@ -2914,6 +2919,12 @@
     // Catalog food (or free name when the catalog's food list did not fit in the link).
     var free = !S.catalog.foods || c.manual;
     var parts = [];
+    var swap = c.replace && f.items.indexOf(c.replace) >= 0
+      ? h('div', { class: 'photo-replacing' },
+        h('p', { class: 'hint', text: 'Trocando “' + itemName(c.replace) + '” do prato.' }),
+        h('button', { type: 'button', class: 'btn-text', text: 'Manter como está', onclick: function () { f.compose = freshCompose(); renderFood(); } }))
+      : null;
+    if (swap) parts.push(swap);
     if (!free && !c.food) {
       var results = h('ul', { class: 'results' });
       var input = h('input', {
@@ -2938,7 +2949,7 @@
         }) : [h('li', { class: 'hint', text: 'Não está no catálogo. Use "Sem cálculo" para registrar mesmo assim.' })]);
       };
       fillResults();
-      return h('div', {}, h('label', { class: 'search' }, icon('search'), input), results,
+      return h('div', {}, swap, h('label', { class: 'search' }, icon('search'), input), results,
         S.catalog.freeFoods ? h('button', { type: 'button', class: 'btn-text', text: 'Digitar outro nome', onclick: function () { c.manual = true; renderFood(); } }) : null);
     }
 
@@ -2971,7 +2982,9 @@
           var item = { kind: 'food', food: c.food, qty: c.qty };
           if (c.unit) item.unit = c.unit;
           if (c.measure) item.measure = c.measure;
-          if (addItem(item)) { var keepUnit = c.unit; S.food.compose = freshCompose(); S.food.compose.unit = keepUnit; renderFood(); }
+          var at = c.replace ? S.food.items.indexOf(c.replace) : -1;
+          if (at >= 0) item.photo = true; // the plate was still filled by the photo
+          if (addItem(item, at)) { var keepUnit = c.unit; S.food.compose = freshCompose(); S.food.compose.unit = keepUnit; renderFood(); }
         },
       }, icon('plus'), 'Pôr no prato'));
     return h('div', {}, parts);
@@ -3024,8 +3037,10 @@
     }
   }
 
-  function addItem(item) {
-    if (S.food.items.length >= C.LIMITS.MAX_FOOD_ITEMS) {
+  /** Puts an item on the plate; with `replaceAt` >= 0 it takes that item's place instead. */
+  function addItem(item, replaceAt) {
+    var replacing = replaceAt >= 0;
+    if (!replacing && S.food.items.length >= C.LIMITS.MAX_FOOD_ITEMS) {
       haptic('error');
       nudge(els.view.querySelector('.plate'));
       say('alert', 'O prato já tem ' + C.LIMITS.MAX_FOOD_ITEMS + ' itens. Envie esta refeição e abra outra.');
@@ -3058,11 +3073,12 @@
       glance(target);
       return false;
     }
-    S.food.items.push(item);
+    if (replacing) S.food.items.splice(replaceAt, 1, item);
+    else S.food.items.push(item);
     haptic('light');
     renderFood();
     // After this tap's last re-render (the composer resets too), the new item arrives on the plate.
-    Promise.resolve().then(function () { motion('enter', els.view.querySelector('.plate > :last-child')); });
+    if (!replacing) Promise.resolve().then(function () { motion('enter', els.view.querySelector('.plate > :last-child')); });
     changed(true, { quiet: true });
     say(S.food.meal ? 'happy' : 'idle', itemName(item) + ' no prato.' + (S.food.meal ? '' : ' Falta escolher a refeição.'));
     choreograph('acknowledge');
@@ -3275,7 +3291,7 @@
     }));
     var li = h('li', { class: 'plate-item k-' + it.kind + (bad ? ' bad' : '') + (it.lowConfidence ? ' photo-low' : '') },
       h('span', { class: 'plate-bar', 'aria-hidden': 'true' }),
-      h('span', {}, h('span', { class: 'plate-name', text: itemName(it) }), meta, errEl, photoItemExtras(it, i)),
+      h('span', {}, h('span', { class: 'plate-name', text: itemName(it) }), meta, errEl, photoItemExtras(it)),
       right);
     li._error = errEl;
     return li;
@@ -4343,7 +4359,7 @@
   }
 
   /** Under a photo item: the low-confidence mark, portion chips, or a way to pick the food. */
-  function photoItemExtras(it, index) {
+  function photoItemExtras(it) {
     if (!it.photo) return null;
     var nodes = [];
     if (it.lowConfidence) nodes.push(h('span', { class: 'photo-low-mark', text: 'Pouca certeza: confira' }));
@@ -4363,15 +4379,15 @@
       nodes.push(h('button', {
         type: 'button', class: 'btn-text photo-pick-food', text: 'Escolher no catálogo',
         onclick: function () {
-          S.food.items.splice(index, 1);
+          // The estimate stays on the plate until "Pôr no prato" swaps it.
           S.food.mode = 'food';
           S.food.compose = freshCompose();
+          S.food.compose.replace = it;
           S.food.compose.query = it.description;
           S.food.compose.qty = it.qty || '';
           S.food.compose.unit = it.unit || 'g';
           S.food.compose.measure = 'Estimada';
           renderFood();
-          changed(true);
         },
       }));
     }
@@ -4408,6 +4424,9 @@
     if (!photoCtrl) photoCtrl = Photo.createController({ env: window });
     var myGen = sessionGen;
     var myOwner = account;
+    // The plate this photo is for: saving, clearing or restoring a record swaps the items array.
+    var myItems = S.food.items;
+    var myDate = S.food.date;
     photoBusy = true;
     photoError = '';
     notifyUpdateGuard();
@@ -4429,6 +4448,13 @@
         photoError = out.message;
         refreshFoodScreen();
         setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', photoError);
+        return;
+      }
+      // A late estimate is dropped when its plate is gone or already on its way to be saved.
+      if (S.food.items !== myItems || S.food.date !== myDate || S.screen === 'review' || nutritionSubmitting) {
+        clearVoiceMascot();
+        refreshFoodScreen();
+        say('alert', 'O prato mudou: não somei a foto.');
         return;
       }
       applyPhotoFoodResult(out.body);

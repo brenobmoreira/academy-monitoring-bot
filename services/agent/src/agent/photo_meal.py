@@ -112,15 +112,16 @@ class PhotoConfig:
         fb_key = os.getenv("LLM_FALLBACK_API_KEY", "").strip()
         register_secrets((key, fb_key))
         # LLM_API_KEY belongs to LLM_MODEL's provider: never send it to a different one.
-        if llm_model and _provider(model) != _provider(llm_model):
+        if not llm_model or _provider(model) != _provider(llm_model):
             key = ""
         if not model or not key:
             return cls()
-        if fb_model and not fb_key:
-            if _provider(fb_model) and _provider(fb_model) == _provider(model):
-                fb_key = key
-            else:
-                fb_model = ""
+        # The consent names one provider: the photo never falls back to a different one,
+        # even when that one has its own key.
+        if fb_model and _provider(fb_model) and _provider(fb_model) == _provider(model):
+            fb_key = fb_key or key
+        else:
+            fb_model = fb_key = ""
         return cls(model=model, api_key=key, fallback_model=fb_model, fallback_api_key=fb_key)
 
 
@@ -142,7 +143,11 @@ def clean_hint(values: list[str]) -> str:
     if len(values) > 1:
         raise PhotoError("bad_request")
     hint = " ".join(values[0].split()) if values else ""
-    if len(hint) > PHOTO_HINT_MAX_CHARS or (hint and not hint.isprintable()):
+    # Control and other invisible characters are dropped; the zero-width joiner stays because
+    # composed emoji need it.
+    hint = "".join(ch for ch in hint if ch.isprintable() or ch == "\u200d")
+    hint = " ".join(hint.split())
+    if len(hint) > PHOTO_HINT_MAX_CHARS:
         raise PhotoError("invalid_hint")
     return hint
 

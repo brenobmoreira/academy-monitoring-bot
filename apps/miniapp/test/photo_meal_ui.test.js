@@ -226,7 +226,7 @@ test('first use asks for consent before opening the camera', async () => {
   t.$('photo-meal-input').click = () => { opened += 1; };
   t.$('btn-photo-meal').click();
   assert.equal(opened, 0);
-  assert.match(t.$('sheet').textContent, /Google Gemini/);
+  assert.match(t.$('sheet').textContent, /um provedor externo de IA \(Google Gemini\)/);
   assert.match(t.$('sheet').textContent, /não salva a foto/);
   t.$('photo-consent-agree').click();
   assert.equal(opened, 1);
@@ -283,4 +283,88 @@ test('a server error is shown and nothing is added', async () => {
   await t.pickFile();
   assert.match(t.app.doc.querySelector('.photo-meal').textContent, /A análise demorou demais\./);
   assert.deepEqual(t.names(), []);
+});
+
+/** A photo whose only item is not in the catalog, so it offers "Escolher no catálogo". */
+const SAUCE = () => jsonRes(200, { items: [DRAFT.items[2]], totals: {}, note: '' });
+
+test('"Escolher no catálogo" keeps the estimate until the swap, and the meal is still "photo"', async () => {
+  const t = await bootPhoto({ photoReply: SAUCE });
+  t.typeItem();
+  await t.pickFile();
+  const plate = ['pastel de feira', 'Molho <img src=x>'];
+
+  t.button('Escolher no catálogo').click();
+  assert.deepEqual(t.names(), plate);
+  t.button('Sem cálculo').click(); // gave up by switching mode
+  t.button('Alimento').click();
+  assert.deepEqual(t.names(), plate);
+  assert.equal(t.button('Manter como está'), undefined);
+
+  t.button('Escolher no catálogo').click();
+  t.button('Manter como está').click();
+  assert.deepEqual(t.names(), plate);
+
+  t.button('Escolher no catálogo').click();
+  const search = t.app.doc.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === 'Buscar alimento');
+  t.app.input(search, 'arroz');
+  t.button('Arroz branco cozido').click();
+  assert.deepEqual(t.names(), plate, 'picking the food alone changes nothing');
+  t.button('Pôr no prato').click();
+  assert.deepEqual(t.names(), ['pastel de feira', 'Arroz branco cozido']);
+  assert.ok(t.app.doc.querySelector('.photo-seal'));
+
+  t.app.press();
+  t.app.timers.run(5000);
+  await flush();
+  t.app.press();
+  await flush();
+  const { args } = JSON.parse(t.calls.find((c) => c.url === '/api/meals').body);
+  assert.equal(args.source, 'photo');
+  assert.equal(args.items.length, 2);
+});
+
+/** A photo still being analysed; `answer()` delivers the estimate. */
+async function pendingPhoto() {
+  let release;
+  const t = await bootPhoto({ photoReply: () => new Promise((r) => { release = r; }) });
+  t.typeItem();
+  await t.pickFile();
+  t.answer = async () => { release(jsonRes(200, DRAFT)); await flush(); };
+  return t;
+}
+
+test('a late estimate still joins the same plate after more typing', async () => {
+  const t = await pendingPhoto();
+  t.button('Jantar').click();
+  await t.answer();
+  assert.equal(t.names().length, 4);
+});
+
+test('a late estimate is dropped after the plate was cleared', async () => {
+  const t = await pendingPhoto();
+  t.button('Limpar prato').click();
+  await t.answer();
+  assert.deepEqual(t.names(), []);
+  assert.ok(t.$('btn-photo-meal'));
+  assert.match(t.app.doc.body.textContent, /não somei a foto/);
+});
+
+test('a late estimate is dropped after the date changed', async () => {
+  const t = await pendingPhoto();
+  t.app.doc.querySelectorAll('.date-chip')[1].click();
+  await t.answer();
+  assert.deepEqual(t.names(), ['pastel de feira']);
+});
+
+test('a late estimate is dropped while the plate is under review', async () => {
+  const t = await pendingPhoto();
+  t.app.press();
+  t.app.timers.run(5000); // the review opens
+  await flush();
+  await t.answer();
+  t.app.press();
+  await flush();
+  const { args } = JSON.parse(t.calls.find((c) => c.url === '/api/meals').body);
+  assert.equal(args.items.length, 1);
 });

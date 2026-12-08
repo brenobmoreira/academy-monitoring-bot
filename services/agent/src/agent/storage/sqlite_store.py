@@ -4971,12 +4971,14 @@ class SqliteShapeStore:
                     "protein_g": r["protein_g"],
                     "carbs_g": r["carbs_g"],
                     "fat_g": r["fat_g"],
+                    "fiber_g": r["fiber_g"] if r["fiber_g"] is not None else 0,
+                    "source": r["source"] or "manual",
                     "created_at": r["created_at"],
                 }
                 for r in db.execute(
                     """
                     SELECT submission_id, meal_date, meal_name, items_json,
-                           kcal, protein_g, carbs_g, fat_g, created_at
+                           kcal, protein_g, carbs_g, fat_g, fiber_g, source, created_at
                     FROM meal_logs WHERE user_id = ? ORDER BY meal_date ASC, id ASC
                     """,
                     (user_id,),

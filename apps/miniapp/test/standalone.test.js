@@ -2855,3 +2855,24 @@ test('standalone food portions: alias and typo search, portion chips fill grams,
     assert.equal('source' in mealCalls[0].args, false, 'typed plate is manual (field omitted)');
   }
 });
+
+test('standalone Refeição shows the TACO / USDA source attribution as plain text', async () => {
+  const acct = 'luan';
+  const p = await bootStandalone({
+    fetch: async (url) => {
+      if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { foodPortions: true } });
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog: workoutCatalog() });
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: acct, catalog: nutritionCatalog() });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  const credit = p.view.querySelector('.food-source-credit');
+  assert.ok(credit, 'attribution line rendered in the food view');
+  assert.equal(credit.textContent, 'Base nutricional: TACO 4ª ed. (NEPA/Unicamp) e USDA FoodData Central.');
+  assert.match(credit.textContent, /TACO/);
+  assert.match(credit.textContent, /NEPA\/Unicamp/);
+  assert.match(credit.textContent, /USDA/);
+});

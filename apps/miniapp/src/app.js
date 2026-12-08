@@ -2735,6 +2735,8 @@
     if (box) renderDailyBalance(box);
   }
 
+  var FOOD_SOURCE_CREDIT = 'Base nutricional: TACO 4ª ed. (NEPA/Unicamp) e USDA FoodData Central.';
+
   function freshCompose() {
     return { query: '', food: '', qty: '', unit: S.catalog.units[0] || '', measure: '', description: '', dqty: '', dunit: '' };
   }
@@ -2816,7 +2818,9 @@
         : status === 'values_unavailable' ? 'Valores da tabela indisponíveis; soma parcial.' : '' });
     notice.hidden = !status || status === 'ready';
     var total = h('p', { id: 'meal-nutrition', class: 'meal-nutrition', 'aria-live': 'polite', 'aria-atomic': 'true' });
-    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset]
+    // Source attribution required by TACO (and courtesy for USDA FoodData Central, CC0).
+    var credit = S.catalog.foods ? h('p', { class: 'hint food-source-credit', text: FOOD_SOURCE_CREDIT }) : null;
+    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset, credit]
       .filter(function (node) { return !!node; });
     els.view.replaceChildren.apply(els.view, foodNodes);
     if (activeMealChip) {

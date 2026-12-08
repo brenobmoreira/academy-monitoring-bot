@@ -331,3 +331,18 @@ def test_meal_source_is_validated_and_passed_through(client) -> None:
 def test_capabilities_flags_food_portions_on_sqlite(client) -> None:
     c, _store = client
     assert c.get("/api/capabilities").json()["features"]["foodPortions"] is True
+
+
+def test_export_includes_meal_fiber_and_source(tmp_path: Path) -> None:
+    store = SqliteShapeStore(tmp_path / "export.sqlite3", PEPPER)
+    user = store.create_user("luan", "Luan", LUAN_CODE)
+    rice = [{"food": "Arroz, tipo 1, cozido", "qty": 150, "unit": "g"}]
+    store.add_meal(
+        user.id, "a" * 32, "d1", {"date": DAY, "meal": "Almoço", "source": "voice", "items": rice}, now=1
+    )
+    store.add_meal(
+        user.id, "b" * 32, "d2", {"date": DAY, "meal": "Jantar", "items": [{"description": "x"}]}, now=2
+    )
+    meals = {m["submission_id"]: m for m in store.export_user_data(user.id)["meals"]}
+    assert (meals["a" * 32]["fiber_g"], meals["a" * 32]["source"]) == (2.4, "voice")
+    assert (meals["b" * 32]["fiber_g"], meals["b" * 32]["source"]) == (0, "manual")

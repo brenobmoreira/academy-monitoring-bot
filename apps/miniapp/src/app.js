@@ -700,13 +700,16 @@
         });
         controls.push(rest.wakeBtn);
       }
+      rest.progressFillEl = h('span', { class: 'rest-progress-fill', style: 'width:100%' });
+      var progressBar = h('div', { class: 'rest-progress', 'aria-hidden': 'true' }, rest.progressFillEl);
       bar.replaceChildren(
         h('div', { class: 'rest-bar-main' }, icon('clock'), rest.timeEl, rest.labelEl),
         h('div', { class: 'rest-actions' },
           h('button', { type: 'button', class: 'rest-btn rest-minus', 'aria-label': 'Tirar 15 segundos de descanso', text: '−15s', onclick: function () { adjustRest(-C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-plus', 'aria-label': 'Somar 15 segundos de descanso', text: '+15s', onclick: function () { adjustRest(C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-skip', text: 'Pular', onclick: function () { stopRest(false); } })),
-        h('div', { class: 'rest-controls' }, controls));
+        h('div', { class: 'rest-controls' }, controls),
+        progressBar);
     }
     syncRestToggleButtons();
     bar.hidden = !rest.active;
@@ -716,8 +719,12 @@
   }
 
   function syncRestRing(remMs) {
+    var frac = C.restProgress(remMs, rest.totalMs);
     if (Avatar && Avatar.setProgress) {
-      Avatar.setProgress(C.restProgress(remMs, rest.totalMs));
+      Avatar.setProgress(frac);
+    }
+    if (rest.progressFillEl) {
+      rest.progressFillEl.style.width = Math.round(frac * 1000) / 10 + '%';
     }
   }
 
@@ -851,7 +858,16 @@
       return;
     }
     if (!Avatar || !Avatar.setProgress) return;
-    if (S.view !== 'workout') { Avatar.setProgress(Math.min(S.food.items.length / 3, 1)); return; }
+    if (S.view !== 'workout') {
+      var hasTodaySnap = isFoodToday() && !(S.catalog.today && S.catalog.today !== S.today);
+      var bal = C.dailyBalance(S.catalog, S.food.items, { isToday: hasTodaySnap, waterAddL: S.food.waterAdd });
+      if (bal.targets.kcal && bal.targets.kcal > 0) {
+        Avatar.setProgress(bal.ratio.kcal);
+      } else {
+        Avatar.setProgress(Math.min(S.food.items.length / 3, 1));
+      }
+      return;
+    }
     var list = cards();
     var planned = C.pulsoPlan(list, currentPlan());
     // Unknown prescriptions retain the old exercise meter; explicit plans count every set.
@@ -988,6 +1004,32 @@
 
   /* Telegram buttons / dock ------------------------------------------------------------------ */
 
+  function isDockQuiet() {
+    if (S.screen !== 'form' || isVoiceActive()) return false;
+    if (S.view === 'workout') {
+      var list = cards();
+      if (!list.length) return true;
+      var planned = C.pulsoPlan(list, currentPlan());
+      var allDone = planned.known
+        ? planned.complete
+        : list.every(function (c) { return !C.cardIsEmpty(c); });
+      if (allDone || form().complete) return false;
+      var hasOpen = list.some(function (c) { return !!c.open; });
+      var hasFilled = filledCount() > 0;
+      return hasOpen || !hasFilled;
+    }
+    if (S.view === 'food') {
+      return S.food.items.length === 0 && !(S.food.waterAdd > 0) && S.food.waterLegacyL === null;
+    }
+    return false;
+  }
+
+  function syncDockQuiet() {
+    if (els.dockPrimary) {
+      els.dockPrimary.classList.toggle('is-quiet', isDockQuiet());
+    }
+  }
+
   var mainHandler = null;
   function setMain(text, handler) {
     mainHandler = handler;
@@ -1004,6 +1046,7 @@
       els.dockPrimary.hidden = false;
       els.dockPrimary.disabled = false;
       els.dockPrimary.textContent = text;
+      syncDockQuiet();
       syncVoiceDock();
     }
   }
@@ -1153,7 +1196,7 @@
             if (standalone && d.key !== current) stopRest(true);
             S.workout.date = d.key;
           }
-          else { S.food.date = d.key; S.food.waterAdd = 0; S.food.waterId = ''; S.food.waterLegacyL = null; S.food.waterRestored = false; }
+          else { S.food.date = d.key; S.food.waterAdd = 0; S.food.waterId = ''; S.food.waterLegacyL = null; S.food.waterRestored = false; motion('clearToasts'); }
           haptic('select');
           render();
           motion('settle', els.view);
@@ -1395,6 +1438,330 @@
     }).join('  ');
   }
 
+  function formatSetPillValue(set) {
+    var kg = C.parseDecimal(set && set.kg);
+    var reps = C.parseDecimal(set && set.reps);
+    if (!Number.isFinite(kg) || !Number.isFinite(reps)) return '';
+    return C.formatBR(kg) + '×' + reps;
+  }
+
+  function focusCardSetInput(cardIndex, kind, setIndex) {
+    var root = cardEls[cardIndex];
+    if (!root) return;
+    var target = null;
+    if (kind === 'warmup') {
+      target = root.querySelector('.set-warmup .step-input');
+    } else if (kind === 'feeder') {
+      target = root.querySelector('.set-feeder .step-input');
+    } else {
+      var workSets = Array.prototype.filter.call(root.querySelectorAll('.set'), function (node) {
+        return !node.classList.contains('warm');
+      });
+      var row = workSets[setIndex];
+      target = row ? row.querySelector('.step-input') : null;
+    }
+    if (target) {
+      if (typeof target.focus === 'function') target.focus();
+      scrollInto(target);
+    }
+  }
+
+  function nextWorkSetIndex(card) {
+    for (var j = 0; j < card.sets.length; j++) {
+      if (!C.workSetDone(card.sets[j])) return j;
+    }
+    var planned = C.plannedSets(card.p);
+    if (planned !== null && card.sets.length < planned) return card.sets.length;
+    return -1;
+  }
+
+  function renderSetTrail(trailEl, card, i) {
+    if (!trailEl) return;
+    var pills = [];
+    [['warmup', 'Aq'], ['feeder', 'Fd']].forEach(function (pair) {
+      var k = pair[0];
+      var s = card[k];
+      if (!s) return;
+      var val = formatSetPillValue(s);
+      pills.push(h('button', {
+        type: 'button',
+        class: 'set-pill' + (val ? ' is-done' : ''),
+        text: val ? pair[1] + ' ' + val : pair[1],
+        onclick: function () { focusCardSetInput(i, k, 0); },
+      }));
+    });
+    var planned = C.plannedSets(card.p);
+    var total = Math.max(card.sets.length, planned || 0);
+    var curIdx = nextWorkSetIndex(card);
+    for (var j = 0; j < total; j++) {
+      (function (idx) {
+        var set = card.sets[idx];
+        var done = !!(set && C.workSetDone(set));
+        var isCur = idx === curIdx;
+        var val = done ? formatSetPillValue(set) : '';
+        var label = val ? 'S' + (idx + 1) + ' ' + val : 'S' + (idx + 1);
+        pills.push(h('button', {
+          type: 'button',
+          class: 'set-pill' + (done ? ' is-done' : isCur ? ' is-current' : ''),
+          text: label,
+          onclick: function () {
+            if (idx >= card.sets.length) {
+              while (card.sets.length <= idx && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+                card.sets.push(C.newSet());
+              }
+              haptic('light');
+              replaceCard(i);
+              changed(true);
+            }
+            focusCardSetInput(i, 'work', idx);
+          },
+        }));
+      })(j);
+    }
+    trailEl.replaceChildren.apply(trailEl, pills);
+  }
+
+  var confirmedSets = typeof WeakSet === 'function' ? new WeakSet() : null;
+  function isSetConfirmed(set) {
+    if (!set) return false;
+    return confirmedSets ? confirmedSets.has(set) : !!set._v3Confirmed;
+  }
+  function markSetConfirmed(set, on) {
+    if (!set) return;
+    if (confirmedSets) {
+      if (on) confirmedSets.add(set);
+      else confirmedSets.delete(set);
+    } else {
+      set._v3Confirmed = !!on;
+    }
+  }
+
+  function hasInvalidSetField(set) {
+    if (!set) return false;
+    if (!isBlank(set.kg)) {
+      var kg = C.parseDecimal(set.kg);
+      if (!Number.isFinite(kg) || kg < C.LIMITS.KG_MIN || kg > C.LIMITS.KG_MAX) return true;
+    }
+    if (!isBlank(set.reps)) {
+      var reps = C.parseDecimal(set.reps);
+      if (!Number.isFinite(reps) || !Number.isInteger(reps) || reps < C.LIMITS.REPS_MIN || reps > C.LIMITS.REPS_MAX) return true;
+    }
+    if (!isBlank(set.rir)) {
+      var rir = C.parseDecimal(set.rir);
+      if (!Number.isFinite(rir) || rir < C.LIMITS.RIR_MIN || rir > C.LIMITS.RIR_MAX) return true;
+    }
+    return false;
+  }
+
+  function firstInvalidFieldOffset(set) {
+    if (!set) return 0;
+    if (!isBlank(set.kg)) {
+      var kg = C.parseDecimal(set.kg);
+      if (!Number.isFinite(kg) || kg < C.LIMITS.KG_MIN || kg > C.LIMITS.KG_MAX) return 0;
+    }
+    if (!isBlank(set.reps)) {
+      var reps = C.parseDecimal(set.reps);
+      if (!Number.isFinite(reps) || !Number.isInteger(reps) || reps < C.LIMITS.REPS_MIN || reps > C.LIMITS.REPS_MAX) return 1;
+    }
+    if (!isBlank(set.rir)) {
+      var rir = C.parseDecimal(set.rir);
+      if (!Number.isFinite(rir) || rir < C.LIMITS.RIR_MIN || rir > C.LIMITS.RIR_MAX) return 2;
+    }
+    return isBlank(set.kg) ? 0 : isBlank(set.reps) ? 1 : 0;
+  }
+
+  function focusCardSetField(cardIndex, setIndex, fieldOffset) {
+    var root = cardEls[cardIndex];
+    if (!root) return;
+    var workSets = Array.prototype.filter.call(root.querySelectorAll('.set'), function (node) {
+      return !node.classList.contains('warm');
+    });
+    var row = workSets[setIndex];
+    var inputs = row ? row.querySelectorAll('.step-input') : [];
+    var target = inputs[fieldOffset || 0] || inputs[0] || null;
+    if (target) {
+      if (typeof target.focus === 'function') target.focus();
+      scrollInto(target);
+    }
+  }
+
+  function analyzeConfirmAction(card) {
+    var planned = C.plannedSets(card.p);
+    var doneCount = card.sets.filter(C.workSetDone).length;
+    var unconfirmedDoneIdx = -1;
+    var firstUndoneIdx = -1;
+    for (var j = 0; j < card.sets.length; j++) {
+      var done = C.workSetDone(card.sets[j]);
+      if (done && !isSetConfirmed(card.sets[j]) && unconfirmedDoneIdx < 0) unconfirmedDoneIdx = j;
+      if (!done && firstUndoneIdx < 0) firstUndoneIdx = j;
+    }
+    if (unconfirmedDoneIdx >= 0) {
+      return {
+        kind: 'confirm_filled',
+        idx: unconfirmedDoneIdx,
+        completes: planned !== null && doneCount >= planned,
+        planned: planned,
+        doneCount: doneCount,
+      };
+    }
+    if (planned !== null && doneCount >= planned) {
+      return {
+        kind: 'finish',
+        idx: -1,
+        completes: true,
+        planned: planned,
+        doneCount: doneCount,
+      };
+    }
+    if (planned === null && firstUndoneIdx < 0) {
+      return {
+        kind: card.sets.length < C.LIMITS.MAX_WORK_SETS ? 'add_set' : 'rest_only',
+        idx: card.sets.length,
+        completes: false,
+        planned: planned,
+        doneCount: doneCount,
+      };
+    }
+    var targetIdx = firstUndoneIdx >= 0 ? firstUndoneIdx : card.sets.length;
+    return {
+      kind: 'fill_and_confirm',
+      idx: targetIdx,
+      completes: planned !== null && (doneCount + 1) >= planned,
+      planned: planned,
+      doneCount: doneCount,
+    };
+  }
+
+  function syncConfirmSetBtn(btn, card) {
+    if (!btn) return;
+    var restInfo = C.restPresetsFor(card.p);
+    var restClock = C.formatRestClock(restInfo.suggested);
+    var action = analyzeConfirmAction(card);
+    if (action.completes) {
+      btn.textContent = 'Concluir exercício';
+      return;
+    }
+    if (action.kind === 'add_set') {
+      btn.textContent = 'Adicionar série ' + (action.idx + 1);
+      return;
+    }
+    if (action.kind === 'rest_only') {
+      btn.textContent = 'Descanso · ' + restClock;
+      return;
+    }
+    btn.textContent = 'Confirmar série ' + (action.idx + 1) + ' · inicia ' + restClock;
+  }
+
+  function finishExerciseFromButton(card) {
+    if (rest.active && (!rest.label || rest.label === card.name)) {
+      stopRest(true);
+    }
+    var activeField = focusedField();
+    if (activeField && typeof activeField.blur === 'function') activeField.blur();
+    strollDisarm();
+    strollPending = { card: card, timer: null };
+    strollFire();
+  }
+
+  function confirmCardSet(i) {
+    var card = cards()[i];
+    if (!card) return;
+    userInteractedSinceBoot = true;
+    wake();
+    clearRestAlert();
+    var restInfo = C.restPresetsFor(card.p);
+    var action = analyzeConfirmAction(card);
+
+    if (action.kind === 'confirm_filled') {
+      markSetConfirmed(card.sets[action.idx], true);
+      var el1 = cardEls[i];
+      if (el1 && el1._trail) renderSetTrail(el1._trail, card, i);
+      if (el1 && el1._confirmBtn) syncConfirmSetBtn(el1._confirmBtn, card);
+      syncProgress();
+      updateMainForForm();
+      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+      if (action.completes) {
+        finishExerciseFromButton(card);
+      } else {
+        startRest(restInfo.suggested, card.name);
+      }
+      return;
+    }
+
+    if (action.kind === 'finish') {
+      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+      finishExerciseFromButton(card);
+      return;
+    }
+
+    if (action.kind === 'add_set') {
+      card.sets.push(C.newSet());
+      haptic('light');
+      replaceCard(i);
+      changed(true);
+      focusCardSetInput(i, 'work', card.sets.length - 1);
+      return;
+    }
+
+    if (action.kind === 'rest_only') {
+      startRest(restInfo.suggested, card.name);
+      return;
+    }
+
+    // action.kind === 'fill_and_confirm'
+    var targetIdx = action.idx;
+    var existing = targetIdx < card.sets.length ? card.sets[targetIdx] : null;
+    if (existing && hasInvalidSetField(existing)) {
+      focusCardSetField(i, targetIdx, firstInvalidFieldOffset(existing));
+      haptic('light');
+      say('focused', 'Corrija carga e reps da série ' + (targetIdx + 1) + ' para confirmar.');
+      return;
+    }
+
+    var last = C.parseLastWork(card.l) || [];
+    var prev = targetIdx > 0 && C.workSetDone(card.sets[targetIdx - 1]) ? card.sets[targetIdx - 1] : null;
+    var hint = prev || last[targetIdx] || last[last.length - 1] || null;
+    var cand = existing
+      ? { kg: existing.kg, reps: existing.reps, rir: existing.rir }
+      : C.newSet();
+    if (isBlank(cand.kg) && hint && !isBlank(hint.kg)) {
+      var kgNum = C.parseDecimal(hint.kg);
+      cand.kg = Number.isFinite(kgNum) ? C.formatBR(kgNum) : String(hint.kg);
+    }
+    if (isBlank(cand.reps) && hint && !isBlank(hint.reps)) {
+      cand.reps = String(hint.reps);
+    }
+    if (isBlank(cand.rir) && hint && hint.rir !== undefined && !isBlank(hint.rir)) {
+      cand.rir = String(hint.rir);
+    }
+    if (!C.workSetDone(cand)) {
+      focusCardSetField(i, existing ? targetIdx : 0, firstInvalidFieldOffset(existing));
+      haptic('light');
+      say('focused', 'Preencha carga e reps da série ' + (targetIdx + 1) + ' para confirmar.');
+      return;
+    }
+
+    var targetSet = existing;
+    if (!targetSet) {
+      targetSet = cand;
+      card.sets.push(targetSet);
+    } else {
+      targetSet.kg = cand.kg;
+      targetSet.reps = cand.reps;
+      targetSet.rir = cand.rir;
+    }
+    markSetConfirmed(targetSet, true);
+    replaceCard(i);
+    changed(false, { cardIndex: i, setIndex: targetIdx });
+    if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+
+    if (plannedDone(card)) {
+      finishExerciseFromButton(card);
+    } else {
+      startRest(restInfo.suggested, card.name);
+    }
+  }
+
   function renderCard(card, i, errors) {
     var errs = errors.filter(function (e) { return e.card === i; });
     var status = errs.length ? 'error' : C.cardIsEmpty(card) ? 'empty' : 'filled';
@@ -1410,6 +1777,7 @@
         replaceCard(i);
         perch(card.open ? cardEls[i] : null, { mode: 'card' });
         if (card.open) choreograph('notice', cardEls[i]);
+        syncDockQuiet();
         scheduleSave();
       },
     },
@@ -1417,7 +1785,7 @@
     h('span', {}, h('span', { class: 'card-name', text: card.name }), card.group ? h('span', { class: 'card-group', text: card.group }) : null),
     h('span', {}, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron'))));
 
-    var el = h('article', { class: 'card', 'data-status': status, 'data-card-index': i }, headBtn);
+    var el = h('article', { class: 'card' + (card.open ? ' is-open' : ''), 'data-status': status, 'data-card-index': i }, headBtn);
     el._summary = summary;
     el._done = doneSets(card);
     if (!card.open) return el;
@@ -1455,6 +1823,11 @@
       body.appendChild(h('div', { class: 'ref-actions' }, refActions));
     }
 
+    var trail = h('div', { class: 'set-trail', role: 'group', 'aria-label': 'Séries de ' + card.name });
+    renderSetTrail(trail, card, i);
+    el._trail = trail;
+    body.appendChild(trail);
+
     card.sets.forEach(function (s, j) {
       var hint = last[j] || last[last.length - 1] || null;
       body.appendChild(h('div', { class: 'set' },
@@ -1469,6 +1842,15 @@
           stepper({ value: s.rir, step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint && hint.rir !== undefined ? hint.rir : null, label: 'RIR da série ' + (j + 1), caption: 'RIR (opcional)',
             path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', onChange: function (v) { s.rir = v; liveCard(i); } }))));
     });
+
+    var confirmBtn = h('button', {
+      type: 'button',
+      class: 'confirm-set-btn',
+      onclick: function () { confirmCardSet(i); },
+    });
+    syncConfirmSetBtn(confirmBtn, card);
+    el._confirmBtn = confirmBtn;
+    body.appendChild(confirmBtn);
 
     var restInfo = C.restPresetsFor(card.p);
     body.appendChild(h('div', { class: 'rest-row' },
@@ -1489,7 +1871,7 @@
       var k = pair[0];
       var set = card[k];
       if (!set) return;
-      body.appendChild(h('div', { class: 'set warm' },
+      body.appendChild(h('div', { class: 'set warm set-' + k },
         h('div', { class: 'set-head' },
           h('span', { class: 'set-label' }, h('span', { class: 'kind-dot' }), pair[1]),
           h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover ' + pair[1].toLowerCase(), text: '×', onclick: function (e) { card[k] = null; replaceCard(i, e.currentTarget.closest('.set')); changed(true); } })),
@@ -1590,6 +1972,11 @@
         motion('pop', el._summary);
         if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       }
+      if (j !== undefined && card.sets[j] && !C.workSetDone(card.sets[j])) {
+        markSetConfirmed(card.sets[j], false);
+      }
+      if (el._trail) renderSetTrail(el._trail, card, i);
+      if (el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
       strollWatch(i, card, el._done, done, j);
       el._done = done;
     }
@@ -1715,6 +2102,7 @@
       replaceCard(i, null, true);
       replaceCard(k, null, true);
       focusedCard = k;
+      syncDockQuiet();
       scheduleSave();
       return { chip: cardEls[i], card: cardEls[k] };
     };
@@ -1747,6 +2135,7 @@
     list[i].open = false;
     replaceCard(i, null, true);
     focusedCard = null;
+    syncDockQuiet();
     scheduleSave();
     glance(null);
     perch(null);
@@ -2054,6 +2443,7 @@
     var cur = S.food.waterAdd || 0;
     var next = Math.round(Math.max(0, Math.min(maxAdd, cur + deltaL)) * 100) / 100;
     if (next === cur) return;
+    var actualDelta = Math.round((next - cur) * 100) / 100;
     var hasSnap = hasTodaySnapshot();
     var balBefore = C.dailyBalance(S.catalog, S.food.items, { isToday: hasSnap, waterAddL: cur });
     S.food.waterAdd = next;
@@ -2072,6 +2462,20 @@
             ? C.formatWaterDelta(next) + ' de água (' + C.formatLiters(balAfter.total.water) + ' no dia).'
             : C.formatWaterDelta(next) + ' de água para somar na planilha.')
           : 'Água zerada para este envio.');
+    }
+    if (deltaL > 0 && actualDelta > 0) {
+      var snapDate = S.food.date;
+      var undone = false;
+      motion('toast', 'Água · ' + C.formatLiters(balAfter.total.water), {
+        actionLabel: 'Desfazer',
+        onAction: function () {
+          if (undone || S.screen !== 'form' || sending || S.sending || standaloneBusy || nutritionSubmitting || S.food.date !== snapDate || !(S.food.waterAdd > 0)) {
+            return;
+          }
+          undone = true;
+          stepWater(-Math.min(actualDelta, S.food.waterAdd));
+        },
+      });
     }
     syncDailyBalance();
     updateMainForForm();
@@ -2096,11 +2500,16 @@
       ? h('span', { class: 'balance-delta', text: '+' + plateKcal + ' no prato' })
       : null;
 
+    var pctOf = function (v, t) {
+      if (!(t > 0)) return 0;
+      return Math.round(Math.max(0, Math.min(1, v / t)) * 100);
+    };
     var remEl = null;
     var kcalBar = null;
     if (bal.targets.kcal) {
       var diff = Math.round(bal.targets.kcal - bal.total.kcal);
-      var pct = Math.round(bal.ratio.kcal * 100);
+      var loggedPct = pctOf(bal.logged.kcal, bal.targets.kcal);
+      var ghostPct = bal.plate.kcal > 0 ? Math.round(bal.ratio.kcal * 100) : 0;
       var okBand = bal.total.kcal >= bal.targets.kcal * 0.9 && bal.total.kcal <= bal.targets.kcal * 1.05;
       var overCap = bal.total.kcal > bal.targets.kcal * 1.05;
       var cls = overCap ? ' is-over' : okBand ? ' is-ok' : '';
@@ -2108,24 +2517,29 @@
         class: 'balance-rem' + cls,
         text: diff >= 0 ? 'Faltam ' + diff + ' kcal' : '+' + Math.abs(diff) + ' kcal',
       });
-      kcalBar = h('div', { class: 'balance-track' }, h('i', { class: 'balance-fill' + cls, style: 'width:' + pct + '%' }));
+      kcalBar = h('div', { class: 'balance-track' },
+        h('span', { class: 'balance-fill-ghost' + cls, 'aria-hidden': 'true', style: 'width:' + ghostPct + '%' }),
+        h('i', { class: 'balance-fill' + cls, style: 'width:' + loggedPct + '%' }));
     }
 
     var macroSpecs = [
       ['protein', 'Proteína', ' is-protein'],
-      ['carbs', 'Carbo', ''],
-      ['fat', 'Gordura', ''],
+      ['carbs', 'Carbo', ' is-carbs'],
+      ['fat', 'Gordura', ' is-fat'],
     ];
     var macrosGrid = h('div', { class: 'balance-macros' }, macroSpecs.map(function (spec) {
       var key = spec[0];
       var val = C.formatBR(Math.round(bal.total[key] * 10) / 10);
       var target = bal.targets[key];
       var valText = target ? val + ' / ' + C.formatBR(target) + ' g' : val + ' g';
-      var pct = target ? Math.round(bal.ratio[key] * 100) : 0;
+      var loggedPct = target ? pctOf(bal.logged[key], target) : 0;
+      var ghostPct = target && bal.plate[key] > 0 ? Math.round(bal.ratio[key] * 100) : 0;
       return h('div', { class: 'macro-cell' + spec[2] + (bal.over[key] ? ' is-over' : '') },
         h('div', { class: 'macro-head' }, h('span', { text: spec[1] })),
         h('span', { class: 'macro-val', text: valText }),
-        target ? h('div', { class: 'balance-track' }, h('i', { class: 'balance-fill', style: 'width:' + pct + '%' })) : null);
+        target ? h('div', { class: 'balance-track' },
+          h('span', { class: 'balance-fill-ghost', 'aria-hidden': 'true', style: 'width:' + ghostPct + '%' }),
+          h('i', { class: 'balance-fill', style: 'width:' + loggedPct + '%' })) : null);
     }));
 
     var waterPct = Math.round(bal.ratio.water * 100);
@@ -2154,7 +2568,7 @@
       h('div', { class: 'water-track' }, h('i', { class: 'water-fill' + (bal.over.water ? ' is-done' : ''), style: 'width:' + waterPct + '%' })),
       h('div', { class: 'water-actions' }, waterActions));
 
-    box.replaceChildren(
+    var balanceParts = [
       h('div', { class: 'balance-head' },
         h('div', { class: 'balance-title-wrap' },
           h('span', { class: 'balance-title', text: bal.isToday ? 'Hoje vs. meta' : 'Nesta refeição' }),
@@ -2163,8 +2577,9 @@
         remEl),
       kcalBar,
       macrosGrid,
-      waterBox
-    );
+      waterBox,
+    ].filter(function (node) { return !!node; });
+    box.replaceChildren.apply(box, balanceParts);
   }
 
   function syncDailyBalance() {
@@ -2785,6 +3200,7 @@
 
   function renderReview(args, p, view) {
     stopRest(true);
+    motion('clearToasts');
     clearCopyTimer();
     els.view.hidden = true;
     els.tabBar.hidden = true;

@@ -1352,6 +1352,32 @@
       historyBtn);
   }
 
+  var sessionPickerKeyDown = null;
+  function detachSessionPickerKey() {
+    if (sessionPickerKeyDown && document && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', sessionPickerKeyDown);
+    }
+    sessionPickerKeyDown = null;
+  }
+  function syncSessionPickerKey() {
+    detachSessionPickerKey();
+    if (!S.sessionPickerOpen || !document || typeof document.addEventListener !== 'function') return;
+    sessionPickerKeyDown = function (ev) {
+      if (!S.sessionPickerOpen) return;
+      if (ev && ev.key === 'Escape') {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        S.sessionPickerOpen = false;
+        detachSessionPickerKey();
+        renderWorkout();
+        var nextBtn = $('btn-session-picker');
+        if (nextBtn && typeof nextBtn.focus === 'function') {
+          try { nextBtn.focus(); } catch (e) { /* ignore */ }
+        }
+      }
+    };
+    document.addEventListener('keydown', sessionPickerKeyDown);
+  }
+
   function renderWorkout(validationErrors) {
     strollStop();
     var w = S.workout;
@@ -1382,6 +1408,10 @@
             S.sessionPickerOpen = !S.sessionPickerOpen;
             haptic('select');
             renderWorkout();
+            var nextBtn = $('btn-session-picker');
+            if (nextBtn && typeof nextBtn.focus === 'function') {
+              try { nextBtn.focus(); } catch (e) { /* ignore */ }
+            }
           },
         }, h('span', { text: w.session }), icon('chevron')))
       : h('h1', { class: 'view-title', text: w.session || 'Treino' });
@@ -1403,8 +1433,16 @@
       return h('button', {
         type: 'button', role: 'radio', class: 'chip', 'aria-checked': String(s === w.session),
         onclick: function () {
+          var wasPickerOpen = !!S.sessionPickerOpen;
           if (s === w.session) {
-            if (S.sessionPickerOpen) { S.sessionPickerOpen = false; renderWorkout(); }
+            if (wasPickerOpen) {
+              S.sessionPickerOpen = false;
+              renderWorkout();
+              var sameBtn = $('btn-session-picker');
+              if (sameBtn && typeof sameBtn.focus === 'function') {
+                try { sameBtn.focus(); } catch (e) { /* ignore */ }
+              }
+            }
             return;
           }
           if (standalone) stopRest(true);
@@ -1415,11 +1453,18 @@
           glance(null);
           haptic('select');
           renderWorkout();
+          if (wasPickerOpen) {
+            var nextBtn = $('btn-session-picker');
+            if (nextBtn && typeof nextBtn.focus === 'function') {
+              try { nextBtn.focus(); } catch (e) { /* ignore */ }
+            }
+          }
           motion('stagger', cardEls);
           changed(true);
         },
       }, s, s === S.catalog.next ? h('span', { class: 'tag', text: 'próxima' }) : null);
     }));
+    syncSessionPickerKey();
 
     var cardsBox = h('div', { class: 'cards' });
     cardEls = [];
@@ -3858,8 +3903,9 @@
     if (!els.dock) return;
     var tabBarInDock = !!(els.tabBar && els.tabBar.parentNode === els.dock);
     var showTabBar = !!(tabBarInDock && !els.tabBar.hidden);
+    var canShowActionRow = S.screen === 'form' || S.screen === 'review';
     if (inTelegram) {
-      var showRowTg = showMic;
+      var showRowTg = canShowActionRow && showMic;
       if (els.dockRow) els.dockRow.hidden = !showRowTg;
       els.dock.hidden = !(showRowTg || showTabBar);
       els.dock.classList.toggle('dock-voice-only', showRowTg && !showTabBar);
@@ -3867,7 +3913,7 @@
       var dockHTg = showRowTg && showTabBar ? '128px' : showRowTg ? '72px' : showTabBar ? '60px' : '0px';
       document.documentElement.style.setProperty('--dock-h', dockHTg);
     } else {
-      var showRow = !els.dockPrimary.hidden || !els.dockSecondary.hidden || showMic;
+      var showRow = canShowActionRow && (!els.dockPrimary.hidden || !els.dockSecondary.hidden || showMic);
       if (els.dockRow) els.dockRow.hidden = !showRow;
       els.dock.hidden = !(showRow || showTabBar);
       els.dock.classList.remove('dock-voice-only');
@@ -5475,6 +5521,7 @@
   var accountMenuOpen = false;
   var accountMenuDocClick = null;
   var accountMenuKeyDown = null;
+  var accountMenuFocusOut = null;
 
   function nodeInside(root, target) {
     if (!root || !target) return false;
@@ -5494,8 +5541,12 @@
     if (accountMenuKeyDown && document && typeof document.removeEventListener === 'function') {
       document.removeEventListener('keydown', accountMenuKeyDown);
     }
+    if (accountMenuFocusOut && sessionControls && typeof sessionControls.removeEventListener === 'function') {
+      sessionControls.removeEventListener('focusout', accountMenuFocusOut);
+    }
     accountMenuDocClick = null;
     accountMenuKeyDown = null;
+    accountMenuFocusOut = null;
   }
 
   function closeAccountMenu(restoreFocus) {
@@ -5536,6 +5587,15 @@
       };
       document.addEventListener('click', accountMenuDocClick, true);
       document.addEventListener('keydown', accountMenuKeyDown);
+    }
+    if (sessionControls && typeof sessionControls.addEventListener === 'function') {
+      accountMenuFocusOut = function (ev) {
+        if (!accountMenuOpen) return;
+        var next = ev && ev.relatedTarget;
+        if (next && nodeInside(sessionControls, next)) return;
+        closeAccountMenu(false);
+      };
+      sessionControls.addEventListener('focusout', accountMenuFocusOut);
     }
     if (menu) {
       var firstItem = menu.querySelector('#btn-profile') || menu.querySelector('#btn-logout');
@@ -5589,7 +5649,6 @@
       var progActive = S.screen === 'progress';
       existingProg.classList.toggle('is-active', progActive);
       existingProg.setAttribute('aria-selected', String(progActive));
-      existingProg.setAttribute('aria-pressed', String(progActive));
     } else if (existingProg && existingProg.parentNode) {
       existingProg.parentNode.removeChild(existingProg);
     }
@@ -5614,7 +5673,6 @@
       var leaguesActive = S.screen === 'leagues';
       existingLeagues.classList.toggle('is-active', leaguesActive);
       existingLeagues.setAttribute('aria-selected', String(leaguesActive));
-      existingLeagues.setAttribute('aria-pressed', String(leaguesActive));
     } else if (existingLeagues && existingLeagues.parentNode) {
       existingLeagues.parentNode.removeChild(existingLeagues);
     }
@@ -5641,17 +5699,22 @@
       syncStandaloneNavTabs();
       return;
     }
+    var connText = standaloneOffline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino');
+    var liveStatus = h('span', {
+      class: 'sr-only standalone-connection-live',
+      role: 'status',
+      'aria-live': 'polite',
+      text: connText,
+    });
     var menuItems = [
       h('span', {
         class: 'standalone-connection',
-        role: 'status',
-        text: standaloneOffline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino'),
+        text: connText,
       }),
     ];
     if (!S.catalog || !S.catalog.view) {
       menuItems.push(h('button', {
         type: 'button',
-        role: 'menuitem',
         class: 'account-menu-item' + (S.screen === 'profile' ? ' is-active' : ''),
         id: 'btn-profile',
         'aria-pressed': String(S.screen === 'profile'),
@@ -5667,7 +5730,6 @@
     var logoutBlocked = isPhase6Busy();
     menuItems.push(h('button', {
       type: 'button',
-      role: 'menuitem',
       class: 'account-menu-item is-danger',
       id: 'btn-logout',
       text: 'Sair',
@@ -5691,7 +5753,6 @@
       type: 'button',
       class: 'account-avatar' + (standaloneOffline ? ' is-offline' : '') + (S.screen === 'profile' ? ' is-active' : ''),
       id: 'btn-account-menu',
-      'aria-haspopup': 'menu',
       'aria-expanded': String(accountMenuOpen),
       'aria-controls': 'account-menu',
       'aria-label': 'Conta e opções',
@@ -5704,12 +5765,11 @@
     var popover = h('div', {
       class: 'account-menu',
       id: 'account-menu',
-      role: 'menu',
       'aria-label': 'Opções da conta',
       hidden: !accountMenuOpen,
     }, menuItems);
 
-    sessionControls.replaceChildren.apply(sessionControls, [offlinePill, avatarBtn, popover].filter(function (n) { return !!n; }));
+    sessionControls.replaceChildren.apply(sessionControls, [liveStatus, offlinePill, avatarBtn, popover].filter(function (n) { return !!n; }));
     syncStandaloneNavTabs();
   }
 
@@ -5798,9 +5858,12 @@
     }
     S.screen = 'onboarding';
     closeAccountMenu(false);
+    detachSessionPickerKey();
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.review.hidden = true;
+    els.dockPrimary.hidden = true;
+    els.dockSecondary.hidden = true;
     els.dock.hidden = true;
     els.view.hidden = false;
     renderSessionControls();
@@ -5823,12 +5886,15 @@
     ensureProfileDraftFor('profile');
     S.screen = 'profile';
     closeAccountMenu(false);
+    detachSessionPickerKey();
     if (phase6 && typeof phase6.onEnterProfile === 'function') {
       phase6.onEnterProfile();
     }
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.review.hidden = true;
+    els.dockPrimary.hidden = true;
+    els.dockSecondary.hidden = true;
     els.dock.hidden = true;
     els.view.hidden = false;
     renderSessionControls();
@@ -6480,11 +6546,13 @@
 
   function syncStandaloneConnection() {
     if (!sessionControls) return;
-    var statusEl = sessionControls.querySelector('.standalone-connection');
-    if (!statusEl) return;
-    statusEl.textContent = standaloneOffline
+    var text = standaloneOffline
       ? 'Ficha offline · rascunho neste dispositivo'
       : (S.view === 'food' ? 'Refeição' : 'Treino');
+    var statusEl = sessionControls.querySelector('.standalone-connection');
+    if (statusEl) statusEl.textContent = text;
+    var liveEl = sessionControls.querySelector('.standalone-connection-live');
+    if (liveEl) liveEl.textContent = text;
   }
 
   function applyNutritionCatalog(raw) {
@@ -7285,17 +7353,16 @@
     if (S.sheetOpen) closeSheet();
     S.screen = screenName;
     closeAccountMenu(false);
+    detachSessionPickerKey();
     var keepBottomTabs = (screenName === 'progress' || screenName === 'leagues') && !(S.catalog && S.catalog.view);
     els.tabBar.hidden = !keepBottomTabs;
     els.dates.hidden = true;
     els.review.hidden = true;
-    if (keepBottomTabs) {
-      els.dockPrimary.hidden = true;
-      els.dockSecondary.hidden = true;
-      if (els.dockMic) els.dockMic.hidden = true;
-    } else {
+    els.dockPrimary.hidden = true;
+    els.dockSecondary.hidden = true;
+    if (els.dockMic) els.dockMic.hidden = true;
+    if (!keepBottomTabs) {
       els.dock.hidden = true;
-      if (els.dockMic) els.dockMic.hidden = true;
     }
     els.view.hidden = false;
     renderSessionControls();

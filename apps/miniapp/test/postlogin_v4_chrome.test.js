@@ -290,7 +290,13 @@ function bootStandaloneV4(opts = {}) {
       return jsonRes(200, { account: 'luan', catalog });
     }
     if (url.indexOf('/api/profile') >= 0) {
-      return jsonRes(200, { name: 'Luan', onboarding: { needsOnboarding: false } });
+      return jsonRes(200, opts.profile || { name: 'Luan', onboarding: { needsOnboarding: false } });
+    }
+    if (url.indexOf('/api/plan') >= 0) {
+      return jsonRes(200, { sessions: [] });
+    }
+    if (url.indexOf('/api/custom-foods') >= 0) {
+      return jsonRes(200, { foods: [], favorites: [] });
     }
     if (url.indexOf('/api/progress') >= 0) {
       return jsonRes(200, { summary: { workoutsLast7: 3, streakWeeks: 4 }, weeklyWorkouts: [2, 3, 4, 3], prs: [] });
@@ -363,9 +369,14 @@ test('V4 HTML & CSS: tab bar sits inside #dock, .date-chip centers vertically, a
   // .view-title and .bubble-name use var(--font-display)
   assert.match(CSS, /\.bubble-name\s*\{[^}]*font-family:\s*var\(--font-display\)/);
   assert.match(CSS, /\.view-title\s*\{[^}]*font-family:\s*var\(--font-display\)/);
+
+  // B4: --coach-h is 60px and .rest-bar / .rest-alert sticky top uses it
+  assert.match(CSS, /--coach-h:\s*60px;/);
+  assert.match(CSS, /\.rest-bar\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--coach-h\)\);/);
+  assert.match(CSS, /\.rest-alert\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--coach-h\)\);/);
 });
 
-test('V4 Header & Account Avatar: compact #coach hosts circular avatar popover with #btn-profile, #btn-logout and Escape close', async () => {
+test('V4 Header & Account Avatar: compact #coach hosts circular avatar popover with live status outside hidden popover, Escape and focusout close', async () => {
   const { doc, flush } = bootStandaloneV4();
   await flush();
 
@@ -379,14 +390,24 @@ test('V4 Header & Account Avatar: compact #coach hosts circular avatar popover w
   const menu = doc.getElementById('account-menu');
   assert.ok(avatarBtn, 'expected #btn-account-menu avatar button');
   assert.ok(menu, 'expected #account-menu popover');
-  assert.equal(avatarBtn.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(avatarBtn.getAttribute('aria-haspopup'), null, 'B2: simple popover avoids aria-haspopup=menu');
+  assert.equal(menu.getAttribute('role'), null, 'B2: simple popover avoids role=menu');
   assert.equal(avatarBtn.getAttribute('aria-expanded'), 'false');
   assert.equal(menu.hidden, true, 'account menu starts closed');
   assert.equal(avatarBtn.querySelector('.account-avatar-circle').textContent, 'L');
 
-  // #btn-profile, #btn-logout and .standalone-connection remain in DOM for compatibility
+  // B2: role="status" lives outside the hidden popover so connection changes are announced
+  const liveStatus = controls.querySelector('.standalone-connection-live');
+  assert.ok(liveStatus, 'expected live status node outside #account-menu');
+  assert.equal(liveStatus.getAttribute('role'), 'status');
+  assert.equal(menu.contains(liveStatus), false, 'role=status must not be inside hidden popover');
+  assert.equal(menu.querySelector('.standalone-connection').getAttribute('role'), null);
+
+  // #btn-profile, #btn-logout and .standalone-connection remain in DOM for compatibility (without role=menuitem)
   assert.ok(controls.querySelector('#btn-profile'));
+  assert.equal(controls.querySelector('#btn-profile').getAttribute('role'), null);
   assert.ok(controls.querySelector('#btn-logout'));
+  assert.equal(controls.querySelector('#btn-logout').getAttribute('role'), null);
   assert.ok(controls.querySelector('.standalone-connection'));
 
   // Open menu on click
@@ -405,6 +426,13 @@ test('V4 Header & Account Avatar: compact #coach hosts circular avatar popover w
   assert.equal(menu.hidden, false);
   doc.getElementById('view').click();
   assert.equal(menu.hidden, true);
+
+  // B2: Open again and close on focusout leaving .standalone-controls
+  avatarBtn.click();
+  assert.equal(menu.hidden, false);
+  controls.dispatchEvent({ type: 'focusout', relatedTarget: doc.getElementById('view') });
+  assert.equal(menu.hidden, true);
+  assert.equal(avatarBtn.getAttribute('aria-expanded'), 'false');
 });
 
 test('V4 Bottom Tab Bar: 4 real tabs in standalone (Treino, Refeição, Progresso, Ligas) and only 2 in Telegram', async () => {
@@ -426,12 +454,19 @@ test('V4 Bottom Tab Bar: 4 real tabs in standalone (Treino, Refeição, Progress
   assert.equal(tabLeagues.parentNode, tabBar);
   assert.equal(tabWorkout.getAttribute('aria-selected'), 'true');
 
-  // Switch to Progresso -> tab bar stays visible with Progresso active and dock-row hidden
+  // B3: Progresso and Ligas tabs use aria-selected only (no aria-pressed on role=tab)
+  assert.equal(tabProgress.getAttribute('role'), 'tab');
+  assert.equal(tabProgress.getAttribute('aria-pressed'), null);
+  assert.equal(tabLeagues.getAttribute('role'), 'tab');
+  assert.equal(tabLeagues.getAttribute('aria-pressed'), null);
+
+  // Switch to Progresso -> tab bar stays visible with Progresso active and dock-row/dockPrimary hidden
   tabProgress.click();
   await flush();
   assert.equal(tabBar.hidden, false, 'tab bar remains visible on Progresso screen');
   assert.equal(dock.hidden, false, 'dock remains visible on Progresso screen');
   assert.equal(doc.getElementById('dock-row').hidden, true, 'action dock-row hides on Progresso screen');
+  assert.equal(doc.getElementById('dock-primary').hidden, true, 'dockPrimary hides on Progresso screen');
   assert.equal(tabProgress.getAttribute('aria-selected'), 'true');
   assert.equal(tabWorkout.getAttribute('aria-selected'), 'false');
 
@@ -480,18 +515,78 @@ test('V4 Workout First Fold: bodyPanel collapsed by default & session picker col
   assert.equal(pickerBtn.getAttribute('aria-expanded'), 'false');
   assert.equal(chips.hidden, true, 'session chips start collapsed when active session is set');
 
-  // Tapping Push A expands session chips
+  // Tapping Push A expands session chips and restores focus to #btn-session-picker (B1)
   pickerBtn.click();
   assert.equal(doc.getElementById('btn-session-picker').getAttribute('aria-expanded'), 'true');
   assert.equal(doc.getElementById('session-chips').hidden, false);
+  assert.equal(doc.activeElement, doc.getElementById('btn-session-picker'));
 
-  // Choosing Pull A switches session and collapses the picker again
+  // Escape closes session chips and restores focus to #btn-session-picker (B1)
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(doc.getElementById('btn-session-picker').getAttribute('aria-expanded'), 'false');
+  assert.equal(doc.getElementById('session-chips').hidden, true);
+  assert.equal(doc.activeElement, doc.getElementById('btn-session-picker'));
+
+  // Re-open and choose Pull A -> switches session, collapses picker, and restores focus to #btn-session-picker (B1)
+  doc.getElementById('btn-session-picker').click();
   const pullChip = doc.getElementById('session-chips').querySelectorAll('.chip').find((c) => c.textContent.includes('Pull A'));
   assert.ok(pullChip);
   pullChip.click();
   assert.equal(doc.getElementById('btn-session-picker').getAttribute('aria-expanded'), 'false');
   assert.equal(doc.getElementById('session-chips').hidden, true);
   assert.match(doc.getElementById('btn-session-picker').textContent, /Pull A/);
+  assert.equal(doc.activeElement, doc.getElementById('btn-session-picker'));
+});
+
+test('V4 R1 [A1]: #dock stays hidden in profile, plan_editor, custom_foods and onboarding, and returns on form', async () => {
+  const { doc, flush } = bootStandaloneV4();
+  await flush();
+
+  const dock = doc.getElementById('dock');
+  assert.equal(dock.hidden, false, 'dock visible on workout form');
+
+  // 1. Profile
+  doc.getElementById('btn-profile').click();
+  await flush();
+  assert.equal(dock.hidden, true, '#dock must stay hidden in profile');
+  assert.equal(doc.getElementById('dock-primary').hidden, true);
+  // Return to form
+  doc.getElementById('btn-profile').click();
+  await flush();
+  assert.equal(dock.hidden, false, '#dock returns when back to form');
+
+  // 2. Plan editor ("Editar ficha")
+  doc.getElementById('btn-edit-plan').click();
+  await flush();
+  assert.equal(dock.hidden, true, '#dock must stay hidden in plan_editor');
+  assert.equal(doc.getElementById('dock-primary').hidden, true);
+  // Return via back button in plan editor
+  const backPlan = doc.getElementById('view').querySelector('.p5-back-btn');
+  assert.ok(backPlan, 'expected back button in plan_editor');
+  backPlan.click();
+  await flush();
+  assert.equal(dock.hidden, false, '#dock returns from plan_editor');
+
+  // 3. Custom foods ("Meus alimentos")
+  doc.getElementById('tab-food').click();
+  await flush();
+  doc.getElementById('btn-custom-foods').click();
+  await flush();
+  assert.equal(dock.hidden, true, '#dock must stay hidden in custom_foods');
+  assert.equal(doc.getElementById('dock-primary').hidden, true);
+  const backFoods = doc.getElementById('view').querySelector('.p5-back-btn');
+  assert.ok(backFoods, 'expected back button in custom_foods');
+  backFoods.click();
+  await flush();
+  assert.equal(dock.hidden, false, '#dock returns from custom_foods');
+
+  // 4. Onboarding (auto-opened when profile.onboarding.needsOnboarding is true)
+  const onboardEnv = bootStandaloneV4({
+    profile: { name: 'Luan', onboarding: { needsOnboarding: true } },
+  });
+  await onboardEnv.flush();
+  assert.equal(onboardEnv.doc.getElementById('dock').hidden, true, '#dock must stay hidden in onboarding');
+  assert.equal(onboardEnv.doc.getElementById('dock-primary').hidden, true);
 });
 
 test('V4 Offline badge: shows compact offline pill in header when running on cached snapshot offline', async () => {

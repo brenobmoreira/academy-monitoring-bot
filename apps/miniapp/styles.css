@@ -55,6 +55,7 @@
   --pad: 16px;
   --safe-top: max(env(safe-area-inset-top, 0px), var(--tg-content-safe-area-inset-top, 0px));
   --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
+  --coach-h: 60px;
   --dock-h: 0px;
 
   /* Motion tokens: read by src/motion.js and src/stroll.js (ms values), used by CSS transitions.
@@ -1098,7 +1099,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 
 .rest-bar {
   position: sticky;
-  top: calc(var(--safe-top) + 78px);
+  top: calc(var(--safe-top) + var(--coach-h));
   z-index: 4;
   display: flex;
   flex-wrap: wrap;
@@ -1174,7 +1175,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 
 .rest-alert {
   position: sticky;
-  top: calc(var(--safe-top) + 78px);
+  top: calc(var(--safe-top) + var(--coach-h));
   z-index: 4;
   display: flex;
   align-items: center;

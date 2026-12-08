@@ -1196,7 +1196,7 @@
             if (standalone && d.key !== current) stopRest(true);
             S.workout.date = d.key;
           }
-          else { S.food.date = d.key; S.food.waterAdd = 0; S.food.waterId = ''; S.food.waterLegacyL = null; S.food.waterRestored = false; }
+          else { S.food.date = d.key; S.food.waterAdd = 0; S.food.waterId = ''; S.food.waterLegacyL = null; S.food.waterRestored = false; motion('clearToasts'); }
           haptic('select');
           render();
           motion('settle', els.view);
@@ -1521,22 +1521,146 @@
     trailEl.replaceChildren.apply(trailEl, pills);
   }
 
+  var confirmedSets = typeof WeakSet === 'function' ? new WeakSet() : null;
+  function isSetConfirmed(set) {
+    if (!set) return false;
+    return confirmedSets ? confirmedSets.has(set) : !!set._v3Confirmed;
+  }
+  function markSetConfirmed(set, on) {
+    if (!set) return;
+    if (confirmedSets) {
+      if (on) confirmedSets.add(set);
+      else confirmedSets.delete(set);
+    } else {
+      set._v3Confirmed = !!on;
+    }
+  }
+
+  function hasInvalidSetField(set) {
+    if (!set) return false;
+    if (!isBlank(set.kg)) {
+      var kg = C.parseDecimal(set.kg);
+      if (!Number.isFinite(kg) || kg < C.LIMITS.KG_MIN || kg > C.LIMITS.KG_MAX) return true;
+    }
+    if (!isBlank(set.reps)) {
+      var reps = C.parseDecimal(set.reps);
+      if (!Number.isFinite(reps) || !Number.isInteger(reps) || reps < C.LIMITS.REPS_MIN || reps > C.LIMITS.REPS_MAX) return true;
+    }
+    if (!isBlank(set.rir)) {
+      var rir = C.parseDecimal(set.rir);
+      if (!Number.isFinite(rir) || rir < C.LIMITS.RIR_MIN || rir > C.LIMITS.RIR_MAX) return true;
+    }
+    return false;
+  }
+
+  function firstInvalidFieldOffset(set) {
+    if (!set) return 0;
+    if (!isBlank(set.kg)) {
+      var kg = C.parseDecimal(set.kg);
+      if (!Number.isFinite(kg) || kg < C.LIMITS.KG_MIN || kg > C.LIMITS.KG_MAX) return 0;
+    }
+    if (!isBlank(set.reps)) {
+      var reps = C.parseDecimal(set.reps);
+      if (!Number.isFinite(reps) || !Number.isInteger(reps) || reps < C.LIMITS.REPS_MIN || reps > C.LIMITS.REPS_MAX) return 1;
+    }
+    if (!isBlank(set.rir)) {
+      var rir = C.parseDecimal(set.rir);
+      if (!Number.isFinite(rir) || rir < C.LIMITS.RIR_MIN || rir > C.LIMITS.RIR_MAX) return 2;
+    }
+    return isBlank(set.kg) ? 0 : isBlank(set.reps) ? 1 : 0;
+  }
+
+  function focusCardSetField(cardIndex, setIndex, fieldOffset) {
+    var root = cardEls[cardIndex];
+    if (!root) return;
+    var workSets = Array.prototype.filter.call(root.querySelectorAll('.set'), function (node) {
+      return !node.classList.contains('warm');
+    });
+    var row = workSets[setIndex];
+    var inputs = row ? row.querySelectorAll('.step-input') : [];
+    var target = inputs[fieldOffset || 0] || inputs[0] || null;
+    if (target) {
+      if (typeof target.focus === 'function') target.focus();
+      scrollInto(target);
+    }
+  }
+
+  function analyzeConfirmAction(card) {
+    var planned = C.plannedSets(card.p);
+    var doneCount = card.sets.filter(C.workSetDone).length;
+    var unconfirmedDoneIdx = -1;
+    var firstUndoneIdx = -1;
+    for (var j = 0; j < card.sets.length; j++) {
+      var done = C.workSetDone(card.sets[j]);
+      if (done && !isSetConfirmed(card.sets[j]) && unconfirmedDoneIdx < 0) unconfirmedDoneIdx = j;
+      if (!done && firstUndoneIdx < 0) firstUndoneIdx = j;
+    }
+    if (unconfirmedDoneIdx >= 0) {
+      return {
+        kind: 'confirm_filled',
+        idx: unconfirmedDoneIdx,
+        completes: planned !== null && doneCount >= planned,
+        planned: planned,
+        doneCount: doneCount,
+      };
+    }
+    if (planned !== null && doneCount >= planned) {
+      return {
+        kind: 'finish',
+        idx: -1,
+        completes: true,
+        planned: planned,
+        doneCount: doneCount,
+      };
+    }
+    if (planned === null && firstUndoneIdx < 0) {
+      return {
+        kind: card.sets.length < C.LIMITS.MAX_WORK_SETS ? 'add_set' : 'rest_only',
+        idx: card.sets.length,
+        completes: false,
+        planned: planned,
+        doneCount: doneCount,
+      };
+    }
+    var targetIdx = firstUndoneIdx >= 0 ? firstUndoneIdx : card.sets.length;
+    return {
+      kind: 'fill_and_confirm',
+      idx: targetIdx,
+      completes: planned !== null && (doneCount + 1) >= planned,
+      planned: planned,
+      doneCount: doneCount,
+    };
+  }
+
   function syncConfirmSetBtn(btn, card) {
     if (!btn) return;
     var restInfo = C.restPresetsFor(card.p);
-    var restClock = C.formatRestClock(restInfo.prescribed);
-    var planned = C.plannedSets(card.p);
-    var doneCount = card.sets.filter(C.workSetDone).length;
-    if (planned !== null && doneCount >= planned) {
+    var restClock = C.formatRestClock(restInfo.suggested);
+    var action = analyzeConfirmAction(card);
+    if (action.completes) {
       btn.textContent = 'Concluir exercício';
       return;
     }
-    var nextIdx = nextWorkSetIndex(card);
-    var nextNum = nextIdx >= 0 ? nextIdx + 1 : card.sets.length + 1;
-    var isLastPlanned = planned !== null && (doneCount + 1) >= planned;
-    btn.textContent = isLastPlanned
-      ? 'Concluir exercício'
-      : 'Confirmar série ' + nextNum + ' · inicia ' + restClock;
+    if (action.kind === 'add_set') {
+      btn.textContent = 'Adicionar série ' + (action.idx + 1);
+      return;
+    }
+    if (action.kind === 'rest_only') {
+      btn.textContent = 'Descanso · ' + restClock;
+      return;
+    }
+    btn.textContent = 'Confirmar série ' + (action.idx + 1) + ' · inicia ' + restClock;
+  }
+
+  function finishExerciseFromButton(card) {
+    if (rest.active && (!rest.label || rest.label === card.name)) {
+      stopRest(true);
+    }
+    var activeField = focusedField();
+    if (activeField && typeof activeField.blur === 'function') activeField.blur();
+    strollDisarm();
+    strollPending = { card: card, timer: null };
+    strollFire();
   }
 
   function confirmCardSet(i) {
@@ -1545,75 +1669,96 @@
     userInteractedSinceBoot = true;
     wake();
     clearRestAlert();
-    var planned = C.plannedSets(card.p);
-    var last = C.parseLastWork(card.l) || [];
-    var targetIdx = -1;
-    for (var j = 0; j < card.sets.length; j++) {
-      if (!C.workSetDone(card.sets[j])) { targetIdx = j; break; }
-    }
-    var mutated = false;
-    if (targetIdx < 0 && planned !== null && card.sets.length < planned && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
-      card.sets.push(C.newSet());
-      targetIdx = card.sets.length - 1;
-      mutated = true;
-    }
-    if (targetIdx >= 0) {
-      var s = card.sets[targetIdx];
-      var prev = targetIdx > 0 && C.workSetDone(card.sets[targetIdx - 1]) ? card.sets[targetIdx - 1] : null;
-      var hint = prev || last[targetIdx] || last[last.length - 1] || null;
-      if (isBlank(s.kg) && hint && !isBlank(hint.kg)) {
-        var kgNum = C.parseDecimal(hint.kg);
-        s.kg = Number.isFinite(kgNum) ? C.formatBR(kgNum) : String(hint.kg);
-        mutated = true;
+    var restInfo = C.restPresetsFor(card.p);
+    var action = analyzeConfirmAction(card);
+
+    if (action.kind === 'confirm_filled') {
+      markSetConfirmed(card.sets[action.idx], true);
+      var el1 = cardEls[i];
+      if (el1 && el1._trail) renderSetTrail(el1._trail, card, i);
+      if (el1 && el1._confirmBtn) syncConfirmSetBtn(el1._confirmBtn, card);
+      syncProgress();
+      updateMainForForm();
+      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+      if (action.completes) {
+        finishExerciseFromButton(card);
+      } else {
+        startRest(restInfo.suggested, card.name);
       }
-      if (isBlank(s.reps) && hint && !isBlank(hint.reps)) {
-        s.reps = String(hint.reps);
-        mutated = true;
-      }
-      if (isBlank(s.rir) && hint && hint.rir !== undefined && !isBlank(hint.rir)) {
-        s.rir = String(hint.rir);
-        mutated = true;
-      }
-      if (!C.workSetDone(s)) {
-        focusCardSetInput(i, 'work', targetIdx);
-        haptic('light');
-        say('focused', 'Preencha carga e reps da série ' + (targetIdx + 1) + ' para confirmar.');
-        return;
-      }
-    } else if (!card.sets.some(C.workSetDone)) {
-      focusCardSetInput(i, 'work', 0);
-      haptic('light');
       return;
     }
 
-    var allPlannedDone = plannedDone(card);
-    if (!allPlannedDone && planned !== null && card.sets.length < planned && card.sets.every(C.workSetDone) && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+    if (action.kind === 'finish') {
+      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+      finishExerciseFromButton(card);
+      return;
+    }
+
+    if (action.kind === 'add_set') {
       card.sets.push(C.newSet());
-      mutated = true;
-    }
-
-    if (mutated) {
+      haptic('light');
       replaceCard(i);
-      changed(false, { cardIndex: i, setIndex: targetIdx >= 0 ? targetIdx : card.sets.length - 1 });
-    } else {
-      var el = cardEls[i];
-      if (el && el._trail) renderSetTrail(el._trail, card, i);
-      if (el && el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
-      syncProgress();
-      updateMainForForm();
+      changed(true);
+      focusCardSetInput(i, 'work', card.sets.length - 1);
+      return;
     }
 
+    if (action.kind === 'rest_only') {
+      startRest(restInfo.suggested, card.name);
+      return;
+    }
+
+    // action.kind === 'fill_and_confirm'
+    var targetIdx = action.idx;
+    var existing = targetIdx < card.sets.length ? card.sets[targetIdx] : null;
+    if (existing && hasInvalidSetField(existing)) {
+      focusCardSetField(i, targetIdx, firstInvalidFieldOffset(existing));
+      haptic('light');
+      say('focused', 'Corrija carga e reps da série ' + (targetIdx + 1) + ' para confirmar.');
+      return;
+    }
+
+    var last = C.parseLastWork(card.l) || [];
+    var prev = targetIdx > 0 && C.workSetDone(card.sets[targetIdx - 1]) ? card.sets[targetIdx - 1] : null;
+    var hint = prev || last[targetIdx] || last[last.length - 1] || null;
+    var cand = existing
+      ? { kg: existing.kg, reps: existing.reps, rir: existing.rir }
+      : C.newSet();
+    if (isBlank(cand.kg) && hint && !isBlank(hint.kg)) {
+      var kgNum = C.parseDecimal(hint.kg);
+      cand.kg = Number.isFinite(kgNum) ? C.formatBR(kgNum) : String(hint.kg);
+    }
+    if (isBlank(cand.reps) && hint && !isBlank(hint.reps)) {
+      cand.reps = String(hint.reps);
+    }
+    if (isBlank(cand.rir) && hint && hint.rir !== undefined && !isBlank(hint.rir)) {
+      cand.rir = String(hint.rir);
+    }
+    if (!C.workSetDone(cand)) {
+      focusCardSetField(i, existing ? targetIdx : 0, firstInvalidFieldOffset(existing));
+      haptic('light');
+      say('focused', 'Preencha carga e reps da série ' + (targetIdx + 1) + ' para confirmar.');
+      return;
+    }
+
+    var targetSet = existing;
+    if (!targetSet) {
+      targetSet = cand;
+      card.sets.push(targetSet);
+    } else {
+      targetSet.kg = cand.kg;
+      targetSet.reps = cand.reps;
+      targetSet.rir = cand.rir;
+    }
+    markSetConfirmed(targetSet, true);
+    replaceCard(i);
+    changed(false, { cardIndex: i, setIndex: targetIdx });
     if (Avatar && Avatar.pulse) Avatar.pulse('nod');
 
-    if (allPlannedDone) {
-      var activeField = focusedField();
-      if (activeField && typeof activeField.blur === 'function') activeField.blur();
-      strollDisarm();
-      strollPending = { card: card, timer: null };
-      strollFire();
+    if (plannedDone(card)) {
+      finishExerciseFromButton(card);
     } else {
-      var restInfo = C.restPresetsFor(card.p);
-      startRest(restInfo.prescribed, card.name);
+      startRest(restInfo.suggested, card.name);
     }
   }
 
@@ -1826,6 +1971,9 @@
       if (done > el._done) { // one more set with kg and reps: the summary and Shape acknowledge it
         motion('pop', el._summary);
         if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+      }
+      if (j !== undefined && card.sets[j] && !C.workSetDone(card.sets[j])) {
+        markSetConfirmed(card.sets[j], false);
       }
       if (el._trail) renderSetTrail(el._trail, card, i);
       if (el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
@@ -2316,9 +2464,17 @@
           : 'Água zerada para este envio.');
     }
     if (deltaL > 0 && actualDelta > 0) {
+      var snapDate = S.food.date;
+      var undone = false;
       motion('toast', 'Água · ' + C.formatLiters(balAfter.total.water), {
         actionLabel: 'Desfazer',
-        onAction: function () { stepWater(-actualDelta); },
+        onAction: function () {
+          if (undone || S.screen !== 'form' || sending || S.sending || standaloneBusy || nutritionSubmitting || S.food.date !== snapDate || !(S.food.waterAdd > 0)) {
+            return;
+          }
+          undone = true;
+          stepWater(-Math.min(actualDelta, S.food.waterAdd));
+        },
       });
     }
     syncDailyBalance();
@@ -3044,6 +3200,7 @@
 
   function renderReview(args, p, view) {
     stopRest(true);
+    motion('clearToasts');
     clearCopyTimer();
     els.view.hidden = true;
     els.tabBar.hidden = true;

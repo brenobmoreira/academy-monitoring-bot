@@ -283,3 +283,153 @@ test('V3 Telegram compatibility: tg.MainButton stays intact on workout and food 
   assert.equal(app.tg.MainButton.params.is_visible, true);
   assert.equal(app.tg.MainButton.params.text, 'Revisar refeição');
 });
+
+test('R1 [C1 & B2]: prescription without rest seconds uses suggested 1:30 (90s) and finishing exercise clears its rest timer', async () => {
+  const app = await boot({ telegram: null, fetch: previewFetch(SAMPLE), loadStroll: true, loadAvatar: true });
+  if (!cardEls(app)[0].classList.contains('is-open')) cardEls(app)[0].querySelector('.card-head').click();
+  const btn1 = cardEls(app)[0].querySelector('.confirm-set-btn');
+  assert.equal(btn1.textContent, 'Confirmar série 1 · inicia 1:30', 'must use restInfo.suggested (1:30), never 0:00');
+
+  btn1.click();
+  const restBar = app.doc.getElementById('rest-bar');
+  assert.equal(restBar.hidden, false);
+  assert.equal(restBar.querySelector('.rest-time').textContent, '1:30', 'rest timer must start at 1:30 (90s), not 0:15');
+
+  // Finishing exercise via button must stop the finished exercise's active rest timer (B2)
+  const btn2 = cardEls(app)[0].querySelector('.confirm-set-btn');
+  assert.equal(btn2.textContent, 'Concluir exercício');
+  btn2.click();
+  assert.equal(restBar.hidden, true, 'active rest belonging to finished exercise must be cleared on completion');
+  assert.equal(app.ctx.ShapeStroll.active(), true);
+});
+
+test('R1 [A1]: typing S1 and confirming does not fabricate S2, and Concluir exercício never fills extra blank set', async () => {
+  // (a) User types 60x10 in S1 of a 2-set plan and clicks confirm -> confirms S1, starts 1:30 rest, does NOT create S2
+  const app = await boot({ telegram: null, fetch: previewFetch(SAMPLE), loadStroll: true });
+  if (!cardEls(app)[0].classList.contains('is-open')) cardEls(app)[0].querySelector('.card-head').click();
+  app.input(cardEls(app)[0].querySelectorAll('.step-input')[0], '60');
+  app.input(cardEls(app)[0].querySelectorAll('.step-input')[1], '10');
+  const btn1 = cardEls(app)[0].querySelector('.confirm-set-btn');
+  assert.equal(btn1.textContent, 'Confirmar série 1 · inicia 1:30');
+  btn1.click();
+
+  assert.equal(cardEls(app)[0].classList.contains('is-open'), true, 'exercise must stay open after confirming S1');
+  assert.equal(cardEls(app)[0].querySelectorAll('.step-input').length, 3, 'must NOT create a fabricated S2');
+  assert.equal(app.doc.getElementById('rest-bar').hidden, false);
+  assert.equal(app.doc.getElementById('rest-bar').querySelector('.rest-time').textContent, '1:30');
+  assert.equal(app.ctx.ShapeStroll.active(), false);
+
+  // (b) With doneCount >= planned (1-set plan, S1 filled) + extra blank S2, clicking Concluir exercício must NOT fill S2
+  const oneSetCat = JSON.parse(JSON.stringify(SAMPLE));
+  oneSetCat.plan[0].p = '1×8–10';
+  const appOne = await boot({ telegram: null, fetch: previewFetch(oneSetCat), loadStroll: true });
+  if (!cardEls(appOne)[0].classList.contains('is-open')) cardEls(appOne)[0].querySelector('.card-head').click();
+  appOne.input(cardEls(appOne)[0].querySelectorAll('.step-input')[0], '60');
+  appOne.input(cardEls(appOne)[0].querySelectorAll('.step-input')[1], '10');
+  const extraBtn2 = cardEls(appOne)[0].querySelectorAll('button').find((b) => b.textContent === 'Série 2');
+  assert.ok(extraBtn2, 'expected Série 2 extra button');
+  extraBtn2.click();
+  assert.equal(cardEls(appOne)[0].querySelectorAll('.step-input').length, 6);
+
+  const finishBtn = cardEls(appOne)[0].querySelector('.confirm-set-btn');
+  assert.equal(finishBtn.textContent, 'Concluir exercício');
+  finishBtn.click();
+  assert.equal(appOne.ctx.ShapeStroll.active(), true);
+  // Check extra blank S2 inputs were NOT auto-filled
+  appOne.ctx.ShapeStroll.settle('cancel');
+  cardEls(appOne)[0].querySelector('.card-head').click();
+  const inputsAfter = cardEls(appOne)[0].querySelectorAll('.step-input');
+  assert.equal(inputsAfter[3].value, '', 'extra blank S2 kg must remain empty');
+  assert.equal(inputsAfter[4].value, '', 'extra blank S2 reps must remain empty');
+});
+
+test('R1 [A2]: water Desfazer toast is cleared on review and guarded against stale review/date clicks', async () => {
+  const catalogWithDay = makeFoodCatalog({ loggedKcal: 0, withGoal: true });
+  const capturedToasts = [];
+  const app = await boot({
+    view: 'food',
+    catalog: catalogWithDay,
+    globals: (ctx) => {
+      vm.runInNewContext(MOTION_SRC, ctx, { filename: 'motion.js' });
+      const origToast = ctx.ShapeMotion.toast;
+      ctx.ShapeMotion.toast = (text, opts) => {
+        capturedToasts.push({ text, opts });
+        return origToast(text, opts);
+      };
+      return {};
+    },
+  });
+
+  // Add +250 ml -> toast captured
+  const add250 = () => app.doc.getElementById('daily-balance').querySelectorAll('.water-chip')
+    .find((b) => b.getAttribute('data-water-add') === '0.25');
+  add250().click();
+  assert.equal(capturedToasts.length, 1);
+  assert.ok(app.doc.body.querySelector('.st-toast'));
+
+  // Enter water review -> active toasts cleared & stale onAction must not corrupt MainButton
+  app.press();
+  app.timers.run(400);
+  assert.equal(app.review.hidden, false, 'should be on review screen');
+  assert.equal(app.doc.body.querySelector('.st-toast'), null, 'toasts must be cleared on entering review');
+  const mainTextInReview = app.tg.MainButton.params.text;
+  capturedToasts[0].opts.onAction();
+  assert.equal(app.tg.MainButton.params.text, mainTextInReview, 'stale toast action must not corrupt MainButton in review');
+
+  // Return to form, add +250 ml on Hoje, switch date to Ontem, add +250 ml on Ontem, then fire Hoje's stale toast
+  app.tg.BackButton.handler();
+  add250().click();
+  const hojeToast = capturedToasts[capturedToasts.length - 1];
+  app.doc.getElementById('dates').children[1].click(); // Ontem
+  assert.equal(app.doc.body.querySelector('.st-toast'), null, 'toasts cleared on date switch');
+  add250().click(); // +250 ml on Ontem
+  assert.match(app.doc.getElementById('daily-balance').querySelector('.water-val').textContent, /0,25 L/);
+  hojeToast.opts.onAction(); // stale toast from Hoje must be ignored on Ontem
+  assert.match(app.doc.getElementById('daily-balance').querySelector('.water-val').textContent, /0,25 L/);
+});
+
+test('R1 [M1]: invalid set (reps=0, blank kg) does not silently mutate memory when clicking confirm', async () => {
+  const app = await boot({ telegram: null, fetch: previewFetch(SAMPLE) });
+  if (!cardEls(app)[0].classList.contains('is-open')) cardEls(app)[0].querySelector('.card-head').click();
+  const kgInput = cardEls(app)[0].querySelectorAll('.step-input')[0];
+  const repsInput = cardEls(app)[0].querySelectorAll('.step-input')[1];
+  app.input(repsInput, '0');
+  assert.equal(kgInput.value, '');
+
+  cardEls(app)[0].querySelector('.confirm-set-btn').click();
+  // Memory & DOM must remain unsullied (kg still empty, reps still '0', focus moved to invalid reps field)
+  assert.equal(cardEls(app)[0].querySelectorAll('.step-input')[0].value, '');
+  assert.equal(cardEls(app)[0].querySelectorAll('.step-input')[1].value, '0');
+  assert.equal(app.doc.activeElement, cardEls(app)[0].querySelectorAll('.step-input')[1]);
+  // Re-open card to ensure underlying model was not mutated silently
+  cardEls(app)[0].querySelector('.card-head').click();
+  cardEls(app)[0].querySelector('.card-head').click();
+  assert.equal(cardEls(app)[0].querySelectorAll('.step-input')[0].value, '', 'underlying model kg must not have been mutated');
+  assert.equal(cardEls(app)[0].querySelectorAll('.step-input')[1].value, '0');
+});
+
+test('R1 [M2]: unplanned exercise (planned === null) adds blank S2 and focuses it after S1 is confirmed', async () => {
+  const freeCatalog = JSON.parse(JSON.stringify(SAMPLE));
+  freeCatalog.plan[0].p = 'até a falha';
+  const app = await boot({ telegram: null, fetch: previewFetch(freeCatalog) });
+  if (!cardEls(app)[0].classList.contains('is-open')) cardEls(app)[0].querySelector('.card-head').click();
+  app.input(cardEls(app)[0].querySelectorAll('.step-input')[0], '50');
+  app.input(cardEls(app)[0].querySelectorAll('.step-input')[1], '12');
+
+  // First click confirms S1 and starts rest
+  const btn1 = cardEls(app)[0].querySelector('.confirm-set-btn');
+  assert.equal(btn1.textContent, 'Confirmar série 1 · inicia 1:30');
+  btn1.click();
+  assert.equal(app.doc.getElementById('rest-bar').hidden, false);
+
+  // Now all sets are confirmed and planned === null -> button offers Adicionar série 2
+  const btn2 = cardEls(app)[0].querySelector('.confirm-set-btn');
+  assert.equal(btn2.textContent, 'Adicionar série 2');
+  btn2.click();
+
+  const inputs = cardEls(app)[0].querySelectorAll('.step-input');
+  assert.equal(inputs.length, 6, 'S2 must be added');
+  assert.equal(inputs[3].value, '', 'S2 kg starts blank');
+  assert.equal(inputs[4].value, '', 'S2 reps starts blank');
+  assert.equal(app.doc.activeElement, inputs[3], 'S2 first input must receive focus');
+});

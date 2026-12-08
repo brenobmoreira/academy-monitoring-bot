@@ -404,3 +404,19 @@ aviso no log sem valores.
     é conferido no servidor: TACO, ou alimento próprio **do mesmo usuário** — alimento de outra conta
     vira `matched: false` com aviso. grams 1–3000, água 50–5000 ml, até 25 itens.
 - Falhas: `502 parse_failed` (JSON inválido ou erro do provedor), `504 timeout`, `429 budget_exhausted`.
+
+## Foto do prato — backend (`POST /api/meals/photo-draft`)
+
+Só no modo `SHAPE_BACKEND=sqlite`. Usa `LLM_MODEL` (Gemini Flash multimodal via LiteLLM) e
+`LLM_API_KEY`; `PHOTO_MODEL` troca só o modelo da foto (mesmo provedor de `LLM_MODEL`), e
+`LLM_FALLBACK_MODEL` é a reserva apenas quando é do mesmo provedor (a foto não vai para outro
+provedor). Sem `LLM_MODEL` ou chave, `features.photoMeal` fica `false`.
+
+- Só sessão web e `Origin` do app (PAT → `403 pat_forbidden`). Corpo `image/jpeg` ou `image/webp`,
+  até 600 KB (`413`), conferido pelos bytes mágicos (`415`); `?hint=` opcional de até 200 caracteres.
+- Limites por usuário: 5/min e 30/dia, dentro da concorrência global de 4 da voz. Modelo: 25 s → `504`;
+  saída inválida é tentada mais uma vez e depois `502`.
+- A resposta é um rascunho: o servidor confere cada `foodId` e calcula os macros pela tabela. Nada é
+  gravado até o usuário salvar a refeição (`source: "photo"`).
+- A foto fica só em memória: não vai para disco, backup nem log (o log registra tamanho, duração e
+  número de itens).

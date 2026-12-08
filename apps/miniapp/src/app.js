@@ -19,6 +19,7 @@
   var C = window.ShapeCore;
   var V = window.ShapeVoice || null;
   var VS = window.ShapeVoiceStub || null;
+  var Photo = window.ShapePhoto || null;
   function isStandaloneMode() {
     var bySearch = typeof URLSearchParams === 'function'
       ? new URLSearchParams(location.search).get('mode') === 'standalone'
@@ -1186,10 +1187,12 @@
     }
     return C.buildFood({ date: S.food.date, meal: S.food.meal, items: S.food.items, source: foodSource() }, S.catalog, opts);
   }
-  /** "voice" when the plate holds items the voice draft filled in (they carry its `foodId`). Only
-   *  sent to a backend that knows the field (it advertises foodPortions with it). */
+  /** "photo" when the plate holds items estimated from a photo, else "voice" when it holds items
+   *  the voice draft filled in (they carry its `foodId`). Only sent to a backend that knows the
+   *  field (it advertises foodPortions with it). */
   function foodSource() {
     if (!hasFeature('foodPortions')) return '';
+    if (S.food.items.some(function (it) { return it && it.photo; })) return 'photo';
     return S.food.items.some(function (it) { return it && it.kind === 'food' && it.foodId; }) ? 'voice' : '';
   }
 
@@ -2796,7 +2799,12 @@
     var seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Tipo de item' }, modes.map(function (m) {
       return h('button', {
         type: 'button', 'aria-pressed': String(f.mode === m[0]), text: m[1],
-        onclick: function () { f.mode = m[0]; haptic('select'); renderFood(); },
+        onclick: function () {
+          if (m[0] !== f.mode) f.compose.replace = null; // leaving the swap keeps the estimated item
+          f.mode = m[0];
+          haptic('select');
+          renderFood();
+        },
       });
     }));
     var panel = h('div', { class: 'panel' }, seg, h('div', { class: 'panel-body' }, composer()));
@@ -2820,7 +2828,7 @@
     var total = h('p', { id: 'meal-nutrition', class: 'meal-nutrition', 'aria-live': 'polite', 'aria-atomic': 'true' });
     // Source attribution required by TACO (and courtesy for USDA FoodData Central, CC0).
     var credit = S.catalog.foods ? h('p', { class: 'hint food-source-credit', text: FOOD_SOURCE_CREDIT }) : null;
-    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset, credit]
+    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), renderPhotoBlock(), notice, panel, plateTitle, renderPhotoSeal(), plate, total, reset, credit]
       .filter(function (node) { return !!node; });
     els.view.replaceChildren.apply(els.view, foodNodes);
     if (activeMealChip) {
@@ -2911,6 +2919,12 @@
     // Catalog food (or free name when the catalog's food list did not fit in the link).
     var free = !S.catalog.foods || c.manual;
     var parts = [];
+    var swap = c.replace && f.items.indexOf(c.replace) >= 0
+      ? h('div', { class: 'photo-replacing' },
+        h('p', { class: 'hint', text: 'Trocando “' + itemName(c.replace) + '” do prato.' }),
+        h('button', { type: 'button', class: 'btn-text', text: 'Manter como está', onclick: function () { f.compose = freshCompose(); renderFood(); } }))
+      : null;
+    if (swap) parts.push(swap);
     if (!free && !c.food) {
       var results = h('ul', { class: 'results' });
       var input = h('input', {
@@ -2935,7 +2949,7 @@
         }) : [h('li', { class: 'hint', text: 'Não está no catálogo. Use "Sem cálculo" para registrar mesmo assim.' })]);
       };
       fillResults();
-      return h('div', {}, h('label', { class: 'search' }, icon('search'), input), results,
+      return h('div', {}, swap, h('label', { class: 'search' }, icon('search'), input), results,
         S.catalog.freeFoods ? h('button', { type: 'button', class: 'btn-text', text: 'Digitar outro nome', onclick: function () { c.manual = true; renderFood(); } }) : null);
     }
 
@@ -2968,7 +2982,9 @@
           var item = { kind: 'food', food: c.food, qty: c.qty };
           if (c.unit) item.unit = c.unit;
           if (c.measure) item.measure = c.measure;
-          if (addItem(item)) { var keepUnit = c.unit; S.food.compose = freshCompose(); S.food.compose.unit = keepUnit; renderFood(); }
+          var at = c.replace ? S.food.items.indexOf(c.replace) : -1;
+          if (at >= 0) item.photo = true; // the plate was still filled by the photo
+          if (addItem(item, at)) { var keepUnit = c.unit; S.food.compose = freshCompose(); S.food.compose.unit = keepUnit; renderFood(); }
         },
       }, icon('plus'), 'Pôr no prato'));
     return h('div', {}, parts);
@@ -3021,8 +3037,10 @@
     }
   }
 
-  function addItem(item) {
-    if (S.food.items.length >= C.LIMITS.MAX_FOOD_ITEMS) {
+  /** Puts an item on the plate; with `replaceAt` >= 0 it takes that item's place instead. */
+  function addItem(item, replaceAt) {
+    var replacing = replaceAt >= 0;
+    if (!replacing && S.food.items.length >= C.LIMITS.MAX_FOOD_ITEMS) {
       haptic('error');
       nudge(els.view.querySelector('.plate'));
       say('alert', 'O prato já tem ' + C.LIMITS.MAX_FOOD_ITEMS + ' itens. Envie esta refeição e abra outra.');
@@ -3055,11 +3073,12 @@
       glance(target);
       return false;
     }
-    S.food.items.push(item);
+    if (replacing) S.food.items.splice(replaceAt, 1, item);
+    else S.food.items.push(item);
     haptic('light');
     renderFood();
     // After this tap's last re-render (the composer resets too), the new item arrives on the plate.
-    Promise.resolve().then(function () { motion('enter', els.view.querySelector('.plate > :last-child')); });
+    if (!replacing) Promise.resolve().then(function () { motion('enter', els.view.querySelector('.plate > :last-child')); });
     changed(true, { quiet: true });
     say(S.food.meal ? 'happy' : 'idle', itemName(item) + ' no prato.' + (S.food.meal ? '' : ' Falta escolher a refeição.'));
     choreograph('acknowledge');
@@ -3139,6 +3158,7 @@
       if (!res.ok) return;
       var nextItem = { kind: 'food', food: res.target.food, qty: res.target.qtyText, unit: res.target.unit };
       if (it.measure) nextItem.measure = it.measure;
+      if (it.photo) nextItem.photo = true;
       S.food.items[index] = nextItem;
       closeSheet();
       haptic('success');
@@ -3269,9 +3289,9 @@
         dropping(e.currentTarget.closest('.plate-item'), function () { S.food.items.splice(i, 1); haptic('light'); renderFood(); changed(true); });
       },
     }));
-    var li = h('li', { class: 'plate-item k-' + it.kind + (bad ? ' bad' : '') },
+    var li = h('li', { class: 'plate-item k-' + it.kind + (bad ? ' bad' : '') + (it.lowConfidence ? ' photo-low' : '') },
       h('span', { class: 'plate-bar', 'aria-hidden': 'true' }),
-      h('span', {}, h('span', { class: 'plate-name', text: itemName(it) }), meta, errEl),
+      h('span', {}, h('span', { class: 'plate-name', text: itemName(it) }), meta, errEl, photoItemExtras(it)),
       right);
     li._error = errEl;
     return li;
@@ -3512,7 +3532,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
   }
   function isPhase6Busy() {
     return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
@@ -4281,6 +4301,197 @@
     syncVoiceUi();
     render();
     say('happy', 'Preenchi seu treino! Confira os valores antes de salvar.');
+  }
+
+  /* meal photo (standalone PWA only; logic in photo-meal.js) ----------------------------------- */
+
+  var photoCtrl = null;
+  var photoBusy = false;
+  var photoInput = null;
+  var photoHint = '';
+  var photoError = '';
+  var photoWarnings = [];
+
+  function photoStorageGet() {
+    try { return !!(storage && storage.getItem(Photo.CONSENT_KEY)); } catch (e) { return false; }
+  }
+
+  /** The "Foto do prato" button, its offline state and the "looking at your plate" status. */
+  function renderPhotoBlock() {
+    if (!hasFeature('photoMeal')) return null;
+    if (photoBusy) {
+      return h('section', { class: 'photo-meal is-busy' },
+        h('p', { class: 'photo-meal-status', role: 'status', text: 'Olhando seu prato…' }),
+        h('button', { type: 'button', class: 'btn-text photo-meal-cancel', text: 'Cancelar', onclick: cancelPhoto }));
+    }
+    if (!photoInput) {
+      photoInput = h('input', {
+        id: 'photo-meal-input', class: 'photo-meal-input', type: 'file', accept: 'image/*', capture: 'environment',
+        tabindex: '-1', 'aria-hidden': 'true',
+        onchange: function () {
+          var file = photoInput.files && photoInput.files[0];
+          photoInput.value = ''; // the same photo may be picked again
+          if (file) sendPhoto(file);
+        },
+      });
+    }
+    var offline = navigator.onLine === false;
+    var button = h('button', { type: 'button', id: 'btn-photo-meal', class: 'btn-soft btn-block', text: 'Foto do prato', onclick: pickPhoto });
+    button.disabled = offline;
+    var hint = h('input', {
+      id: 'photo-meal-hint', class: 'text-input', type: 'text', maxlength: String(Photo.HINT_MAX), autocomplete: 'off',
+      placeholder: 'Dica opcional: arroz integral…', 'aria-label': 'Dica para a foto (opcional)', value: photoHint,
+      oninput: function () { photoHint = hint.value; },
+    });
+    return h('section', { class: 'photo-meal' }, button, photoInput,
+      offline ? h('p', { class: 'hint photo-meal-offline', text: 'Precisa de internet' }) : hint,
+      photoError ? h('p', { class: 'field-error', role: 'alert', text: photoError }) : null);
+  }
+
+  /** The seal over the plate while it still holds estimated items. */
+  function renderPhotoSeal() {
+    if (!S.food.items.some(function (it) { return it && it.photo; })) return null;
+    return h('section', { class: 'photo-seal', role: 'status' },
+      h('strong', { class: 'photo-seal-title', text: Photo ? Photo.SEAL_TEXT : 'Estimado pela foto' }),
+      photoWarnings.length ? h('ul', { class: 'voice-review-warnings' }, photoWarnings.map(function (w) {
+        return h('li', { text: w });
+      })) : null);
+  }
+
+  /** Under a photo item: the low-confidence mark, portion chips, or a way to pick the food. */
+  function photoItemExtras(it) {
+    if (!it.photo) return null;
+    var nodes = [];
+    if (it.lowConfidence) nodes.push(h('span', { class: 'photo-low-mark', text: 'Pouca certeza: confira' }));
+    if (it.kind === 'food' && hasFeature('foodPortions')) {
+      var portions = C.foodPortions(it.food, S.catalog);
+      if (portions.length) {
+        nodes.push(h('span', { class: 'chip-wrap portion-chips', role: 'group', 'aria-label': 'Porções de ' + it.food }, portions.map(function (p) {
+          return h('button', {
+            type: 'button', class: 'chip', text: p.label + ' · ' + C.formatBR(p.g) + ' g',
+            'aria-pressed': String(it.unit === 'g' && C.parseDecimal(it.qty) === p.g),
+            onclick: function () { it.qty = C.formatBR(p.g); it.unit = 'g'; haptic('select'); renderFood(); changed(true); },
+          });
+        })));
+      }
+    }
+    if (it.kind === 'description') {
+      nodes.push(h('button', {
+        type: 'button', class: 'btn-text photo-pick-food', text: 'Escolher no catálogo',
+        onclick: function () {
+          // The estimate stays on the plate until "Pôr no prato" swaps it.
+          S.food.mode = 'food';
+          S.food.compose = freshCompose();
+          S.food.compose.replace = it;
+          S.food.compose.query = it.description;
+          S.food.compose.qty = it.qty || '';
+          S.food.compose.unit = it.unit || 'g';
+          S.food.compose.measure = 'Estimada';
+          renderFood();
+        },
+      }));
+    }
+    return nodes.length ? h('span', { class: 'photo-item-extras' }, nodes) : null;
+  }
+
+  function pickPhoto() {
+    if (photoBusy || navigator.onLine === false || !photoInput) return;
+    if (photoStorageGet()) {
+      photoInput.click();
+      return;
+    }
+    // A sheet, not window.confirm: the camera only opens from a fresh tap.
+    var agree = h('button', {
+      type: 'button', class: 'btn-primary', id: 'photo-consent-agree', text: 'Concordo, escolher a foto',
+      onclick: function () {
+        try { if (storage) storage.setItem(Photo.CONSENT_KEY, '1'); } catch (e) { /* asks again next time */ }
+        photoInput.click();
+        closeSheet();
+      },
+    });
+    openSheet('Foto do prato', h('div', { class: 'sheet-col' },
+      h('p', { class: 'hint', text: Photo.CONSENT_TEXT }),
+      agree,
+      h('button', { type: 'button', class: 'btn-text', text: 'Agora não', onclick: closeSheet })), agree);
+  }
+
+  function refreshFoodScreen() {
+    if (S.view === 'food' && S.screen === 'form' && S.catalog) renderFood();
+  }
+
+  function sendPhoto(file) {
+    if (!account || photoBusy || !hasFeature('photoMeal')) return;
+    if (!photoCtrl) photoCtrl = Photo.createController({ env: window });
+    var myGen = sessionGen;
+    var myOwner = account;
+    // The plate this photo is for: saving, clearing or restoring a record swaps the items array.
+    var myItems = S.food.items;
+    var myDate = S.food.date;
+    photoBusy = true;
+    photoError = '';
+    notifyUpdateGuard();
+    refreshFoodScreen();
+    setVoiceMascot('thinking', 'Olhando seu prato…');
+    photoCtrl.run(file, { account: myOwner, hint: photoHint }).then(function (out) {
+      if (out.status === 'cancelled' || sessionGen !== myGen || account !== myOwner || !S.catalog) return;
+      photoBusy = false;
+      notifyUpdateGuard();
+      if (out.status === 'error') {
+        if (out.httpStatus === 401) {
+          lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
+          return;
+        }
+        if (out.httpStatus === 409 && out.code === 'account_mismatch') {
+          lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+          return;
+        }
+        photoError = out.message;
+        refreshFoodScreen();
+        setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', photoError);
+        return;
+      }
+      // A late estimate is dropped when its plate is gone or already on its way to be saved.
+      if (S.food.items !== myItems || S.food.date !== myDate || S.screen === 'review' || nutritionSubmitting) {
+        clearVoiceMascot();
+        refreshFoodScreen();
+        say('alert', 'O prato mudou: não somei a foto.');
+        return;
+      }
+      applyPhotoFoodResult(out.body);
+    });
+  }
+
+  /** Sibling of applyVoiceFoodResult: appends the estimate to the plate and never saves it. */
+  function applyPhotoFoodResult(result) {
+    var draft = Photo.planDraft(result, S.catalog, C.LIMITS.MAX_FOOD_ITEMS - S.food.items.length);
+    Array.prototype.push.apply(S.food.items, draft.items);
+    photoWarnings = draft.warnings;
+    photoHint = '';
+    if (!draft.items.length) photoError = draft.warnings.join(' ');
+    saveDraft();
+    clearVoiceMascot();
+    if (S.screen === 'form') render();
+    if (draft.items.length) say('happy', 'Estimei seu prato! Confira as quantidades antes de salvar.');
+    else say('alert', photoError);
+  }
+
+  function cancelPhoto() {
+    if (photoCtrl) photoCtrl.cancel();
+    if (!photoBusy) return;
+    photoBusy = false;
+    notifyUpdateGuard();
+    clearVoiceMascot(true);
+    refreshFoodScreen();
+  }
+
+  /** Leaving the account: abort the upload and forget everything about the photo. */
+  function resetPhotoState() {
+    if (photoCtrl) photoCtrl.cancel();
+    photoBusy = false;
+    photoInput = null;
+    photoHint = '';
+    photoError = '';
+    photoWarnings = [];
   }
 
   function applyVoiceFoodResult(result) {
@@ -5076,6 +5287,7 @@
       signup: false,
       changePassword: false,
       voice: false,
+      photoMeal: false,
     },
   };
   var pendingInviteCode = '';
@@ -7422,6 +7634,7 @@
     }
     if (name === 'signup' || name === 'foodPortions') return true;
     if (name === 'voice') return !!V;
+    if (name === 'photoMeal') return !!Photo;
     if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
@@ -8146,6 +8359,7 @@
     consumeInviteFromUrl();
     sessionGen++;
     resetStandaloneVoiceState(true);
+    resetPhotoState();
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
     if (writeLock) localWrite(sessionKey, { locked: true });
@@ -9043,7 +9257,8 @@
     }
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
-      window.addEventListener('online', function () { resumeQueue(false); });
+      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); });
+      window.addEventListener('offline', refreshFoodScreen);
       window.addEventListener('storage', function (event) {
         if (!account) return;
         if (event.key === sessionKey || event.key === null) {

@@ -128,6 +128,22 @@ def test_match_exercise_order(tmp_path: Path, raw: str, expected: str, method: s
     assert found.exercise_id is not None
 
 
+def test_global_upsert_over_a_seeded_exercise_turns_it_legacy(tmp_path: Path) -> None:
+    """A sheet import after the seed: the row joins the page's list and keeps its group."""
+    store, user_id = _store(tmp_path / "shape.sqlite3")
+    row = "SELECT source, muscle_group, slug FROM exercises_catalog WHERE id = ?"
+    seeded = store.match_exercise(user_id, "Agachamento Livre").exercise_id
+    assert _rows(store, row, seeded) == [("shape", "Quadríceps", "agachamento-livre")]
+
+    assert store.upsert_exercise(None, "Agachamento Livre", "") == seeded
+    assert _rows(store, row, seeded) == [("legacy", "Quadríceps", "agachamento-livre")]
+    listed = store.get_catalog(user_id, include_nutrition=False, today=TODAY)["ex"]
+    assert listed == [["Agachamento Livre", "Quadríceps"]]
+
+    store.upsert_exercise(None, "Agachamento Livre", "Glúteos")
+    assert _rows(store, row, seeded) == [("legacy", "Glúteos", "agachamento-livre")]
+
+
 def test_match_exercise_user_alias_wins_and_is_private(tmp_path: Path) -> None:
     store, user_id = _store(tmp_path / "shape.sqlite3")
     other = store.create_user("breno", "Breno", "breno-secret-code-0123456789").id

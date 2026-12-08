@@ -4828,8 +4828,12 @@ class SqliteShapeStore:
                     (norm,),
                 ).fetchone()
                 if row is not None:
+                    # The sheet now owns this row too, so it stays in the page's list (a packaged
+                    # row would not). A blank group never erases the one already there.
                     db.execute(
-                        "UPDATE exercises_catalog SET name = ?, muscle_group = ? WHERE id = ?",
+                        "UPDATE exercises_catalog SET name = ?, "
+                        "muscle_group = COALESCE(NULLIF(?, ''), muscle_group), source = 'legacy' "
+                        "WHERE id = ?",
                         (clean_name, grp, row["id"]),
                     )
                     return int(row["id"])

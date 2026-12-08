@@ -1032,6 +1032,15 @@
 
     function renderLeaguesList() {
       var hasLeagues = leaguesState.listStatus === 'ready' && leaguesState.leagues.length > 0;
+      var showBack = !els.tabBar || els.tabBar.hidden;
+      var backBtn = showBack
+        ? h('button', {
+          type: 'button',
+          class: 'btn-text p6-back-btn',
+          text: 'Voltar',
+          onclick: function () { ctx.showForm(); },
+        })
+        : null;
       var topActions = hasLeagues
         ? h('div', { class: 'p6-head-actions' },
           h('button', {
@@ -1058,18 +1067,8 @@
               renderLeagues();
             },
           }),
-          h('button', {
-            type: 'button',
-            class: 'btn-text p6-back-btn',
-            text: 'Voltar',
-            onclick: function () { ctx.showForm(); },
-          }))
-        : h('button', {
-          type: 'button',
-          class: 'btn-text p6-back-btn',
-          text: 'Voltar',
-          onclick: function () { ctx.showForm(); },
-        });
+          backBtn)
+        : backBtn;
 
       var header = h('div', { class: 'p6-head' },
         h('div', {},
@@ -1151,7 +1150,8 @@
             h('strong', { class: 'p6-league-name', text: String(lg.name || 'Liga') }),
             h('span', { class: 'p6-league-sub', text: membersStr })),
           h('div', { class: 'p6-league-row-right' },
-            h('span', { class: 'p6-league-rank' + (lg.myRank === 1 ? ' is-first' : ''), text: rankStr + ' · ' + ptsStr }))));
+            h('span', { class: 'p6-league-rank' + (lg.myRank === 1 ? ' is-first' : ''), text: rankStr + ' · ' + ptsStr }),
+            h('span', { class: 'p6-league-chev', 'aria-hidden': 'true', text: '›' }))));
       }));
 
       var privacyNote = h('p', {

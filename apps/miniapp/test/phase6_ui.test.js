@@ -1304,7 +1304,7 @@ test('11. Footer Opções menu, light hub header actions, and Shaping mascot con
   // 4. Applying a 1-tap plan template -> Shaping announces template loaded
   findBtn(p.view, 'Voltar').click();
   await flush();
-  findBtn(p.view, 'Voltar').click();
+  p.doc.getElementById('tab-workout').click();
   await flush();
   p.doc.getElementById('btn-pick-template').click();
   await flush();

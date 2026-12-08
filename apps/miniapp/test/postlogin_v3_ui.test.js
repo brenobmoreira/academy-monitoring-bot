@@ -433,3 +433,59 @@ test('R1 [M2]: unplanned exercise (planned === null) adds blank S2 and focuses i
   assert.equal(inputs[4].value, '', 'S2 reps starts blank');
   assert.equal(app.doc.activeElement, inputs[3], 'S2 first input must receive focus');
 });
+
+test('confirmCardSet calls Avatar.pulse("nod") before syncProgress/changed so tick/full pulse is not cancelled', async () => {
+  // 1. fill_and_confirm path (clicking confirm on a blank set with last-session hint)
+  const app = await boot({ telegram: null, fetch: previewFetch(SAMPLE), loadAvatar: true });
+  const card0 = cardEls(app)[0];
+  if (!card0.classList.contains('is-open')) card0.querySelector('.card-head').click();
+
+  const events = [];
+  const avatar = app.ctx.ShapeAvatar;
+  const origPulse = avatar.pulse;
+  const origSetProgress = avatar.setProgress;
+  avatar.pulse = function (kind) {
+    events.push('pulse:' + kind);
+    return origPulse.apply(this, arguments);
+  };
+  avatar.setProgress = function (p) {
+    events.push('setProgress:' + p);
+    return origSetProgress.apply(this, arguments);
+  };
+
+  cardEls(app)[0].querySelector('.confirm-set-btn').click();
+  const nodIdx = events.indexOf('pulse:nod');
+  const progIdx = events.findIndex((e) => e.startsWith('setProgress:'));
+  assert.ok(nodIdx >= 0, `expected pulse:nod in ${JSON.stringify(events)}`);
+  assert.ok(progIdx > nodIdx, `expected setProgress after pulse:nod, got ${JSON.stringify(events)}`);
+  const pose = app.doc.getElementById('shape').querySelector('.dt-pose');
+  const lastAnim = pose._animations.at(-1);
+  assert.equal(
+    lastAnim && lastAnim.options.duration,
+    260,
+    `partial set confirmation with auto-rest must keep tick (260ms) active without silent rest ring firing full (400ms), got ${lastAnim && lastAnim.options.duration}`
+  );
+  assert.notEqual(lastAnim.playState, 'idle', 'tick pulse must not be cancelled');
+
+  // Verify full (400ms) still fires when reaching 100% without { silent: true }
+  avatar.setProgress(0.5, { silent: true });
+  const countAfterSilent = pose._animations.length;
+  avatar.setProgress(1, { silent: true });
+  assert.equal(pose._animations.length, countAfterSilent, 'setProgress(..., { silent: true }) must not trigger pulse');
+  avatar.setProgress(0.5, { silent: true });
+  avatar.setProgress(1);
+  assert.equal(pose._animations.at(-1).options.duration, 400, 'setProgress(1) without silent must still fire full (400ms)');
+
+  // 2. confirm_filled path (typing valid kg/reps then confirming)
+  const card1 = cardEls(app)[1];
+  if (!card1.classList.contains('is-open')) card1.querySelector('.card-head').click();
+  const inputs1 = cardEls(app)[1].querySelectorAll('.step-input');
+  app.input(inputs1[0], '40');
+  app.input(inputs1[1], '10');
+  events.length = 0;
+  cardEls(app)[1].querySelector('.confirm-set-btn').click();
+  const nodIdx2 = events.indexOf('pulse:nod');
+  const progIdx2 = events.findIndex((e) => e.startsWith('setProgress:'));
+  assert.ok(nodIdx2 >= 0, `expected pulse:nod on confirm_filled in ${JSON.stringify(events)}`);
+  assert.ok(progIdx2 > nodIdx2, `expected setProgress after pulse:nod on confirm_filled, got ${JSON.stringify(events)}`);
+});

@@ -1075,7 +1075,7 @@
         var latestOne = points.length === 1
           ? h('p', { class: 'p5-chart-single', text: 'Último registro: ' + fmtNum(points[0].value, 1) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
           : null;
-        return h('section', { class: 'p5-card' },
+        return h('section', { class: 'p5-card p5-flat-section' },
           h('h2', { class: 'p5-section-title', text: title }),
           latestOne,
           h('p', { class: 'p5-muted', text: emptyText }));
@@ -1141,7 +1141,7 @@
       endTxt.textContent = shortIsoDate(last.date);
       svg.appendChild(endTxt);
 
-      return h('section', { class: 'p5-card' },
+      return h('section', { class: 'p5-card p5-flat-section' },
         h('div', { class: 'p5-chart-head' },
           h('h2', { class: 'p5-section-title', text: title }),
           h('div', { class: 'p5-chart-stats' },
@@ -1182,16 +1182,17 @@
           onclick: function (ev) { openProgressShareCard(progressState.data, ev && ev.currentTarget); },
         })
         : null;
-      var header = h('div', { class: 'p5-head' },
+      var showBack = !els.tabBar || els.tabBar.hidden;
+      var header = h('div', { class: 'p5-head view-head-compact' },
         h('div', {},
           h('h1', { class: 'view-title', text: 'Progresso' }),
           h('p', { class: 'view-sub', text: 'Constância, medidas e recordes pessoais.' })),
         h('div', { class: 'p5-head-actions' },
           shareBtn,
-          h('button', {
+          showBack ? h('button', {
             type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
             onclick: function () { ctx.showForm(); },
-          })));
+          }) : null));
 
       var periodBar = h('div', { class: 'p5-period-row', role: 'group', 'aria-label': 'Período do progresso' },
         PERIOD_OPTIONS.map(function (opt) {
@@ -1237,7 +1238,7 @@
             progressState.checkinError = '';
           },
         });
-        checkinCard = h('section', { class: 'p5-card p5-checkin-card' },
+        checkinCard = h('section', { class: 'p5-card p5-flat-section p5-checkin-card' },
           h('h2', { class: 'p5-section-title', text: 'Check-in rápido' }),
           h('div', { class: 'p5-checkin-grid' },
             h('label', { class: 'p5-mini-field', for: 'checkin-weight' }, h('span', { text: 'Peso (kg)' }), wIn),
@@ -1245,7 +1246,7 @@
             h('button', {
               type: 'button',
               id: 'btn-checkin-submit',
-              class: 'btn-primary p5-btn-compact',
+              class: 'btn-soft p5-btn-compact p5-checkin-btn',
               disabled: progressState.checkinBusy,
               text: progressState.checkinBusy ? 'Salvando…' : 'Registrar',
               onclick: submitCheckin,
@@ -1279,10 +1280,10 @@
       var data = progressState.data || {};
       var streak = data.streak || { currentDays: 0, bestDays: 0, activeToday: false };
       var streakSection = h('section', { class: 'p5-streak-grid', 'aria-label': 'Sequência de constância' },
-        h('div', { class: 'p5-card p5-kpi' },
+        h('div', { class: 'p5-kpi' },
           h('span', { class: 'p5-kpi-label', text: 'Sequência atual' }),
           h('strong', { class: 'p5-kpi-value', text: streak.currentDays + (streak.currentDays === 1 ? ' dia' : ' dias') })),
-        h('div', { class: 'p5-card p5-kpi' },
+        h('div', { class: 'p5-kpi' },
           h('span', { class: 'p5-kpi-label', text: 'Melhor sequência' }),
           h('strong', { class: 'p5-kpi-value', text: streak.bestDays + (streak.bestDays === 1 ? ' dia' : ' dias') })),
         h('div', { class: 'p5-streak-badge' + (streak.activeToday ? ' is-active' : ''), role: 'status',
@@ -1301,7 +1302,7 @@
             role: 'gridcell',
           });
         }));
-      var heatmapCard = h('section', { class: 'p5-card' },
+      var heatmapCard = h('section', { class: 'p5-card p5-flat-section' },
         h('h2', { class: 'p5-section-title', text: 'Heatmap de constância' }),
         heatmapItems.length ? hmGrid : h('p', { class: 'p5-muted', text: 'Nenhum dia no período.' }));
 
@@ -1330,7 +1331,7 @@
 
       // Weekly consistency
       var weekly = Array.isArray(data.weeklyConsistency) ? data.weeklyConsistency.slice().reverse() : [];
-      var weeklyCard = h('section', { class: 'p5-card' },
+      var weeklyCard = h('section', { class: 'p5-card p5-flat-section' },
         h('h2', { class: 'p5-section-title', text: 'Constância semanal' }),
         weekly.length ? h('ul', { class: 'p5-weekly-list' }, weekly.map(function (wk) {
           var target = Number(wk.strengthTarget) > 0 ? Number(wk.strengthTarget) : null;
@@ -1351,7 +1352,7 @@
 
       // PRs
       var prs = Array.isArray(data.prs) ? data.prs : [];
-      var prsCard = h('section', { class: 'p5-card' },
+      var prsCard = h('section', { class: 'p5-card p5-flat-section' },
         h('h2', { class: 'p5-section-title', text: 'Recordes pessoais (PRs)' }),
         prs.length ? h('ul', { class: 'p5-pr-list' }, prs.map(function (pr) {
           return h('li', { class: 'p5-pr-item' },
@@ -1364,7 +1365,7 @@
         })) : h('p', { class: 'p5-muted', text: 'Registre seus treinos para acompanhar seus recordes por exercício.' }));
 
       els.view.replaceChildren.apply(els.view, [
-        header, periodBar, checkinCard, streakSection, heatmapCard, weightChart, waistChart, weeklyCard, prsCard,
+        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, weeklyCard, prsCard,
       ].filter(Boolean));
     }
 

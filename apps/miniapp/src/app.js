@@ -217,14 +217,41 @@
   }
   syncForm({ intro: true });
 
+  function syncCoachHeight() {
+    var rootStyle = document.documentElement && document.documentElement.style;
+    if (!els.coach || !rootStyle) return;
+    var safeTopPx = 0;
+    if (!els.banner || els.banner.hidden) {
+      try {
+        var cs = typeof getComputedStyle === 'function' ? getComputedStyle(els.coach) : null;
+        var padTop = cs ? parseFloat(cs.paddingTop) : NaN;
+        if (Number.isFinite(padTop)) safeTopPx = Math.max(0, padTop - 6);
+      } catch (e) { safeTopPx = 0; }
+    }
+    var h = Math.max(60, Math.ceil((els.coach.offsetHeight || 0) - safeTopPx));
+    if (h > 60) {
+      if (typeof rootStyle.setProperty === 'function') rootStyle.setProperty('--coach-h', h + 'px');
+    } else if (typeof rootStyle.removeProperty === 'function') {
+      rootStyle.removeProperty('--coach-h');
+    }
+  }
+  if (typeof ResizeObserver === 'function' && els.coach) {
+    try {
+      var coachRo = new ResizeObserver(syncCoachHeight);
+      try { coachRo.observe(els.coach, { box: 'border-box' }); }
+      catch (e1) { coachRo.observe(els.coach); }
+    } catch (e2) { /* ignore unsupported observer */ }
+  }
+
   function say(mood, text) {
-    if (!Avatar) { if (text) els.say.textContent = text; return; }
+    if (!Avatar) { if (text) els.say.textContent = text; syncCoachHeight(); return; }
     var wasDozing = Avatar.dozing && Avatar.dozing();
     if (Avatar.setDozing) Avatar.setDozing(false);
     if (wasDozing) syncForm();
     Avatar.setMood(mood);
     Avatar.say(text);
     els.say.scrollTop = 0;
+    syncCoachHeight();
   }
 
   var tipTap = 0, tipKey = '', focusedCard = null, gazeTarget = null, idleTimer = null;
@@ -354,7 +381,7 @@
       return els.view.querySelectorAll('.plate-item')[error.item] || els.view;
     } else if (path === 'date') return els.dates;
     else if (path === 'session') return els.view.querySelector('.chip-row');
-    else if (path === 'meal') return els.view.querySelector('.chip-wrap');
+    else if (path === 'meal') return els.view.querySelector('.chip-row, .chip-wrap');
     if (composerOnly) container = els.view.querySelector('.panel') || els.view;
     var fields = container.querySelectorAll('input');
     var texts = container.querySelectorAll('textarea');
@@ -731,7 +758,7 @@
   function syncRestRing(remMs) {
     var frac = C.restProgress(remMs, rest.totalMs);
     if (Avatar && Avatar.setProgress) {
-      Avatar.setProgress(frac);
+      Avatar.setProgress(frac, { silent: true });
     }
     if (rest.progressFillEl) {
       rest.progressFillEl.style.width = Math.round(frac * 1000) / 10 + '%';
@@ -1202,8 +1229,11 @@
     else if (els.tabBar) els.tabBar.setAttribute('data-cols', '2');
     var current = S.view === 'workout' ? S.workout.date : S.food.date;
     els.dates.replaceChildren.apply(els.dates, S.dates.map(function (d) {
+      var shortDt = C.shortDate(d.key);
+      var fullLabel = d.label + ', ' + C.weekday(d.key) + ' ' + shortDt;
       return h('button', {
         type: 'button', role: 'radio', class: 'date-chip', 'aria-checked': String(d.key === current),
+        'aria-label': fullLabel,
         onclick: function () {
           if (isVoiceActive()) return;
           if (S.view === 'workout') {
@@ -1216,7 +1246,7 @@
           motion('settle', els.view);
           changed(true);
         },
-      }, d.label, h('small', { text: C.weekday(d.key) + ' ' + C.shortDate(d.key) }));
+      }, d.label + ' · ', h('small', { text: shortDt }));
     }));
     if (isVoiceActive()) setFormLocked(true);
   }
@@ -1789,9 +1819,9 @@
       var el1 = cardEls[i];
       if (el1 && el1._trail) renderSetTrail(el1._trail, card, i);
       if (el1 && el1._confirmBtn) syncConfirmSetBtn(el1._confirmBtn, card);
+      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       syncProgress();
       updateMainForForm();
-      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       if (action.completes) {
         finishExerciseFromButton(card);
       } else {
@@ -1864,8 +1894,8 @@
     }
     markSetConfirmed(targetSet, true);
     replaceCard(i);
-    changed(false, { cardIndex: i, setIndex: targetIdx });
     if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+    changed(false, { cardIndex: i, setIndex: targetIdx });
 
     if (plannedDone(card)) {
       finishExerciseFromButton(card);
@@ -2744,11 +2774,14 @@
       : null;
     var balanceBox = h('section', { id: 'daily-balance', class: 'balance-card', 'aria-label': 'Saldo do dia e hidratação' });
 
-    var meals = h('div', { class: 'chip-wrap', role: 'radiogroup', 'aria-label': 'Refeição' }, S.catalog.meals.map(function (m) {
-      return h('button', {
+    var activeMealChip = null;
+    var meals = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Refeição' }, S.catalog.meals.map(function (m) {
+      var btn = h('button', {
         type: 'button', role: 'radio', class: 'chip', 'aria-checked': String(m === f.meal), text: m,
         onclick: function () { f.meal = m; haptic('select'); renderFood(); changed(true); },
       });
+      if (m === f.meal) activeMealChip = btn;
+      return btn;
     }));
 
     var modes = [['food', 'Alimento'], ['favorite', 'Favorita'], ['description', 'Sem cálculo']];
@@ -2780,6 +2813,15 @@
     var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset]
       .filter(function (node) { return !!node; });
     els.view.replaceChildren.apply(els.view, foodNodes);
+    if (activeMealChip) {
+      var alignMealChips = function () {
+        var maxScroll = Math.max(0, (meals.scrollWidth || 0) - (meals.clientWidth || 0));
+        var target = (activeMealChip.offsetLeft || 0) - ((meals.clientWidth || 0) - (activeMealChip.offsetWidth || 0)) / 2;
+        meals.scrollLeft = Math.max(0, Math.min(maxScroll, target));
+      };
+      alignMealChips();
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(alignMealChips);
+    }
     syncNutrition();
     if (isVoiceActive()) setFormLocked(true);
   }
@@ -7382,6 +7424,11 @@
     renderSessionControls();
     syncVoiceDock();
     syncForm();
+    if (screenName === 'progress') {
+      say('idle', 'Seu histórico, constância e recordes.');
+    } else if (screenName === 'leagues') {
+      say('idle', 'Suas ligas mensais por disciplina e PRs.');
+    }
     window.scrollTo(0, 0);
   }
 

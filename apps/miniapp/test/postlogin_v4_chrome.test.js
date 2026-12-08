@@ -628,3 +628,97 @@ test('V4 Offline badge: shows compact offline pill in header when running on cac
   assert.equal(pill.textContent, 'Offline');
   assert.match(doc.querySelector('.standalone-connection').textContent, /offline/i);
 });
+
+test('V4.1 Polish: slim #dates microcopy, press feedback, iOS translucency, meal chip-row and contextual Shaping copy in progress/leagues', async () => {
+  // 1. CSS contracts
+  assert.match(CSS, /\.dates\s*\{[^}]*display:\s*inline-flex;[^}]*background:\s*transparent;/);
+  assert.match(CSS, /\.dock-row > button:active/);
+  assert.match(CSS, /\.water-chip:active/);
+  assert.match(CSS, /\.water-send:active/);
+  assert.match(CSS, /\.account-menu-item:active/);
+  assert.match(CSS, /@supports\s*\(backdrop-filter:\s*blur\(16px\)\)\s*\{[\s\S]*?\.coach,\s*\.dock/);
+  assert.match(CSS, /@media\s*\(min-resolution:\s*2dppx\)\s*\{[\s\S]*?border-bottom:\s*0\.5px solid var\(--line-strong\)/);
+  assert.match(CSS, /\.water-chip\s*\{[^}]*border-radius:\s*999px;/);
+  assert.match(CSS, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.dock-row > button:active[\s\S]*?transform:\s*none;/);
+
+  // 2. Runtime: #dates microcopy (Hoje · DD/MM, Ontem · DD/MM, full weekday in aria-label)
+  const { doc, flush } = bootStandaloneV4();
+  await flush();
+
+  const dateChips = doc.getElementById('dates').querySelectorAll('.date-chip');
+  assert.equal(dateChips.length, 2);
+  assert.match(dateChips[0].textContent, /^Hoje · \d{2}\/\d{2}$/);
+  assert.match(dateChips[1].textContent, /^Ontem · \d{2}\/\d{2}$/);
+  assert.match(dateChips[0].getAttribute('aria-label') || '', /^Hoje, \S+ \d{2}\/\d{2}$/);
+  assert.match(dateChips[1].getAttribute('aria-label') || '', /^Ontem, \S+ \d{2}\/\d{2}$/);
+
+  // 3. Food tab uses horizontal .chip-row for meal chips
+  doc.getElementById('tab-food').click();
+  await flush();
+  const mealGroup = doc.getElementById('view').querySelector('[role="radiogroup"][aria-label="Refeição"]');
+  assert.ok(mealGroup && mealGroup.classList.contains('chip-row'), 'meal chips must use single-line .chip-row');
+
+  // 4. Progress & Leagues: #dates hidden, contextual Shaping copy, redundant Voltar hidden with bottom tab bar
+  doc.getElementById('btn-progress').click();
+  await flush();
+  assert.equal(doc.getElementById('dates').hidden, true);
+  assert.match(doc.getElementById('say').textContent, /constância|histórico/i);
+  assert.equal(doc.getElementById('view').querySelector('.p5-back-btn'), null, 'Voltar hidden on Progress when bottom tab bar is visible');
+
+  doc.getElementById('btn-leagues').click();
+  await flush();
+  assert.equal(doc.getElementById('dates').hidden, true);
+  assert.match(doc.getElementById('say').textContent, /ligas/i);
+  assert.equal(doc.getElementById('view').querySelector('.p6-back-btn'), null, 'Voltar hidden on Leagues hub when bottom tab bar is visible');
+});
+
+test('V4.1 R2: .dates has no negative margin, .p5-head-actions aligns right, meal .chip-row centers active chip via scrollLeft, and --coach-h discounts safeTopPx', async () => {
+  assert.match(CSS, /\.dates\s*\{[^}]*margin:\s*6px 0 2px;/, '.dates must use positive margin 6px 0 2px with no overlap');
+  assert.match(CSS, /\.p5-head-actions\s*\{[^}]*justify-content:\s*flex-end;[^}]*flex:\s*0 0 auto;[^}]*margin-left:\s*auto;/);
+
+  // 1. Meal .chip-row centers selected chip via scrollLeft when re-rendered
+  const cat = makeCatalog();
+  cat.meals = ['Café da manhã', 'Almoço', 'Lanche', 'Pré-treino', 'Jantar', 'Outro'];
+  const { doc, ctx, flush } = bootStandaloneV4({ catalog: cat });
+  await flush();
+
+  let rafCb = null;
+  ctx.requestAnimationFrame = (fn) => { rafCb = fn; return 1; };
+  doc.getElementById('tab-food').click();
+  await flush();
+  const chips0 = doc.getElementById('view').querySelectorAll('[role="radiogroup"][aria-label="Refeição"] .chip');
+  chips0[chips0.length - 1].click(); // Select "Outro"
+  await flush();
+  const row = doc.getElementById('view').querySelector('[role="radiogroup"][aria-label="Refeição"]');
+  const active = row.querySelector('[aria-checked="true"]');
+  row.scrollWidth = 620;
+  row.clientWidth = 358;
+  active.offsetLeft = 510;
+  active.offsetWidth = 80;
+  assert.ok(typeof rafCb === 'function', 'renderFood schedules rAF alignment for active meal chip');
+  rafCb();
+  assert.equal(row.scrollLeft, 262, 'active meal chip "Outro" must be scrolled into view via scrollLeft');
+
+  // 2. --coach-h subtracts safeTopPx (paddingTop - 6) so --safe-top is never double-counted
+  const setProps = new Map();
+  let removedCoachH = false;
+  doc.documentElement.style = {
+    setProperty(k, v) { setProps.set(k, v); },
+    removeProperty(k) { if (k === '--coach-h') { setProps.delete(k); removedCoachH = true; } },
+  };
+  const coach = doc.getElementById('coach');
+  doc.getElementById('preview-banner').hidden = true;
+  ctx.getComputedStyle = () => ({ paddingTop: '53px', getPropertyValue: () => '' }); // safe-top=47 + 6
+  // Single-line coach with safe-top=47 -> offsetHeight=107 -> h=107-47=60 -> removes override (uses :root 60px)
+  coach.offsetHeight = 107;
+  doc.getElementById('btn-progress').click();
+  await flush();
+  assert.equal(removedCoachH, true, '107px coach with 47px safe-top must discount safeTopPx to 60px without doubling');
+  assert.equal(setProps.has('--coach-h'), false);
+
+  // Two-line coach with safe-top=47 -> offsetHeight=121 -> h=121-47=74px
+  coach.offsetHeight = 121;
+  doc.getElementById('btn-leagues').click();
+  await flush();
+  assert.equal(setProps.get('--coach-h'), '74px', '121px coach with 47px safe-top must set --coach-h to 74px');
+});

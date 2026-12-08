@@ -549,11 +549,13 @@
     glider: null,
     trails: [],
     raf: 0,
+    lastTs: null,
     target: null,
     mode: 'home', // 'home' | 'card' | 'stage'
     x: 0, y: 0, vx: 0, vy: 0,
     size: 44, vs: 0,
     history: [],
+    historyAccumMs: 0,
     scrollBound: false,
     doc: null,
     borrowed: false, // true while src/stroll.js drives the body (the spring is paused)
@@ -674,12 +676,14 @@
       w.cancelAnimationFrame(flight.raf);
     }
     flight.raf = 0;
+    flight.lastTs = null;
     if (flight.target && flight.target.style && flight.mode === 'stage') {
       flight.target.style.opacity = '';
     }
     flight.target = null;
     flight.mode = 'home';
     flight.history = [];
+    flight.historyAccumMs = 0;
     flight.borrowed = false;
     if (host) { host.removeAttribute('data-vacant'); host.removeAttribute('data-handoff'); }
     if (flight.layer && flight.layer.parentNode) {
@@ -730,7 +734,7 @@
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, size: Math.max(24, Math.min(r.width, r.height)) };
   }
 
-  function stepFlight() {
+  function stepFlight(ts) {
     flight.raf = 0;
     if (flight.borrowed) return; // the choreographer owns the body until releaseBody()
     if (!host || !flight.glider || reducedMotion(host)) { teardownFlight(); return; }
@@ -740,13 +744,27 @@
     var returning = !goal;
     if (!goal) goal = home;
 
+    var FRAME_MS = 16.6667;
+    var dt = FRAME_MS;
+    if (typeof ts === 'number' && isFinite(ts)) {
+      if (flight.lastTs !== null) {
+        var rawDt = ts - flight.lastTs;
+        if (rawDt > 0) dt = Math.min(32, rawDt);
+      }
+      flight.lastTs = ts;
+    } else {
+      flight.lastTs = null;
+    }
+    var dtScale = dt / FRAME_MS;
     var k = 0.14, damp = 0.75;
-    flight.vx = (flight.vx + (goal.x - flight.x) * k) * damp;
-    flight.vy = (flight.vy + (goal.y - flight.y) * k) * damp;
-    flight.vs = (flight.vs + (goal.size - flight.size) * 0.16) * 0.72;
-    flight.x += flight.vx;
-    flight.y += flight.vy;
-    flight.size += flight.vs;
+    var dampFrame = Math.pow(damp, dtScale);
+    var dampSFrame = Math.pow(0.72, dtScale);
+    flight.vx = (flight.vx + (goal.x - flight.x) * k * dtScale) * dampFrame;
+    flight.vy = (flight.vy + (goal.y - flight.y) * k * dtScale) * dampFrame;
+    flight.vs = (flight.vs + (goal.size - flight.size) * 0.16 * dtScale) * dampSFrame;
+    flight.x += flight.vx * dtScale;
+    flight.y += flight.vy * dtScale;
+    flight.size += flight.vs * dtScale;
 
     var speed = Math.sqrt(flight.vx * flight.vx + flight.vy * flight.vy);
     var dist = Math.sqrt((goal.x - flight.x) * (goal.x - flight.x) + (goal.y - flight.y) * (goal.y - flight.y));
@@ -764,9 +782,13 @@
       'scale(' + round2(scale * (1 + stretch)) + ',' + round2(scale * (1 - stretch * 0.58)) + ') ' +
       'rotate(' + round2(-deg) + 'deg)';
 
-    // Subtle ember trail when gliding fast
-    flight.history.unshift({ x: flight.x, y: flight.y, s: scale });
-    if (flight.history.length > 9) flight.history.pop();
+    // Subtle ember trail when gliding fast (sampled at ~60 Hz cadence regardless of refresh rate)
+    flight.historyAccumMs += dt;
+    if (!flight.history.length || flight.historyAccumMs >= FRAME_MS - 0.5) {
+      flight.history.unshift({ x: flight.x, y: flight.y, s: scale });
+      if (flight.history.length > 9) flight.history.pop();
+      flight.historyAccumMs = flight.historyAccumMs >= FRAME_MS ? (flight.historyAccumMs % FRAME_MS) : 0;
+    }
     for (var i = 0; i < flight.trails.length; i++) {
       var h = flight.history[(i + 1) * 2];
       var tr = flight.trails[i];
@@ -791,11 +813,15 @@
         flight.layer = null;
         flight.glider = null;
         flight.trails = [];
+        flight.lastTs = null;
+        flight.historyAccumMs = 0;
         return;
       }
       // Card perch settled: snap crisp & wait for scroll/next move
       flight.glider.style.transform = 'translate3d(' + round2(goal.x - 22) + 'px,' + round2(goal.y - 22) + 'px,0) scale(' + round2(goal.size / 44) + ')';
       for (var j = 0; j < flight.trails.length; j++) flight.trails[j].style.opacity = '0';
+      flight.lastTs = null;
+      flight.historyAccumMs = 0;
       return;
     }
 
@@ -808,7 +834,10 @@
   function kickFlight() {
     var w = winOf(flight.doc || docOf(host));
     if (!w || typeof w.requestAnimationFrame !== 'function') return;
-    if (!flight.raf) flight.raf = w.requestAnimationFrame(stepFlight);
+    if (!flight.raf) {
+      flight.lastTs = null;
+      flight.raf = w.requestAnimationFrame(stepFlight);
+    }
   }
 
   function bindFlightScroll(doc) {
@@ -866,6 +895,7 @@
       flight.x = home.x; flight.y = home.y; flight.size = home.size;
       flight.vx = 0; flight.vy = 0; flight.vs = 0;
       flight.history = [];
+      flight.historyAccumMs = 0;
     }
     flight.target = targetEl;
     flight.mode = mode;
@@ -914,9 +944,11 @@
       if (!start || !ensureFlightLayer(doc)) return null;
       flight.x = start.x; flight.y = start.y; flight.size = start.size;
       flight.history = [];
+      flight.historyAccumMs = 0;
     }
     if (flight.raf && typeof w.cancelAnimationFrame === 'function') w.cancelAnimationFrame(flight.raf);
     flight.raf = 0;
+    flight.lastTs = null;
     if (flight.mode === 'stage' && flight.target && flight.target.style) flight.target.style.opacity = '';
     flight.borrowed = true;
     flight.target = null;
@@ -941,6 +973,7 @@
     }
     flight.vx = 0; flight.vy = 0; flight.vs = 0;
     flight.history = [];
+    flight.historyAccumMs = 0;
     placeGlider(flight.x, flight.y, flight.size);
     flight.target = null;
     flight.mode = 'home';
@@ -1119,7 +1152,9 @@
       s.big.setAttribute('data-state', host.getAttribute('data-state'));
       s.big.setAttribute('data-form', host.getAttribute('data-form') || 'base');
       paintProgress(s.big, hostProgress);
-      var m = flip(s.big.getBoundingClientRect(), host.getBoundingClientRect());
+      var hostRect = host.getBoundingClientRect();
+      if (!hostRect || (hostRect.width === 0 && hostRect.height === 0)) { finishIntro(s); return; }
+      var m = flip(s.big.getBoundingClientRect(), hostRect);
       var done = function () { finishIntro(s); };
       if (!s.big.animate || reducedMotion(host)) { done(); return; }
       var ease = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
@@ -1232,7 +1267,7 @@
       return applyLevel(host, levelOrEl);
     },
 
-    setProgress: function (p) {
+    setProgress: function (p, opts) {
       var v = clampProgress(p);
       if (v === hostProgress && host && host.hasAttribute('data-progress')) return v;
       var gained = litTicks(v) > litTicks(hostProgress);
@@ -1240,7 +1275,7 @@
       if (host) paintProgress(host, v);
       paintBar();
       syncGliderFromHost();
-      if (gained) pulse(v === 1 ? 'full' : 'tick');
+      if (gained && !(opts && opts.silent)) pulse(v === 1 ? 'full' : 'tick');
       return v;
     },
 

@@ -72,7 +72,7 @@ underlying commands in the READMEs still work as written. CI calls the tools dir
 ## Local server by name (optional)
 
 `make serve` is unchanged. To run several git worktrees side by side without fighting for port 8080
-(Node 24+, from the repo root):
+(Windows only, Node 24+, from the repo root):
 
 ```sh
 npm ci

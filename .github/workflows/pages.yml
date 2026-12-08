@@ -44,6 +44,7 @@ jobs:
           grep -v 'src="dev/voice-stub.js"' apps/miniapp/index.html > _site/index.html
           cp apps/miniapp/styles.css _site/styles.css
           cp apps/miniapp/assets/shape.svg _site/assets/shape.svg
+          cp apps/miniapp/assets/plus-jakarta-sans-latin.woff2 _site/assets/plus-jakarta-sans-latin.woff2
           cp apps/miniapp/data/foods.taco.json _site/data/foods.taco.json
           cp \
             apps/miniapp/src/app.js \

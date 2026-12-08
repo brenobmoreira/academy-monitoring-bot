@@ -39,6 +39,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
       'register.js',
       'assets/icon-192.png',
       'assets/icon-512.png',
+      'assets/plus-jakarta-sans-latin.woff2',
     ]) {
       assert.equal(await exists(join(dest, required)), true, `arquivo esperado ausente: ${required}`);
     }
@@ -52,6 +53,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
     assert.match(sw, /src\/stroll\.js/);
     assert.match(sw, /src\/voice\.js/);
+    assert.match(sw, /assets\/plus-jakarta-sans-latin\.woff2/);
     assert.doesNotMatch(sw, /foods\.taco\.json/);
     assert.doesNotMatch(sw, /voice-stub\.js/);
   } finally {

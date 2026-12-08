@@ -25,6 +25,7 @@ PRODUCTION_FILES = {
     "index.html",
     "styles.css",
     "assets/shape.svg",
+    "assets/plus-jakarta-sans-latin.woff2",
     "data/foods.taco.json",
     "src/app.js",
     "src/avatar.js",

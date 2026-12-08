@@ -509,6 +509,15 @@
     return raw.slice();
   }
 
+  /** `plan[].lastWork` ({date, next}, standalone only) → the load suggestion, or null. */
+  function loadSuggestion(last) {
+    var next = last && last.next;
+    if (!next || !isDateKey(last.date)) return null;
+    if (typeof next.kg !== 'number' || !(next.kg >= LIMITS.KG_MIN && next.kg <= LIMITS.KG_MAX)) return null;
+    if (!Number.isInteger(next.reps) || next.reps < LIMITS.REPS_MIN || next.reps > LIMITS.REPS_MAX) return null;
+    return { date: last.date, kg: next.kg, reps: next.reps, why: str(next.why) };
+  }
+
   /**
    * catalog_v1 (short keys) → the shape the page uses. Unknown keys are ignored; missing lists
    * become []. `foods` stays null when absent: the bot dropped it to fit the URL, so the page
@@ -520,7 +529,10 @@
     var plan = Array.isArray(raw.plan) ? raw.plan.filter(function (r) {
       return r && typeof r === 'object' && str(r.s) && str(r.e);
     }).map(function (r) {
-      return { s: str(r.s), e: str(r.e), g: str(r.g), p: str(r.p), l: str(r.l) };
+      var row = { s: str(r.s), e: str(r.e), g: str(r.g), p: str(r.p), l: str(r.l) };
+      var next = loadSuggestion(r.lastWork);
+      if (next) row.next = next;
+      return row;
     }) : [];
 
     var sessions = strList(raw.sessions);

@@ -6541,6 +6541,7 @@
 
   var authV4Timers = [];
   var authV4BlinkTimer = null;
+  var authV4KeyHandler = null;
 
   function authV4ReducedMotion() {
     if (window.ShapeMotion && typeof window.ShapeMotion.enabled === 'function') {
@@ -6559,6 +6560,10 @@
     if (authV4BlinkTimer) {
       clearTimeout(authV4BlinkTimer);
       authV4BlinkTimer = null;
+    }
+    if (authV4KeyHandler && document && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', authV4KeyHandler);
+      authV4KeyHandler = null;
     }
     if (document.body && document.body.classList) {
       document.body.classList.remove('is-auth-v4');
@@ -6859,12 +6864,28 @@
   function maskInviteCode(code) {
     var s = String(code || '').trim().toUpperCase();
     if (!s) return '';
-    if (s.length <= 6) return s.slice(0, 2) + '••••';
-    var dash = s.indexOf('-');
-    if (dash > 0 && dash < s.length - 3) {
-      return s.slice(0, dash + 3) + '••••';
+    if (s.indexOf('SHAPE-') === 0) {
+      if (s.length > 8) return s.slice(0, 8) + '••••';
+      return 'SHAPE-••••';
     }
-    return s.slice(0, Math.min(6, s.length - 4)) + '••••';
+    if (s.length <= 3) return '••••';
+    if (s.length <= 5) return s.slice(0, 2) + '••••';
+    return s.slice(0, 3) + '••••';
+  }
+
+  function setAuthInert(el, value) {
+    if (!el) return;
+    var on = !!value;
+    el.inert = on;
+    if (on) {
+      if (typeof el.setAttribute === 'function') {
+        el.setAttribute('inert', '');
+        el.setAttribute('aria-hidden', 'true');
+      }
+    } else if (typeof el.removeAttribute === 'function') {
+      el.removeAttribute('inert');
+      el.removeAttribute('aria-hidden');
+    }
   }
 
   function setAuthElClass(el, cls) {
@@ -6984,7 +7005,8 @@
       errEl.textContent = msg || '';
       errEl.hidden = !msg;
       if (msg) {
-        say('alert', msg);
+        if (ui && ui.announce) ui.announce('alert', msg);
+        else say('alert', msg);
         if (ui && ui.setEyes) ui.setEyes('err');
         if (focusEl && focusEl.classList) {
           focusEl.classList.remove('is-bad');
@@ -7187,7 +7209,8 @@
         passEyeBtn.disabled = true;
         if (ui && ui.setSheetControlsDisabled) ui.setSheetControlsDisabled(true);
         setSubmitLoading();
-        say('thinking', 'Criando sua conta…');
+        if (ui && ui.announce) ui.announce('thinking', 'Criando sua conta…');
+        else say('thinking', 'Criando sua conta…');
 
         var payload = JSON.stringify({
           inviteCode: inviteCode,
@@ -7268,6 +7291,9 @@
       clearSecrets: function () {
         passInput.value = '';
         confirmInput.value = '';
+        passInput.type = 'password';
+        passEyeBtn.textContent = 'Mostrar';
+        syncPasswordRules();
       },
       focusInitial: function () {
         var target = (!inviteFieldWrap.hidden) ? inviteInput : userInput;
@@ -7408,11 +7434,35 @@
       class: 'auth-v4-subline is-in',
       text: 'Seu diário de treino e dieta sem planilhas — pronto em segundos.',
     });
+    var loadingHint = h('p', {
+      id: 'auth-v4-loading-hint',
+      class: 'auth-v4-loading-hint',
+      hidden: true,
+      text: 'Verificando acesso…',
+    });
     var stageHero = h('div', { id: 'auth-v4-stage-hero', class: 'auth-v4-stage-hero' },
       h('span', { class: 'auth-v4-brand', text: 'SHAPE' }),
       mascotStage,
       headlineEl,
-      sublineEl);
+      sublineEl,
+      loadingHint);
+
+    var liveEl = h('p', {
+      id: 'auth-v4-live',
+      class: 'sr-only',
+      role: 'status',
+      'aria-live': 'polite',
+      'aria-atomic': 'true',
+      text: '',
+    });
+
+    function announceAuth(mood, text) {
+      say(mood, text);
+      liveEl.textContent = text || '';
+    }
+
+    var lastAuthTrigger = null;
+    var clearLoginSecrets = null;
 
     var goSignupBtn = h('button', {
       id: 'auth-v4-go-signup',
@@ -7423,7 +7473,7 @@
       onclick: function () {
         if (standaloneBusy) return;
         userTouchedAuth = true;
-        openSheet('signup', false);
+        openSheet('signup', !!pendingInviteCode, goSignupBtn);
       },
     });
     var goLoginBtn = h('button', {
@@ -7435,7 +7485,7 @@
       onclick: function () {
         if (standaloneBusy) return;
         userTouchedAuth = true;
-        openSheet('login', false);
+        openSheet('login', false, goLoginBtn);
       },
     });
     var w1 = h('div', { class: 'auth-v4-w-item is-in' }, goSignupBtn);
@@ -7492,7 +7542,23 @@
     },
       h('div', { class: 'auth-v4-atmo', 'aria-hidden': 'true' }),
       h('div', { class: 'auth-v4-grain', 'aria-hidden': 'true' }),
+      liveEl,
       h('div', { class: 'auth-v4-shell' }, stageHero, welcomeDock, authSheet));
+
+    function setAuthStep(step) {
+      authRoot.setAttribute('data-step', step);
+      loadingHint.hidden = step !== 'loading';
+      if (step === 'welcome') {
+        setAuthInert(welcomeDock, false);
+        setAuthInert(authSheet, true);
+      } else if (step === 'auth') {
+        setAuthInert(welcomeDock, true);
+        setAuthInert(authSheet, false);
+      } else {
+        setAuthInert(welcomeDock, true);
+        setAuthInert(authSheet, true);
+      }
+    }
 
     function setSheetControlsDisabled(dis) {
       backBtn.disabled = !!dis;
@@ -7510,7 +7576,7 @@
     function playWelcomeEntrance() {
       while (authV4Timers.length) clearTimeout(authV4Timers.pop());
       resetDragStyles();
-      authRoot.setAttribute('data-step', 'welcome');
+      setAuthStep('welcome');
       setMascotEyes('');
       if (authV4ReducedMotion()) {
         words.forEach(function (w) { w.classList.add('is-in'); });
@@ -7562,13 +7628,31 @@
 
     function closeAuthSheet() {
       if (standaloneBusy || !canSignup) return;
+      if (activeSignupCtrl) activeSignupCtrl.clearSecrets();
+      if (typeof clearLoginSecrets === 'function') clearLoginSecrets();
       resetDragStyles();
-      authRoot.setAttribute('data-step', 'welcome');
+      setAuthStep('welcome');
       setMascotEyes('');
       words.forEach(function (w) { w.classList.add('is-in'); });
       sublineEl.classList.add('is-in');
       w1.classList.add('is-in');
       w2.classList.add('is-in');
+      var restoreEl = (lastAuthTrigger && lastAuthTrigger.parentNode && (lastAuthTrigger === goSignupBtn || lastAuthTrigger === goLoginBtn))
+        ? lastAuthTrigger
+        : goSignupBtn;
+      if (restoreEl && typeof restoreEl.focus === 'function') restoreEl.focus();
+    }
+
+    authV4KeyHandler = function (e) {
+      if (!e || lockGen !== sessionGen || account || !authRoot.parentNode) return;
+      if ((e.key === 'Escape' || e.key === 'Esc') && authRoot.getAttribute('data-step') === 'auth') {
+        if (standaloneBusy || !canSignup) return;
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        closeAuthSheet();
+      }
+    };
+    if (document && typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', authV4KeyHandler);
     }
 
     /* Elastic Vaul-style drag-to-dismiss on sheet handle */
@@ -7629,6 +7713,7 @@
       setEyes: setMascotEyes,
       clearEyes: clearMascotEyes,
       updateGaze: updateUserGaze,
+      announce: announceAuth,
       onTouch: function () { userTouchedAuth = true; },
       setSheetControlsDisabled: setSheetControlsDisabled,
       celebrate: function () {
@@ -7690,6 +7775,11 @@
           if (typeof input.focus === 'function') input.focus();
         },
       });
+      clearLoginSecrets = function () {
+        input.value = '';
+        input.type = 'password';
+        eyeBtn.textContent = 'Mostrar';
+      };
       input.addEventListener('input', function () { userTouchedAuth = true; });
       input.addEventListener('focus', function () {
         userTouchedAuth = true;
@@ -7717,6 +7807,7 @@
         novalidate: true,
         onsubmit: function (e) {
           e.preventDefault();
+          userTouchedAuth = true;
           var code = input.value.trim();
           if (!code || standaloneBusy) {
             if (!code && !standaloneBusy) {
@@ -7757,14 +7848,14 @@
                 activeUserInput.classList.add('is-bad');
               }
               setMascotEyes('err');
-              say('idle', promptMsg);
+              announceAuth('idle', promptMsg);
               return;
             }
             input.value = '';
             button.replaceChildren(
               h('span', { class: 'auth-v4-spinner', 'aria-hidden': 'true' }),
               'Entrando…');
-            say('thinking', 'Conectando à sua ficha…');
+            announceAuth('thinking', 'Conectando à sua ficha…');
             var body = isMulti
               ? JSON.stringify({ user: userSlug, code: code })
               : JSON.stringify({ code: code });
@@ -7792,7 +7883,7 @@
             button.disabled = true;
             eyeBtn.disabled = true;
             setSheetControlsDisabled(true);
-            say('thinking', 'Verificando modo de acesso…');
+            announceAuth('thinking', 'Verificando modo de acesso…');
             capabilitiesPromise.then(submitWithCaps);
             return;
           }
@@ -7811,7 +7902,7 @@
               currentUserInput.classList.add('is-bad');
             }
             setMascotEyes('err');
-            say('idle', promptNow);
+            announceAuth('idle', promptNow);
             return;
           }
           setStandaloneBusy(true);
@@ -7826,7 +7917,7 @@
       activeCodeFieldWrap = codeFieldWrap;
       activeCodeLabel = codeLabel;
       formHost.replaceChildren(login);
-      say(isNotice ? 'alert' : 'idle', msgText);
+      announceAuth(isNotice ? 'alert' : 'idle', msgText);
       if (isNotice && /inválido|expirada|tentativas/i.test(msgText)) {
         setMascotEyes('err');
       }
@@ -7836,6 +7927,7 @@
       activeLoginForm = null;
       activeCodeFieldWrap = null;
       activeCodeLabel = null;
+      clearLoginSecrets = null;
       authMode = 'signup';
       hasLinkInvite = !!fromLink;
       titleEl.textContent = 'Criar conta no Shape';
@@ -7847,18 +7939,33 @@
       subEl.classList.remove('is-notice');
       activeSignupCtrl = buildSignupControl(initialInvite, hasLinkInvite, uiHooks);
       formHost.replaceChildren(activeSignupCtrl.form);
-      say('idle', 'Use seu código de convite para começar.');
+      announceAuth('idle', 'Use seu código de convite para começar.');
     }
 
-    function openSheet(mode, fromLink) {
+    function focusLoginInitial() {
+      if (!activeLoginForm) return;
+      var uInp = activeLoginForm.querySelector('#standalone-user');
+      var cInp = activeLoginForm.querySelector('#standalone-code');
+      var target = (uInp && !uInp.value) ? uInp : cInp;
+      if (target && typeof target.focus === 'function') target.focus();
+    }
+
+    function openSheet(mode, fromLink, triggerEl) {
       if (account || lockGen !== sessionGen) return;
+      if (mode === 'signup' && !canSignup) return;
+      if (triggerEl) lastAuthTrigger = triggerEl;
       resetDragStyles();
       if (mode === 'signup') {
         renderSignupForm(pendingInviteCode || '', !!fromLink);
       } else {
         renderLoginForm(message);
       }
-      authRoot.setAttribute('data-step', 'auth');
+      setAuthStep('auth');
+      if (mode === 'signup' && activeSignupCtrl) {
+        activeSignupCtrl.focusInitial();
+      } else if (triggerEl) {
+        focusLoginInitial();
+      }
     }
 
     els.view.replaceChildren(authRoot);
@@ -7868,6 +7975,10 @@
     } else if (canSignup && !hasStatusNotice) {
       renderLoginForm(message);
       playWelcomeEntrance();
+    } else if (!standaloneCapabilities && !hasStatusNotice) {
+      renderLoginForm(message);
+      setAuthStep('loading');
+      announceAuth('thinking', 'Verificando acesso…');
     } else {
       openSheet('login', false);
     }
@@ -7907,6 +8018,8 @@
         openSheet('signup', true);
       } else if (canSignup && !hasStatusNotice && !pendingInviteCode && !userTouchedAuth && authRoot.getAttribute('data-step') !== 'welcome') {
         playWelcomeEntrance();
+      } else if (authRoot.getAttribute('data-step') === 'loading') {
+        setAuthStep('auth');
       }
     });
   }

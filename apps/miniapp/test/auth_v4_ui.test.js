@@ -235,6 +235,7 @@ async function bootAuthV4(opts = {}) {
     }
   }
 
+  const docListeners = new Map();
   const doc = {
     activeElement: null,
     hidden: false,
@@ -246,8 +247,20 @@ async function bootAuthV4(opts = {}) {
     getElementById(id) { return doc.body.querySelector('#' + id); },
     querySelector(sel) { return doc.documentElement.querySelector(sel); },
     querySelectorAll(sel) { return doc.documentElement.querySelectorAll(sel); },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (list) docListeners.set(type, list.filter((x) => x !== fn));
+    },
+    dispatchEvent(ev) {
+      if (typeof ev.preventDefault !== 'function') ev.preventDefault = () => { ev.defaultPrevented = true; };
+      (docListeners.get(ev.type) || []).slice().forEach((fn) => fn.call(doc, ev));
+      return !ev.defaultPrevented;
+    },
+    listenerCount(type) { return (docListeners.get(type) || []).length; },
   };
   doc.documentElement = new FakeElement(doc, 'html');
   doc.head = new FakeElement(doc, 'head');
@@ -590,4 +603,219 @@ test('Auth V4 zero flash for already authenticated users', async () => {
   assert.equal(env.doc.querySelector('.auth-v4'), null);
   assert.equal(env.doc.body.classList.contains('is-auth-v4'), false);
   assert.equal(env.doc.getElementById('dock').hidden, false);
+});
+
+test('R1 A1 + B8: #invite stays masked after Back/drag-close and closing clears password fields', async () => {
+  const env = await bootAuthV4({
+    hash: '#invite=SHAPE-6H9K2M',
+    onFetch(url) {
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      if (url === '/api/capabilities') return jsonRes(200, MULTI_SIGNUP_CAPS);
+      return jsonRes(404, {});
+    },
+  });
+
+  const root = env.doc.querySelector('.auth-v4');
+  assert.equal(root.getAttribute('data-step'), 'auth');
+  env.doc.getElementById('standalone-password').value = 'segredo-123';
+  env.doc.getElementById('standalone-password-confirm').value = 'segredo-123';
+
+  // Click Back -> closes to Welcome, clears password fields, preserves masked invite
+  env.doc.getElementById('auth-v4-back').click();
+  assert.equal(root.getAttribute('data-step'), 'welcome');
+  assert.equal(env.doc.getElementById('standalone-password').value, '');
+  assert.equal(env.doc.getElementById('standalone-password-confirm').value, '');
+
+  // Reopen via "Começar com convite" -> invite MUST stay masked and hidden
+  env.doc.getElementById('auth-v4-go-signup').click();
+  assert.equal(root.getAttribute('data-step'), 'auth');
+  assert.equal(env.doc.getElementById('auth-v4-vip-pass').hidden, false);
+  assert.match(env.doc.getElementById('auth-v4-vip-pass').textContent, /SHAPE-6H••••/);
+  assert.doesNotMatch(env.doc.getElementById('auth-v4-vip-pass').textContent, /SHAPE-6H9K2M/);
+  assert.equal(env.doc.getElementById('auth-v4-invite-wrap').hidden, true);
+  assert.equal(env.doc.getElementById('standalone-invite').value, 'SHAPE-6H9K2M');
+
+  // Drag-close and reopen via "Começar com convite" -> still masked
+  const dragZone = env.doc.getElementById('auth-v4-drag-zone');
+  dragZone.dispatchEvent({ type: 'pointerdown', clientY: 100, pointerId: 9 });
+  env.advancePerf(100);
+  dragZone.dispatchEvent({ type: 'pointermove', clientY: 220, pointerId: 9 });
+  dragZone.dispatchEvent({ type: 'pointerup', clientY: 220, pointerId: 9 });
+  assert.equal(root.getAttribute('data-step'), 'welcome');
+
+  env.doc.getElementById('auth-v4-go-signup').click();
+  assert.equal(env.doc.getElementById('auth-v4-vip-pass').hidden, false);
+  assert.equal(env.doc.getElementById('auth-v4-invite-wrap').hidden, true);
+
+  // Also verify login password is cleared on Escape close
+  env.doc.getElementById('auth-v4-back').click();
+  env.doc.getElementById('auth-v4-go-login').click();
+  env.doc.getElementById('standalone-code').value = 'minha-senha-secreta';
+  env.doc.getElementById('auth-v4-eye-login').click();
+  assert.equal(env.doc.getElementById('standalone-code').type, 'text');
+  env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(root.getAttribute('data-step'), 'welcome');
+  assert.equal(env.doc.getElementById('standalone-code').value, '');
+  assert.equal(env.doc.getElementById('standalone-code').type, 'password');
+});
+
+test('R1 A2: inert toggles, focus restores, Escape closes (blocked while busy, cleaned on login), signup blocked in single', async () => {
+  const pendingLogin = deferred();
+  let loggedIn = false;
+  const env = await bootAuthV4({
+    onFetch(url, method) {
+      if (url === '/api/catalog') {
+        return loggedIn ? jsonRes(200, { account: 'luan', catalog: SAMPLE }) : jsonRes(401, { code: 'session' });
+      }
+      if (url === '/api/capabilities') return jsonRes(200, MULTI_SIGNUP_CAPS);
+      if (url === '/api/session' && method === 'POST') return pendingLogin.promise;
+      if (url === '/api/profile') return jsonRes(404, {});
+      return jsonRes(404, {});
+    },
+  });
+
+  const root = env.doc.querySelector('.auth-v4');
+  const welcomeDock = env.doc.getElementById('auth-v4-welcome-dock');
+  const sheet = env.doc.getElementById('auth-v4-sheet');
+  const goLogin = env.doc.getElementById('auth-v4-go-login');
+
+  // Welcome step: welcomeDock active, sheet inert
+  assert.equal(root.getAttribute('data-step'), 'welcome');
+  assert.equal(welcomeDock.inert, false);
+  assert.equal(welcomeDock.hasAttribute('inert'), false);
+  assert.equal(sheet.inert, true);
+  assert.equal(sheet.hasAttribute('inert'), true);
+  assert.equal(sheet.getAttribute('aria-hidden'), 'true');
+
+  // Open Login sheet: welcomeDock inert, sheet active, focus moved into form
+  goLogin.click();
+  assert.equal(root.getAttribute('data-step'), 'auth');
+  assert.equal(welcomeDock.inert, true);
+  assert.equal(welcomeDock.getAttribute('aria-hidden'), 'true');
+  assert.equal(sheet.inert, false);
+  assert.equal(sheet.hasAttribute('inert'), false);
+  assert.equal(env.doc.activeElement && env.doc.activeElement.id, 'standalone-user');
+
+  // Escape closes sheet and restores focus to trigger button
+  env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(root.getAttribute('data-step'), 'welcome');
+  assert.equal(env.doc.activeElement, goLogin);
+  assert.equal(sheet.inert, true);
+  assert.equal(welcomeDock.inert, false);
+
+  // Reopen Login and submit -> Escape must be blocked while busy
+  goLogin.click();
+  env.doc.getElementById('standalone-user').value = 'luan';
+  env.doc.getElementById('standalone-code').value = 'senha-123';
+  env.doc.querySelector('form.standalone-login').dispatchEvent({ type: 'submit' });
+  await flush(4);
+  env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(root.getAttribute('data-step'), 'auth', 'Escape must not close sheet while busy');
+
+  // Complete login -> auth keydown listener is cleaned up (count drops by 1)
+  const keyListenersDuringAuth = env.doc.listenerCount('keydown');
+  loggedIn = true;
+  pendingLogin.resolve(jsonRes(200, { status: 'signed_in' }));
+  await flush(20);
+  assert.equal(env.doc.querySelector('.auth-v4'), null);
+  assert.equal(
+    env.doc.listenerCount('keydown'),
+    keyListenersDuringAuth - 1,
+    'Escape listener must be removed after leaving auth'
+  );
+
+  // Single mode: clicking go-signup must NOT open signup form
+  const singleEnv = await bootAuthV4({
+    onFetch(url) {
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      if (url === '/api/capabilities') return jsonRes(200, SINGLE_CAPS);
+      return jsonRes(404, {});
+    },
+  });
+  singleEnv.doc.getElementById('auth-v4-go-signup').click();
+  assert.equal(singleEnv.doc.querySelector('form.standalone-signup'), null);
+  assert.ok(singleEnv.doc.querySelector('form.standalone-login'));
+});
+
+test('R1 M1 + M4: neutral loading step during pending capabilities prevents login flash and mirrors live announcements', async () => {
+  const capsDef = deferred();
+  const env = await bootAuthV4({
+    onFetch(url) {
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      if (url === '/api/capabilities') return capsDef.promise;
+      return jsonRes(404, {});
+    },
+  });
+
+  // While capabilities is in-flight: neutral loading state (NO login sheet flash, NO welcome buttons flash)
+  const root = env.doc.querySelector('.auth-v4');
+  const welcomeDock = env.doc.getElementById('auth-v4-welcome-dock');
+  const sheet = env.doc.getElementById('auth-v4-sheet');
+  const loadingHint = env.doc.getElementById('auth-v4-loading-hint');
+  const liveEl = env.doc.getElementById('auth-v4-live');
+
+  assert.equal(root.getAttribute('data-step'), 'loading');
+  assert.equal(loadingHint.hidden, false);
+  assert.equal(welcomeDock.inert, true);
+  assert.equal(sheet.inert, true);
+  assert.equal(liveEl.getAttribute('aria-live'), 'polite');
+  assert.equal(liveEl.textContent, 'Verificando acesso…');
+
+  // Resolve capabilities -> reveals Welcome cleanly
+  capsDef.resolve(jsonRes(200, MULTI_SIGNUP_CAPS));
+  await flush(16);
+  assert.equal(root.getAttribute('data-step'), 'welcome');
+  assert.equal(loadingHint.hidden, true);
+  assert.equal(welcomeDock.inert, false);
+  assert.equal(sheet.inert, true);
+});
+
+test('R1 B7: custom invite codes without SHAPE- prefix mask to at most 3 visible characters', async () => {
+  for (const [code, expected] of [
+    ['MEUCONVITE-1', 'MEU••••'],
+    ['BETA2026', 'BET••••'],
+    ['ABCD1', 'AB••••'],
+    ['XYZ', '••••'],
+  ]) {
+    const env = await bootAuthV4({
+      hash: '#invite=' + code,
+      onFetch(url) {
+        if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+        if (url === '/api/capabilities') return jsonRes(200, MULTI_SIGNUP_CAPS);
+        return jsonRes(404, {});
+      },
+    });
+    const vipCode = env.doc.querySelector('#auth-v4-vip-pass code');
+    assert.ok(vipCode, `expected masked code for ${code}`);
+    assert.equal(vipCode.textContent, expected, `unexpected mask for ${code}`);
+    assert.notEqual(vipCode.textContent, code);
+  }
+});
+
+test('R1 M2, M3, B9, B10, B11: CSS layout/16px/contrast/reduced-motion rules and OFL license file', async () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
+  assert.match(css, /\.auth-v4\s*\{[\s\S]*?overflow-y:\s*auto;/, 'M2: .auth-v4 must allow vertical scroll');
+  assert.match(css, /@media\s*\(max-height:\s*520px\)\s*\{[\s\S]*?\.auth-v4-mascot-stage/, 'M2: compact landscape media query');
+  assert.match(css, /\.auth-v4 #standalone-code,[\s\S]*?font:\s*500 16px\//, 'M3: 16px input font-size for iOS Safari');
+  assert.match(css, /\.auth-v4-btn-primary\.is-ok\s*\{[\s\S]*?background:\s*#15803d;/, 'B9: WCAG AA green #15803d');
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.auth-v4-atmo,[\s\S]*?transition-duration:\s*120ms !important;/, 'B11: reduced-motion CSS');
+
+  const ofl = fs.readFileSync(path.join(__dirname, '..', 'assets', 'OFL.txt'), 'utf8');
+  assert.match(ofl, /SIL OPEN FONT LICENSE Version 1\.1/);
+  assert.match(ofl, /Plus Jakarta Sans/);
+
+  // B11 runtime: reducedMotion renders welcome words immediately without landing animation
+  const env = await bootAuthV4({
+    reducedMotion: true,
+    onFetch(url) {
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      if (url === '/api/capabilities') return jsonRes(200, MULTI_SIGNUP_CAPS);
+      return jsonRes(404, {});
+    },
+  });
+  assert.equal(env.doc.querySelector('.auth-v4').getAttribute('data-step'), 'welcome');
+  const words = env.doc.querySelectorAll('.auth-v4-word');
+  assert.equal(words.length, 3);
+  assert.ok(words.every((w) => w.classList.contains('is-in')), 'all headline words visible immediately under reduced motion');
+  assert.equal(env.doc.getElementById('auth-v4-mascot').classList.contains('is-landing'), false);
 });

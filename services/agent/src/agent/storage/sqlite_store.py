@@ -17,6 +17,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import cache
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ from agent.storage.auth import (
     verify_secret,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
@@ -189,7 +190,7 @@ ANALYSIS_TYPE_LABELS: dict[str, str] = {
 
 WORKOUT_CATALOG_KEYS = frozenset({"v", "today", "tz", "next", "sessions", "plan", "ex", "wk", "ws"})
 NUTRITION_CATALOG_KEYS = WORKOUT_CATALOG_KEYS | frozenset(
-    {"foods", "ft", "fh", "fu", "fv", "fav", "meals", "units", "goal", "day"}
+    {"foods", "ft", "fh", "fu", "fv", "fx", "fav", "meals", "units", "goal", "day"}
 )
 
 _SCHEMA_SQL = """
@@ -347,7 +348,10 @@ CREATE TABLE IF NOT EXISTS taco_foods (
     protein_g REAL NOT NULL,
     carbs_g REAL NOT NULL,
     fat_g REAL NOT NULL,
-    fiber_g REAL NOT NULL DEFAULT 0
+    fiber_g REAL NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'taco',
+    aliases TEXT NOT NULL DEFAULT '',
+    portions_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS user_foods (
@@ -393,6 +397,8 @@ CREATE TABLE IF NOT EXISTS meal_logs (
     protein_g REAL NOT NULL DEFAULT 0,
     carbs_g REAL NOT NULL DEFAULT 0,
     fat_g REAL NOT NULL DEFAULT 0,
+    fiber_g REAL NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'manual',
     created_at INTEGER NOT NULL,
     UNIQUE(user_id, submission_id)
 );
@@ -675,6 +681,14 @@ def _normalize_unit(unit: str | None) -> str:
     return _UNIT_ALIASES.get(u, u)
 
 
+def _grams_of(qty_in_base: float, base_unit: str) -> float | None:
+    """`qty_in_base` of a mass base unit expressed in grams; None for volume/household bases."""
+    base = _normalize_unit(base_unit)
+    if base not in _MASS_UNITS:
+        return None
+    return qty_in_base * _MASS_UNITS[base]
+
+
 def _unit_family(unit: str) -> dict[str, float] | None:
     if unit in _MASS_UNITS:
         return _MASS_UNITS
@@ -724,6 +738,137 @@ def _load_taco_rows() -> list[tuple[str, str, float, float, float, float, float]
             )
         )
     return rows
+
+
+MEAL_SOURCES = frozenset({"manual", "voice", "photo", "barcode"})
+FOOD_SOURCES = frozenset({"taco", "usda", "shape"})
+_PORTION_LABEL_MAX = 40
+_PORTION_GRAMS_MAX = 2000.0
+
+
+@dataclass(frozen=True)
+class ShapeBrData:
+    """`foods.shape-br.json`: new catalog rows plus aliases/portions for existing TACO rows."""
+
+    # (name, name_norm, kcal, protein, carbs, fat, fiber, source, aliases, portions_json)
+    foods: list[tuple[str, str, float, float, float, float, float, str, str, str]]
+    # (name_norm, aliases, portions_json) for rows already loaded from TACO
+    extend: list[tuple[str, str, str]]
+
+
+def _clean_aliases(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("aliases must be a string")
+    out: list[str] = []
+    for part in raw.split("|"):
+        alias = " ".join(part.split())
+        if alias and alias not in out:
+            out.append(alias)
+    return "|".join(out)
+
+
+def _clean_portions(raw: Any) -> str:
+    if not isinstance(raw, list):
+        raise ValueError("portions must be a list")
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("portion must be [label, grams]")
+        label, grams = entry
+        if not isinstance(label, str) or not label.strip() or len(label) > _PORTION_LABEL_MAX:
+            raise ValueError("invalid portion label")
+        if type(grams) not in (int, float) or not math.isfinite(grams) or not 0 < grams <= _PORTION_GRAMS_MAX:
+            raise ValueError("invalid portion grams")
+        out.append({"label": label.strip(), "g": grams})
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+def _item_snapshot(
+    item: dict[str, Any],
+    macros: tuple[float, float, float, float, float],
+    grams: float | None,
+    food_ref: str | None,
+) -> dict[str, Any]:
+    snap: dict[str, Any] = dict(item)
+    for key, value in zip(("kcal", "protein_g", "carbs_g", "fat_g", "fiber_g"), macros, strict=True):
+        snap[key] = round(value, 2)
+    if grams is not None:
+        snap["grams"] = round(grams, 2)
+    if food_ref is not None:
+        snap["foodId"] = food_ref
+    return snap
+
+
+def _food_extra(name: str, aliases: Any, portions_json: Any) -> list[Any] | None:
+    """[name, "a|b", [[label, grams], ...]] for the catalog, or None when the row has neither."""
+    alias_text = aliases if isinstance(aliases, str) else ""
+    try:
+        raw_portions = json.loads(portions_json) if isinstance(portions_json, str) else []
+    except ValueError:
+        raw_portions = []
+    if not isinstance(raw_portions, list):
+        raw_portions = []
+    portions = [
+        [p["label"], p["g"]]
+        for p in raw_portions
+        if isinstance(p, dict) and isinstance(p.get("label"), str) and type(p.get("g")) in (int, float)
+    ]
+    if not alias_text and not portions:
+        return None
+    return [name, alias_text, portions]
+
+
+@cache
+def _load_shape_br() -> ShapeBrData:
+    raw = json.loads(files("agent").joinpath("data/foods.shape-br.json").read_text("utf-8"))
+    foods: list[tuple[str, str, float, float, float, float, float, str, str, str]] = []
+    for entry in raw.get("foods") or []:
+        name = str(entry[0]).strip()
+        macros = [float(v) for v in entry[1:6]]
+        if not all(math.isfinite(v) and v >= 0 for v in macros):
+            raise ValueError(f"invalid macros for {name!r}")
+        source = str(entry[6])
+        if source not in FOOD_SOURCES:
+            raise ValueError(f"invalid source for {name!r}")
+        foods.append(
+            (
+                name,
+                food_norm(name),
+                macros[0],
+                macros[1],
+                macros[2],
+                macros[3],
+                macros[4],
+                source,
+                _clean_aliases(entry[7]),
+                _clean_portions(entry[8]),
+            )
+        )
+    extend = [
+        (food_norm(str(entry[0])), _clean_aliases(entry[1]), _clean_portions(entry[2]))
+        for entry in (raw.get("extend") or {}).get("foods") or []
+    ]
+    return ShapeBrData(foods=foods, extend=extend)
+
+
+def _seed_shape_br(db: sqlite3.Connection) -> None:
+    """Idempotent: new Shape BR rows are inserted once (by name_norm, never overwriting macros);
+    aliases and portions are (re)applied to those rows and to the listed TACO rows."""
+    data = _load_shape_br()
+    db.executemany(
+        """
+        INSERT OR IGNORE INTO taco_foods
+            (name, name_norm, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g,
+             source, aliases, portions_json)
+        VALUES (?, ?, 'g', 100, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        data.foods,
+    )
+    db.executemany(
+        "UPDATE taco_foods SET aliases = ?, portions_json = ? "
+        "WHERE name_norm = ? AND (aliases != ? OR portions_json != ?)",
+        [(a, p, n, a, p) for n, a, p in [(f[1], f[8], f[9]) for f in data.foods] + data.extend],
+    )
 
 
 def _today_for_tz(tz_name: str, override: date | None = None) -> date:
@@ -915,6 +1060,24 @@ class SqliteShapeStore:
                         ON beta_invites(created_at DESC)
                     """
                 )
+            if version < 6:
+                # Catalog extras (Shape BR) and meal fiber/source. Checked column by column so a
+                # half-applied or hand-patched database still converges.
+                tf_cols = {row["name"] for row in db.execute("PRAGMA table_info(taco_foods)").fetchall()}
+                for col, ddl in (
+                    ("source", "source TEXT NOT NULL DEFAULT 'taco'"),
+                    ("aliases", "aliases TEXT NOT NULL DEFAULT ''"),
+                    ("portions_json", "portions_json TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if col not in tf_cols:
+                        db.execute(f"ALTER TABLE taco_foods ADD COLUMN {ddl}")
+                ml_cols = {row["name"] for row in db.execute("PRAGMA table_info(meal_logs)").fetchall()}
+                for col, ddl in (
+                    ("fiber_g", "fiber_g REAL NOT NULL DEFAULT 0"),
+                    ("source", "source TEXT NOT NULL DEFAULT 'manual'"),
+                ):
+                    if col not in ml_cols:
+                        db.execute(f"ALTER TABLE meal_logs ADD COLUMN {ddl}")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
@@ -928,6 +1091,7 @@ class SqliteShapeStore:
                     """,
                     taco_rows,
                 )
+            _seed_shape_br(db)
         with suppress(OSError):
             os.chmod(self.path, 0o600)
 
@@ -1797,7 +1961,8 @@ class SqliteShapeStore:
             if include_nutrition:
                 # Build food names & foodTable (TACO + user_foods, deduplicated by food_norm)
                 taco_rows = db.execute(
-                    "SELECT name, name_norm, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g "
+                    "SELECT name, name_norm, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, "
+                    "aliases, portions_json "
                     "FROM taco_foods ORDER BY id ASC"
                 ).fetchall()
                 user_food_rows = db.execute(
@@ -1809,6 +1974,7 @@ class SqliteShapeStore:
                 user_by_norm = {r["name_norm"]: r for r in user_food_rows}
                 foods_names: list[str] = []
                 food_table: list[list[Any]] = []
+                food_extras: list[list[Any]] = []
                 seen_food_norms: set[str] = set()
                 for r in taco_rows:
                     fn = r["name_norm"]
@@ -1831,6 +1997,9 @@ class SqliteShapeStore:
                         )
                     else:
                         foods_names.append(r["name"])
+                        extra = _food_extra(r["name"], r["aliases"], r["portions_json"])
+                        if extra is not None:
+                            food_extras.append(extra)
                         food_table.append(
                             [
                                 r["name"],
@@ -1919,6 +2088,7 @@ class SqliteShapeStore:
 
                 raw_result["foods"] = foods_names
                 raw_result["foodTable"] = food_table
+                raw_result["foodExtras"] = food_extras
                 raw_result["favorites"] = fav_names
                 raw_result["meals"] = list(DEFAULT_MEALS)
                 raw_result["units"] = list(DEFAULT_UNITS)
@@ -2167,10 +2337,18 @@ class SqliteShapeStore:
     def _resolve_food_macros(
         self, db: sqlite3.Connection, user_id: str, name: str, qty: float, unit: str | None
     ) -> tuple[float, float, float, float, float] | None:
+        detail = self._resolve_food_detail(db, user_id, name, qty, unit)
+        return None if detail is None else detail[0]
+
+    def _resolve_food_detail(
+        self, db: sqlite3.Connection, user_id: str, name: str, qty: float, unit: str | None
+    ) -> tuple[tuple[float, float, float, float, float], float | None, str] | None:
+        """Macros for `qty unit` of a catalog food, plus the grams eaten (None when the base unit
+        is not grams) and the catalog ref (`c<id>` own food, `t<id>` shared table)."""
         fn = food_norm(name)
         uf = db.execute(
             """
-            SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g,
+            SELECT id, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g,
                    household_unit, per_household
             FROM user_foods
             WHERE user_id = ? AND name_norm = ?
@@ -2195,10 +2373,11 @@ class SqliteShapeStore:
             )
             if not all(math.isfinite(v) for v in result):
                 raise FoodValidationError("calculated nutrition totals must be finite", path="items")
-            return result
+            grams = _grams_of(converted, str(uf["base_unit"]))
+            return result, grams, f"c{uf['id']}"
 
         tf = db.execute(
-            "SELECT base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g "
+            "SELECT id, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, fiber_g "
             "FROM taco_foods WHERE name_norm = ?",
             (fn,),
         ).fetchone()
@@ -2218,7 +2397,8 @@ class SqliteShapeStore:
             )
             if not all(math.isfinite(v) for v in result):
                 raise FoodValidationError("calculated nutrition totals must be finite", path="items")
-            return result
+            grams = _grams_of(converted, str(tf["base_unit"]))
+            return result, grams, f"t{tf['id']}"
         return None
 
     def _resolve_favorite_macros(
@@ -2292,6 +2472,12 @@ class SqliteShapeStore:
                 return WriteReceipt(status=existing["status"], matches=True, replayed=True)
 
             items = payload.get("items") or []
+            source = payload.get("source") or "manual"
+            if source not in MEAL_SOURCES:
+                raise FoodValidationError("invalid meal source", path="source")
+            # Stored items: the payload item plus, when it was calculated, a snapshot of its
+            # macros so history no longer depends on the current catalog. Old rows lack it.
+            stored_items: list[Any] = list(items)
             if precomputed_macros is not None:
                 total_kcal, total_protein, total_carbs, total_fat = precomputed_macros
                 total_fiber = 0.0
@@ -2301,39 +2487,39 @@ class SqliteShapeStore:
                 total_carbs = 0.0
                 total_fat = 0.0
                 total_fiber = 0.0
-                for item in items:
+                for index, item in enumerate(items):
                     if not isinstance(item, dict):
                         continue
+                    macros: tuple[float, float, float, float, float] | None = None
+                    grams: float | None = None
+                    food_ref: str | None = None
                     if "food" in item:
                         try:
-                            macros = self._resolve_food_macros(
+                            detail = self._resolve_food_detail(
                                 db, user_id, str(item["food"]), float(item["qty"]), item.get("unit")
                             )
                         except _IncompatibleFoodUnitError:
                             # Food exists in user_foods/taco_foods but unit is incompatible:
                             # do NOT fall back to a same-named favorite.
-                            macros = None
+                            detail = None
                         else:
-                            if macros is None:
+                            if detail is None:
                                 macros = self._resolve_favorite_macros(
                                     db, user_id, str(item["food"]), float(item["qty"])
                                 )
-                        if macros is not None:
-                            total_kcal += macros[0]
-                            total_protein += macros[1]
-                            total_carbs += macros[2]
-                            total_fat += macros[3]
-                            total_fiber += macros[4]
+                        if detail is not None:
+                            macros, grams, food_ref = detail
                     elif "favorite" in item:
                         portions = float(item.get("portions") if item.get("portions") is not None else 1.0)
                         macros = self._resolve_favorite_macros(db, user_id, str(item["favorite"]), portions)
-                        if macros is not None:
-                            total_kcal += macros[0]
-                            total_protein += macros[1]
-                            total_carbs += macros[2]
-                            total_fat += macros[3]
-                            total_fiber += macros[4]
                     # "description" items contribute 0 macros and are preserved in items_json
+                    if macros is not None:
+                        total_kcal += macros[0]
+                        total_protein += macros[1]
+                        total_carbs += macros[2]
+                        total_fat += macros[3]
+                        total_fiber += macros[4]
+                        stored_items[index] = _item_snapshot(item, macros, grams, food_ref)
 
             if not all(
                 math.isfinite(v) for v in (total_kcal, total_protein, total_carbs, total_fat, total_fiber)
@@ -2344,19 +2530,21 @@ class SqliteShapeStore:
                 """
                 INSERT INTO meal_logs
                     (user_id, submission_id, meal_date, meal_name, items_json,
-                     kcal, protein_g, carbs_g, fat_g, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     kcal, protein_g, carbs_g, fat_g, fiber_g, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user_id,
                     submission_id,
                     payload["date"],
                     payload["meal"],
-                    json.dumps(items, ensure_ascii=False),
+                    json.dumps(stored_items, ensure_ascii=False),
                     round(total_kcal, 2),
                     round(total_protein, 2),
                     round(total_carbs, 2),
                     round(total_fat, 2),
+                    round(total_fiber, 2),
+                    source,
                     ts,
                 ),
             )
@@ -4783,12 +4971,14 @@ class SqliteShapeStore:
                     "protein_g": r["protein_g"],
                     "carbs_g": r["carbs_g"],
                     "fat_g": r["fat_g"],
+                    "fiber_g": r["fiber_g"] if r["fiber_g"] is not None else 0,
+                    "source": r["source"] or "manual",
                     "created_at": r["created_at"],
                 }
                 for r in db.execute(
                     """
                     SELECT submission_id, meal_date, meal_name, items_json,
-                           kcal, protein_g, carbs_g, fat_g, created_at
+                           kcal, protein_g, carbs_g, fat_g, fiber_g, source, created_at
                     FROM meal_logs WHERE user_id = ? ORDER BY meal_date ASC, id ASC
                     """,
                     (user_id,),

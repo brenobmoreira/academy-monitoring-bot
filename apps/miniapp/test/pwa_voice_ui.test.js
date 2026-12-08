@@ -286,7 +286,7 @@ async function bootStandaloneVoice(opts = {}) {
       if (custom !== undefined) return custom;
     }
     if (url === '/api/capabilities') {
-      return jsonRes(200, { authMode: 'multi', features: { voice: voiceEnabled } });
+      return jsonRes(200, { authMode: 'multi', features: Object.assign({ voice: voiceEnabled }, opts.features || {}) });
     }
     if (url === '/api/catalog' || url === '/api/catalog?include=nutrition') {
       return jsonRes(200, { account: accountName, catalog: catalogData });
@@ -300,6 +300,7 @@ async function bootStandaloneVoice(opts = {}) {
   const windowListeners = {};
   const media = opts.media === null ? null : (opts.media || makeFakeMedia());
   const pendingTimers = new Map();
+  const delayedTimers = new Map(); // ms > 0: only run when a test calls runDelayed()
   let nextTimerId = 1;
   const ctx = {
     console,
@@ -311,10 +312,11 @@ async function bootStandaloneVoice(opts = {}) {
         pendingTimers.set(id, () => clearImmediate(handle));
       } else {
         pendingTimers.set(id, () => {});
+        delayedTimers.set(id, fn);
       }
       return id;
     },
-    clearTimeout: (id) => { const cancel = pendingTimers.get(id); if (cancel) cancel(); pendingTimers.delete(id); },
+    clearTimeout: (id) => { const cancel = pendingTimers.get(id); if (cancel) cancel(); pendingTimers.delete(id); delayedTimers.delete(id); },
     setInterval: () => { const id = nextTimerId++; pendingTimers.set(id, () => {}); return id; },
     clearInterval: (id) => { pendingTimers.delete(id); },
     AbortController,
@@ -370,6 +372,11 @@ async function bootStandaloneVoice(opts = {}) {
     storage,
     media,
     button: (text) => doc.querySelectorAll('button').find((b) => b.textContent === text),
+    runDelayed: () => {
+      const due = [...delayedTimers.entries()];
+      due.forEach(([id]) => { delayedTimers.delete(id); pendingTimers.delete(id); });
+      due.forEach(([, fn]) => fn());
+    },
   };
 }
 
@@ -865,4 +872,49 @@ test('8. food autofill uses nutrition baseUnit (ml vs g), rejects un/unknown-loc
   app.ctx.dispatchWindowEvent('pagehide');
   await flush(4);
   assert.equal(app.doc.getElementById('voice-panel').hidden, true, 'pagehide closes and clears voice panel');
+});
+
+test('9. voice-filled plate is saved with source "voice" only when the backend advertises foodPortions', async () => {
+  for (const foodPortions of [true, false]) {
+    const meals = [];
+    const app = await bootStandaloneVoice({
+      voiceFeature: true,
+      media: null,
+      features: { foodPortions },
+      onFetch: async (url, init) => {
+        if (url === '/api/voice/parse') {
+          return jsonRes(200, {
+            view: 'food',
+            meal: 'Almoço',
+            items: [{ name: 'Arroz branco cozido', foodId: 't12', source: 'taco', grams: 150, matched: true }],
+            warnings: [],
+          });
+        }
+        if (url === '/api/meals') {
+          meals.push(JSON.parse(init.body));
+          return jsonRes(200, { status: 'saved' });
+        }
+        return undefined;
+      },
+    });
+    app.doc.getElementById('tab-food').click();
+    await flush(8);
+    app.doc.getElementById('dock-mic').click();
+    await flush(4);
+    const ta = app.doc.getElementById('voice-textarea');
+    ta.value = 'Almoço: 150g arroz';
+    ta.dispatchEvent({ type: 'input' });
+    app.doc.getElementById('dock-primary').click(); // send text to the parser
+    await flush(8);
+    app.doc.getElementById('dock-primary').click(); // review
+    app.runDelayed();
+    await flush(4);
+    assert.equal(app.doc.getElementById('dock-primary').textContent, 'Salvar refeição');
+    app.doc.getElementById('dock-primary').click(); // save
+    await flush(8);
+    assert.equal(meals.length, 1, 'meal POSTed once after explicit review + save');
+    assert.deepEqual(meals[0].args.items, [{ food: 'Arroz branco cozido', qty: 150, unit: 'g' }]);
+    if (foodPortions) assert.equal(meals[0].args.source, 'voice');
+    else assert.equal('source' in meals[0].args, false, 'older backends never receive the new field');
+  }
 });

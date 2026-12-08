@@ -259,3 +259,49 @@ def test_standalone_catalog_carries_next_and_never_the_telegram_shape(monkeypatc
         assert "lastWork" not in plan[name]
     # The Telegram catalog is built by catalog_v1 alone, which does not emit the key.
     assert all("lastWork" not in row for row in store.get_catalog(user.id)["plan"])
+
+
+def test_catalog_equipment_sets_the_step_and_bodyweight_only_adds_reps(tmp_path):
+    store = SqliteShapeStore(tmp_path / "equipment.sqlite3", PEPPER)
+    user = store.create_user("ana", "Ana", CODE)
+    # name in the plan → (kg done, suggestion) after one session two reps above the range.
+    cases = {
+        "Supino Reto Halter": (24, (26, 8, "load")),
+        "supino neutro": (30, (32, 8, "load")),  # catalog alias of a dumbbell exercise
+        "Supino Máquina": (60, (65, 8, "load")),
+        "Crossover": (60, (65, 8, "load")),  # cable
+        "Mergulho nas Paralelas": (10, (10, 13, "reps")),  # bodyweight, even with a belt
+        "Exercício Inventado": (60, (62.5, 8, "load")),  # not in the catalog
+    }
+    store.replace_training_plan(
+        user.id,
+        "Plano",
+        ["Push"],
+        [{"session": "Push", "exercise": name, "reps_min": 8, "reps_max": 10} for name in cases],
+    )
+    today = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+    store.upsert_workout(
+        user.id,
+        "a" * 32,
+        "digest",
+        {
+            "date": (today - timedelta(days=2)).isoformat(),
+            "session": "Push",
+            "complete": True,
+            "exercises": [
+                {"name": name, "work": [{"kg": kg, "reps": 12, "rir": 2}]} for name, (kg, _) in cases.items()
+            ],
+        },
+    )
+
+    data = store.get_catalog(user.id)
+    workout_asgi._attach_progression(store, user.id, data)
+    got = {
+        row["e"]: (
+            row["lastWork"]["next"]["kg"],
+            row["lastWork"]["next"]["reps"],
+            row["lastWork"]["next"]["kind"],
+        )
+        for row in data["plan"]
+    }
+    assert got == {name: expected for name, (_, expected) in cases.items()}

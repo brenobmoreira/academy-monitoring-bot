@@ -2335,6 +2335,8 @@ class SqliteShapeStore:
 
         `history[exercise_norm]` has one entry per date with a workout that was not undone, newest
         first; two sends on the same date are one session, in the order they were logged.
+        `equipment[exercise_norm]` comes from the catalog, for plan names it recognizes (name or
+        alias); the others are absent.
         """
         with self.connect() as db:
             user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -2359,6 +2361,24 @@ class SqliteShapeStore:
                     (r["session_name"], exercise_norm(r["exercise_name"])),
                     {k: r[k] for k in ("reps_min", "reps_max", "rir_max")},
                 )
+
+            library = _exercise_library(db, user_id)
+            entries = [
+                ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
+                for norm, item in library.items()
+            ]
+            user_aliases = {
+                r["alias_norm"]: int(r["exercise_id"])
+                for r in db.execute(
+                    "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
+                    (user_id,),
+                )
+            }
+            equipment: dict[str, str] = {}
+            for _, norm in prescriptions:
+                match = match_name(norm, entries, user_aliases)
+                if match.name and (found := library[exercise_norm(match.name)]["equipment"]):
+                    equipment[norm] = found
 
             by_date: dict[str, dict[str, dict[str, Any]]] = {}
             for r in db.execute(
@@ -2385,6 +2405,7 @@ class SqliteShapeStore:
         return {
             "today": today_date,
             "prescriptions": prescriptions,
+            "equipment": equipment,
             "history": {norm: list(days.values()) for norm, days in by_date.items()},
         }
 

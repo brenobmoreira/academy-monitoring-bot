@@ -82,7 +82,7 @@ def test_hevy_kg_converts_the_whole_workout():
         {"kg": 62.5, "reps": 8, "rir": None},
     ]
     assert exercise["warmup"] == {"kg": 40, "reps": 6}
-    assert exercise["work_sets_count"] == 3
+    assert exercise["work_sets_count"] == 4  # drop set counted, as in Hevy
     assert exercise["volume_kg"] == 60 * 8 + 62.5 * 8 + 55 * 10 + 40 * 12
     assert [s["type"] for s in exercise["sets"]] == [
         "warmup",
@@ -107,7 +107,7 @@ def test_best_two_work_sets_keep_the_original_order_and_ignore_drop_sets():
     )
     exercise = only_exercise(result)
     assert [s["kg"] for s in exercise["work"]] == [80, 70]
-    assert exercise["work_sets_count"] == 4
+    assert exercise["work_sets_count"] == 5  # the drop set counts as a set, not as a top set
 
 
 def test_bodyweight_keeps_the_sets_with_most_reps():
@@ -186,7 +186,7 @@ def test_strong_comma_delimited_with_w_d_f():
         ("failure", 0),
         ("dropset", None),
     ]
-    assert exercise["work_sets_count"] == 2
+    assert exercise["work_sets_count"] == 3
 
 
 def test_strong_semicolon_with_decimal_comma():

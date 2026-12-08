@@ -31,7 +31,8 @@ _MAX_WARNING_LINES = 5
 SetType = Literal["normal", "warmup", "dropset", "failure"]
 Format = Literal["hevy", "strong"]
 
-_WORK_TYPES = frozenset({"normal", "failure"})
+_WORK_TYPES = frozenset({"normal", "failure"})  # candidates for `work`, the top set and e1RM
+_COUNTED_TYPES = _WORK_TYPES | {"dropset"}  # Hevy counts drop sets in weekly sets per muscle
 # Some Hevy versions export 1–4, taken in the order the documentation lists the names.
 _HEVY_TYPES: dict[str, SetType] = {
     "": "normal",
@@ -116,7 +117,7 @@ class ExerciseEntry(TypedDict):
     work: list[WorkEntry]  # the 2 best work sets by e1RM, in the order done
     warmup: WarmupEntry | None  # the heaviest warm-up
     sets: list[SetEntry]  # every set kept
-    work_sets_count: int  # normal and failure sets
+    work_sets_count: int  # normal, failure and drop sets
     volume_kg: float  # kg × reps of work sets and drop sets
 
 
@@ -407,6 +408,6 @@ def _exercise(name: str, sets: list[SetEntry]) -> ExerciseEntry:
         "work": [{"kg": work[i]["kg"], "reps": work[i]["reps"], "rir": work[i]["rir"]} for i in sorted(best)],
         "warmup": None if warmup is None else {"kg": warmup["kg"], "reps": warmup["reps"]},
         "sets": sets,
-        "work_sets_count": len(work),
+        "work_sets_count": sum(s["type"] in _COUNTED_TYPES for s in sets),
         "volume_kg": round(sum(s["kg"] * s["reps"] for s in sets if s["type"] != "warmup"), 2),
     }

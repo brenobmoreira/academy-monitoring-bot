@@ -1037,7 +1037,10 @@ def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, A
         if not history:
             continue
         suggestion = progression.suggest(
-            history, inputs["prescriptions"].get((row.get("s"), key)), today=inputs["today"]
+            history,
+            inputs["prescriptions"].get((row.get("s"), key)),
+            inputs["equipment"].get(key),
+            today=inputs["today"],
         )
         if suggestion is not None:
             row["lastWork"] = {"date": history[0]["date"], "next": suggestion}

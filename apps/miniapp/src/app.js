@@ -1919,6 +1919,68 @@
     }
   }
 
+  /* load suggestion (standalone) --------------------------------------------------------------- */
+
+  var suggestionHidden = {}; // survives a blocked localStorage for the length of the page
+
+  function suggestionHiddenKey() {
+    return 'shape-standalone:progression-dismiss:v1:' + encodeURIComponent(account);
+  }
+
+  /** Dismissed until the exercise has a newer session (the next workout). */
+  function suggestionDismissed(name, date) {
+    var id = C.fold(name);
+    var saved = localRead(suggestionHiddenKey());
+    return suggestionHidden[account + '|' + id] === date || !!(saved && saved[id] === date);
+  }
+
+  function dismissSuggestion(name, date) {
+    var id = C.fold(name);
+    var saved = localRead(suggestionHiddenKey()) || {};
+    saved[id] = date;
+    suggestionHidden[account + '|' + id] = date;
+    localWrite(suggestionHiddenKey(), saved);
+  }
+
+  /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
+  function loadSuggestionRow(card, i) {
+    if (!standalone || !account) return null;
+    // Logging a past date: the suggestion may come from a session that happened after it.
+    if (S.workout.date !== S.today) return null;
+    var row = planRowFor(card.name);
+    var next = row && row.next;
+    if (!next || suggestionDismissed(card.name, next.date)) return null;
+    // A cached catalog can be old: same limits as the server (not logged today, 21 days at most).
+    var age = (Date.parse(S.today) - Date.parse(next.date)) / 86400000;
+    if (!(age >= 1 && age <= 21)) return null;
+    if (card.sets[0] && isSetConfirmed(card.sets[0])) return null;
+    var label = 'Sugestão: ' + C.formatBR(next.kg) + ' kg × ' + next.reps;
+    var box = h('div', { class: 'suggest' },
+      h('button', {
+        type: 'button', class: 'suggest-chip', text: label,
+        'aria-label': label + '. Preencher a série 1 de ' + card.name,
+        onclick: function () {
+          if (!card.sets[0]) card.sets.push(C.newSet());
+          card.sets[0].kg = C.formatBR(next.kg);
+          card.sets[0].reps = String(next.reps);
+          haptic('light');
+          replaceCard(i);
+          motion('fill', cardEls[i]);
+          // Quiet: filled is not lifted, so no celebration yet.
+          changed(true, { quiet: true });
+        },
+      }),
+      h('button', {
+        type: 'button', class: 'btn-x', text: '×', 'aria-label': 'Esconder sugestão de ' + card.name,
+        onclick: function () {
+          dismissSuggestion(card.name, next.date);
+          replaceCard(i);
+        },
+      }),
+      next.why ? h('p', { class: 'suggest-why', text: next.why }) : null);
+    return box;
+  }
+
   function renderCard(card, i, errors) {
     var errs = errors.filter(function (e) { return e.card === i; });
     var status = errs.length ? 'error' : C.cardIsEmpty(card) ? 'empty' : 'filled';
@@ -1979,6 +2041,8 @@
     } else if (refActions.length > 1) {
       body.appendChild(h('div', { class: 'ref-actions' }, refActions));
     }
+    var suggestion = loadSuggestionRow(card, i);
+    if (suggestion) body.appendChild(suggestion);
 
     var trail = h('div', { class: 'set-trail', role: 'group', 'aria-label': 'Séries de ' + card.name });
     renderSetTrail(trail, card, i);

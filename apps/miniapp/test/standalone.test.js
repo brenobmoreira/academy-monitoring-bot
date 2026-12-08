@@ -2876,3 +2876,88 @@ test('standalone Refeição shows the TACO / USDA source attribution as plain te
   assert.match(credit.textContent, /NEPA\/Unicamp/);
   assert.match(credit.textContent, /USDA/);
 });
+
+// Load progression suggestion (spec bloco 2, section 3) -------------------------------------------
+
+const daysAgo = (n) => new Date(Date.parse(today()) - n * 86400000).toISOString().slice(0, 10);
+
+function suggestionCatalog(last) {
+  const plan = SAMPLE.plan.map((row, i) => (i === 0 ? { ...row, lastWork: last } : row));
+  return workoutCatalog({ plan, today: today() });
+}
+
+const suggestionPilot = (last, opts = {}) => bootStandalone({
+  ...opts,
+  fetch: async (url) => (url.startsWith('/api/catalog')
+    ? jsonRes(200, { account: 'luan', catalog: suggestionCatalog(last) })
+    : jsonRes(404, { error: 'not_found' })),
+});
+
+const NEXT = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas últimas sessões' };
+
+test('the suggestion chip fills series 1 on tap and never sends anything', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const chip = button(p.view, 'Sugestão: 62,5 kg × 8');
+  assert.ok(chip, p.view.textContent);
+  assert.equal(p.view.querySelector('.suggest-why').textContent, NEXT.why);
+  const field = (label) => p.view.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === label);
+  assert.equal(field('kg da série 1').getAttribute('value') || field('kg da série 1').value, '');
+
+  const before = p.calls.length;
+  chip.click();
+  const value = (label) => field(label).getAttribute('value') || field(label).value;
+  assert.equal(value('kg da série 1'), '62,5');
+  assert.equal(value('reps da série 1'), '8');
+  assert.equal(p.calls.length, before, 'filling is not saving');
+});
+
+test('× hides the suggestion until the exercise has a newer session', async () => {
+  const storage = storageWith();
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT }, { storage });
+  const hide = p.view.querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === `Esconder sugestão de ${SAMPLE.plan[0].e}`);
+  hide.click();
+  assert.equal(p.view.querySelector('.suggest'), null);
+
+  const same = await suggestionPilot({ date: daysAgo(3), next: NEXT }, { storage });
+  assert.equal(same.view.querySelector('.suggest'), null);
+  const newer = await suggestionPilot({ date: daysAgo(1), next: NEXT }, { storage });
+  assert.ok(newer.view.querySelector('.suggest'));
+});
+
+test('no chip for a stale cached suggestion, one logged today or a malformed one', async () => {
+  for (const last of [
+    undefined,
+    { date: daysAgo(22), next: NEXT },
+    { date: today(), next: NEXT },
+    { date: daysAgo(3), next: { ...NEXT, kg: '62' } },
+    { date: daysAgo(3), next: { ...NEXT, reps: 0 } },
+  ]) {
+    const p = await suggestionPilot(last);
+    assert.equal(p.view.querySelector('.suggest'), null, JSON.stringify(last));
+  }
+});
+
+test('the Telegram page ignores a suggestion in its catalog', async () => {
+  const p = await boot({ catalog: suggestionCatalog({ date: daysAgo(3), next: NEXT }) });
+  assert.equal(p.doc.querySelector('.suggest'), null);
+});
+
+test('no chip while logging a past date; it comes back on today', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const chips = () => p.doc.querySelectorAll('.date-chip');
+  const openFirstCard = () => {
+    if (!p.view.querySelector('.card.is-open')) p.view.querySelector('.card-head').click();
+    assert.ok(p.view.querySelector('.card.is-open'), 'the first exercise card is open');
+  };
+  openFirstCard();
+  assert.ok(p.view.querySelector('.suggest'));
+
+  chips()[1].click(); // yesterday
+  openFirstCard();
+  assert.equal(p.view.querySelector('.suggest'), null);
+
+  chips()[0].click();
+  openFirstCard();
+  assert.ok(p.view.querySelector('.suggest'));
+});

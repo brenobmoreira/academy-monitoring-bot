@@ -33,6 +33,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from agent import progression
 from agent.budget import MemoryBudget
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
@@ -1018,9 +1019,31 @@ async def capabilities(request: Request) -> JSONResponse:
                 "voice": is_sqlite and _voice_services(request).available,
                 "foodPortions": is_sqlite,
                 "photoMeal": is_sqlite and _photo_services(request).analyzer is not None,
+                "progression": is_sqlite,
             },
         }
     )
+
+
+def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, Any]) -> None:
+    """Add `plan[].lastWork = {date, next}` where a load suggestion exists (standalone only)."""
+    rows = data.get("plan")
+    if not rows:
+        return
+    inputs = store.progression_inputs(user_id, history_days=progression.HISTORY_DAYS)
+    for row in rows:
+        key = _exercise_key(row["e"])
+        history = inputs["history"].get(key)
+        if not history:
+            continue
+        suggestion = progression.suggest(
+            history,
+            inputs["prescriptions"].get((row.get("s"), key)),
+            inputs["equipment"].get(key),
+            today=inputs["today"],
+        )
+        if suggestion is not None:
+            row["lastWork"] = {"date": history[0]["date"], "next": suggestion}
 
 
 async def catalog(request: Request) -> JSONResponse:
@@ -1028,6 +1051,7 @@ async def catalog(request: Request) -> JSONResponse:
     if _is_sqlite(request):
         store, user = await _authorize_sqlite(request, check_account_if_present=True)
         data = await run_in_threadpool(store.get_catalog, user.user_id, include_nutrition=nutrition)
+        await run_in_threadpool(_attach_progression, store, user.user_id, data)
         return _json({"catalog": data, "account": user.user_id})
 
     journal = await _authorize(request, check_account_if_present=True)

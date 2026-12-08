@@ -93,6 +93,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "voice": False,
                 "foodPortions": True,
                 "photoMeal": False,
+                "progression": True,
             },
         }
 
@@ -125,6 +126,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "voice": False,
                 "foodPortions": False,
                 "photoMeal": False,
+                "progression": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

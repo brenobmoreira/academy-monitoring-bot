@@ -2328,6 +2328,87 @@ class SqliteShapeStore:
                 sessions.append({"date": r["workout_date"], "work": work})
             return {"name": canonical, "sessions": sessions}
 
+    def progression_inputs(
+        self, user_id: str, *, history_days: int, today: date | None = None
+    ) -> dict[str, Any]:
+        """Read-only inputs of `agent.progression.suggest` for the active plan.
+
+        `history[exercise_norm]` has one entry per date with a workout that was not undone, newest
+        first; two sends on the same date are one session, in the order they were logged.
+        `equipment[exercise_norm]` comes from the catalog, for plan names it recognizes (name or
+        alias); the others are absent.
+        """
+        with self.connect() as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            today_date = _today_for_tz(user["timezone"], today)
+
+            prescriptions: dict[tuple[str, str], dict[str, Any]] = {}
+            for r in db.execute(
+                """
+                SELECT pe.session_name, pe.exercise_name, pe.reps_min, pe.reps_max, pe.rir_max
+                FROM plan_exercises pe
+                WHERE pe.active = 1 AND pe.plan_id = (
+                    SELECT id FROM training_plans WHERE user_id = ? AND is_active = 1
+                    ORDER BY created_at DESC LIMIT 1
+                )
+                ORDER BY pe.position ASC, pe.id ASC
+                """,
+                (user_id,),
+            ):
+                prescriptions.setdefault(
+                    (r["session_name"], exercise_norm(r["exercise_name"])),
+                    {k: r[k] for k in ("reps_min", "reps_max", "rir_max")},
+                )
+
+            library = _exercise_library(db, user_id)
+            entries = [
+                ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
+                for norm, item in library.items()
+            ]
+            user_aliases = {
+                r["alias_norm"]: int(r["exercise_id"])
+                for r in db.execute(
+                    "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
+                    (user_id,),
+                )
+            }
+            equipment: dict[str, str] = {}
+            for _, norm in prescriptions:
+                match = match_name(norm, entries, user_aliases)
+                if match.name and (found := library[exercise_norm(match.name)]["equipment"]):
+                    equipment[norm] = found
+
+            by_date: dict[str, dict[str, dict[str, Any]]] = {}
+            for r in db.execute(
+                """
+                SELECT we.exercise_norm, we.work_json, we.pain, wl.workout_date
+                FROM workout_exercises we
+                JOIN workout_logs wl ON wl.id = we.workout_log_id
+                WHERE wl.user_id = ? AND wl.undone_at IS NULL
+                  AND wl.workout_date >= ? AND wl.workout_date <= ?
+                ORDER BY wl.workout_date DESC, wl.id ASC, we.position ASC, we.id ASC
+                """,
+                (
+                    user_id,
+                    (today_date - timedelta(days=history_days)).isoformat(),
+                    today_date.isoformat(),
+                ),
+            ):
+                entry = by_date.setdefault(r["exercise_norm"], {}).setdefault(
+                    r["workout_date"], {"date": r["workout_date"], "work": [], "pain": 0}
+                )
+                entry["work"].extend(json.loads(r["work_json"]))
+                entry["pain"] = max(entry["pain"], r["pain"] or 0)
+
+        return {
+            "today": today_date,
+            "prescriptions": prescriptions,
+            "equipment": equipment,
+            "history": {norm: list(days.values()) for norm, days in by_date.items()},
+        }
+
     # ---- Workouts ------------------------------------------------------------------------------
 
     def upsert_workout(

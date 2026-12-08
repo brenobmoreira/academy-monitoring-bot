@@ -345,12 +345,13 @@ def test_two_users_full_cross_isolation_luan_and_breno(sqlite_env):
         assert luan_client.get("/api/profile", headers=luan_h).json()["profile"]["weightKg"] == 80
         assert breno_client.get("/api/profile", headers=breno_h).json()["profile"]["weightKg"] == 72
 
-        assert (
-            luan_client.get(
-                "/api/exercises/history", params={"name": "Agachamento livre"}, headers=luan_h
-            ).status_code
-            == 404
+        # "Agachamento Livre" is in the packaged catalog, so it is a known name for everyone, but
+        # Breno's sessions of it never show up for Luan.
+        other = luan_client.get(
+            "/api/exercises/history", params={"name": "Agachamento livre"}, headers=luan_h
         )
+        assert other.status_code == 200
+        assert other.json()["sessions"] == []
         assert (
             breno_client.get(
                 "/api/exercises/history", params={"name": "Supino inclinado"}, headers=breno_h

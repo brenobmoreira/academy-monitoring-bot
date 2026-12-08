@@ -59,6 +59,7 @@
         muscleGroups: [],
         pickerSessionIdx: -1,
         pickerQuery: '',
+        refillPicker: null,
         newExOpen: false,
         newExName: '',
         newExGroup: '',
@@ -583,25 +584,27 @@
     }
 
     function renderExercisePicker(sIdx) {
-      var q = normalizeTextKey(planState.pickerQuery);
-      var filtered = planState.exercisesCatalog.filter(function (item) {
-        if (!q) return true;
-        return normalizeTextKey(item.name).indexOf(q) >= 0 || normalizeTextKey(item.muscleGroup).indexOf(q) >= 0;
-      });
       var resultsList = h('div', { class: 'p5-picker-list', role: 'list' });
-      if (!filtered.length) {
-        resultsList.appendChild(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
-      } else {
-        filtered.slice(0, 20).forEach(function (item) {
-          resultsList.appendChild(h('button', {
+      function fill() {
+        var options = C.pickerOptions(planState.exercisesCatalog,
+          typeof ctx.getExerciseLibrary === 'function' ? ctx.getExerciseLibrary() : null);
+        var found = C.searchExercises(planState.pickerQuery, options, 20);
+        if (!found.length) {
+          resultsList.replaceChildren(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
+          return;
+        }
+        resultsList.replaceChildren.apply(resultsList, found.map(function (item) {
+          return h('button', {
             type: 'button',
             class: 'p5-picker-item',
-            onclick: function () { appendCatalogExercise(sIdx, item); },
+            onclick: function () { appendCatalogExercise(sIdx, { name: item.name, muscleGroup: item.group }); },
           },
           h('span', { class: 'p5-picker-name', text: item.name }),
-          h('span', { class: 'p5-picker-group', text: item.muscleGroup })));
-        });
+          h('span', { class: 'p5-picker-group', text: C.exerciseMeta(item) }));
+        }));
       }
+      fill();
+      planState.refillPicker = fill;
 
       var searchInput = h('input', {
         type: 'search',
@@ -612,24 +615,7 @@
         oninput: function () {
           planState.pickerQuery = searchInput.value;
           // Update list in-place so the search input keeps focus while typing
-          var nextQ = normalizeTextKey(planState.pickerQuery);
-          var nextFiltered = planState.exercisesCatalog.filter(function (item) {
-            if (!nextQ) return true;
-            return normalizeTextKey(item.name).indexOf(nextQ) >= 0 || normalizeTextKey(item.muscleGroup).indexOf(nextQ) >= 0;
-          });
-          if (!nextFiltered.length) {
-            resultsList.replaceChildren(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
-          } else {
-            resultsList.replaceChildren.apply(resultsList, nextFiltered.slice(0, 20).map(function (item) {
-              return h('button', {
-                type: 'button',
-                class: 'p5-picker-item',
-                onclick: function () { appendCatalogExercise(sIdx, item); },
-              },
-              h('span', { class: 'p5-picker-name', text: item.name }),
-              h('span', { class: 'p5-picker-group', text: item.muscleGroup }));
-            }));
-          }
+          fill();
         },
       });
 
@@ -900,6 +886,11 @@
                 planState.newExOpen = false;
                 planState.newExError = '';
                 renderPlanEditor();
+                if (typeof ctx.loadExerciseLibrary !== 'function') return;
+                var opened = planState;
+                ctx.loadExerciseLibrary().then(function (library) {
+                  if (library && opened === planState && opened.refillPicker && S.screen === 'plan_editor') opened.refillPicker();
+                });
               },
             });
 

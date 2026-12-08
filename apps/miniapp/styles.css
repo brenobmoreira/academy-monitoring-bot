@@ -1135,6 +1135,25 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   color: var(--hint);
 }
 
+/* Meal photo ---------------------------------------------------------------------------- */
+
+.photo-meal { display: grid; gap: 8px; margin: 0 0 12px; }
+.photo-meal-input { display: none; }
+.photo-meal.is-busy { grid-template-columns: 1fr auto; align-items: center; }
+.photo-meal-status { margin: 0; font-size: 14px; font-weight: 650; color: var(--text); }
+.photo-meal-offline { margin: 0; text-align: center; }
+.photo-seal {
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--amber-soft);
+}
+.photo-seal-title { font-size: 14px; font-weight: 700; color: var(--text); }
+.plate-item.photo-low { background: var(--amber-soft); border-radius: var(--radius-sm); }
+.photo-item-extras { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.photo-low-mark { font-size: 13px; font-weight: 650; color: var(--text); }
+.photo-pick-food { color: var(--accent-text); }
+
 /* Rest timer --------------------------------------------------------------------------- */
 
 .rest-bar {

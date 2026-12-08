@@ -80,6 +80,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "changePassword": True,
                 "voice": False,
                 "foodPortions": True,
+                "photoMeal": False,
             },
         }
 
@@ -111,6 +112,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "changePassword": False,
                 "voice": False,
                 "foodPortions": False,
+                "photoMeal": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

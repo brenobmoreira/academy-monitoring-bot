@@ -37,6 +37,25 @@ from agent.budget import MemoryBudget
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
+from agent.photo_meal import (
+    PHOTO_BODY_READ_TIMEOUT_S,
+    PHOTO_DAY_LIMIT,
+    PHOTO_ERRORS,
+    PHOTO_MAX_BYTES,
+    PHOTO_MIMES,
+    PHOTO_MIN_BYTES,
+    PHOTO_MIN_LIMIT,
+    Completion,
+    PhotoConfig,
+    PhotoError,
+    PhotoServices,
+    build_draft,
+    build_photo_services,
+    clean_hint,
+    photo_candidates,
+    sniff_image,
+)
+from agent.photo_meal import build_messages as build_photo_messages
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.auth import hash_ip
@@ -288,6 +307,7 @@ class PilotConfig:
     default_user: str | None = None
     trust_proxy_headers: bool = False
     voice: VoiceConfig = field(default_factory=VoiceConfig)
+    photo: PhotoConfig = field(default_factory=PhotoConfig)
 
     @classmethod
     def from_env(cls) -> PilotConfig:
@@ -339,6 +359,7 @@ class PilotConfig:
                 default_user=default_user,
                 trust_proxy_headers=trust_proxy_headers,
                 voice=VoiceConfig.from_env("sqlite"),
+                photo=PhotoConfig.from_env(),
             )
 
         raw_code = os.getenv("SHAPE_PILOT_ACCESS_CODE", "")
@@ -995,6 +1016,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "changePassword": is_sqlite,
                 "voice": is_sqlite and _voice_services(request).available,
                 "foodPortions": is_sqlite,
+                "photoMeal": is_sqlite and _photo_services(request).analyzer is not None,
             },
         }
     )
@@ -3183,6 +3205,119 @@ async def voice_parse(request: Request) -> JSONResponse:
     return response
 
 
+# ---------------------------------------------------------------------------------------------
+# Meal photo: /api/meals/photo-draft (sqlite backend, web session only). The logic lives in
+# agent.photo_meal; the photo is never written anywhere and never logged.
+# ---------------------------------------------------------------------------------------------
+
+
+def _photo_services(request: Request) -> PhotoServices:
+    services = getattr(request.app.state, "photo", None)
+    return services if isinstance(services, PhotoServices) else PhotoServices()
+
+
+def _photo_error(code: str, *, retry_after: int | None = None) -> JSONResponse:
+    if code not in PHOTO_ERRORS:
+        code = "internal"
+    status, retryable, message = PHOTO_ERRORS[code]
+    response = _json(
+        {
+            "status": "rejected",
+            "code": code,
+            "error": {"code": code, "message": message, "retryable": retryable},
+        },
+        status,
+    )
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(max(1, int(retry_after)))
+    return response
+
+
+async def meal_photo_draft(request: Request) -> JSONResponse:
+    started = time.perf_counter()
+    services = _photo_services(request)
+    size = 0
+    user_key: str | None = None
+    try:
+        if not _is_sqlite(request):
+            raise PhotoError("not_supported")
+        analyzer = services.analyzer
+        if analyzer is None:
+            raise PhotoError("disabled")
+        if _has_pat_authorization(request):
+            raise PhotoError("pat_forbidden")
+        if request.headers.getlist("origin") != [request.app.state.config.origin]:
+            raise PhotoError("origin_forbidden")
+        try:
+            store, user = await _authorize_sqlite(request, check_account_if_present=True)
+        except RequestError as exc:
+            raise PhotoError("account_mismatch" if exc.status_code == 409 else "unauthenticated") from None
+
+        # Headers before a single body byte.
+        mime = (_single_header(request, "content-type") or "").split(";", 1)[0].strip().lower()
+        if mime not in PHOTO_MIMES:
+            raise PhotoError("unsupported_format")
+        raw_length = _single_header(request, "content-length")
+        declared: int | None = None
+        if raw_length is not None:
+            if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+                raise PhotoError("bad_request")
+            declared = int(raw_length)
+            if declared > PHOTO_MAX_BYTES:
+                raise PhotoError("too_large")
+        hint = clean_hint(request.query_params.getlist("hint"))
+
+        await _voice_check_limit(store, user.user_id, "photo_min", VOICE_MINUTE, PHOTO_MIN_LIMIT)
+        if user.user_id in services.inflight_users:
+            raise PhotoError("rate_limited", retry_after=2)
+        services.inflight_users.add(user.user_id)
+        user_key = user.user_id
+        # The same global gate as voice: at most 4 media requests in flight in this process.
+        async with _voice_services(request).gate.slot():
+            image = await _read_audio(
+                request, max_bytes=PHOTO_MAX_BYTES, declared=declared, timeout_s=PHOTO_BODY_READ_TIMEOUT_S
+            )
+            size = len(image)
+            if size < PHOTO_MIN_BYTES or sniff_image(image) != mime:
+                raise PhotoError("unsupported_format")
+            await _voice_check_limit(store, user.user_id, "photo_day", VOICE_DAY, PHOTO_DAY_LIMIT)
+            candidates = await run_in_threadpool(photo_candidates, store, user.user_id, hint)
+            messages = build_photo_messages(image, mime, hint, candidates)
+            image = b""
+            draft = await analyzer.analyze(messages)
+            result = await run_in_threadpool(build_draft, store, user.user_id, draft)
+        _log_photo("ok", 200, started, size, len(result["items"]))
+        return _json(result)
+    except PhotoError as exc:
+        code, retry_after = exc.code, exc.retry_after
+    except _VoiceError as exc:
+        # Shared body reader and rate limiter: their timeout is the upload, not the model.
+        code, retry_after = ("upload_timeout" if exc.code == "timeout" else exc.code), exc.retry_after
+    except ConcurrencyLimitError as exc:
+        code, retry_after = "rate_limited", exc.retry_after
+    except Exception as exc:
+        log.warning("meal photo failed: cause=%s", describe(exc))
+        code, retry_after = "internal", None
+    finally:
+        if user_key is not None:
+            services.inflight_users.discard(user_key)
+    response = _photo_error(code, retry_after=retry_after)
+    _log_photo(code, response.status_code, started, size, 0)
+    return response
+
+
+def _log_photo(code: str, status: int, started: float, size: int, items: int) -> None:
+    latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+    log.info(
+        "meal photo: status=%d code=%s bytes=%d items=%d latency_ms=%d",
+        status,
+        code,
+        size,
+        items,
+        latency_ms,
+    )
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -3198,7 +3333,7 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-    if request.url.path.startswith("/api/voice/"):
+    if request.url.path.startswith(("/api/voice/", "/api/meals/photo-draft")):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -3216,6 +3351,9 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
         config,
         transcriber=overrides.get("transcriber"),
         voice_parser=overrides.get("voice_parser"),
+    )
+    app.state.photo = build_photo_services(
+        config.photo, backend=config.backend, completion=overrides.get("photo_completion")
     )
     if config.backend == "sqlite":
         app.state.store = await run_in_threadpool(SqliteShapeStore, config.db, config.session_pepper)
@@ -3266,6 +3404,7 @@ def _routes() -> list[Route]:
         Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
         Route("/api/meals", submit_nutrition, methods=["POST"]),
+        Route("/api/meals/photo-draft", meal_photo_draft, methods=["POST"]),
         Route("/api/water", submit_nutrition, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
         Route("/api/workouts/{submission}/undo", undo_workout, methods=["POST"]),
@@ -3283,16 +3422,22 @@ def create_pilot_app(
     *,
     transcriber: TranscriberLike | None = None,
     voice_parser: VoiceParser | None = None,
+    photo_completion: Completion | None = None,
 ) -> Starlette:
-    """The pilot app; `transcriber`/`voice_parser` replace the network-backed voice collaborators
-    (tests). They are used only when the backend is sqlite and voice is enabled by configuration."""
+    """The pilot app; `transcriber`/`voice_parser`/`photo_completion` replace the network-backed
+    collaborators (tests). They are used only when the backend is sqlite and the feature is
+    enabled by configuration."""
     pilot = Starlette(
         routes=_routes(),
         exception_handlers={RequestError: request_error},
         middleware=[Middleware(BaseHTTPMiddleware, dispatch=server_error)],
         lifespan=lifespan,
     )
-    pilot.state.voice_overrides = {"transcriber": transcriber, "voice_parser": voice_parser}
+    pilot.state.voice_overrides = {
+        "transcriber": transcriber,
+        "voice_parser": voice_parser,
+        "photo_completion": photo_completion,
+    }
     return pilot
 
 

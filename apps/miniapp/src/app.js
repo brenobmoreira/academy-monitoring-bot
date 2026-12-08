@@ -46,10 +46,10 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var els = {
-    banner: $('preview-banner'), shape: $('shape'), say: $('say'), restBar: $('rest-bar'), tabs: document.querySelectorAll('.tab'),
+    banner: $('preview-banner'), coach: $('coach'), shape: $('shape'), say: $('say'), restBar: $('rest-bar'), tabs: document.querySelectorAll('.tab'),
     tabBar: document.querySelector('.tabs'), dates: $('dates'), view: $('view'),
     voicePanel: $('voice-panel'), review: $('review'),
-    dock: $('dock'), dockPrimary: $('dock-primary'), dockSecondary: $('dock-secondary'), dockMic: $('dock-mic'),
+    dock: $('dock'), dockRow: $('dock-row'), dockPrimary: $('dock-primary'), dockSecondary: $('dock-secondary'), dockMic: $('dock-mic'),
     sheet: $('sheet'), backdrop: $('sheet-backdrop'),
   };
 
@@ -67,6 +67,7 @@
     food: { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null },
     sheetOpen: false,
     bodyOpen: false, // the week's muscle map on the workout form
+    sessionPickerOpen: false, // the workout session selector drawer
     profile: null,
     capabilities: null,
   };
@@ -369,17 +370,26 @@
 
   /* rest timer ------------------------------------------------------------------------------- */
 
+  function restAnchor() {
+    if (els.dates && els.dates.parentNode) return els.dates;
+    if (els.view && els.view.parentNode) return els.view;
+    if (els.tabBar && els.tabBar.parentNode) return els.tabBar;
+    return null;
+  }
+
   function ensureRestBar() {
-    if (els.restBar || !els.tabBar || !els.tabBar.parentNode) return els.restBar;
+    var anchor = restAnchor();
+    if (els.restBar || !anchor || !anchor.parentNode) return els.restBar;
     var bar = h('div', { class: 'rest-bar', id: 'rest-bar', hidden: true });
     bar.hidden = true;
-    els.tabBar.parentNode.insertBefore(bar, els.tabBar);
+    anchor.parentNode.insertBefore(bar, anchor);
     els.restBar = bar;
     return bar;
   }
 
   function ensureRestAlert() {
-    if (rest.alertEl || !els.tabBar || !els.tabBar.parentNode) return rest.alertEl;
+    var anchor = restAnchor();
+    if (rest.alertEl || !anchor || !anchor.parentNode) return rest.alertEl;
     var textEl = h('span', { class: 'rest-alert-text', text: '' });
     var dismissBtn = h('button', {
       type: 'button',
@@ -396,7 +406,7 @@
       hidden: true,
     }, textEl, dismissBtn);
     alertEl.hidden = true;
-    els.tabBar.parentNode.insertBefore(alertEl, els.tabBar);
+    anchor.parentNode.insertBefore(alertEl, anchor);
     rest.alertEl = alertEl;
     rest.alertTextEl = textEl;
     return alertEl;
@@ -1184,8 +1194,12 @@
     els.tabBar.hidden = !!S.catalog.view;
     els.tabBar.setAttribute('data-view', S.view); // styles.css slides the selected pill
     Array.prototype.forEach.call(els.tabs, function (t) {
-      t.setAttribute('aria-selected', String(t.getAttribute('data-view') === S.view));
+      var viewName = t.getAttribute('data-view');
+      var selected = S.screen === 'form' && viewName === S.view;
+      t.setAttribute('aria-selected', String(selected));
     });
+    if (standalone) syncStandaloneNavTabs();
+    else if (els.tabBar) els.tabBar.setAttribute('data-cols', '2');
     var current = S.view === 'workout' ? S.workout.date : S.food.date;
     els.dates.replaceChildren.apply(els.dates, S.dates.map(function (d) {
       return h('button', {
@@ -1212,16 +1226,23 @@
       if (isVoiceActive() || (standalone && (standaloneBusy || nutritionSubmitting || profileSubmitting))) return;
       userInteractedSinceBoot = true;
       var v = t.getAttribute('data-view');
-      if (v === S.view || (S.catalog.view && S.catalog.view !== v)) return;
+      if (S.catalog && S.catalog.view && S.catalog.view !== v) return;
+      if (S.screen === 'form' && v === S.view) return;
       if (v !== 'workout') stopRest(true);
+      var fromSubScreen = S.screen !== 'form';
       S.view = v;
       S.showErrors = false;
       nutritionStatusNotice = '';
-      if (standalone) syncStandaloneConnection();
+      if (standalone) closeAccountMenu(false);
       haptic('select');
       if (standalone && v === 'food') ensureStandaloneNutrition(false, false);
-      render();
-      motion('viewIn', els.view, v === 'food' ? 1 : -1); // Refeição sits to the right of Treino
+      if (fromSubScreen) {
+        showForm();
+      } else {
+        if (standalone) syncStandaloneConnection();
+        render();
+        motion('viewIn', els.view, v === 'food' ? 1 : -1); // Refeição sits to the right of Treino
+      }
       scheduleSave();
     });
   });
@@ -1264,10 +1285,15 @@
   var bodyEl = null;   // the map on the workout form
   var displayedLevels = null;
   var bodyNote = null; // its sentence ("Músculos trabalhados: …")
+  var bodyMeta = null; // compact summary count in the collapsed row
 
   /** Map levels for `items` ([{name, sets}]), on top of the last 7 days when `withWeek`. */
   function bodyLevels(items, withWeek) {
     return Body.levels(C.muscleEntries(S.catalog, items, withWeek));
+  }
+  function bodyMetaText(levels) {
+    var count = Object.keys(levels || {}).length;
+    return count ? plural(count, 'grupo', 'grupos') : '';
   }
   function draftSets() {
     return cards().map(function (c) { return { name: c.name, sets: doneSets(c) }; });
@@ -1281,18 +1307,22 @@
         keys.every(function (key) { return levels[key] === displayedLevels[key]; })) return;
     Body.update(bodyEl, levels);
     bodyNote.textContent = Body.describe(levels);
+    if (bodyMeta) bodyMeta.textContent = bodyMetaText(levels);
     displayedLevels = levels;
   }
   function bodyPanel() {
-    bodyEl = bodyNote = null;
+    bodyEl = bodyNote = bodyMeta = null;
     if (!Body) return null;
     var levels = bodyLevels(draftSets(), true);
     bodyEl = Body.create(levels, { title: 'Músculos nos últimos 7 dias' });
     displayedLevels = levels;
     bodyNote = h('p', { class: 'body-note', text: Body.describe(levels) });
+    bodyMeta = h('span', { class: 'body-summary-meta', text: bodyMetaText(levels) });
     var box = h('details', { class: 'body-panel', ontoggle: function () { S.bodyOpen = !!box.open; } },
-      h('summary', { text: 'Músculos nos últimos 7 dias' }), bodyEl, bodyNote);
-    box.open = S.bodyOpen;
+      h('summary', {}, h('span', { class: 'body-summary-title', text: 'Músculos nos últimos 7 dias' }), bodyMeta),
+      bodyEl, bodyNote);
+    box.open = !!S.bodyOpen;
+    if (!box.open && box.removeAttribute) box.removeAttribute('open');
     return box;
   }
 
@@ -1328,30 +1358,58 @@
     var list = cards();
     var errors = S.showErrors ? (validationErrors || build().errors) : [];
     var isNext = w.session && w.session === S.catalog.next;
+    var planCount = w.session ? S.catalog.plan.filter(function (r) { return r.s === w.session; }).length : 0;
+    var canPickSession = !!(w.session && S.catalog.sessions && S.catalog.sessions.length > 1);
+    var pickerOpen = !w.session || !!S.sessionPickerOpen;
     var headAction = hasFeature('plan')
       ? h('button', {
         type: 'button',
         id: 'btn-edit-plan',
-        class: 'btn-soft p5-inline-btn',
+        class: 'btn-text p5-inline-btn',
         text: 'Editar ficha',
         onclick: function () { if (phase5) phase5.openPlanEditor(); },
       })
       : null;
-    var head = h('div', { class: 'view-head' + (headAction ? ' view-head-row' : '') },
+    var titleEl = canPickSession
+      ? h('h1', { class: 'view-title view-title-session' },
+        h('button', {
+          type: 'button',
+          id: 'btn-session-picker',
+          class: 'session-picker-btn' + (S.sessionPickerOpen ? ' is-open' : ''),
+          'aria-expanded': String(!!S.sessionPickerOpen),
+          'aria-controls': 'session-chips',
+          onclick: function () {
+            S.sessionPickerOpen = !S.sessionPickerOpen;
+            haptic('select');
+            renderWorkout();
+          },
+        }, h('span', { text: w.session }), icon('chevron')))
+      : h('h1', { class: 'view-title', text: w.session || 'Treino' });
+    var head = h('div', { class: 'view-head view-head-compact' + (headAction ? ' view-head-row' : '') },
       h('div', {},
-        h('h1', { class: 'view-title', text: w.session || 'Treino' }),
+        titleEl,
         h('p', { class: 'view-sub', text: w.session
-          ? (isNext ? 'Próxima da rotação. ' : '') + plural(S.catalog.plan.filter(function (r) { return r.s === w.session; }).length, 'exercício na ficha', 'exercícios na ficha')
+          ? (isNext ? 'Próxima da rotação · ' : '') + plural(planCount, 'exercício', 'exercícios')
           : 'Escolha a sessão.' })),
       headAction);
 
-    var chips = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Sessão' }, S.catalog.sessions.map(function (s) {
+    var chips = h('div', {
+      id: 'session-chips',
+      class: 'chip-row' + (pickerOpen ? '' : ' is-collapsed'),
+      role: 'radiogroup',
+      'aria-label': 'Sessão',
+      hidden: canPickSession ? !pickerOpen : (!!w.session && S.catalog.sessions.length <= 1),
+    }, S.catalog.sessions.map(function (s) {
       return h('button', {
         type: 'button', role: 'radio', class: 'chip', 'aria-checked': String(s === w.session),
         onclick: function () {
-          if (s === w.session) return;
+          if (s === w.session) {
+            if (S.sessionPickerOpen) { S.sessionPickerOpen = false; renderWorkout(); }
+            return;
+          }
           if (standalone) stopRest(true);
           w.session = s;
+          S.sessionPickerOpen = false;
           focusedCard = null;
           S.focus = null;
           glance(null);
@@ -2617,12 +2675,12 @@
       ? h('button', {
         type: 'button',
         id: 'btn-custom-foods',
-        class: 'btn-soft p5-inline-btn',
+        class: 'btn-text p5-inline-btn',
         text: 'Meus alimentos',
         onclick: function () { if (phase5) phase5.openCustomFoodsScreen(); },
       })
       : null;
-    var head = h('div', { class: 'view-head' + (foodHeadAction ? ' view-head-row' : '') },
+    var head = h('div', { class: 'view-head view-head-compact' + (foodHeadAction ? ' view-head-row' : '') },
       h('div', {},
         h('h1', { class: 'view-title', text: f.meal || 'Refeição' }),
         h('p', { class: 'view-sub', text: f.items.length ? plural(f.items.length, 'item', 'itens') + ' no prato' : 'Escolha a refeição e monte o prato.' })),
@@ -3379,6 +3437,7 @@
     els.tabBar.hidden = !!S.catalog.view;
     els.dates.hidden = false;
     if (standalone) {
+      closeAccountMenu(false);
       els.dock.hidden = false;
       renderSessionControls();
     }
@@ -3797,15 +3856,24 @@
       els.dockMic.setAttribute('aria-disabled', avail.disabled ? 'true' : 'false');
     }
     if (!els.dock) return;
+    var tabBarInDock = !!(els.tabBar && els.tabBar.parentNode === els.dock);
+    var showTabBar = !!(tabBarInDock && !els.tabBar.hidden);
     if (inTelegram) {
-      els.dock.hidden = !showMic;
-      els.dock.classList.toggle('dock-voice-only', showMic);
-      document.documentElement.style.setProperty('--dock-h', showMic ? '72px' : '0px');
+      var showRowTg = showMic;
+      if (els.dockRow) els.dockRow.hidden = !showRowTg;
+      els.dock.hidden = !(showRowTg || showTabBar);
+      els.dock.classList.toggle('dock-voice-only', showRowTg && !showTabBar);
+      els.dock.classList.toggle('has-tabs', showTabBar);
+      var dockHTg = showRowTg && showTabBar ? '128px' : showRowTg ? '72px' : showTabBar ? '60px' : '0px';
+      document.documentElement.style.setProperty('--dock-h', dockHTg);
     } else {
-      var anyVisible = !els.dockPrimary.hidden || !els.dockSecondary.hidden || showMic;
-      els.dock.hidden = !anyVisible;
+      var showRow = !els.dockPrimary.hidden || !els.dockSecondary.hidden || showMic;
+      if (els.dockRow) els.dockRow.hidden = !showRow;
+      els.dock.hidden = !(showRow || showTabBar);
       els.dock.classList.remove('dock-voice-only');
-      document.documentElement.style.setProperty('--dock-h', anyVisible ? '72px' : '0px');
+      els.dock.classList.toggle('has-tabs', showTabBar);
+      var dockH = showRow && showTabBar ? '128px' : showRow ? '72px' : showTabBar ? '60px' : '0px';
+      document.documentElement.style.setProperty('--dock-h', dockH);
     }
   }
 
@@ -5404,49 +5472,192 @@
     });
   }
 
-  function renderSessionControls() {
-    if (!sessionControls) return;
-    if (!account) {
-      sessionControls.replaceChildren();
-      return;
+  var accountMenuOpen = false;
+  var accountMenuDocClick = null;
+  var accountMenuKeyDown = null;
+
+  function nodeInside(root, target) {
+    if (!root || !target) return false;
+    if (typeof root.contains === 'function') return root.contains(target);
+    var cur = target;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentNode;
     }
-    var actions = [];
-    if (!S.catalog || !S.catalog.view) {
-      if (hasFeature('progress')) {
-        actions.push(h('button', {
+    return false;
+  }
+
+  function detachAccountMenuListeners() {
+    if (accountMenuDocClick && document && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('click', accountMenuDocClick, true);
+    }
+    if (accountMenuKeyDown && document && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', accountMenuKeyDown);
+    }
+    accountMenuDocClick = null;
+    accountMenuKeyDown = null;
+  }
+
+  function closeAccountMenu(restoreFocus) {
+    var wasOpen = accountMenuOpen;
+    accountMenuOpen = false;
+    detachAccountMenuListeners();
+    if (sessionControls) {
+      var btn = sessionControls.querySelector('#btn-account-menu');
+      var menu = sessionControls.querySelector('#account-menu');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+      if (menu) menu.hidden = true;
+      if (wasOpen && restoreFocus && btn && typeof btn.focus === 'function') {
+        try { btn.focus(); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  function openAccountMenu() {
+    if (!sessionControls) return;
+    accountMenuOpen = true;
+    var btn = sessionControls.querySelector('#btn-account-menu');
+    var menu = sessionControls.querySelector('#account-menu');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    if (menu) menu.hidden = false;
+    detachAccountMenuListeners();
+    if (document && typeof document.addEventListener === 'function') {
+      accountMenuDocClick = function (ev) {
+        if (!accountMenuOpen) return;
+        if (nodeInside(sessionControls, ev && ev.target)) return;
+        closeAccountMenu(false);
+      };
+      accountMenuKeyDown = function (ev) {
+        if (!accountMenuOpen) return;
+        if (ev && ev.key === 'Escape') {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          closeAccountMenu(true);
+        }
+      };
+      document.addEventListener('click', accountMenuDocClick, true);
+      document.addEventListener('keydown', accountMenuKeyDown);
+    }
+    if (menu) {
+      var firstItem = menu.querySelector('#btn-profile') || menu.querySelector('#btn-logout');
+      if (firstItem && typeof firstItem.focus === 'function') {
+        try { firstItem.focus(); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  function accountInitial() {
+    var raw = (S.profile && typeof S.profile.name === 'string' && S.profile.name.trim()) ||
+      (typeof account === 'string' && account.trim()) || 'S';
+    var m = raw.match(/[A-Za-zÀ-ÿ0-9]/);
+    return (m ? m[0] : raw.charAt(0) || 'S').toUpperCase();
+  }
+
+  function navTabIcon(kind) {
+    var paths = kind === 'progress'
+      ? '<path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/>'
+      : '<path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>';
+    var span = document.createElement('span');
+    span.innerHTML = '<svg class="tab-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + paths + '</svg>';
+    return span.firstChild || null;
+  }
+
+  function syncStandaloneNavTabs() {
+    if (!els.tabBar) return;
+    var existingProg = $('btn-progress');
+    var existingLeagues = $('btn-leagues');
+    var showExtras = !!(standalone && account && (!S.catalog || !S.catalog.view));
+    var wantProg = showExtras && hasFeature('progress');
+    var wantLeagues = showExtras && hasFeature('leagues');
+
+    if (wantProg) {
+      if (!existingProg) {
+        existingProg = h('button', {
           type: 'button',
-          class: 'btn-profile-chip' + (S.screen === 'progress' ? ' is-active' : ''),
+          role: 'tab',
+          class: 'tab tab-nav',
           id: 'btn-progress',
-          'aria-pressed': String(S.screen === 'progress'),
-          text: 'Progresso',
+          'data-nav': 'progress',
           onclick: function () {
-            if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            if (isVoiceActive() || profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            closeAccountMenu(false);
             if (S.screen === 'progress') showForm();
             else if (phase5) phase5.openProgressScreen();
           },
-        }));
+        }, navTabIcon('progress'), h('span', { text: 'Progresso' }));
+        els.tabBar.appendChild(existingProg);
       }
-      if (hasFeature('leagues')) {
-        actions.push(h('button', {
+      var progActive = S.screen === 'progress';
+      existingProg.classList.toggle('is-active', progActive);
+      existingProg.setAttribute('aria-selected', String(progActive));
+      existingProg.setAttribute('aria-pressed', String(progActive));
+    } else if (existingProg && existingProg.parentNode) {
+      existingProg.parentNode.removeChild(existingProg);
+    }
+
+    if (wantLeagues) {
+      if (!existingLeagues) {
+        existingLeagues = h('button', {
           type: 'button',
-          class: 'btn-profile-chip' + (S.screen === 'leagues' ? ' is-active' : ''),
+          role: 'tab',
+          class: 'tab tab-nav',
           id: 'btn-leagues',
-          'aria-pressed': String(S.screen === 'leagues'),
-          text: 'Ligas',
+          'data-nav': 'leagues',
           onclick: function () {
-            if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            if (isVoiceActive() || profileSubmitting || standaloneBusy || nutritionSubmitting) return;
+            closeAccountMenu(false);
             if (S.screen === 'leagues') showForm();
             else if (phase6) phase6.openLeaguesScreen();
           },
-        }));
+        }, navTabIcon('leagues'), h('span', { text: 'Ligas' }));
+        els.tabBar.appendChild(existingLeagues);
       }
-      actions.push(h('button', {
+      var leaguesActive = S.screen === 'leagues';
+      existingLeagues.classList.toggle('is-active', leaguesActive);
+      existingLeagues.setAttribute('aria-selected', String(leaguesActive));
+      existingLeagues.setAttribute('aria-pressed', String(leaguesActive));
+    } else if (existingLeagues && existingLeagues.parentNode) {
+      existingLeagues.parentNode.removeChild(existingLeagues);
+    }
+
+    Array.prototype.forEach.call(els.tabs, function (t) {
+      var viewName = t.getAttribute('data-view');
+      var selected = S.screen === 'form' && viewName === S.view;
+      t.setAttribute('aria-selected', String(selected));
+    });
+
+    var cols = 2 + (wantProg ? 1 : 0) + (wantLeagues ? 1 : 0);
+    els.tabBar.setAttribute('data-cols', String(cols));
+    var activeKey = S.screen === 'progress' ? 'progress'
+      : S.screen === 'leagues' ? 'leagues'
+        : S.screen === 'form' ? S.view : '';
+    els.tabBar.setAttribute('data-active-tab', activeKey);
+  }
+
+  function renderSessionControls() {
+    if (!sessionControls) return;
+    if (!account) {
+      closeAccountMenu(false);
+      sessionControls.replaceChildren();
+      syncStandaloneNavTabs();
+      return;
+    }
+    var menuItems = [
+      h('span', {
+        class: 'standalone-connection',
+        role: 'status',
+        text: standaloneOffline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino'),
+      }),
+    ];
+    if (!S.catalog || !S.catalog.view) {
+      menuItems.push(h('button', {
         type: 'button',
-        class: 'btn-profile-chip' + (S.screen === 'profile' ? ' is-active' : ''),
+        role: 'menuitem',
+        class: 'account-menu-item' + (S.screen === 'profile' ? ' is-active' : ''),
         id: 'btn-profile',
         'aria-pressed': String(S.screen === 'profile'),
         text: 'Meu perfil',
         onclick: function () {
+          closeAccountMenu(false);
           if (profileSubmitting || standaloneBusy || nutritionSubmitting) return;
           if (S.screen === 'profile') showForm();
           else openProfileScreen();
@@ -5454,18 +5665,52 @@
       }));
     }
     var logoutBlocked = isPhase6Busy();
-    actions.push(h('button', {
+    menuItems.push(h('button', {
       type: 'button',
-      class: 'btn-text',
+      role: 'menuitem',
+      class: 'account-menu-item is-danger',
       id: 'btn-logout',
       text: 'Sair',
       disabled: logoutBlocked,
       'aria-disabled': logoutBlocked ? 'true' : null,
-      onclick: logoutStandalone,
+      onclick: function () {
+        closeAccountMenu(false);
+        logoutStandalone();
+      },
     }));
-    sessionControls.replaceChildren(
-      h('span', { class: 'standalone-connection', role: 'status', text: standaloneOffline ? 'Ficha offline · rascunho neste dispositivo' : (S.view === 'food' ? 'Refeição' : 'Treino') }),
-      h('div', { class: 'standalone-control-actions' }, actions));
+
+    var offlinePill = standaloneOffline
+      ? h('span', {
+        class: 'standalone-offline-pill',
+        title: 'Ficha offline · rascunho neste dispositivo',
+        text: 'Offline',
+      })
+      : null;
+
+    var avatarBtn = h('button', {
+      type: 'button',
+      class: 'account-avatar' + (standaloneOffline ? ' is-offline' : '') + (S.screen === 'profile' ? ' is-active' : ''),
+      id: 'btn-account-menu',
+      'aria-haspopup': 'menu',
+      'aria-expanded': String(accountMenuOpen),
+      'aria-controls': 'account-menu',
+      'aria-label': 'Conta e opções',
+      onclick: function () {
+        if (accountMenuOpen) closeAccountMenu(false);
+        else openAccountMenu();
+      },
+    }, h('span', { class: 'account-avatar-circle', 'aria-hidden': 'true', text: accountInitial() }));
+
+    var popover = h('div', {
+      class: 'account-menu',
+      id: 'account-menu',
+      role: 'menu',
+      'aria-label': 'Opções da conta',
+      hidden: !accountMenuOpen,
+    }, menuItems);
+
+    sessionControls.replaceChildren.apply(sessionControls, [offlinePill, avatarBtn, popover].filter(function (n) { return !!n; }));
+    syncStandaloneNavTabs();
   }
 
   function dismissOnboarding() {
@@ -5552,12 +5797,14 @@
       phase6.clearAiConnectSecret();
     }
     S.screen = 'onboarding';
+    closeAccountMenu(false);
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.review.hidden = true;
     els.dock.hidden = true;
     els.view.hidden = false;
     renderSessionControls();
+    syncVoiceDock();
     renderOnboarding();
     if (Avatar && Avatar.pulse) Avatar.pulse('nod');
     window.scrollTo(0, 0);
@@ -5575,6 +5822,7 @@
     profileNotice = '';
     ensureProfileDraftFor('profile');
     S.screen = 'profile';
+    closeAccountMenu(false);
     if (phase6 && typeof phase6.onEnterProfile === 'function') {
       phase6.onEnterProfile();
     }
@@ -5584,6 +5832,7 @@
     els.dock.hidden = true;
     els.view.hidden = false;
     renderSessionControls();
+    syncVoiceDock();
     if (!S.profile && profileState !== 'loading' && navigator.onLine !== false) {
       fetchStandaloneProfile(account, false);
     }
@@ -7035,13 +7284,22 @@
     if (standalone) resetStandaloneVoiceState(false);
     if (S.sheetOpen) closeSheet();
     S.screen = screenName;
-    els.tabBar.hidden = true;
+    closeAccountMenu(false);
+    var keepBottomTabs = (screenName === 'progress' || screenName === 'leagues') && !(S.catalog && S.catalog.view);
+    els.tabBar.hidden = !keepBottomTabs;
     els.dates.hidden = true;
     els.review.hidden = true;
-    els.dock.hidden = true;
-    if (els.dockMic) els.dockMic.hidden = true;
+    if (keepBottomTabs) {
+      els.dockPrimary.hidden = true;
+      els.dockSecondary.hidden = true;
+      if (els.dockMic) els.dockMic.hidden = true;
+    } else {
+      els.dock.hidden = true;
+      if (els.dockMic) els.dockMic.hidden = true;
+    }
     els.view.hidden = false;
     renderSessionControls();
+    syncVoiceDock();
     syncForm();
     window.scrollTo(0, 0);
   }
@@ -7753,6 +8011,7 @@
     S.workout = { date: '', session: '', forms: {} };
     S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
     S.bodyOpen = false;
+    S.sessionPickerOpen = false;
     S.screen = 'form';
     S.reviewView = '';
     S.showErrors = false;
@@ -7762,7 +8021,9 @@
     lastSaved = null;
     setStandaloneBusy(false);
     standaloneOffline = false;
+    closeAccountMenu(false);
     sessionControls.replaceChildren();
+    syncStandaloneNavTabs();
 
     els.tabBar.hidden = true;
     els.dates.hidden = true;
@@ -8541,6 +8802,7 @@
     setStandaloneBusy(false);
     standaloneOffline = !!offline;
     renderSessionControls();
+    els.dates.hidden = false;
     els.view.hidden = false;
     els.dock.hidden = false;
     if (wasAuthV4 && !authV4ReducedMotion() && els.view.classList) {
@@ -8613,7 +8875,12 @@
   function initStandalone() {
     consumeInviteFromUrl();
     sessionControls = h('div', { class: 'standalone-controls' });
-    els.view.parentNode.insertBefore(sessionControls, els.view);
+    var coachHost = els.coach || (els.shape && els.shape.parentNode);
+    if (coachHost && coachHost.appendChild) {
+      coachHost.appendChild(sessionControls);
+    } else if (els.view && els.view.parentNode) {
+      els.view.parentNode.insertBefore(sessionControls, els.view);
+    }
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
       window.addEventListener('online', function () { resumeQueue(false); });

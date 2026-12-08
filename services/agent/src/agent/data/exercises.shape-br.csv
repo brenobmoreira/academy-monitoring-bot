@@ -156,7 +156,7 @@ suspensao-na-barra,Suspensão na Barra,pendurar na barra|suspensao barra fixa|is
 hand-grip,Hand Grip,flexor de dedos|aperto de mao com mola|handgrip,hand gripper|grip trainer|gripper,Antebraços,,outro,
 abdominal-supra,Abdominal Supra,supra|abdominal reto|abdominal tradicional|abdominal curto,crunch|crunches|crunch (bodyweight)|abdominal crunch,Abdômen,,peso_corporal,Crunches
 abdominal-infra,Abdominal Infra,infra|elevacao de pernas deitado|abdominal inferior|infra no solo,lying leg raise|leg raise|lying leg raises|flat bench leg raise,Abdômen,,peso_corporal,Flat_Bench_Lying_Leg_Raise
-abdominal-infra-banco,Abdominal Reverso,infra banco|abdominal infra no banco|infra com quadril,reverse crunch|reverse crunches,Abdômen,,peso_corporal,Reverse_Crunch
+abdominal-reverso,Abdominal Reverso,infra banco|abdominal infra no banco|infra com quadril,reverse crunch|reverse crunches,Abdômen,,peso_corporal,Reverse_Crunch
 abdominal-prancha,Abdominal Prancha,prancha|prancha frontal|prancha abdominal|prancha isometrica,plank|front plank|forearm plank,Abdômen,Ombros,peso_corporal,Plank
 prancha-lateral,Prancha Lateral,prancha de lado|prancha lateral isometrica,side plank|side bridge,Abdômen,Glúteos,peso_corporal,Side_Bridge
 abdominal-crunch-polia,Abdominal Crunch Polia,abdominal na polia|abdominal ajoelhado polia|crunch polia|abdominal corda,cable crunch|kneeling cable crunch|crunch (cable),Abdômen,,polia,Cable_Crunch
@@ -189,11 +189,11 @@ agachamento-frontal,Agachamento Frontal,agachamento front|agachamento frontal co
 agachamento-smith,Agachamento Smith,agachamento no smith|agachamento guiado,smith machine squat|squat (smith machine),Quadríceps,Glúteos|Posteriores,smith,Smith_Machine_Squat
 agachamento-hack,Agachamento Hack,hack|hack machine|hack squat maquina|agachamento no hack,hack squat|hack squat (machine)|machine hack squat,Quadríceps,Glúteos,maquina,Hack_Squat
 agachamento-pendulo,Agachamento Pêndulo,pendulo|agachamento no pendulo,pendulum squat|pendulum squat (machine),Quadríceps,Glúteos,maquina,
-agachamento-goblet,Agachamento Goblet,goblet|agachamento taca|agachamento com halter na frente,goblet squat|goblet squat (dumbbell)|goblet squat (kettlebell),Quadríceps,Glúteos,halter,Goblet_Squat
+agachamento-goblet,Agachamento Goblet,goblet|agachamento taca|agachamento com halter na frente,goblet squat|goblet squat (dumbbell),Quadríceps,Glúteos,halter,Goblet_Squat
 agachamento-peso-corporal,Agachamento Peso Corporal,agachamento sem peso|agachamento livre sem carga|agachamento sem carga,bodyweight squat|air squat|squat (bodyweight),Quadríceps,Glúteos,peso_corporal,Bodyweight_Squat
 agachamento-com-salto,Agachamento com Salto,agachamento saltando|salto agachado|agachamento pliometrico,jump squat|squat jump|jump squats,Quadríceps,Glúteos|Panturrilhas,peso_corporal,Freehand_Jump_Squat
 agachamento-sissy,Agachamento Sissy,sissy|sissy na maquina,sissy squat|sissy squats,Quadríceps,,peso_corporal,Weighted_Sissy_Squat
-agachamento-pistol,Agachamento Pistol,pistol|agachamento unilateral|agachamento pistola,pistol squat|single leg squat|one leg squat,Quadríceps,Glúteos,peso_corporal,
+agachamento-pistol,Agachamento Pistol,pistol|agachamento pistola,pistol squat|single leg squat|one leg squat,Quadríceps,Glúteos,peso_corporal,
 agachamento-isometrico,Agachamento Isométrico,cadeirinha|agachamento na parede|isometria na parede,wall sit|wall squat hold,Quadríceps,Glúteos,peso_corporal,
 leg-press-45,Leg Press 45,leg 45|leg press inclinado|leg press 45 graus,leg press|leg press (machine)|45 degree leg press|incline leg press,Quadríceps,Glúteos|Posteriores,maquina,Leg_Press
 leg-press-horizontal,Leg Press Horizontal,leg horizontal|leg press sentado|leg sentado,horizontal leg press|seated leg press,Quadríceps,Glúteos|Posteriores,maquina,
@@ -233,7 +233,7 @@ elevacao-pelvica-smith,Elevação Pélvica Smith,hip thrust no smith|pelvica no 
 elevacao-pelvica-unilateral,Elevação Pélvica Unilateral,pelvica unilateral|hip thrust unilateral|elevacao pelvica uma perna,single leg hip thrust|single leg hip thrust (bodyweight),Glúteos,Posteriores,peso_corporal,
 ponte-de-gluteo,Ponte de Glúteo,ponte|ponte gluteo|elevacao pelvica no solo|ponte no solo,glute bridge|hip bridge|glute bridge (bodyweight),Glúteos,Posteriores,peso_corporal,Butt_Lift_Bridge
 agachamento-bulgaro,Agachamento Búlgaro,bulgaro|split squat bulgaro|afundo bulgaro|bulgaro com halteres,bulgarian split squat|bulgarian split squat (dumbbell)|rear foot elevated split squat,Glúteos,Quadríceps|Posteriores,halter,
-agachamento-sumo,Agachamento Sumô,sumo com halter|agachamento sumo com halter|agachamento sumo kettlebell,sumo squat|dumbbell sumo squat|sumo squat (dumbbell)|plie squat,Glúteos,Adutores|Quadríceps,halter,
+agachamento-sumo,Agachamento Sumô,sumo com halter|agachamento sumo com halter,sumo squat|dumbbell sumo squat|sumo squat (dumbbell)|plie squat,Glúteos,Adutores|Quadríceps,halter,
 gluteo-coice-polia,Glúteo Coice Polia,gluteo na polia|coice gluteo polia|gluteo coice|extensao de quadril na polia,cable glute kickback|glute kickback (cable)|cable hip extension,Glúteos,Posteriores,polia,
 gluteo-maquina,Glúteo Máquina,gluteo no aparelho|coice maquina|gluteo articulado|gluteo na maquina,glute kickback (machine)|machine glute kickback|glute machine,Glúteos,Posteriores,maquina,
 gluteo-quatro-apoios,Glúteo Quatro Apoios,quatro apoios|coice no solo|gluteo caneleira|gluteo 4 apoios,donkey kick|donkey kicks|quadruped hip extension,Glúteos,Posteriores,peso_corporal,Glute_Kickback

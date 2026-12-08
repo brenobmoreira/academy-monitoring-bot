@@ -296,11 +296,11 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 - **Agachamento Smith** · agachamento no smith, agachamento guiado · _smith machine squat, squat (smith machine)_ · smith · sec.: Glúteos, Posteriores
 - ★ **Agachamento Hack** · hack, hack machine, hack squat maquina, agachamento no hack · _hack squat, hack squat (machine), machine hack squat_ · máquina · sec.: Glúteos
 - **Agachamento Pêndulo** · pendulo, agachamento no pendulo · _pendulum squat, pendulum squat (machine)_ · máquina · sec.: Glúteos
-- ★ **Agachamento Goblet** · goblet, agachamento taca, agachamento com halter na frente · _goblet squat, goblet squat (dumbbell), goblet squat (kettlebell)_ · halter · sec.: Glúteos
+- ★ **Agachamento Goblet** · goblet, agachamento taca, agachamento com halter na frente · _goblet squat, goblet squat (dumbbell)_ · halter · sec.: Glúteos
 - **Agachamento Peso Corporal** · agachamento sem peso, agachamento livre sem carga, agachamento sem carga · _bodyweight squat, air squat, squat (bodyweight)_ · peso corporal · sec.: Glúteos
 - **Agachamento com Salto** · agachamento saltando, salto agachado, agachamento pliometrico · _jump squat, squat jump, jump squats_ · peso corporal · sec.: Glúteos, Panturrilhas
 - **Agachamento Sissy** · sissy, sissy na maquina · _sissy squat, sissy squats_ · peso corporal
-- **Agachamento Pistol** · pistol, agachamento unilateral, agachamento pistola · _pistol squat, single leg squat, one leg squat_ · peso corporal · sec.: Glúteos
+- **Agachamento Pistol** · pistol, agachamento pistola · _pistol squat, single leg squat, one leg squat_ · peso corporal · sec.: Glúteos
 - **Agachamento Isométrico** · cadeirinha, agachamento na parede, isometria na parede · _wall sit, wall squat hold_ · peso corporal · sec.: Glúteos
 - ★ **Leg Press 45** · leg 45, leg press inclinado, leg press 45 graus · _leg press, leg press (machine), 45 degree leg press, incline leg press_ · máquina · sec.: Glúteos, Posteriores
 - **Leg Press Horizontal** · leg horizontal, leg press sentado, leg sentado · _horizontal leg press, seated leg press_ · máquina · sec.: Glúteos, Posteriores
@@ -352,7 +352,7 @@ A spec previa cerca de 350. Parei em 283 para não inventar variantes raras: cad
 - **Elevação Pélvica Unilateral** · pelvica unilateral, hip thrust unilateral, elevacao pelvica uma perna · _single leg hip thrust, single leg hip thrust (bodyweight)_ · peso corporal · sec.: Posteriores
 - **Ponte de Glúteo** · ponte, ponte gluteo, elevacao pelvica no solo, ponte no solo · _glute bridge, hip bridge, glute bridge (bodyweight)_ · peso corporal · sec.: Posteriores
 - ★ **Agachamento Búlgaro** · bulgaro, split squat bulgaro, afundo bulgaro, bulgaro com halteres · _bulgarian split squat, bulgarian split squat (dumbbell), rear foot elevated split squat_ · halter · sec.: Quadríceps, Posteriores
-- **Agachamento Sumô** · sumo com halter, agachamento sumo com halter, agachamento sumo kettlebell · _sumo squat, dumbbell sumo squat, sumo squat (dumbbell), plie squat_ · halter · sec.: Adutores, Quadríceps
+- **Agachamento Sumô** · sumo com halter, agachamento sumo com halter · _sumo squat, dumbbell sumo squat, sumo squat (dumbbell), plie squat_ · halter · sec.: Adutores, Quadríceps
 - **Glúteo Coice Polia** · gluteo na polia, coice gluteo polia, gluteo coice, extensao de quadril na polia · _cable glute kickback, glute kickback (cable), cable hip extension_ · polia · sec.: Posteriores
 - **Glúteo Máquina** · gluteo no aparelho, coice maquina, gluteo articulado, gluteo na maquina · _glute kickback (machine), machine glute kickback, glute machine_ · máquina · sec.: Posteriores
 - **Glúteo Quatro Apoios** · quatro apoios, coice no solo, gluteo caneleira, gluteo 4 apoios · _donkey kick, donkey kicks, quadruped hip extension_ · peso corporal · sec.: Posteriores

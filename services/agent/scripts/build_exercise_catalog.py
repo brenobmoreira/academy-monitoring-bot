@@ -87,7 +87,12 @@ def read_rows(path: Path = CSV_PATH) -> list[dict[str, str]]:
         reader = csv.DictReader(handle)
         if tuple(reader.fieldnames or ()) != COLUMNS:
             raise ValueError(f"CSV header must be {','.join(COLUMNS)}; got {reader.fieldnames}")
-        return [{key: (row.get(key) or "") for key in COLUMNS} for row in reader]
+        rows: list[dict[str, str]] = []
+        for row in reader:
+            if None in row:
+                raise ValueError(f"line {reader.line_num}: more columns than the header (check stray commas)")
+            rows.append({key: (row.get(key) or "") for key in COLUMNS})
+        return rows
 
 
 def validate(rows: list[dict[str, str]]) -> list[str]:

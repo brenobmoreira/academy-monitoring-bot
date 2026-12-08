@@ -34,16 +34,51 @@ EQUIPMENT = {
     "outro",
 }
 
-# Slugs are the stable ids the v7 migration will upsert by. Template exercises must keep them.
+# Slugs are the stable ids the v7 migration will upsert by. Every template exercise keeps its slug.
 PINNED_SLUGS = {
     "Supino Reto Barra": "supino-reto-barra",
+    "Supino Inclinado Halter": "supino-inclinado-halter",
+    "Desenvolvimento Halter": "desenvolvimento-halter",
+    "Elevação Lateral Halter": "elevacao-lateral-halter",
+    "Tríceps Pulley Corda": "triceps-pulley-corda",
     "Puxada Alta Pronada": "puxada-alta-pronada",
+    "Remada Curvada Barra": "remada-curvada-barra",
+    "Remada Baixa Triângulo": "remada-baixa-triangulo",
+    "Crucifixo Invertido Máquina": "crucifixo-invertido-maquina",
+    "Rosca Direta Barra W": "rosca-direta-barra-w",
     "Agachamento Livre": "agachamento-livre",
     "Leg Press 45": "leg-press-45",
-    "Tríceps Pulley Corda": "triceps-pulley-corda",
-    "Elevação Pélvica": "elevacao-pelvica",
+    "Mesa Flexora": "mesa-flexora",
+    "Cadeira Extensora": "cadeira-extensora",
+    "Panturrilha em Pé": "panturrilha-em-pe",
+    "Desenvolvimento Máquina": "desenvolvimento-maquina",
+    "Supino Reto Halter": "supino-reto-halter",
+    "Crucifixo Máquina": "crucifixo-maquina",
+    "Elevação Lateral Polia": "elevacao-lateral-polia",
+    "Tríceps Francês Halter": "triceps-frances-halter",
+    "Barra Fixa": "barra-fixa",
+    "Remada Unilateral Halter": "remada-unilateral-halter",
+    "Pulldown Braço Estendido": "pulldown-braco-estendido",
+    "Encolhimento Halter": "encolhimento-halter",
+    "Rosca Martelo Halter": "rosca-martelo-halter",
+    "Stiff Barra": "stiff-barra",
     "Agachamento Búlgaro": "agachamento-bulgaro",
+    "Cadeira Flexora": "cadeira-flexora",
+    "Elevação Pélvica": "elevacao-pelvica",
+    "Panturrilha Sentado": "panturrilha-sentado",
+    "Rosca Direta Halter": "rosca-direta-halter",
+    "Abdominal Infra": "abdominal-infra",
+    "Puxada Neutra": "puxada-neutra",
+    "Remada Máquina": "remada-maquina",
+    "Tríceps Testa Barra W": "triceps-testa-barra-w",
+    "Agachamento Hack": "agachamento-hack",
+    "Abdominal Prancha": "abdominal-prancha",
+    "Stiff Halter": "stiff-halter",
+    "Agachamento Goblet": "agachamento-goblet",
+    "Supino Inclinado Máquina": "supino-inclinado-maquina",
     "Abdominal Crunch Polia": "abdominal-crunch-polia",
+    "Cadeira Adutora": "cadeira-adutora",
+    "Supino Máquina": "supino-maquina",
 }
 
 
@@ -119,6 +154,7 @@ def test_slugs_are_unique_kebab_case_and_pinned(rows: list[dict[str, str]]) -> N
     assert len(slugs) == len(set(slugs))
     assert all(catalog_script._SLUG_RE.fullmatch(slug) for slug in slugs)
     by_name = {row["nome"]: row["slug"] for row in rows}
+    assert set(PINNED_SLUGS) == set(_template_exercises())
     for name, slug in PINNED_SLUGS.items():
         assert by_name[name] == slug
 
@@ -141,6 +177,14 @@ def test_json_carries_the_reference_license() -> None:
     assert data["reference"]["name"] == "free-exercise-db"
     assert data["reference"]["license"] == "Unlicense"
     assert data["count"] == len(data["exercises"])
+
+
+def test_read_rows_rejects_rows_with_extra_columns(tmp_path: Path) -> None:
+    header = ",".join(catalog_script.COLUMNS)
+    path = tmp_path / "catalog.csv"
+    path.write_text(f"{header}\na,A,x,y,Peito,,barra,,sobra\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 2"):
+        catalog_script.read_rows(path)
 
 
 def _row(slug: str, name: str, **extra: str) -> dict[str, str]:

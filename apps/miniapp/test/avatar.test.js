@@ -587,3 +587,64 @@ test('perch() glides Shaping orb onto a visible card via spring rAF, mirrors sta
   assert.equal(shape.hasAttribute('data-vacant'), false);
 });
 
+test('stepFlight normalizes spring physics by dt (60Hz vs 120Hz equivalence, 32ms clamp, omitted ts)', () => {
+  function runFlight(timestamps) {
+    const env = avatarEnv();
+    const { Avatar, doc, shape, sayEl, rafs } = env;
+    Avatar.mount(shape, sayEl);
+    const card = doc.createElement('article');
+    card.className = 'card';
+    card._rect = { left: 16, top: 260, right: 344, bottom: 400, width: 328, height: 140 };
+    doc.body.appendChild(card);
+    assert.equal(Avatar.perch(card, { mode: 'card' }), true);
+    const glider = doc.body.querySelector('.orb-glider');
+    for (const ts of timestamps) {
+      const batch = [...rafs.entries()];
+      rafs.clear();
+      for (const [, fn] of batch) fn(ts);
+    }
+    const m = /^translate3d\(([-\d.]+)px,([-\d.]+)px,0\)/.exec(glider.style.transform);
+    assert.ok(m, `expected finite translate3d transform, got: ${glider.style.transform}`);
+    return { x: Number(m[1]), y: Number(m[2]), rafCount: rafs.size };
+  }
+
+  // 1. Over ~100ms, 60Hz (dt=16.6667ms) and 120Hz (dt=8.3333ms) cover equivalent displacement
+  const ts60 = [1000, 1016.6667, 1033.3334, 1050.0001, 1066.6668, 1083.3335, 1100.0002];
+  const ts120 = [];
+  for (let i = 0; i <= 12; i++) ts120.push(1000 + i * 8.3333);
+  const pos60 = runFlight(ts60);
+  const pos120 = runFlight(ts120);
+  assert.ok(Math.abs(pos60.x - pos120.x) < 12, `60Hz x=${pos60.x} vs 120Hz x=${pos120.x}`);
+  assert.ok(Math.abs(pos60.y - pos120.y) < 12, `60Hz y=${pos60.y} vs 120Hz y=${pos120.y}`);
+
+  // 2. Large dt (250ms) is clamped to 32ms
+  const clamped = runFlight([1000, 1250]);
+  const exact32 = runFlight([1000, 1032]);
+  assert.equal(clamped.x, exact32.x, 'dt=250ms must clamp identically to dt=32ms on x');
+  assert.equal(clamped.y, exact32.y, 'dt=250ms must clamp identically to dt=32ms on y');
+
+  // 3. Omitted / undefined timestamps remain compatible with unit test rAF mocks
+  const noTs = runFlight([undefined, undefined, undefined, undefined, undefined, undefined, undefined]);
+  assert.equal(noTs.x, pos60.x, 'omitted ts falls back to 60Hz frame duration');
+  assert.equal(noTs.y, pos60.y, 'omitted ts falls back to 60Hz frame duration');
+});
+
+test('intro finishes directly without FLIP animation when host rect is 0x0 (hidden .coach)', () => {
+  const env = avatarEnv();
+  const { Avatar, doc, timers, shape, sayEl } = env;
+  Avatar.mount(shape, sayEl);
+  shape._rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+
+  assert.equal(Avatar.intro('Abrindo sua ficha'), true);
+  const introLayer = doc.body.querySelector('.pl-intro');
+  assert.ok(introLayer);
+  const big = introLayer.querySelector('.shape');
+  big._rect = { left: 139, top: 300, right: 251, bottom: 412, width: 112, height: 112 };
+
+  Avatar.say('Pronto');
+  timers.run(750);
+  assert.equal(big._animations.length, 0, 'must not start FLIP animation toward (0,0) when host is 0x0');
+  assert.equal(doc.body.querySelector('.pl-intro'), null, 'intro overlay must be cleaned up immediately');
+  assert.equal(shape.style.opacity, '', 'host opacity must be restored');
+});
+

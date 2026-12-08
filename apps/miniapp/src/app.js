@@ -1789,9 +1789,9 @@
       var el1 = cardEls[i];
       if (el1 && el1._trail) renderSetTrail(el1._trail, card, i);
       if (el1 && el1._confirmBtn) syncConfirmSetBtn(el1._confirmBtn, card);
+      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       syncProgress();
       updateMainForForm();
-      if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       if (action.completes) {
         finishExerciseFromButton(card);
       } else {
@@ -1864,8 +1864,8 @@
     }
     markSetConfirmed(targetSet, true);
     replaceCard(i);
-    changed(false, { cardIndex: i, setIndex: targetIdx });
     if (Avatar && Avatar.pulse) Avatar.pulse('nod');
+    changed(false, { cardIndex: i, setIndex: targetIdx });
 
     if (plannedDone(card)) {
       finishExerciseFromButton(card);

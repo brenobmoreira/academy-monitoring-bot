@@ -881,3 +881,36 @@ test('R2 N2: live region updates when leaving loading for single/error and when 
     'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.'
   );
 });
+
+test('Auth V4 CSS sizes .shape (92px/62px), disables duplicate .dt-anim/.dt-eyes, removes grain mix-blend-mode and word blur', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
+
+  assert.doesNotMatch(css, /\.pulso-host/, 'obsolete .pulso-host selector must be replaced by .shape');
+  assert.match(
+    css,
+    /\.auth-v4-mascot-anim \.shape\s*\{[^}]*width:\s*92px;[^}]*height:\s*92px;[^}]*flex:\s*none;/,
+    '.auth-v4-mascot-anim .shape must declare explicit 92px x 92px and flex: none'
+  );
+  assert.match(
+    css,
+    /@media\s*\(max-height:\s*520px\)\s*\{[\s\S]*?\.auth-v4-mascot-anim \.shape[\s\S]*?width:\s*62px;\s*height:\s*62px;/,
+    'compact landscape media query must size .auth-v4-mascot-anim .shape to 62px x 62px'
+  );
+  assert.match(
+    css,
+    /\.auth-v4-mascot-anim \.shape \.dt-anim,\s*\.auth-v4-mascot-anim \.shape \.dt-eyes\s*\{\s*animation:\s*none;\s*\}/,
+    'Auth V4 must disable internal .dt-anim and .dt-eyes CSS animations to avoid double breathe/blink'
+  );
+
+  const grainMatch = /\.auth-v4-grain\s*\{([^}]*)\}/.exec(css);
+  assert.ok(grainMatch, 'expected .auth-v4-grain rule');
+  assert.doesNotMatch(grainMatch[1], /mix-blend-mode/, '.auth-v4-grain must not use mix-blend-mode');
+
+  const wordMatch = /\.auth-v4-word\s*\{([^}]*)\}/.exec(css);
+  assert.ok(wordMatch, 'expected .auth-v4-word rule');
+  assert.doesNotMatch(wordMatch[1], /filter\s*:|blur\(/, '.auth-v4-word must not animate filter: blur');
+
+  const wordInMatch = /\.auth-v4-word\.is-in\s*\{([^}]*)\}/.exec(css);
+  assert.ok(wordInMatch, 'expected .auth-v4-word.is-in rule');
+  assert.doesNotMatch(wordInMatch[1], /filter\s*:|blur\(/, '.auth-v4-word.is-in must not use filter: blur');
+});

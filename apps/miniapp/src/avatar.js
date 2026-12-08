@@ -549,6 +549,7 @@
     glider: null,
     trails: [],
     raf: 0,
+    lastTs: null,
     target: null,
     mode: 'home', // 'home' | 'card' | 'stage'
     x: 0, y: 0, vx: 0, vy: 0,
@@ -674,6 +675,7 @@
       w.cancelAnimationFrame(flight.raf);
     }
     flight.raf = 0;
+    flight.lastTs = null;
     if (flight.target && flight.target.style && flight.mode === 'stage') {
       flight.target.style.opacity = '';
     }
@@ -730,7 +732,7 @@
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, size: Math.max(24, Math.min(r.width, r.height)) };
   }
 
-  function stepFlight() {
+  function stepFlight(ts) {
     flight.raf = 0;
     if (flight.borrowed) return; // the choreographer owns the body until releaseBody()
     if (!host || !flight.glider || reducedMotion(host)) { teardownFlight(); return; }
@@ -740,13 +742,27 @@
     var returning = !goal;
     if (!goal) goal = home;
 
+    var FRAME_MS = 16.6667;
+    var dt = FRAME_MS;
+    if (typeof ts === 'number' && isFinite(ts)) {
+      if (flight.lastTs !== null) {
+        var rawDt = ts - flight.lastTs;
+        if (rawDt > 0) dt = Math.min(32, rawDt);
+      }
+      flight.lastTs = ts;
+    } else {
+      flight.lastTs = null;
+    }
+    var dtScale = dt / FRAME_MS;
     var k = 0.14, damp = 0.75;
-    flight.vx = (flight.vx + (goal.x - flight.x) * k) * damp;
-    flight.vy = (flight.vy + (goal.y - flight.y) * k) * damp;
-    flight.vs = (flight.vs + (goal.size - flight.size) * 0.16) * 0.72;
-    flight.x += flight.vx;
-    flight.y += flight.vy;
-    flight.size += flight.vs;
+    var dampFrame = Math.pow(damp, dtScale);
+    var dampSFrame = Math.pow(0.72, dtScale);
+    flight.vx = (flight.vx + (goal.x - flight.x) * k * dtScale) * dampFrame;
+    flight.vy = (flight.vy + (goal.y - flight.y) * k * dtScale) * dampFrame;
+    flight.vs = (flight.vs + (goal.size - flight.size) * 0.16 * dtScale) * dampSFrame;
+    flight.x += flight.vx * dtScale;
+    flight.y += flight.vy * dtScale;
+    flight.size += flight.vs * dtScale;
 
     var speed = Math.sqrt(flight.vx * flight.vx + flight.vy * flight.vy);
     var dist = Math.sqrt((goal.x - flight.x) * (goal.x - flight.x) + (goal.y - flight.y) * (goal.y - flight.y));
@@ -791,11 +807,13 @@
         flight.layer = null;
         flight.glider = null;
         flight.trails = [];
+        flight.lastTs = null;
         return;
       }
       // Card perch settled: snap crisp & wait for scroll/next move
       flight.glider.style.transform = 'translate3d(' + round2(goal.x - 22) + 'px,' + round2(goal.y - 22) + 'px,0) scale(' + round2(goal.size / 44) + ')';
       for (var j = 0; j < flight.trails.length; j++) flight.trails[j].style.opacity = '0';
+      flight.lastTs = null;
       return;
     }
 
@@ -808,7 +826,10 @@
   function kickFlight() {
     var w = winOf(flight.doc || docOf(host));
     if (!w || typeof w.requestAnimationFrame !== 'function') return;
-    if (!flight.raf) flight.raf = w.requestAnimationFrame(stepFlight);
+    if (!flight.raf) {
+      flight.lastTs = null;
+      flight.raf = w.requestAnimationFrame(stepFlight);
+    }
   }
 
   function bindFlightScroll(doc) {
@@ -917,6 +938,7 @@
     }
     if (flight.raf && typeof w.cancelAnimationFrame === 'function') w.cancelAnimationFrame(flight.raf);
     flight.raf = 0;
+    flight.lastTs = null;
     if (flight.mode === 'stage' && flight.target && flight.target.style) flight.target.style.opacity = '';
     flight.borrowed = true;
     flight.target = null;
@@ -1119,7 +1141,9 @@
       s.big.setAttribute('data-state', host.getAttribute('data-state'));
       s.big.setAttribute('data-form', host.getAttribute('data-form') || 'base');
       paintProgress(s.big, hostProgress);
-      var m = flip(s.big.getBoundingClientRect(), host.getBoundingClientRect());
+      var hostRect = host.getBoundingClientRect();
+      if (!hostRect || (hostRect.width === 0 && hostRect.height === 0)) { finishIntro(s); return; }
+      var m = flip(s.big.getBoundingClientRect(), hostRect);
       var done = function () { finishIntro(s); };
       if (!s.big.animate || reducedMotion(host)) { done(); return; }
       var ease = 'cubic-bezier(0.2, 0.8, 0.2, 1)';

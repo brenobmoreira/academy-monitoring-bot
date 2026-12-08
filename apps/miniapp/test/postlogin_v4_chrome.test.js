@@ -589,6 +589,32 @@ test('V4 R1 [A1]: #dock stays hidden in profile, plan_editor, custom_foods and o
   assert.equal(onboardEnv.doc.getElementById('dock-primary').hidden, true);
 });
 
+test('V4 R2: Escape after opening session picker and switching to Food does not overwrite Food view', async () => {
+  const { doc, flush } = bootStandaloneV4();
+  await flush();
+
+  // Open session picker on Workout tab
+  doc.getElementById('btn-session-picker').click();
+  assert.equal(doc.getElementById('btn-session-picker').getAttribute('aria-expanded'), 'true');
+  assert.equal(doc.getElementById('session-chips').hidden, false);
+
+  // Switch to Food tab
+  doc.getElementById('tab-food').click();
+  await flush();
+  assert.ok(doc.getElementById('daily-balance'), 'Food view rendered');
+
+  // Press Escape -> must NOT call renderWorkout() or overwrite Food view
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.ok(doc.getElementById('daily-balance'), 'Food view remains intact after Escape');
+  assert.equal(doc.getElementById('btn-session-picker'), null, 'Workout picker must not replace Food view');
+
+  // Returning to Workout shows session picker closed
+  doc.getElementById('tab-workout').click();
+  await flush();
+  assert.equal(doc.getElementById('btn-session-picker').getAttribute('aria-expanded'), 'false');
+  assert.equal(doc.getElementById('session-chips').hidden, true);
+});
+
 test('V4 Offline badge: shows compact offline pill in header when running on cached snapshot offline', async () => {
   const cached = JSON.stringify({ account: 'luan', catalog: makeCatalog() });
   const { doc, flush } = bootStandaloneV4({

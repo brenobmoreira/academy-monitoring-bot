@@ -1228,7 +1228,11 @@
       var v = t.getAttribute('data-view');
       if (S.catalog && S.catalog.view && S.catalog.view !== v) return;
       if (S.screen === 'form' && v === S.view) return;
-      if (v !== 'workout') stopRest(true);
+      if (v !== 'workout') {
+        stopRest(true);
+        S.sessionPickerOpen = false;
+        detachSessionPickerKey();
+      }
       var fromSubScreen = S.screen !== 'form';
       S.view = v;
       S.showErrors = false;
@@ -1361,9 +1365,14 @@
   }
   function syncSessionPickerKey() {
     detachSessionPickerKey();
-    if (!S.sessionPickerOpen || !document || typeof document.addEventListener !== 'function') return;
+    if (!S.sessionPickerOpen || S.view !== 'workout' || S.screen !== 'form' || !document || typeof document.addEventListener !== 'function') return;
     sessionPickerKeyDown = function (ev) {
       if (!S.sessionPickerOpen) return;
+      if (S.view !== 'workout' || S.screen !== 'form') {
+        S.sessionPickerOpen = false;
+        detachSessionPickerKey();
+        return;
+      }
       if (ev && ev.key === 'Escape') {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
         S.sessionPickerOpen = false;
@@ -3303,6 +3312,8 @@
 
   function renderReview(args, p, view) {
     stopRest(true);
+    S.sessionPickerOpen = false;
+    detachSessionPickerKey();
     motion('clearToasts');
     clearCopyTimer();
     els.view.hidden = true;
@@ -5858,6 +5869,7 @@
     }
     S.screen = 'onboarding';
     closeAccountMenu(false);
+    S.sessionPickerOpen = false;
     detachSessionPickerKey();
     els.tabBar.hidden = true;
     els.dates.hidden = true;
@@ -5886,6 +5898,7 @@
     ensureProfileDraftFor('profile');
     S.screen = 'profile';
     closeAccountMenu(false);
+    S.sessionPickerOpen = false;
     detachSessionPickerKey();
     if (phase6 && typeof phase6.onEnterProfile === 'function') {
       phase6.onEnterProfile();
@@ -7353,6 +7366,7 @@
     if (S.sheetOpen) closeSheet();
     S.screen = screenName;
     closeAccountMenu(false);
+    S.sessionPickerOpen = false;
     detachSessionPickerKey();
     var keepBottomTabs = (screenName === 'progress' || screenName === 'leagues') && !(S.catalog && S.catalog.view);
     els.tabBar.hidden = !keepBottomTabs;
@@ -8079,6 +8093,7 @@
     S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
     S.bodyOpen = false;
     S.sessionPickerOpen = false;
+    detachSessionPickerKey();
     S.screen = 'form';
     S.reviewView = '';
     S.showErrors = false;

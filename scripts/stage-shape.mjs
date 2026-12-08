@@ -30,7 +30,7 @@ export async function stageShape(destination) {
     ['index.html', Buffer.from(html)]
   ]);
   const sourcePaths = [
-    'styles.css', 'assets/shape.svg', 'src/app.js',
+    'styles.css', 'assets/shape.svg', 'assets/plus-jakarta-sans-latin.woff2', 'src/app.js',
     'src/avatar.js', 'src/body.js', 'src/core.js', 'src/motion.js',
     'src/muscle-motion.js', 'src/phase5-ui.js', 'src/phase6-ui.js', 'src/share-card.js', 'src/stroll.js', 'src/voice.js'
   ];

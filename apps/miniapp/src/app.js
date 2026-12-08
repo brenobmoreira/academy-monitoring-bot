@@ -6539,7 +6539,34 @@
   function standAuthFailure(error) { return error && (error.status === 401 || error.status === 403); }
   function standRejectStatus(status) { return status === 400 || status === 413 || status === 415 || status === 422; }
 
+  var authV4Timers = [];
+  var authV4BlinkTimer = null;
+
+  function authV4ReducedMotion() {
+    if (window.ShapeMotion && typeof window.ShapeMotion.enabled === 'function') {
+      return !window.ShapeMotion.enabled();
+    }
+    try {
+      if (typeof window.matchMedia === 'function') {
+        return !!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  function cleanupAuthV4() {
+    while (authV4Timers.length) clearTimeout(authV4Timers.pop());
+    if (authV4BlinkTimer) {
+      clearTimeout(authV4BlinkTimer);
+      authV4BlinkTimer = null;
+    }
+    if (document.body && document.body.classList) {
+      document.body.classList.remove('is-auth-v4');
+    }
+  }
+
   function standalonePanel(title, message, control) {
+    cleanupAuthV4();
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.dock.hidden = true;
@@ -6827,6 +6854,25 @@
     return capabilitiesPromise;
   }
 
+  var DEFAULT_AUTH_PROMPT = 'Use seu código individual para abrir a ficha.';
+
+  function maskInviteCode(code) {
+    var s = String(code || '').trim().toUpperCase();
+    if (!s) return '';
+    if (s.length <= 6) return s.slice(0, 2) + '••••';
+    var dash = s.indexOf('-');
+    if (dash > 0 && dash < s.length - 3) {
+      return s.slice(0, dash + 3) + '••••';
+    }
+    return s.slice(0, Math.min(6, s.length - 4)) + '••••';
+  }
+
+  function setAuthElClass(el, cls) {
+    if (!el) return;
+    if (typeof el.setAttribute === 'function') el.setAttribute('class', cls);
+    else el.className = cls;
+  }
+
   function buildUserField() {
     var userLabel = h('label', { for: 'standalone-user', text: 'Usuário' });
     var userInput = h('input', {
@@ -6838,27 +6884,35 @@
       spellcheck: 'false',
       required: true,
       maxlength: '64',
+      placeholder: 'ex.: luan',
       class: 'standalone-user',
       'aria-label': 'Usuário',
     });
     userInput.value = readLastUser();
-    return { label: userLabel, input: userInput };
+    var wrap = h('div', { class: 'auth-v4-field', 'data-auth-user-field': '1' },
+      userLabel,
+      h('div', { class: 'auth-v4-input-box' }, userInput));
+    return { wrap: wrap, label: userLabel, input: userInput };
   }
 
-  function syncLoginUserField(login, codeLabel, authMode) {
+  function syncLoginUserField(login, codeFieldWrap, authMode, onBindUser) {
     var existingInput = login.querySelector('#standalone-user');
+    var existingWrap = login.querySelector('[data-auth-user-field="1"]');
     var existingLabel = login.querySelector('label[for="standalone-user"]');
     if (authMode === 'multi') {
       if (!existingInput) {
         var uf = buildUserField();
-        login.insertBefore(uf.label, codeLabel);
-        login.insertBefore(uf.input, codeLabel);
+        login.insertBefore(uf.wrap, codeFieldWrap);
+        if (typeof onBindUser === 'function') onBindUser(uf.input);
         return uf.input;
       }
       return existingInput;
     }
-    if (existingLabel && existingLabel.parentNode) existingLabel.parentNode.removeChild(existingLabel);
-    if (existingInput && existingInput.parentNode) existingInput.parentNode.removeChild(existingInput);
+    if (existingWrap && existingWrap.parentNode) existingWrap.parentNode.removeChild(existingWrap);
+    else {
+      if (existingLabel && existingLabel.parentNode) existingLabel.parentNode.removeChild(existingLabel);
+      if (existingInput && existingInput.parentNode) existingInput.parentNode.removeChild(existingInput);
+    }
     return null;
   }
 
@@ -6915,13 +6969,29 @@
     }
   }
 
-  function buildSignupControl(initialInvite, onBackToLogin) {
+  function buildSignupControl(initialInvite, fromInviteLink, ui) {
     var errEl = h('p', { class: 'standalone-profile-error', role: 'alert', hidden: true, text: '' });
+    var vipPass = h('div', {
+      id: 'auth-v4-vip-pass',
+      class: 'auth-v4-vip-pass',
+      hidden: !(fromInviteLink && initialInvite),
+    },
+      h('span', { text: 'Convite beta aplicado' }),
+      h('code', { text: maskInviteCode(initialInvite) }));
+
     function setErr(msg, focusEl) {
+      if (msg && focusEl && typeof focusEl.focus === 'function') focusEl.focus();
       errEl.textContent = msg || '';
       errEl.hidden = !msg;
-      if (msg) say('alert', msg);
-      if (focusEl && typeof focusEl.focus === 'function') focusEl.focus();
+      if (msg) {
+        say('alert', msg);
+        if (ui && ui.setEyes) ui.setEyes('err');
+        if (focusEl && focusEl.classList) {
+          focusEl.classList.remove('is-bad');
+          if (focusEl.offsetWidth !== undefined) void focusEl.offsetWidth;
+          focusEl.classList.add('is-bad');
+        }
+      }
     }
 
     var inviteInput = h('input', {
@@ -6938,6 +7008,14 @@
       'aria-label': 'Código de convite',
     });
     if (initialInvite) inviteInput.value = initialInvite;
+
+    var inviteFieldWrap = h('div', {
+      id: 'auth-v4-invite-wrap',
+      class: 'auth-v4-field',
+      hidden: !!(fromInviteLink && initialInvite),
+    },
+      h('label', { for: 'standalone-invite', text: 'Código de convite' }),
+      h('div', { class: 'auth-v4-input-box' }, inviteInput));
 
     var userInput = h('input', {
       id: 'standalone-signup-user',
@@ -6974,9 +7052,40 @@
       required: true,
       minlength: '8',
       maxlength: '128',
-      class: 'standalone-auth-input',
+      class: 'standalone-auth-input auth-v4-has-eye',
+      placeholder: '••••••••',
       'aria-label': 'Senha',
     });
+
+    var passEyeBtn = h('button', {
+      id: 'auth-v4-eye-signup',
+      type: 'button',
+      class: 'auth-v4-eye-btn',
+      text: 'Mostrar',
+      onclick: function () {
+        var show = passInput.type === 'password';
+        passInput.type = show ? 'text' : 'password';
+        passEyeBtn.textContent = show ? 'Ocultar' : 'Mostrar';
+        if (ui && ui.setEyes) ui.setEyes(show ? 'peek' : 'shy');
+        if (typeof passInput.focus === 'function') passInput.focus();
+      },
+    });
+
+    var rLen = h('span', { id: 'auth-v4-r-len', class: 'auth-v4-rule' },
+      h('span', { class: 'auth-v4-rdot', 'aria-hidden': 'true' }),
+      '8+ caracteres');
+    var rWs = h('span', { id: 'auth-v4-r-ws', class: 'auth-v4-rule' },
+      h('span', { class: 'auth-v4-rdot', 'aria-hidden': 'true' }),
+      'sem espaços nas pontas');
+    var pwdRules = h('div', { id: 'auth-v4-pwd-rules', class: 'auth-v4-pwd-rules' }, rLen, rWs);
+
+    function syncPasswordRules() {
+      var v = String(passInput.value || '');
+      var lenOk = v.length >= 8 && v.length <= 128;
+      var hasEdgeWs = v.length > 0 && (/^\s|\s$/.test(v));
+      rLen.className = 'auth-v4-rule' + (lenOk ? ' is-ok' : '');
+      rWs.className = 'auth-v4-rule' + (hasEdgeWs ? ' is-bad' : (v.length > 0 ? ' is-ok' : ''));
+    }
 
     var confirmInput = h('input', {
       id: 'standalone-password-confirm',
@@ -6987,26 +7096,55 @@
       minlength: '8',
       maxlength: '128',
       class: 'standalone-auth-input',
+      placeholder: '••••••••',
       'aria-label': 'Confirmar senha',
     });
 
-    var submitBtn = h('button', { type: 'submit', class: 'btn-primary', text: 'Criar conta' });
-    var switchBtn = h('button', {
-      type: 'button',
-      class: 'btn-text standalone-auth-switch',
-      'data-auth-switch': 'login',
-      text: 'Já tenho conta · Entrar',
-      onclick: function () {
-        if (standaloneBusy) return;
-        passInput.value = '';
-        confirmInput.value = '';
-        pendingInviteCode = '';
-        onBackToLogin();
-      },
-    });
+    if (ui) {
+      userInput.addEventListener('input', function () {
+        if (ui.onTouch) ui.onTouch();
+        if (ui.updateGaze) ui.updateGaze(userInput.value);
+      });
+      passInput.addEventListener('input', function () {
+        if (ui.onTouch) ui.onTouch();
+        syncPasswordRules();
+      });
+      [inviteInput, userInput, nameInput, passInput, confirmInput].forEach(function (inp) {
+        inp.addEventListener('focus', function () {
+          if (ui.onTouch) ui.onTouch();
+          inp.classList.remove('is-bad');
+          errEl.hidden = true;
+          if (inp === passInput || inp === confirmInput) {
+            if (ui.setEyes) ui.setEyes(inp.type === 'password' ? 'shy' : 'peek');
+          } else if (inp === userInput) {
+            if (ui.updateGaze) ui.updateGaze(userInput.value);
+          } else {
+            if (ui.setEyes) ui.setEyes('look');
+          }
+        });
+        inp.addEventListener('blur', function () {
+          if (ui.clearEyes) ui.clearEyes();
+        });
+      });
+    }
+
+    var submitBtn = h('button', { type: 'submit', class: 'btn-primary auth-v4-btn-primary', text: 'Criar minha conta' });
+
+    function setSubmitIdle() {
+      submitBtn.classList.remove('is-ok');
+      submitBtn.textContent = 'Criar minha conta';
+    }
+
+    function setSubmitLoading() {
+      submitBtn.classList.remove('is-ok');
+      submitBtn.replaceChildren(
+        h('span', { class: 'auth-v4-spinner', 'aria-hidden': 'true' }),
+        'Criando conta…');
+    }
 
     var form = h('form', {
       class: 'standalone-login standalone-signup',
+      novalidate: true,
       onsubmit: function (e) {
         e.preventDefault();
         if (standaloneBusy) return;
@@ -7017,6 +7155,8 @@
         var confirmPassword = String(confirmInput.value || '');
 
         if (!inviteCode) {
+          vipPass.hidden = true;
+          inviteFieldWrap.hidden = false;
           setErr('Informe seu código de convite.', inviteInput);
           return;
         }
@@ -7044,7 +7184,9 @@
         setErr('');
         setStandaloneBusy(true);
         submitBtn.disabled = true;
-        switchBtn.disabled = true;
+        passEyeBtn.disabled = true;
+        if (ui && ui.setSheetControlsDisabled) ui.setSheetControlsDisabled(true);
+        setSubmitLoading();
         say('thinking', 'Criando sua conta…');
 
         var payload = JSON.stringify({
@@ -7055,10 +7197,14 @@
         });
         passInput.value = '';
         confirmInput.value = '';
+        syncPasswordRules();
 
         standaloneRequest('signup', 'POST', payload).then(function () {
           writeLastUser(userSlug);
           pendingInviteCode = '';
+          submitBtn.classList.add('is-ok');
+          submitBtn.textContent = '✓ Conta criada';
+          if (ui && ui.celebrate) ui.celebrate();
           return loadStandalone(true).then(function () {
             motion('toast', 'Conta criada! Bem-vindo ao Shape.');
           }, function () {
@@ -7073,10 +7219,14 @@
           if (account || !form.parentNode) return;
           setStandaloneBusy(false);
           submitBtn.disabled = false;
-          switchBtn.disabled = false;
+          passEyeBtn.disabled = false;
+          if (ui && ui.setSheetControlsDisabled) ui.setSheetControlsDisabled(false);
+          setSubmitIdle();
           var msg = 'Não foi possível criar a conta agora. Tente novamente.';
           var target = null;
           if (err && err.status === 403 && err.code === 'invalid_invite') {
+            vipPass.hidden = true;
+            inviteFieldWrap.hidden = false;
             msg = 'Código de convite inválido, expirado ou esgotado.';
             target = inviteInput;
           } else if (err && err.status === 409 && err.code === 'slug_taken') {
@@ -7094,24 +7244,40 @@
         });
       },
     },
-      h('label', { for: 'standalone-invite', text: 'Código de convite' }),
-      inviteInput,
-      h('label', { for: 'standalone-signup-user', text: 'Usuário' }),
-      userInput,
-      h('p', { id: 'standalone-signup-user-hint', class: 'standalone-field-hint', text: 'Letras minúsculas e números, ex.: joao' }),
-      h('label', { for: 'standalone-display-name', text: 'Como quer ser chamado' }),
-      nameInput,
-      h('label', { for: 'standalone-password', text: 'Senha' }),
-      passInput,
-      h('label', { for: 'standalone-password-confirm', text: 'Confirmar senha' }),
-      confirmInput,
+      vipPass,
+      inviteFieldWrap,
+      h('div', { class: 'auth-v4-field' },
+        h('label', { for: 'standalone-signup-user', text: 'Escolha seu usuário' }),
+        h('div', { class: 'auth-v4-input-box' }, userInput),
+        h('p', { id: 'standalone-signup-user-hint', class: 'standalone-field-hint', text: 'Letras minúsculas e números, ex.: joao' })),
+      h('div', { class: 'auth-v4-field' },
+        h('label', { for: 'standalone-display-name', text: 'Como quer ser chamado' }),
+        h('div', { class: 'auth-v4-input-box' }, nameInput)),
+      h('div', { class: 'auth-v4-field' },
+        h('label', { for: 'standalone-password', text: 'Crie uma senha' }),
+        h('div', { class: 'auth-v4-input-box' }, passInput, passEyeBtn),
+        pwdRules),
+      h('div', { class: 'auth-v4-field' },
+        h('label', { for: 'standalone-password-confirm', text: 'Confirmar senha' }),
+        h('div', { class: 'auth-v4-input-box' }, confirmInput)),
       errEl,
       submitBtn);
 
-    return h('div', { class: 'standalone-auth-wrap' }, form, switchBtn);
+    return {
+      form: form,
+      clearSecrets: function () {
+        passInput.value = '';
+        confirmInput.value = '';
+      },
+      focusInitial: function () {
+        var target = (!inviteFieldWrap.hidden) ? inviteInput : userInput;
+        if (target && typeof target.focus === 'function') target.focus();
+      },
+    };
   }
 
   function lockStandalone(message, writeLock) {
+    cleanupAuthV4();
     consumeInviteFromUrl();
     sessionGen++;
     resetStandaloneVoiceState(true);
@@ -7150,125 +7316,599 @@
     standaloneOffline = false;
     sessionControls.replaceChildren();
 
-    var lockGen = sessionGen;
-
-    function showSignupView(initialInvite) {
-      if (account || lockGen !== sessionGen) return;
-      var signupWrap = buildSignupControl(initialInvite, function () {
-        showLoginView(message);
-      });
-      standalonePanel('Criar conta no Shape', 'Use seu código de convite para começar.', signupWrap);
+    els.tabBar.hidden = true;
+    els.dates.hidden = true;
+    els.dock.hidden = true;
+    els.review.hidden = true;
+    els.review.replaceChildren();
+    els.view.hidden = false;
+    if (document.body && document.body.classList) {
+      document.body.classList.add('is-auth-v4');
     }
 
-    function showLoginView(loginMsg) {
-      if (account || lockGen !== sessionGen) return;
-      var codeLabel = h('label', { for: 'standalone-code', text: 'Código de acesso' });
-      var input = h('input', {
-        id: 'standalone-code', type: 'password', autocomplete: 'off', required: true,
-        maxlength: '256', class: 'standalone-code',
-      });
-      var button = h('button', { type: 'submit', class: 'btn-primary', text: 'Entrar' });
-      var formChildren = [];
-      if (standaloneCapabilities && standaloneCapabilities.authMode === 'multi') {
-        var uf = buildUserField();
-        formChildren.push(uf.label, uf.input);
-      }
-      formChildren.push(codeLabel, input, button);
-      var login = h('form', { class: 'standalone-login', onsubmit: function (e) {
-        e.preventDefault();
-        var code = input.value.trim();
-        if (!code || standaloneBusy) return;
-        function submitWithCaps(caps) {
-          if (account || !login.parentNode) {
-            setStandaloneBusy(false);
-            button.disabled = false;
-            return;
-          }
-          var isMulti = !!(caps && caps.authMode === 'multi');
-          var activeUserInput = syncLoginUserField(login, codeLabel, isMulti ? 'multi' : 'single');
-          var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
-          if (isMulti && !userSlug) {
-            setStandaloneBusy(false);
-            button.disabled = false;
-            var sub = els.view.querySelector('.standalone-panel .view-sub');
-            var promptMsg = 'Informe seu usuário para entrar.';
-            if (sub) sub.textContent = promptMsg;
-            say('idle', promptMsg);
-            if (activeUserInput && typeof activeUserInput.focus === 'function') activeUserInput.focus();
-            return;
-          }
-          input.value = '';
-          say('thinking', 'Conectando à sua ficha…');
-          var body = isMulti
-            ? JSON.stringify({ user: userSlug, code: code })
-            : JSON.stringify({ code: code });
-          standaloneRequest('session', 'POST', body).then(function () {
-            if (userSlug) writeLastUser(userSlug);
-            return loadStandalone(true);
-          }).catch(function (err) {
-            var isAuth = standAuthFailure(err);
-            var msg = isAuth
-              ? (isMulti
-                ? 'Usuário ou código inválido, ou sessão expirada.'
-                : 'Código inválido ou sessão expirada. Confira seu código.')
-              : (err && err.status === 429)
-                ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
-                : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
-            lockStandalone(msg, isAuth);
-          });
-        }
-        if (capabilitiesPromise) {
-          setStandaloneBusy(true);
-          button.disabled = true;
-          say('thinking', 'Verificando modo de acesso…');
-          capabilitiesPromise.then(submitWithCaps);
-          return;
-        }
-        var currentMulti = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
-        var currentUserInput = login.querySelector('#standalone-user');
-        var currentUserSlug = currentUserInput ? currentUserInput.value.trim().toLowerCase() : '';
-        if (currentMulti && !currentUserSlug) {
-          var subNow = els.view.querySelector('.standalone-panel .view-sub');
-          var promptNow = 'Informe seu usuário para entrar.';
-          if (subNow) subNow.textContent = promptNow;
-          say('idle', promptNow);
-          if (currentUserInput && typeof currentUserInput.focus === 'function') currentUserInput.focus();
-          return;
-        }
-        setStandaloneBusy(true);
-        button.disabled = true;
-        submitWithCaps(standaloneCapabilities || DEFAULT_CAPABILITIES);
-      } }, formChildren);
+    var lockGen = sessionGen;
+    var hasStatusNotice = !!(message && message !== DEFAULT_AUTH_PROMPT);
+    var authMode = 'login';
+    var hasLinkInvite = false;
+    var canSignup = !!(standaloneCapabilities && standaloneCapabilities.features && standaloneCapabilities.features.signup === true);
+    var userTouchedAuth = false;
+    var activeSignupCtrl = null;
+    var activeLoginForm = null;
+    var activeCodeFieldWrap = null;
+    var activeCodeLabel = null;
 
-      var signupSwitchBtn = h('button', {
+    var mascotAnim = h('div', { id: 'auth-v4-mascot', class: 'auth-v4-mascot-anim' });
+    var eyesEl = null;
+    if (Avatar && typeof Avatar.create === 'function') {
+      try {
+        var orb = Avatar.create('idle', 0.72, 'base');
+        if (orb) {
+          mascotAnim.appendChild(orb);
+          var gaze = orb.querySelector ? orb.querySelector('.dt-gaze') : null;
+          if (gaze) {
+            setAuthElClass(gaze, 'dt-gaze auth-v4-mascot-eyes');
+            eyesEl = gaze;
+          }
+        }
+      } catch (e) { /* fallback below */ }
+    }
+    if (!eyesEl) {
+      eyesEl = h('div', { class: 'auth-v4-mascot-eyes', 'aria-hidden': 'true' });
+      mascotAnim.appendChild(eyesEl);
+    }
+
+    var eyesBaseClass = eyesEl.getAttribute && eyesEl.getAttribute('class') && eyesEl.getAttribute('class').indexOf('dt-gaze') >= 0
+      ? 'dt-gaze auth-v4-mascot-eyes'
+      : 'auth-v4-mascot-eyes';
+
+    function setMascotEyes(state) {
+      if (!eyesEl) return;
+      if (eyesEl.style) eyesEl.style.transform = '';
+      if (state === 'look') {
+        setAuthElClass(eyesEl, eyesBaseClass);
+        if (eyesEl.style) eyesEl.style.transform = 'translate(0px, 5px)';
+      } else if (state) {
+        setAuthElClass(eyesEl, eyesBaseClass + ' is-' + state);
+      } else {
+        setAuthElClass(eyesEl, eyesBaseClass);
+      }
+    }
+
+    function updateUserGaze(val) {
+      if (!eyesEl) return;
+      var len = Math.min(String(val || '').length, 18);
+      var x = -4.5 + (len / 18) * 9.0;
+      setAuthElClass(eyesEl, eyesBaseClass);
+      if (eyesEl.style) eyesEl.style.transform = 'translate(' + x.toFixed(1) + 'px, 5px)';
+    }
+
+    function clearMascotEyes() {
+      if (!eyesEl) return;
+      var cls = (eyesEl.getAttribute && eyesEl.getAttribute('class')) || eyesEl.className || '';
+      if (cls.indexOf('is-err') >= 0 || cls.indexOf('is-happy') >= 0) return;
+      setAuthElClass(eyesEl, eyesBaseClass);
+      if (eyesEl.style) eyesEl.style.transform = '';
+    }
+
+    function hopMascot() {
+      if (authV4ReducedMotion()) return;
+      mascotAnim.classList.remove('is-landing', 'is-hop');
+      if (mascotAnim.offsetWidth !== undefined) void mascotAnim.offsetWidth;
+      mascotAnim.classList.add('is-hop');
+    }
+
+    var mascotStage = h('div', { id: 'auth-v4-mascot-stage', class: 'auth-v4-mascot-stage' }, mascotAnim);
+    var word1 = h('span', { class: 'auth-v4-word is-in', text: 'Treine.' });
+    var word2 = h('span', { class: 'auth-v4-word is-in', text: 'Fale.' });
+    var word3 = h('span', { class: 'auth-v4-word is-em is-in', text: 'Evolua.' });
+    var words = [word1, word2, word3];
+    var headlineEl = h('h1', { id: 'auth-v4-headline', class: 'auth-v4-headline' }, word1, word2, word3);
+    var sublineEl = h('p', {
+      id: 'auth-v4-subline',
+      class: 'auth-v4-subline is-in',
+      text: 'Seu diário de treino e dieta sem planilhas — pronto em segundos.',
+    });
+    var stageHero = h('div', { id: 'auth-v4-stage-hero', class: 'auth-v4-stage-hero' },
+      h('span', { class: 'auth-v4-brand', text: 'SHAPE' }),
+      mascotStage,
+      headlineEl,
+      sublineEl);
+
+    var goSignupBtn = h('button', {
+      id: 'auth-v4-go-signup',
+      type: 'button',
+      class: 'auth-v4-btn-primary',
+      'data-auth-action': 'go-signup',
+      text: 'Começar com convite',
+      onclick: function () {
+        if (standaloneBusy) return;
+        userTouchedAuth = true;
+        openSheet('signup', false);
+      },
+    });
+    var goLoginBtn = h('button', {
+      id: 'auth-v4-go-login',
+      type: 'button',
+      class: 'auth-v4-btn-ghost',
+      'data-auth-action': 'go-login',
+      text: 'Já tenho conta',
+      onclick: function () {
+        if (standaloneBusy) return;
+        userTouchedAuth = true;
+        openSheet('login', false);
+      },
+    });
+    var w1 = h('div', { class: 'auth-v4-w-item is-in' }, goSignupBtn);
+    var w2 = h('div', { class: 'auth-v4-w-item is-in' }, goLoginBtn);
+    var welcomeDock = h('div', { id: 'auth-v4-welcome-dock', class: 'auth-v4-welcome-dock' }, w1, w2);
+
+    var backBtn = h('button', {
+      id: 'auth-v4-back',
+      type: 'button',
+      class: 'auth-v4-back-btn',
+      hidden: !canSignup,
+      text: '← Voltar',
+      onclick: function () {
+        if (standaloneBusy || !canSignup) return;
+        closeAuthSheet();
+      },
+    });
+    var switchBtn = h('button', {
+      id: 'auth-v4-switch',
+      type: 'button',
+      class: 'auth-v4-switch',
+      'data-auth-switch': 'signup',
+      hidden: !canSignup,
+      text: 'Usar convite',
+      onclick: function () {
+        if (standaloneBusy) return;
+        userTouchedAuth = true;
+        if (authMode === 'signup') {
+          if (activeSignupCtrl) activeSignupCtrl.clearSecrets();
+          pendingInviteCode = '';
+          openSheet('login', false);
+        } else {
+          openSheet('signup', !!pendingInviteCode);
+        }
+      },
+    });
+    var dragZone = h('div', { id: 'auth-v4-drag-zone', class: 'auth-v4-drag-zone' },
+      h('span', { class: 'auth-v4-grabber', 'aria-hidden': 'true' }),
+      h('div', { class: 'auth-v4-sheet-top' }, backBtn, switchBtn));
+
+    var titleEl = h('h2', { id: 'standalone-title', class: 'sr-only', text: 'Entrar no Shape' });
+    var subEl = h('p', { class: 'view-sub', role: 'status', text: message || DEFAULT_AUTH_PROMPT });
+    var formHost = h('div', { id: 'auth-v4-form-host' });
+    var authSheet = h('div', { id: 'auth-v4-sheet', class: 'auth-v4-sheet' },
+      dragZone,
+      titleEl,
+      subEl,
+      formHost);
+
+    var authRoot = h('section', {
+      class: 'standalone-panel auth-v4',
+      'data-step': 'auth',
+      'aria-labelledby': 'standalone-title',
+    },
+      h('div', { class: 'auth-v4-atmo', 'aria-hidden': 'true' }),
+      h('div', { class: 'auth-v4-grain', 'aria-hidden': 'true' }),
+      h('div', { class: 'auth-v4-shell' }, stageHero, welcomeDock, authSheet));
+
+    function setSheetControlsDisabled(dis) {
+      backBtn.disabled = !!dis;
+      switchBtn.disabled = !!dis;
+    }
+
+    function resetDragStyles() {
+      authSheet.classList.remove('is-dragging');
+      stageHero.classList.remove('is-dragging');
+      mascotStage.classList.remove('is-dragging');
+      if (authSheet.style) authSheet.style.transform = '';
+      if (mascotStage.style) mascotStage.style.transform = '';
+    }
+
+    function playWelcomeEntrance() {
+      while (authV4Timers.length) clearTimeout(authV4Timers.pop());
+      resetDragStyles();
+      authRoot.setAttribute('data-step', 'welcome');
+      setMascotEyes('');
+      if (authV4ReducedMotion()) {
+        words.forEach(function (w) { w.classList.add('is-in'); });
+        sublineEl.classList.add('is-in');
+        w1.classList.add('is-in');
+        w2.classList.add('is-in');
+        return;
+      }
+      words.forEach(function (w) { w.classList.remove('is-in'); });
+      sublineEl.classList.remove('is-in');
+      w1.classList.remove('is-in');
+      w2.classList.remove('is-in');
+      mascotAnim.classList.remove('is-landing', 'is-hop');
+      if (mascotAnim.offsetWidth !== undefined) void mascotAnim.offsetWidth;
+      mascotAnim.classList.add('is-landing');
+
+      authV4Timers.push(setTimeout(function () {
+        if (lockGen !== sessionGen || account) return;
+        setMascotEyes('blink');
+        authV4Timers.push(setTimeout(function () {
+          if (lockGen !== sessionGen || account) return;
+          setMascotEyes('');
+        }, 120));
+      }, 320));
+
+      words.forEach(function (w, i) {
+        authV4Timers.push(setTimeout(function () {
+          if (lockGen !== sessionGen || account) return;
+          w.classList.add('is-in');
+        }, 140 + i * 150));
+      });
+      authV4Timers.push(setTimeout(function () {
+        if (lockGen !== sessionGen || account) return;
+        sublineEl.classList.add('is-in');
+      }, 540));
+      authV4Timers.push(setTimeout(function () {
+        if (lockGen !== sessionGen || account) return;
+        w1.classList.add('is-in');
+      }, 620));
+      authV4Timers.push(setTimeout(function () {
+        if (lockGen !== sessionGen || account) return;
+        w2.classList.add('is-in');
+      }, 690));
+      authV4Timers.push(setTimeout(function () {
+        if (lockGen !== sessionGen || account) return;
+        mascotAnim.classList.remove('is-landing');
+      }, 700));
+    }
+
+    function closeAuthSheet() {
+      if (standaloneBusy || !canSignup) return;
+      resetDragStyles();
+      authRoot.setAttribute('data-step', 'welcome');
+      setMascotEyes('');
+      words.forEach(function (w) { w.classList.add('is-in'); });
+      sublineEl.classList.add('is-in');
+      w1.classList.add('is-in');
+      w2.classList.add('is-in');
+    }
+
+    /* Elastic Vaul-style drag-to-dismiss on sheet handle */
+    var dragStartY = 0;
+    var dragLastY = 0;
+    var dragStartT = 0;
+    var dragging = false;
+    var perfNow = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? function () { return performance.now(); }
+      : nowMs;
+
+    dragZone.addEventListener('pointerdown', function (e) {
+      if (standaloneBusy || !canSignup) return;
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('button')) return;
+      if (authRoot.getAttribute('data-step') !== 'auth') return;
+      dragging = true;
+      dragStartY = dragLastY = typeof e.clientY === 'number' ? e.clientY : 0;
+      dragStartT = perfNow();
+      if (typeof dragZone.setPointerCapture === 'function' && e.pointerId !== undefined) {
+        try { dragZone.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+      }
+      authSheet.classList.add('is-dragging');
+      stageHero.classList.add('is-dragging');
+      mascotStage.classList.add('is-dragging');
+    });
+
+    dragZone.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      dragLastY = typeof e.clientY === 'number' ? e.clientY : dragLastY;
+      var rawDy = dragLastY - dragStartY;
+      var dy = rawDy < 0 ? rawDy * 0.16 : rawDy;
+      if (authSheet.style) authSheet.style.transform = 'translateY(' + dy + 'px)';
+      var progress = Math.max(0, Math.min(1, dy / 220));
+      var scale = 0.70 + progress * 0.30;
+      if (mascotStage.style) mascotStage.style.transform = 'scale(' + scale.toFixed(3) + ')';
+    });
+
+    function endDrag() {
+      if (!dragging) return;
+      dragging = false;
+      if (standaloneBusy) {
+        resetDragStyles();
+        return;
+      }
+      var dy = dragLastY - dragStartY;
+      var dt = Math.max(16, perfNow() - dragStartT);
+      var velocity = dy / dt;
+      if (dy > 76 || velocity > 0.45) {
+        closeAuthSheet();
+      } else {
+        resetDragStyles();
+      }
+    }
+    dragZone.addEventListener('pointerup', endDrag);
+    dragZone.addEventListener('pointercancel', endDrag);
+
+    var uiHooks = {
+      setEyes: setMascotEyes,
+      clearEyes: clearMascotEyes,
+      updateGaze: updateUserGaze,
+      onTouch: function () { userTouchedAuth = true; },
+      setSheetControlsDisabled: setSheetControlsDisabled,
+      celebrate: function () {
+        setMascotEyes('happy');
+        hopMascot();
+      },
+    };
+
+    function bindLoginUserInput(uInp) {
+      if (!uInp) return;
+      uInp.addEventListener('input', function () {
+        userTouchedAuth = true;
+        updateUserGaze(uInp.value);
+      });
+      uInp.addEventListener('focus', function () {
+        userTouchedAuth = true;
+        uInp.classList.remove('is-bad');
+        updateUserGaze(uInp.value);
+      });
+      uInp.addEventListener('blur', clearMascotEyes);
+    }
+
+    function renderLoginForm(loginMsg) {
+      activeSignupCtrl = null;
+      authMode = 'login';
+      titleEl.textContent = 'Entrar no Shape';
+      backBtn.hidden = !canSignup;
+      switchBtn.setAttribute('data-auth-switch', 'signup');
+      switchBtn.textContent = 'Usar convite';
+      switchBtn.hidden = !canSignup;
+
+      var msgText = loginMsg || DEFAULT_AUTH_PROMPT;
+      var isNotice = !!(loginMsg && loginMsg !== DEFAULT_AUTH_PROMPT);
+      subEl.textContent = msgText;
+      subEl.hidden = !isNotice && canSignup;
+      subEl.classList.toggle('is-notice', isNotice);
+
+      var isMultiInitial = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
+      var codeLabel = h('label', { for: 'standalone-code', text: isMultiInitial ? 'Senha' : 'Código de acesso' });
+      var input = h('input', {
+        id: 'standalone-code',
+        type: 'password',
+        autocomplete: isMultiInitial ? 'current-password' : 'off',
+        required: true,
+        maxlength: '256',
+        placeholder: '••••••••',
+        class: 'standalone-code auth-v4-has-eye',
+      });
+      var eyeBtn = h('button', {
+        id: 'auth-v4-eye-login',
         type: 'button',
-        class: 'btn-text standalone-auth-switch',
-        'data-auth-switch': 'signup',
-        hidden: !(standaloneCapabilities && standaloneCapabilities.features && standaloneCapabilities.features.signup === true),
-        text: 'Tenho um convite · Criar conta',
+        class: 'auth-v4-eye-btn',
+        text: 'Mostrar',
         onclick: function () {
-          if (standaloneBusy) return;
-          showSignupView(pendingInviteCode);
+          var show = input.type === 'password';
+          input.type = show ? 'text' : 'password';
+          eyeBtn.textContent = show ? 'Ocultar' : 'Mostrar';
+          setMascotEyes(show ? 'peek' : 'shy');
+          if (typeof input.focus === 'function') input.focus();
         },
       });
-      var authWrap = h('div', { class: 'standalone-auth-wrap' }, login, signupSwitchBtn);
-      standalonePanel('Entrar no Shape', loginMsg, authWrap);
-      fetchStandaloneCapabilities().then(function (caps) {
-        if (account || lockGen !== sessionGen || !login.parentNode) return;
-        syncLoginUserField(login, codeLabel, caps && caps.authMode === 'multi' ? 'multi' : 'single');
-        var canSignup = !!(caps && caps.features && caps.features.signup === true);
-        signupSwitchBtn.hidden = !canSignup;
-        if (canSignup && pendingInviteCode) {
-          showSignupView(pendingInviteCode);
-        }
+      input.addEventListener('input', function () { userTouchedAuth = true; });
+      input.addEventListener('focus', function () {
+        userTouchedAuth = true;
+        input.classList.remove('is-bad');
+        setMascotEyes(input.type === 'password' ? 'shy' : 'peek');
       });
+      input.addEventListener('blur', clearMascotEyes);
+
+      var codeFieldWrap = h('div', { class: 'auth-v4-field' },
+        codeLabel,
+        h('div', { class: 'auth-v4-input-box' }, input, eyeBtn));
+
+      var button = h('button', { type: 'submit', class: 'btn-primary auth-v4-btn-primary', text: 'Entrar no Shape' });
+
+      var formChildren = [];
+      if (isMultiInitial) {
+        var uf = buildUserField();
+        bindLoginUserInput(uf.input);
+        formChildren.push(uf.wrap);
+      }
+      formChildren.push(codeFieldWrap, button);
+
+      var login = h('form', {
+        class: 'standalone-login',
+        novalidate: true,
+        onsubmit: function (e) {
+          e.preventDefault();
+          var code = input.value.trim();
+          if (!code || standaloneBusy) {
+            if (!code && !standaloneBusy) {
+              if (typeof input.focus === 'function') input.focus();
+              input.classList.remove('is-bad');
+              if (input.offsetWidth !== undefined) void input.offsetWidth;
+              input.classList.add('is-bad');
+              setMascotEyes('err');
+            }
+            return;
+          }
+          function submitWithCaps(caps) {
+            if (account || !login.parentNode) {
+              setStandaloneBusy(false);
+              button.disabled = false;
+              eyeBtn.disabled = false;
+              setSheetControlsDisabled(false);
+              return;
+            }
+            var isMulti = !!(caps && caps.authMode === 'multi');
+            codeLabel.textContent = isMulti ? 'Senha' : 'Código de acesso';
+            var activeUserInput = syncLoginUserField(login, codeFieldWrap, isMulti ? 'multi' : 'single', bindLoginUserInput);
+            var userSlug = activeUserInput ? activeUserInput.value.trim().toLowerCase() : '';
+            if (isMulti && !userSlug) {
+              setStandaloneBusy(false);
+              button.disabled = false;
+              eyeBtn.disabled = false;
+              setSheetControlsDisabled(false);
+              button.textContent = 'Entrar no Shape';
+              var promptMsg = 'Informe seu usuário para entrar.';
+              subEl.textContent = promptMsg;
+              subEl.hidden = false;
+              subEl.classList.add('is-notice');
+              if (activeUserInput && typeof activeUserInput.focus === 'function') activeUserInput.focus();
+              if (activeUserInput && activeUserInput.classList) {
+                activeUserInput.classList.remove('is-bad');
+                if (activeUserInput.offsetWidth !== undefined) void activeUserInput.offsetWidth;
+                activeUserInput.classList.add('is-bad');
+              }
+              setMascotEyes('err');
+              say('idle', promptMsg);
+              return;
+            }
+            input.value = '';
+            button.replaceChildren(
+              h('span', { class: 'auth-v4-spinner', 'aria-hidden': 'true' }),
+              'Entrando…');
+            say('thinking', 'Conectando à sua ficha…');
+            var body = isMulti
+              ? JSON.stringify({ user: userSlug, code: code })
+              : JSON.stringify({ code: code });
+            standaloneRequest('session', 'POST', body).then(function () {
+              if (userSlug) writeLastUser(userSlug);
+              button.classList.add('is-ok');
+              button.textContent = '✓ Bem-vindo';
+              setMascotEyes('happy');
+              hopMascot();
+              return loadStandalone(true);
+            }).catch(function (err) {
+              var isAuth = standAuthFailure(err);
+              var msg = isAuth
+                ? (isMulti
+                  ? 'Usuário ou código inválido, ou sessão expirada.'
+                  : 'Código inválido ou sessão expirada. Confira seu código.')
+                : (err && err.status === 429)
+                  ? 'Muitas tentativas. Aguarde um momento antes de tentar novamente.'
+                  : 'O acesso está indisponível agora. Tente novamente quando houver conexão.';
+              lockStandalone(msg, isAuth);
+            });
+          }
+          if (capabilitiesPromise) {
+            setStandaloneBusy(true);
+            button.disabled = true;
+            eyeBtn.disabled = true;
+            setSheetControlsDisabled(true);
+            say('thinking', 'Verificando modo de acesso…');
+            capabilitiesPromise.then(submitWithCaps);
+            return;
+          }
+          var currentMulti = !!(standaloneCapabilities && standaloneCapabilities.authMode === 'multi');
+          var currentUserInput = login.querySelector('#standalone-user');
+          var currentUserSlug = currentUserInput ? currentUserInput.value.trim().toLowerCase() : '';
+          if (currentMulti && !currentUserSlug) {
+            var promptNow = 'Informe seu usuário para entrar.';
+            subEl.textContent = promptNow;
+            subEl.hidden = false;
+            subEl.classList.add('is-notice');
+            if (currentUserInput && typeof currentUserInput.focus === 'function') currentUserInput.focus();
+            if (currentUserInput && currentUserInput.classList) {
+              currentUserInput.classList.remove('is-bad');
+              if (currentUserInput.offsetWidth !== undefined) void currentUserInput.offsetWidth;
+              currentUserInput.classList.add('is-bad');
+            }
+            setMascotEyes('err');
+            say('idle', promptNow);
+            return;
+          }
+          setStandaloneBusy(true);
+          button.disabled = true;
+          eyeBtn.disabled = true;
+          setSheetControlsDisabled(true);
+          submitWithCaps(standaloneCapabilities || DEFAULT_CAPABILITIES);
+        },
+      }, formChildren);
+
+      activeLoginForm = login;
+      activeCodeFieldWrap = codeFieldWrap;
+      activeCodeLabel = codeLabel;
+      formHost.replaceChildren(login);
+      say(isNotice ? 'alert' : 'idle', msgText);
+      if (isNotice && /inválido|expirada|tentativas/i.test(msgText)) {
+        setMascotEyes('err');
+      }
     }
 
-    if (pendingInviteCode && standaloneCapabilities && standaloneCapabilities.features && standaloneCapabilities.features.signup === true) {
-      showSignupView(pendingInviteCode);
-    } else {
-      showLoginView(message);
+    function renderSignupForm(initialInvite, fromLink) {
+      activeLoginForm = null;
+      activeCodeFieldWrap = null;
+      activeCodeLabel = null;
+      authMode = 'signup';
+      hasLinkInvite = !!fromLink;
+      titleEl.textContent = 'Criar conta no Shape';
+      backBtn.hidden = !canSignup;
+      switchBtn.setAttribute('data-auth-switch', 'login');
+      switchBtn.textContent = 'Já tenho conta';
+      switchBtn.hidden = false;
+      subEl.hidden = true;
+      subEl.classList.remove('is-notice');
+      activeSignupCtrl = buildSignupControl(initialInvite, hasLinkInvite, uiHooks);
+      formHost.replaceChildren(activeSignupCtrl.form);
+      say('idle', 'Use seu código de convite para começar.');
     }
+
+    function openSheet(mode, fromLink) {
+      if (account || lockGen !== sessionGen) return;
+      resetDragStyles();
+      if (mode === 'signup') {
+        renderSignupForm(pendingInviteCode || '', !!fromLink);
+      } else {
+        renderLoginForm(message);
+      }
+      authRoot.setAttribute('data-step', 'auth');
+    }
+
+    els.view.replaceChildren(authRoot);
+
+    if (canSignup && pendingInviteCode) {
+      openSheet('signup', true);
+    } else if (canSignup && !hasStatusNotice) {
+      renderLoginForm(message);
+      playWelcomeEntrance();
+    } else {
+      openSheet('login', false);
+    }
+
+    if (!authV4ReducedMotion()) {
+      function scheduleBlink() {
+        authV4BlinkTimer = setTimeout(function () {
+          if (lockGen !== sessionGen || account || !authRoot.parentNode) return;
+          if (authRoot.getAttribute('data-step') === 'welcome') {
+            setMascotEyes('blink');
+            authV4Timers.push(setTimeout(function () {
+              if (lockGen !== sessionGen || account) return;
+              if (authRoot.getAttribute('data-step') === 'welcome') setMascotEyes('');
+            }, 120));
+          }
+          scheduleBlink();
+        }, 4500);
+      }
+      scheduleBlink();
+    }
+
+    fetchStandaloneCapabilities().then(function (caps) {
+      if (account || lockGen !== sessionGen || !authRoot.parentNode) return;
+      var nextMode = caps && caps.authMode === 'multi' ? 'multi' : 'single';
+      var nextCanSignup = !!(caps && caps.features && caps.features.signup === true);
+      canSignup = nextCanSignup;
+      backBtn.hidden = !canSignup;
+
+      if (activeLoginForm && activeCodeFieldWrap && activeCodeLabel) {
+        activeCodeLabel.textContent = nextMode === 'multi' ? 'Senha' : 'Código de acesso';
+        syncLoginUserField(activeLoginForm, activeCodeFieldWrap, nextMode, bindLoginUserInput);
+        switchBtn.hidden = !canSignup;
+        if (!hasStatusNotice && canSignup) subEl.hidden = true;
+      }
+
+      if (canSignup && pendingInviteCode && authMode !== 'signup') {
+        openSheet('signup', true);
+      } else if (canSignup && !hasStatusNotice && !pendingInviteCode && !userTouchedAuth && authRoot.getAttribute('data-step') !== 'welcome') {
+        playWelcomeEntrance();
+      }
+    });
   }
 
   function logoutStandalone() {
@@ -7279,13 +7919,13 @@
     clearPendingDismissLocal();
     lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
-    var submitBtn = els.view.querySelector('.standalone-login button');
-    if (submitBtn) submitBtn.disabled = true;
+    var loginBtns = els.view.querySelectorAll('.standalone-login button');
+    for (var bi = 0; bi < loginBtns.length; bi++) loginBtns[bi].disabled = true;
     standaloneRequest('session', 'DELETE').catch(function () {
       if (!account) say('idle', 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.');
     }).then(function () {
       setStandaloneBusy(false);
-      if (submitBtn) submitBtn.disabled = false;
+      for (var bj = 0; bj < loginBtns.length; bj++) loginBtns[bj].disabled = false;
     });
   }
 
@@ -7328,6 +7968,8 @@
   }
 
   function openStandalone(snapshot, offline) {
+    var wasAuthV4 = !!(document.body && document.body.classList && document.body.classList.contains('is-auth-v4'));
+    cleanupAuthV4();
     sessionGen++;
     // Already authenticated: a pending invite must not resurface after a later logout/expiry
     // (it would open "Criar conta" and hide the "session ended" notice).
@@ -7358,6 +8000,11 @@
     renderSessionControls();
     els.view.hidden = false;
     els.dock.hidden = false;
+    if (wasAuthV4 && !authV4ReducedMotion() && els.view.classList) {
+      els.view.classList.remove('auth-v4-app-enter');
+      if (els.view.offsetWidth !== undefined) void els.view.offsetWidth;
+      els.view.classList.add('auth-v4-app-enter');
+    }
     activateCatalog(catalog);
     syncCatalogGoalFromProfile();
     if (pending) {

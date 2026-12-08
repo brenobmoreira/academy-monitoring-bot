@@ -3782,8 +3782,8 @@ body.is-auth-v4 #view {
   color: var(--auth-text);
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
+  overflow: clip;
   isolation: isolate;
 }
 
@@ -3840,6 +3840,18 @@ body.is-auth-v4 #view {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+  overflow: clip;
+}
+
+.auth-v4-welcome-scroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 .auth-v4-stage-hero {

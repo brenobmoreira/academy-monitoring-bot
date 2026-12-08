@@ -6873,6 +6873,12 @@
     return s.slice(0, 3) + '••••';
   }
 
+  function focusNoScroll(el) {
+    if (!el || typeof el.focus !== 'function') return;
+    try { el.focus({ preventScroll: true }); }
+    catch (e) { el.focus(); }
+  }
+
   function setAuthInert(el, value) {
     if (!el) return;
     var on = !!value;
@@ -7297,7 +7303,7 @@
       },
       focusInitial: function () {
         var target = (!inviteFieldWrap.hidden) ? inviteInput : userInput;
-        if (target && typeof target.focus === 'function') target.focus();
+        focusNoScroll(target);
       },
     };
   }
@@ -7535,6 +7541,8 @@
       subEl,
       formHost);
 
+    var welcomeScroll = h('div', { class: 'auth-v4-welcome-scroll' }, stageHero, welcomeDock);
+
     var authRoot = h('section', {
       class: 'standalone-panel auth-v4',
       'data-step': 'auth',
@@ -7543,7 +7551,7 @@
       h('div', { class: 'auth-v4-atmo', 'aria-hidden': 'true' }),
       h('div', { class: 'auth-v4-grain', 'aria-hidden': 'true' }),
       liveEl,
-      h('div', { class: 'auth-v4-shell' }, stageHero, welcomeDock, authSheet));
+      h('div', { class: 'auth-v4-shell' }, welcomeScroll, authSheet));
 
     function setAuthStep(step) {
       authRoot.setAttribute('data-step', step);
@@ -7640,7 +7648,7 @@
       var restoreEl = (lastAuthTrigger && lastAuthTrigger.parentNode && (lastAuthTrigger === goSignupBtn || lastAuthTrigger === goLoginBtn))
         ? lastAuthTrigger
         : goSignupBtn;
-      if (restoreEl && typeof restoreEl.focus === 'function') restoreEl.focus();
+      focusNoScroll(restoreEl);
     }
 
     authV4KeyHandler = function (e) {
@@ -7947,7 +7955,7 @@
       var uInp = activeLoginForm.querySelector('#standalone-user');
       var cInp = activeLoginForm.querySelector('#standalone-code');
       var target = (uInp && !uInp.value) ? uInp : cInp;
-      if (target && typeof target.focus === 'function') target.focus();
+      focusNoScroll(target);
     }
 
     function openSheet(mode, fromLink, triggerEl) {
@@ -8020,6 +8028,7 @@
         playWelcomeEntrance();
       } else if (authRoot.getAttribute('data-step') === 'loading') {
         setAuthStep('auth');
+        announceAuth('idle', message || DEFAULT_AUTH_PROMPT);
       }
     });
   }
@@ -8035,7 +8044,12 @@
     var loginBtns = els.view.querySelectorAll('.standalone-login button');
     for (var bi = 0; bi < loginBtns.length; bi++) loginBtns[bi].disabled = true;
     standaloneRequest('session', 'DELETE').catch(function () {
-      if (!account) say('idle', 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.');
+      if (!account) {
+        var offlineLogoutMsg = 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.';
+        say('idle', offlineLogoutMsg);
+        var live = els.view.querySelector('#auth-v4-live');
+        if (live) live.textContent = offlineLogoutMsg;
+      }
     }).then(function () {
       setStandaloneBusy(false);
       for (var bj = 0; bj < loginBtns.length; bj++) loginBtns[bj].disabled = false;

@@ -194,8 +194,9 @@ async function bootAuthV4(opts = {}) {
       if (this.disabled) return;
       this.dispatchEvent({ type: 'click', bubbles: true });
     }
-    focus() {
+    focus(focusOpts) {
       this.ownerDocument.activeElement = this;
+      this.lastFocusOpts = focusOpts;
       this.dispatchEvent({ type: 'focus' });
     }
     blur() {
@@ -792,9 +793,11 @@ test('R1 B7: custom invite codes without SHAPE- prefix mask to at most 3 visible
   }
 });
 
-test('R1 M2, M3, B9, B10, B11: CSS layout/16px/contrast/reduced-motion rules and OFL license file', async () => {
+test('R1 M2, M3, B9, B10, B11 + R2 N1: CSS shell clip, welcome-scroll, 16px, contrast, reduced-motion and OFL', async () => {
   const css = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
-  assert.match(css, /\.auth-v4\s*\{[\s\S]*?overflow-y:\s*auto;/, 'M2: .auth-v4 must allow vertical scroll');
+  assert.match(css, /\.auth-v4\s*\{[\s\S]*?overflow:\s*hidden;\s*overflow:\s*clip;/, 'N1: .auth-v4 must clip hidden sheet');
+  assert.match(css, /\.auth-v4-shell\s*\{[\s\S]*?overflow:\s*hidden;\s*overflow:\s*clip;/, 'N1: .auth-v4-shell must clip hidden sheet');
+  assert.match(css, /\.auth-v4-welcome-scroll\s*\{[\s\S]*?overflow-y:\s*auto;/, 'M2+N1: .auth-v4-welcome-scroll handles vertical scroll');
   assert.match(css, /@media\s*\(max-height:\s*520px\)\s*\{[\s\S]*?\.auth-v4-mascot-stage/, 'M2: compact landscape media query');
   assert.match(css, /\.auth-v4 #standalone-code,[\s\S]*?font:\s*500 16px\//, 'M3: 16px input font-size for iOS Safari');
   assert.match(css, /\.auth-v4-btn-primary\.is-ok\s*\{[\s\S]*?background:\s*#15803d;/, 'B9: WCAG AA green #15803d');
@@ -818,4 +821,63 @@ test('R1 M2, M3, B9, B10, B11: CSS layout/16px/contrast/reduced-motion rules and
   assert.equal(words.length, 3);
   assert.ok(words.every((w) => w.classList.contains('is-in')), 'all headline words visible immediately under reduced motion');
   assert.equal(env.doc.getElementById('auth-v4-mascot').classList.contains('is-landing'), false);
+
+  // N1 DOM structure: .auth-v4-welcome-scroll wraps hero + welcome-dock, and .auth-v4-sheet stays outside it
+  const welcomeScroll = env.doc.querySelector('.auth-v4-welcome-scroll');
+  assert.ok(welcomeScroll, 'expected .auth-v4-welcome-scroll');
+  assert.ok(welcomeScroll.querySelector('#auth-v4-stage-hero'));
+  assert.ok(welcomeScroll.querySelector('#auth-v4-welcome-dock'));
+  assert.equal(welcomeScroll.querySelector('#auth-v4-sheet'), null, 'sheet must live outside .auth-v4-welcome-scroll');
+
+  // N1 focus({ preventScroll: true }) on open and close
+  const goLogin = env.doc.getElementById('auth-v4-go-login');
+  goLogin.click();
+  const userInput = env.doc.getElementById('standalone-user');
+  assert.equal(userInput.lastFocusOpts && userInput.lastFocusOpts.preventScroll, true);
+  env.doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(goLogin.lastFocusOpts && goLogin.lastFocusOpts.preventScroll, true);
+
+  const goSignup = env.doc.getElementById('auth-v4-go-signup');
+  goSignup.click();
+  const invInput = env.doc.getElementById('standalone-invite');
+  assert.equal(invInput.lastFocusOpts && invInput.lastFocusOpts.preventScroll, true);
+});
+
+test('R2 N2: live region updates when leaving loading for single/error and when logout fails offline', async () => {
+  // 1. loading -> auth (single mode): #auth-v4-live must NOT stay stuck on "Verificando acesso…"
+  const capsDef = deferred();
+  const envSingle = await bootAuthV4({
+    onFetch(url) {
+      if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+      if (url === '/api/capabilities') return capsDef.promise;
+      return jsonRes(404, {});
+    },
+  });
+  assert.equal(envSingle.doc.getElementById('auth-v4-live').textContent, 'Verificando acesso…');
+  capsDef.resolve(jsonRes(200, SINGLE_CAPS));
+  await flush(16);
+  assert.equal(envSingle.doc.querySelector('.auth-v4').getAttribute('data-step'), 'auth');
+  assert.equal(
+    envSingle.doc.getElementById('auth-v4-live').textContent,
+    'Use seu código individual para abrir a ficha.'
+  );
+
+  // 2. Logout failure mirrors offline notice into #auth-v4-live
+  const envLogout = await bootAuthV4({
+    onFetch(url, method) {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: SAMPLE });
+      if (url === '/api/capabilities') return jsonRes(200, MULTI_SIGNUP_CAPS);
+      if (url === '/api/profile') return jsonRes(404, {});
+      if (url === '/api/session' && method === 'DELETE') throw new TypeError('Failed to fetch');
+      return jsonRes(404, {});
+    },
+  });
+  const sairBtn = envLogout.doc.querySelectorAll('button').find((b) => b.textContent === 'Sair');
+  assert.ok(sairBtn, 'expected Sair button');
+  sairBtn.click();
+  await flush(16);
+  assert.equal(
+    envLogout.doc.getElementById('auth-v4-live').textContent,
+    'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.'
+  );
 });

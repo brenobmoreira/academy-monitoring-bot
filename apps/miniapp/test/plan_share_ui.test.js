@@ -87,7 +87,14 @@ async function bootPlanShare({ planShare = true, hash = '', onLine = true, repli
         ShapePhase5UI: require('../src/phase5-ui.js'),
         AbortController,
         sessionStorage,
-        history: { replaceState(...args) { replaceCalls.push(args); } },
+        history: {
+          // Like a browser: the address bar really loses the fragment.
+          replaceState(...args) {
+            replaceCalls.push(args);
+            const at = String(args[2]).indexOf('#');
+            ctx.location.hash = at < 0 ? '' : String(args[2]).slice(at);
+          },
+        },
         addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
         removeEventListener() {},
       };
@@ -327,6 +334,71 @@ test('privacy warnings highlight the names that would carry a load and are rende
   assert.match(t.text(), /parecem ter carga ou medida/);
   assert.equal(t.doc.querySelectorAll('img').length, 0);
   assert.ok(t.doc.querySelectorAll('mark').some((m) => m.textContent === EVIL));
+});
+
+test('B1: a plan that changed since the preview reloads it and keeps the reason on screen', async () => {
+  let first = true;
+  const t = await bootPlanShare({
+    replies: {
+      'POST /api/plan-shares': () => {
+        if (first) { first = false; return jsonRes(409, { code: 'plan_changed' }); }
+        return jsonRes(201, CREATED);
+      },
+    },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Criar link').click();
+  await flush();
+  assert.equal(t.calls.filter((c) => c.url === '/api/plan-shares/draft').length, 2, 'the preview is reloaded');
+  assert.match(t.text(), /A ficha mudou desde a prévia/);
+  assert.match(t.text(), /O que será enviado/);
+  assert.ok(t.button('Criar link'), 'the new preview waits for another tap');
+});
+
+test('B2: the undo of an import survives opening the share and import screens again', async () => {
+  const t = await bootPlanShare({ hash: `#ficha=${CODE}` });
+  t.button('Importar esta ficha').click();
+  await flush();
+  t.button('Ir para o treino').click();
+  await flush();
+  assert.ok(t.button('Desfazer importação'), 'the banner is on the workout screen');
+
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Voltar').click();
+  await flush();
+  assert.ok(t.button('Desfazer importação'), 'still there after the share screen');
+
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.button('Voltar').click();
+  await flush();
+  assert.ok(t.button('Desfazer importação'), 'still there after the import screen');
+});
+
+test('B3: without a previous plan nothing says it was kept and there is no undo', async () => {
+  const t = await bootPlanShare({
+    hash: `#ficha=${CODE}`,
+    replies: { 'POST /api/plan-shares/import': () => jsonRes(200, Object.assign({}, IMPORTED, { previousPlanId: null })) },
+  });
+  t.button('Importar esta ficha').click();
+  await flush();
+  assert.match(t.text(), /Ficha importada!/);
+  assert.doesNotMatch(t.text(), /anterior ficou guardada/);
+  assert.doesNotMatch(t.text(), /Você pode desfazer/);
+  assert.equal(t.button('Desfazer importação'), undefined);
+  assert.doesNotMatch(t.app.say(), /anterior/);
+});
+
+test('B4: signing out forgets a received link, in memory and in sessionStorage', async () => {
+  const t = await bootPlanShare({ hash: `#ficha=${CODE}` });
+  assert.equal(P.pendingCode({ sessionStorage: t.sessionStorage }), CODE, 'waiting for the tap');
+  t.$('btn-logout').click();
+  await flush();
+  assert.equal(P.pendingCode({ sessionStorage: t.sessionStorage }), '');
+  assert.equal(t.sessionStorage.getItem('shape-plan-share:pending'), null);
+  assert.equal(importCalls(t.calls).length, 0);
 });
 
 test('the module never writes server text as markup', () => {

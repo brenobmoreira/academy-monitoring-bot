@@ -181,6 +181,13 @@
       state = { mode: '', share: freshShare(), imp: freshImport(), undo: null };
     }
 
+    /** A new visit to the share/import screens starts clean but keeps the undo of the last import. */
+    function restartKeepingUndo() {
+      var keep = state.undo;
+      resetState();
+      state.undo = keep;
+    }
+
     function offline() {
       return !!(env.navigator && env.navigator.onLine === false);
     }
@@ -256,7 +263,7 @@
       if (!state.undo) return null;
       return h('div', { class: 'plan-share-undo', role: 'status' },
         h('p', { class: 'plan-share-undo-text', text: state.undo.error ||
-          ('Ficha “' + state.undo.planName + '” importada. A anterior ficou guardada.') }),
+          ('Ficha “' + state.undo.planName + '” importada.' + (state.undo.previousPlanId ? ' A anterior ficou guardada.' : '')) }),
         h('div', { class: 'plan-share-actions' },
           state.undo.previousPlanId ? h('button', {
             type: 'button', class: 'btn-soft', id: 'btn-undo-import', disabled: offline() || state.undo.busy,
@@ -277,7 +284,7 @@
 
     function openShare() {
       if (!enabled() || offline()) return;
-      if (!isBusy()) resetState();
+      if (!isBusy()) restartKeepingUndo();
       state.mode = 'share';
       ctx.prepareSubScreen(SCREEN);
       render();
@@ -335,7 +342,13 @@
         share.stage = err && err.code === 'plan_changed' ? 'error' : 'ready';
         share.error = SHARE_ERRORS[err && err.code] || 'Não consegui criar o link. Tente de novo.';
         notifyBusy();
-        if (err && err.code === 'plan_changed') { loadShare(); return; }
+        if (err && err.code === 'plan_changed') {
+          // The preview is reloaded; the reason stays visible so the new preview is not a silent swap.
+          share.notice = share.error;
+          share.error = '';
+          loadShare();
+          return;
+        }
         render();
         say('alert', share.error);
       });
@@ -511,7 +524,7 @@
 
     function openImport(prefill) {
       if (!enabled()) return;
-      if (!isBusy()) resetState();
+      if (!isBusy()) restartKeepingUndo();
       state.mode = 'import';
       ctx.prepareSubScreen(SCREEN);
       var code = prefill ? extractCode(prefill) : '';
@@ -601,7 +614,7 @@
         state.undo = { previousPlanId: res.previousPlanId || '', planName: res.plan.name, busy: false, error: '' };
         notifyBusy();
         render();
-        say('happy', 'Ficha importada. Sua anterior ficou guardada.');
+        say('happy', res.previousPlanId ? 'Ficha importada. Sua anterior ficou guardada.' : 'Ficha importada.');
         return ctx.onPlanChanged ? ctx.onPlanChanged(owner, gen) : null;
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
@@ -680,7 +693,7 @@
         return h('div', {},
           h('section', { class: 'plan-share-created', 'aria-label': 'Ficha importada' },
             h('p', { class: 'plan-share-lead', text: 'Ficha importada!' }),
-            h('p', { class: 'hint', text: KEPT_NOTE })),
+            imp.result && imp.result.previousPlanId ? h('p', { class: 'hint', text: KEPT_NOTE }) : null),
           undoBanner(),
           h('div', { class: 'plan-share-actions' },
             h('button', { type: 'button', class: 'btn-primary', id: 'btn-go-workout', text: 'Ir para o treino', onclick: function () { ctx.showForm(); } })));
@@ -710,9 +723,7 @@
     function back() {
       if (isBusy()) return;
       if (state.mode === 'import') clearPending(env);
-      var keepUndo = state.undo;
-      resetState();
-      state.undo = keepUndo;
+      restartKeepingUndo();
       ctx.showForm();
     }
 

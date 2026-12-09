@@ -57,9 +57,9 @@ from agent.photo_meal import (
     sniff_image,
 )
 from agent.photo_meal import build_messages as build_photo_messages
-from agent.progress_photos import PhotoStorage, ProgressPhotoError
 from agent.plan_share import plan_payload as share_plan_payload
 from agent.plan_share import range_warnings
+from agent.progress_photos import PhotoStorage, ProgressPhotoError
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.auth import hash_ip

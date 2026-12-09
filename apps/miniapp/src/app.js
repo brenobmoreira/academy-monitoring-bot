@@ -9340,6 +9340,8 @@
     saveDraft();
     clearProfileDraftLocal();
     clearPendingDismissLocal();
+    // A received plan link belongs to the visit that opened it, not to whoever signs in next.
+    if (window.ShapePlanShare) window.ShapePlanShare.clearPending(window);
     lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
     var loginBtns = els.view.querySelectorAll('.standalone-login button');

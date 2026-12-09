@@ -1218,7 +1218,7 @@ def test_export_carries_the_metadata_and_never_the_bytes(
 ) -> None:
     assert _upload(client, luan, make_jpeg(), angle="lado", day="2026-03-01").status_code == 200
     dump = env["store"].export_user_data(env["luan"])
-    assert dump["schema_version"] == 9
+    assert dump["schema_version"] == SCHEMA_VERSION
     (photo,) = dump["progress_photos"]
     assert set(photo) == {"id", "angle", "taken_date", "mime", "bytes", "width", "height", "created_at"}
     assert (photo["id"], photo["angle"], photo["taken_date"], photo["mime"]) == (

@@ -40,7 +40,7 @@ function canvasStub(log, sizeFor) {
   };
 }
 
-async function bootPhotos({ flag = true, photos = PHOTOS, online = true, storage = storageWith(), blobStatus = 200 } = {}) {
+async function bootPhotos({ flag = true, photos = PHOTOS, online = true, storage = storageWith(), blobStatus = 200, postStatus = 200, today = '2026-12-08', stallBlob = false } = {}) {
   const calls = [];
   const created = [];
   const revoked = [];
@@ -55,13 +55,13 @@ async function bootPhotos({ flag = true, photos = PHOTOS, online = true, storage
     if (url.startsWith('/api/catalog')) return jsonRes(200, { account: 'luan', catalog: CATALOG });
     if (url === '/api/profile') return jsonRes(200, { profile: null, onboardingDismissed: true });
     if (url.startsWith('/api/progress?')) {
-      return jsonRes(200, { today: '2026-12-08', streak: { currentDays: 1, bestDays: 2, activeToday: true }, heatmap: [], weightSeries: [], measuresSeries: [], weeklyConsistency: [], prs: [] });
+      return jsonRes(200, { today, streak: { currentDays: 1, bestDays: 2, activeToday: true }, heatmap: [], weightSeries: [], measuresSeries: [], weeklyConsistency: [], prs: [] });
     }
     if (url === '/api/progress/photos' && method === 'GET') return jsonRes(200, { photos: list, quota: { count: list.length, bytes: 1000, maxCount: 300, maxBytes: 150000000 } });
-    if (url.startsWith('/api/progress/photos?') && method === 'POST') return jsonRes(200, { id: 'ok' });
+    if (url.startsWith('/api/progress/photos?') && method === 'POST') return jsonRes(postStatus, postStatus === 200 ? { id: 'ok' } : { error: 'nope' });
     if (url.startsWith('/api/progress/photos/') && method === 'GET') {
       if (blobStatus !== 200) return jsonRes(blobStatus, { error: 'not_found' });
-      return { ok: true, status: 200, blob: async () => ({ type: 'image/jpeg', size: 10 }) };
+      return { ok: true, status: 200, blob: async () => (stallBlob ? new Promise(() => {}) : { type: 'image/jpeg', size: 10 }) };
     }
     if (url.startsWith('/api/progress/photos/') && method === 'DELETE') {
       list = list.filter((p) => !url.endsWith(p.id));
@@ -446,4 +446,56 @@ test('module and styles: no innerHTML, a11y basics', () => {
   assert.match(CSS, /\.pp-range \{[^}]*height: 44px/);
   assert.doesNotMatch(SRC, /capture/);
   assert.doesNotMatch(SRC, /transition/);
+});
+
+/* R1 polish -------------------------------------------------------------------------------------- */
+
+const CONSENTED = () => storageWith({ 'shape.progressPhotos.consent:v1:luan': '1' });
+
+async function uploadWith(t) {
+  await t.openProgress();
+  const input = t.doc.querySelector('input.pp-file');
+  input.files = [{ name: 'a.jpg' }];
+  input.dispatchEvent({ type: 'change', target: input });
+  await flush();
+  t.button('Enviar foto').click();
+  await flush();
+  return t.card().querySelector('.p5-error');
+}
+
+test('upload errors 422, 408 and 503 get their own clear messages', async () => {
+  const expected = { 422: /data da foto é inválida ou está fora do intervalo/, 408: /tempo esgotado/, 503: /armazenamento de fotos está indisponível/ };
+  for (const status of [422, 408, 503]) {
+    const t = await bootPhotos({ storage: CONSENTED(), postStatus: status });
+    const err = await uploadWith(t);
+    assert.ok(err, `error shown for ${status}`);
+    assert.match(err.textContent, expected[status]);
+    assert.doesNotMatch(err.textContent, /Verifique a conexão/);
+  }
+});
+
+test('the date limit on 29/02 never produces an invalid leap day five years back', async () => {
+  const t = await bootPhotos({ storage: CONSENTED(), today: '2028-02-29' });
+  await t.openProgress();
+  const input = t.doc.querySelector('input.pp-file');
+  input.files = [{ name: 'a.jpg' }];
+  input.dispatchEvent({ type: 'change', target: input });
+  await flush();
+  const date = t.card().querySelector('input.pp-date');
+  assert.equal(date.getAttribute('min'), '2023-02-28');
+  assert.equal(date.getAttribute('max'), '2028-02-29');
+});
+
+test('the timeout stays armed until the image body has been read', async () => {
+  const t = await bootPhotos({ stallBlob: true });
+  await t.openProgress();
+  assert.match(t.card().textContent, /Carregando…/);
+  t.app.timers.run(46000);
+  await flush();
+  assert.match(t.card().textContent, /Não carregou/);
+});
+
+test('DEFAULT_CAPABILITIES lists progressPhotos: false', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
+  assert.match(app, /photoMeal: false,\s+progressPhotos: false,/);
 });

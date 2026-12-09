@@ -102,7 +102,9 @@
   }
   function oldestDate() {
     var t = todayIso();
-    return (Number(t.slice(0, 4)) - 5) + t.slice(4);
+    var tail = t.slice(4);
+    if (tail === '-02-29') tail = '-02-28'; // five years back is never a leap day
+    return (Number(t.slice(0, 4)) - 5) + tail;
   }
 
   function randomId() {
@@ -229,7 +231,7 @@
   }
 
   /** fetch for the two binary routes; rejects with {status, code} like standaloneRequest. */
-  function binaryFetch(url, init) {
+  function binaryFetch(url, init, asBlob) {
     var win = env();
     var abort = typeof win.AbortController === 'function' ? new win.AbortController() : null;
     var timer = null;
@@ -253,7 +255,9 @@
           throw error;
         });
     });
-    return Promise.race([request, timeout]).then(function (res) {
+    // The timer also covers the body: a stalled download must not hang forever.
+    var whole = asBlob ? request.then(function (res) { return res.blob(); }) : request;
+    return Promise.race([whole, timeout]).then(function (res) {
       win.clearTimeout(timer);
       return res;
     }, function (err) {
@@ -297,8 +301,7 @@
     if (cache[id]) return cache[id].promise;
     var s = session();
     var entry = cache[id] = { url: '', missing: false, promise: null };
-    entry.promise = binaryFetch('/api/progress/photos/' + id, { method: 'GET', headers: { 'X-Shape-Account': s.owner } })
-      .then(function (res) { return res.blob(); })
+    entry.promise = binaryFetch('/api/progress/photos/' + id, { method: 'GET', headers: { 'X-Shape-Account': s.owner } }, true)
       .then(function (blob) {
         if (!s.live() || cache[id] !== entry) return { failed: true };
         entry.url = createUrl(blob);
@@ -477,6 +480,10 @@
 
   function uploadMessage(err) {
     var status = err && err.status;
+    if (err && err.message === 'timeout') return 'O envio demorou demais e foi interrompido. Tente de novo.';
+    if (status === 422) return 'A data da foto é inválida ou está fora do intervalo permitido. Confira a data e tente de novo.';
+    if (status === 408) return 'O servidor demorou para receber a foto (tempo esgotado). Tente de novo.';
+    if (status === 503) return 'O armazenamento de fotos está indisponível agora. Tente mais tarde.';
     if (status === 409 && err.code === 'quota') return 'Você atingiu o limite de fotos. Apague alguma para enviar outra.';
     if (status === 409) return 'Este envio entrou em conflito. Toque em Enviar foto de novo.';
     if (status === 413) return 'A foto ficou grande demais para o servidor.';

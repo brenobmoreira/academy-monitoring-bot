@@ -5416,6 +5416,7 @@
       changePassword: false,
       voice: false,
       photoMeal: false,
+      progressPhotos: false,
     },
   };
   var pendingInviteCode = '';

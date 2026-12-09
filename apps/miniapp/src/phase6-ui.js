@@ -1573,6 +1573,10 @@
         ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
         : null;
 
+      var challengesEl = (league && ctx.challengesUI && typeof ctx.challengesUI.renderBlock === 'function')
+        ? ctx.challengesUI.renderBlock(String(league.id))
+        : null;
+
       var boardParts = [
         monthSwitcher,
         noticeEl,
@@ -1581,6 +1585,7 @@
         zeroStateEl,
         meStripEl,
         lbList,
+        challengesEl,
         privacyNote,
         copyStatusEl,
         actionErrEl,

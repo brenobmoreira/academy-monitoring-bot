@@ -33,6 +33,7 @@ PRODUCTION_FILES = {
     "src/core.js",
     "src/guides.js",
     "src/import.js",
+    "src/league-challenges.js",
     "src/motion.js",
     "src/muscle-motion.js",
     "src/phase5-ui.js",

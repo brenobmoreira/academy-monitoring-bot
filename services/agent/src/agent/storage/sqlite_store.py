@@ -43,7 +43,7 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 PLAN_SHARE_CODE_LEN = 12
 PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
 PLAN_SHARE_MAX_ACTIVE = 5
@@ -96,6 +96,11 @@ LEAGUE_MAX_PER_USER = 10
 LEAGUE_MAX_MEMBERS = 30
 LEAGUE_JOIN_WINDOW = 60
 LEAGUE_JOIN_LIMIT = 10
+LEAGUE_CHALLENGE_KINDS = ("workout_days", "water_days")
+LEAGUE_CHALLENGE_DURATIONS = (7, 14, 30)
+LEAGUE_CHALLENGE_MAX_ACTIVE = 3
+LEAGUE_CHALLENGE_GRACE_SECONDS = 48 * 3600  # a record only counts if made within 48 h of its day
+LEAGUE_CHALLENGE_ENDED_VISIBLE_DAYS = 30
 LEAGUE_SEASON_RULES: dict[str, int] = {
     "workoutDay": 30,
     "nutritionDay": 15,
@@ -1124,6 +1129,20 @@ def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     return datetime.now(tz).date()
 
 
+def _zone_or_default(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("America/Sao_Paulo")
+
+
+def _challenge_cutoff_ts(day_str: str, tz: ZoneInfo) -> int:
+    """Last instant a record for *day_str* may be created and still count (end of the day + 48 h)."""
+    nxt = date.fromisoformat(day_str) + timedelta(days=1)
+    midnight = datetime(nxt.year, nxt.month, nxt.day, tzinfo=tz)
+    return int(midnight.timestamp()) + LEAGUE_CHALLENGE_GRACE_SECONDS
+
+
 def _missing_onboarding_fields(profile_data: dict[str, Any]) -> list[str]:
     missing: list[str] = []
     obj = profile_data.get("objective")
@@ -1455,6 +1474,43 @@ class SqliteShapeStore:
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_league_reactions_reactor "
                     "ON league_reactions(reactor_user_id, league_id)"
+                )
+            if version < 12:
+                # Short league challenges (spec bloco 3, section 7). Progress is computed on read;
+                # nothing here ever feeds the season score (D10).
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS league_challenges (
+                        id TEXT PRIMARY KEY,
+                        league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+                        created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        kind TEXT NOT NULL CHECK (kind IN ('workout_days', 'water_days')),
+                        target INTEGER NOT NULL,
+                        duration_days INTEGER NOT NULL CHECK (duration_days IN (7, 14, 30)),
+                        start_date TEXT NOT NULL,
+                        end_date TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        cancelled_at INTEGER
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_league_challenges_league "
+                    "ON league_challenges(league_id, end_date DESC)"
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS league_challenge_participants (
+                        challenge_id TEXT NOT NULL REFERENCES league_challenges(id) ON DELETE CASCADE,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        joined_at INTEGER NOT NULL,
+                        PRIMARY KEY (challenge_id, user_id)
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_league_challenge_participants_user "
+                    "ON league_challenge_participants(user_id)"
                 )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -5473,6 +5529,14 @@ class SqliteShapeStore:
                 "DELETE FROM league_members WHERE league_id = ? AND user_id = ?",
                 (league_id, user_id),
             )
+            db.execute(
+                """
+                DELETE FROM league_challenge_participants
+                WHERE user_id = ?
+                  AND challenge_id IN (SELECT id FROM league_challenges WHERE league_id = ?)
+                """,
+                (user_id, league_id),
+            )
             next_member = db.execute(
                 """
                 SELECT lm.user_id
@@ -5746,6 +5810,332 @@ class SqliteShapeStore:
                 return "forbidden"
             db.execute("DELETE FROM leagues WHERE id = ?", (league_id,))
             return "deleted"
+
+    # ---- Short league challenges (spec bloco 3, section 7) -------------------------------------
+    # Progress is computed on read, in each participant's own time zone. Nothing here touches the
+    # season score (D10) and no water amount or goal ever leaves: only "done/target" day counts.
+
+    @staticmethod
+    def _challenge_done(
+        db: sqlite3.Connection,
+        challenge: sqlite3.Row,
+        user_id: str,
+        tz: ZoneInfo,
+        today_str: str,
+    ) -> int:
+        start, end = str(challenge["start_date"]), str(challenge["end_date"])
+        last = min(end, today_str)
+        if last < start:
+            return 0
+        if challenge["kind"] == "workout_days":
+            days: set[str] = set()
+            for r in db.execute(
+                """
+                SELECT workout_date, created_at
+                FROM workout_logs
+                WHERE user_id = ? AND undone_at IS NULL AND source NOT LIKE 'import%'
+                  AND workout_date >= ? AND workout_date <= ?
+                """,
+                (user_id, start, last),
+            ).fetchall():
+                day = str(r["workout_date"])
+                if int(r["created_at"]) <= _challenge_cutoff_ts(day, tz):
+                    days.add(day)
+            return len(days)
+
+        goals = db.execute(
+            """
+            SELECT start_date, water_l
+            FROM user_goals
+            WHERE user_id = ? AND start_date <= ?
+            ORDER BY start_date DESC, created_at DESC, rowid DESC
+            """,
+            (user_id, last),
+        ).fetchall()
+        totals: dict[str, float] = {}
+        for r in db.execute(
+            """
+            SELECT log_date, mode, amount_l, created_at
+            FROM water_logs
+            WHERE user_id = ? AND log_date >= ? AND log_date <= ?
+            ORDER BY log_date ASC, created_at ASC, rowid ASC
+            """,
+            (user_id, start, last),
+        ).fetchall():
+            day = str(r["log_date"])
+            if int(r["created_at"]) > _challenge_cutoff_ts(day, tz):
+                continue
+            if r["mode"] == "set":
+                totals[day] = float(r["amount_l"])
+            else:
+                totals[day] = totals.get(day, 0.0) + float(r["amount_l"])
+        done = 0
+        for day, total in totals.items():
+            goal = next((g["water_l"] for g in goals if g["start_date"] <= day), None)
+            if goal is not None and float(goal) > 0 and total + 1e-9 >= float(goal):
+                done += 1
+        return done
+
+    @staticmethod
+    def _has_water_goal(db: sqlite3.Connection, user_id: str, today_str: str) -> bool:
+        row = db.execute(
+            """
+            SELECT water_l FROM user_goals
+            WHERE user_id = ? AND start_date <= ?
+            ORDER BY start_date DESC, created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (user_id, today_str),
+        ).fetchone()
+        return row is not None and row["water_l"] is not None and float(row["water_l"]) > 0
+
+    def _challenge_view(
+        self,
+        db: sqlite3.Connection,
+        challenge: sqlite3.Row,
+        viewer_id: str,
+        viewer_role: str,
+        viewer_today: str,
+        today: date | None,
+    ) -> dict[str, Any]:
+        cid = str(challenge["id"])
+        target = int(challenge["target"])
+        participants: list[dict[str, Any]] = []
+        for p in db.execute(
+            """
+            SELECT p.user_id, u.display_name, u.timezone
+            FROM league_challenge_participants p
+            JOIN users u ON u.id = p.user_id
+            JOIN league_members lm ON lm.league_id = ? AND lm.user_id = p.user_id
+            WHERE p.challenge_id = ? AND u.is_active = 1
+            ORDER BY p.joined_at ASC, p.rowid ASC
+            """,
+            (str(challenge["league_id"]), cid),
+        ).fetchall():
+            tz = _zone_or_default(str(p["timezone"]))
+            # Each participant's own civil day decides what is still in the future for them.
+            member_today = _today_for_tz(str(p["timezone"]), today).isoformat()
+            done = min(self._challenge_done(db, challenge, str(p["user_id"]), tz, member_today), target)
+            participants.append(
+                {
+                    "displayName": str(p["display_name"]),
+                    "isMe": str(p["user_id"]) == viewer_id,
+                    "done": done,
+                    "completed": done >= target,
+                }
+            )
+        creator = db.execute(
+            "SELECT display_name FROM users WHERE id = ?", (str(challenge["created_by"]),)
+        ).fetchone()
+        start, end = str(challenge["start_date"]), str(challenge["end_date"])
+        status = "upcoming" if start > viewer_today else ("ended" if end < viewer_today else "active")
+        mine = str(challenge["created_by"]) == viewer_id
+        return {
+            "id": cid,
+            "kind": str(challenge["kind"]),
+            "target": target,
+            "durationDays": int(challenge["duration_days"]),
+            "startDate": start,
+            "endDate": end,
+            "status": status,
+            "createdByName": str(creator["display_name"]) if creator is not None else "",
+            "createdByMe": mine,
+            "canCancel": mine or viewer_role == "owner",
+            "joined": any(x["isMe"] for x in participants),
+            "participants": participants,
+        }
+
+    def list_league_challenges(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        today: date | None = None,
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            db.execute("BEGIN")
+            try:
+                user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+                if user is None:
+                    raise KeyError(f"unknown user_id: {user_id}")
+                member = db.execute(
+                    "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                    (league_id, user_id),
+                ).fetchone()
+                if member is None:
+                    return None
+                viewer_today_date = _today_for_tz(str(user["timezone"]), today)
+                viewer_today = viewer_today_date.isoformat()
+                oldest = (viewer_today_date - timedelta(days=LEAGUE_CHALLENGE_ENDED_VISIBLE_DAYS)).isoformat()
+                rows = db.execute(
+                    """
+                    SELECT * FROM league_challenges
+                    WHERE league_id = ? AND cancelled_at IS NULL AND end_date >= ?
+                    ORDER BY start_date ASC, created_at ASC, rowid ASC
+                    """,
+                    (league_id, oldest),
+                ).fetchall()
+                challenges = [
+                    self._challenge_view(db, r, user_id, str(member["role"]), viewer_today, today)
+                    for r in rows
+                ]
+                return {"challenges": challenges, "maxActive": LEAGUE_CHALLENGE_MAX_ACTIVE}
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    def create_league_challenge(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        kind: str,
+        duration_days: int,
+        target: int,
+        start_date: date | None = None,
+        start_offset: str = "today",
+        now: int | None = None,
+        today: date | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """The creator joins automatically (creating one is consenting to show the progress)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            member = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            if member is None:
+                return "not_found", None
+            if kind not in LEAGUE_CHALLENGE_KINDS:
+                return "invalid_kind", None
+            if duration_days not in LEAGUE_CHALLENGE_DURATIONS:
+                return "invalid_duration", None
+            if not 1 <= target <= duration_days:
+                return "invalid_target", None
+            today_date = _today_for_tz(str(user["timezone"]), today)
+            if start_date is None:
+                start_date = today_date + timedelta(days=1 if start_offset == "tomorrow" else 0)
+            if start_date not in (today_date, today_date + timedelta(days=1)):
+                return "invalid_start", None
+            if kind == "water_days" and not self._has_water_goal(db, user_id, today_date.isoformat()):
+                return "water_goal_required", None
+            active = db.execute(
+                """
+                SELECT COUNT(*) FROM league_challenges
+                WHERE league_id = ? AND cancelled_at IS NULL AND end_date >= ?
+                """,
+                (league_id, today_date.isoformat()),
+            ).fetchone()[0]
+            if active >= LEAGUE_CHALLENGE_MAX_ACTIVE:
+                return "challenge_limit", None
+            end_date = start_date + timedelta(days=duration_days - 1)
+            cid = uuid.uuid4().hex
+            db.execute(
+                """
+                INSERT INTO league_challenges
+                    (id, league_id, created_by, kind, target, duration_days, start_date, end_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    league_id,
+                    user_id,
+                    kind,
+                    target,
+                    duration_days,
+                    start_date.isoformat(),
+                    end_date.isoformat(),
+                    ts,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO league_challenge_participants (challenge_id, user_id, joined_at)
+                VALUES (?, ?, ?)
+                """,
+                (cid, user_id, ts),
+            )
+            row = db.execute("SELECT * FROM league_challenges WHERE id = ?", (cid,)).fetchone()
+            return "created", self._challenge_view(
+                db, row, user_id, str(member["role"]), today_date.isoformat(), today
+            )
+
+    def set_league_challenge_participation(
+        self,
+        user_id: str,
+        league_id: str,
+        challenge_id: str,
+        *,
+        join: bool,
+        now: int | None = None,
+        today: date | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            member = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT * FROM league_challenges WHERE id = ? AND league_id = ?",
+                (challenge_id, league_id),
+            ).fetchone()
+            if member is None or challenge is None or challenge["cancelled_at"] is not None:
+                return "not_found", None
+            today_date = _today_for_tz(str(user["timezone"]), today)
+            today_str = today_date.isoformat()
+            if join:
+                if str(challenge["end_date"]) < today_str:
+                    return "challenge_closed", None
+                if challenge["kind"] == "water_days" and not self._has_water_goal(db, user_id, today_str):
+                    return "water_goal_required", None
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO league_challenge_participants (challenge_id, user_id, joined_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (challenge_id, user_id, ts),
+                )
+            else:
+                db.execute(
+                    "DELETE FROM league_challenge_participants WHERE challenge_id = ? AND user_id = ?",
+                    (challenge_id, user_id),
+                )
+            return ("joined" if join else "left"), self._challenge_view(
+                db, challenge, user_id, str(member["role"]), today_str, today
+            )
+
+    def cancel_league_challenge(
+        self,
+        user_id: str,
+        league_id: str,
+        challenge_id: str,
+        *,
+        now: int | None = None,
+    ) -> str:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            member = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT created_by, cancelled_at FROM league_challenges WHERE id = ? AND league_id = ?",
+                (challenge_id, league_id),
+            ).fetchone()
+            if member is None or challenge is None:
+                return "not_found"
+            if str(challenge["created_by"]) != user_id and str(member["role"]) != "owner":
+                return "forbidden"
+            if challenge["cancelled_at"] is None:
+                db.execute("UPDATE league_challenges SET cancelled_at = ? WHERE id = ?", (ts, challenge_id))
+            return "cancelled"
 
     # ---- Plan links (spec bloco 3, section 5) --------------------------------------------------
 

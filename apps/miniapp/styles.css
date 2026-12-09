@@ -3347,6 +3347,170 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   border-bottom: 1px solid var(--line);
 }
 
+/* League challenges (PR 3C-3): flat hairline cards, neutral thin bar, Ember accent only when done */
+.lc-block {
+  margin: 20px 0 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.lc-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+.lc-card {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.lc-card.is-ended { opacity: 0.72; }
+.lc-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.lc-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.lc-status {
+  font-size: 12.5px;
+  color: var(--hint);
+  white-space: nowrap;
+}
+.lc-card-meta,
+.lc-hint,
+.lc-empty,
+.lc-privacy,
+.lc-step-label {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  color: var(--hint);
+}
+.lc-step-label {
+  margin-top: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.lc-people {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.lc-person-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--text);
+}
+.lc-person-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--hint);
+}
+.lc-person.is-done .lc-person-count {
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.lc-bar {
+  display: block;
+  height: 4px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: var(--bar-track);
+  overflow: hidden;
+}
+.lc-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--bar-2);
+}
+.lc-bar.is-done .lc-bar-fill { background: var(--accent); }
+.lc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.lc-confirm { margin-top: 10px; }
+.lc-confirm-text {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text);
+}
+.lc-creator {
+  margin-top: 14px;
+  padding: 4px 0 0;
+}
+.lc-step-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.lc-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.lc-choice {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.lc-choice[aria-pressed="true"] {
+  border-color: var(--text);
+  font-weight: 700;
+}
+.lc-choice:disabled { opacity: 0.5; cursor: default; }
+.lc-target {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.lc-target-days { font-weight: 700; }
+.lc-target-rate {
+  font-size: 12.5px;
+  color: var(--hint);
+}
+.lc-start { margin-top: 8px; }
+.lc-notice {
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  color: var(--mint);
+  font-weight: 600;
+}
+.lc-error {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--alert-soft);
+  color: var(--alert);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.lc-new { margin-top: 12px; }
+.lc-choice:focus-visible,
+.lc-new:focus-visible,
+.lc-join:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* 1-Tap Plan Templates Panel */
 .p6-tpl-panel {
   margin-bottom: 16px;

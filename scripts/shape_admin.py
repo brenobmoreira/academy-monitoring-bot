@@ -15,6 +15,7 @@ _AGENT_SRC = _REPO_ROOT / "services" / "agent" / "src"
 if str(_AGENT_SRC) not in sys.path:
     sys.path.insert(0, str(_AGENT_SRC))
 
+from agent import progress_photos  # noqa: E402
 from agent.storage.sqlite_store import SqliteShapeStore  # noqa: E402
 
 _ADMIN_FALLBACK_PEPPER = "shape-admin-cli-non-session-pepper"
@@ -201,6 +202,49 @@ def cmd_revoke_invite(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_purge_photos(args: argparse.Namespace) -> int:
+    """Delete a user's progress photos for good: files on disk and rows. Reactivating the account
+    does not bring them back; backups keep them until their snapshots rotate out."""
+    if not args.confirm:
+        print(json.dumps({"error": "purge-photos is irreversible: pass --confirm"}), file=sys.stderr)
+        return 1
+    raw = args.photos_dir or os.getenv("SHAPE_PHOTOS_DIR", "").strip()
+    if not raw:
+        print(json.dumps({"error": "pass --photos-dir or set SHAPE_PHOTOS_DIR"}), file=sys.stderr)
+        return 1
+    store = _open_store(args.db, args.pepper_env)
+    user = store.get_user_by_slug(args.slug)
+    if user is None:
+        print(json.dumps({"error": f"user not found: {args.slug}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    try:
+        storage = progress_photos.PhotoStorage.open(str(raw), create=False)
+    except progress_photos.PhotoDirError as exc:
+        print(json.dumps({"error": f"photos directory refused: {exc}"}), file=sys.stderr)
+        return 1
+    with store.connect() as db:
+        rows = db.execute("SELECT COUNT(*) FROM progress_photos WHERE user_id = ?", (user.id,)).fetchone()[0]
+    if rows and not storage.user_dir(user.id).is_dir():  # the wrong directory would leave the files behind
+        print(
+            json.dumps({"error": "the user has photos but no folder in --photos-dir: check the path"}),
+            file=sys.stderr,
+        )
+        return 1
+    purge = progress_photos.delete_all_photos(store, storage, user.id)
+    print(
+        json.dumps(
+            {
+                "action": "purge-photos",
+                "slug": user.slug,
+                "photos": purge.photos,
+                "files": purge.files,
+                "failed": purge.failed,
+            }
+        )
+    )
+    return 1 if purge.failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="Path to SQLite database file")
@@ -267,6 +311,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_revoke_inv = sub.add_parser("revoke-invite", parents=[common], help="Revoke a closed-beta invite")
     p_revoke_inv.add_argument("--id", required=True, help="Invite UUID to revoke")
     p_revoke_inv.set_defaults(func=cmd_revoke_invite)
+
+    p_purge = sub.add_parser(
+        "purge-photos", parents=[common], help="Delete all progress photos of a user (files and rows)"
+    )
+    p_purge.add_argument("--slug", required=True, help="Target user slug")
+    p_purge.add_argument(
+        "--photos-dir", type=Path, default=None, help="Photos directory (default: SHAPE_PHOTOS_DIR)"
+    )
+    p_purge.add_argument("--confirm", action="store_true", help="Required: the deletion is irreversible")
+    p_purge.set_defaults(func=cmd_purge_photos)
 
     return parser
 

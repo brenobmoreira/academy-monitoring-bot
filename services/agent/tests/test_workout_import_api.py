@@ -144,7 +144,7 @@ def test_v7_to_v8_keeps_history_and_is_idempotent(tmp_path: Path, half_applied: 
 
     for _ in range(2):
         store = SqliteShapeStore(path, PEPPER)
-        assert _rows(store, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(8,)]
+        assert _rows(store, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(9,)]
         assert _rows(store, "SELECT source, import_id FROM workout_logs") == [("app", None)]
         assert _rows(store, "SELECT sets_json FROM workout_exercises") == [("[]",)]
         assert _rows(store, "SELECT COUNT(*) FROM import_jobs") == [(0,)]

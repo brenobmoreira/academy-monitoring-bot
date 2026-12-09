@@ -35,7 +35,7 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 IMPORT_JOB_SECONDS = 24 * 60 * 60  # how long a preview waits for its commit
 IMPORT_BATCH_WORKOUTS = 200  # workouts per write transaction
 IMPORT_LIST_LIMIT = 20
@@ -1343,6 +1343,29 @@ class SqliteShapeStore:
                 )
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_import_jobs_user ON import_jobs(user_id, created_at DESC)"
+                )
+            if version < 9:
+                # Progress photos: metadata only, the files live in SHAPE_PHOTOS_DIR. `bytes` and
+                # `sha256` describe the stored (sanitized) file.
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS progress_photos (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        angle TEXT NOT NULL CHECK (angle IN ('frente','lado','costas')),
+                        taken_date TEXT NOT NULL,
+                        mime TEXT NOT NULL CHECK (mime IN ('image/jpeg','image/webp')),
+                        bytes INTEGER NOT NULL,
+                        width INTEGER NOT NULL,
+                        height INTEGER NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_progress_photos_user_date "
+                    "ON progress_photos(user_id, taken_date DESC, created_at DESC)"
                 )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -5905,6 +5928,16 @@ class SqliteShapeStore:
                     (user_id,),
                 ).fetchall()
             ]
+            progress_photos = [  # metadata only: the files are never part of the export
+                dict(r)
+                for r in db.execute(
+                    """
+                    SELECT id, angle, taken_date, mime, bytes, width, height, created_at
+                    FROM progress_photos WHERE user_id = ? ORDER BY taken_date ASC, created_at ASC, id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
 
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -5929,6 +5962,7 @@ class SqliteShapeStore:
                 "meals": meals,
                 "water_logs": water,
                 "body_checkins": checkins,
+                "progress_photos": progress_photos,
             }
 
     # ---- Personal Access Tokens (Phase 6 · MCP Connect AI) -------------------------------------

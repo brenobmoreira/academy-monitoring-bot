@@ -58,6 +58,7 @@ jobs:
             apps/miniapp/src/phase5-ui.js \
             apps/miniapp/src/phase6-ui.js \
             apps/miniapp/src/photo-meal.js \
+            apps/miniapp/src/progress-photos.js \
             apps/miniapp/src/share-card.js \
             apps/miniapp/src/stroll.js \
             apps/miniapp/src/voice.js \

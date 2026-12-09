@@ -158,6 +158,7 @@
   var Body = window.ShapeBody || null; // the muscle map (src/body.js); the page works without it
   var Stroll = window.ShapeStroll || null; // Ember's stroll between exercises (src/stroll.js); optional
   var ShareCard = window.ShapeShareCard || null; // Shareable Ember PNG cards (src/share-card.js); optional
+  var ProgressPhotos = window.ShapeProgressPhotos || null; // Private photos (src/progress-photos.js); PWA only
   if (Avatar) Avatar.mount(els.shape, els.say);
   if (MM && typeof MM.attachLife === 'function') {
     try { MM.attachLife(els.shape); } catch (e) { /* ignore */ }
@@ -6292,6 +6293,7 @@
     if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
       phase6.clearAiConnectSecret();
     }
+    leaveProgressPhotos();
     S.screen = 'onboarding';
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
@@ -6321,6 +6323,7 @@
     profileErrors = {};
     profileNotice = '';
     ensureProfileDraftFor('profile');
+    leaveProgressPhotos();
     S.screen = 'profile';
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
@@ -7760,6 +7763,7 @@
 
   function standalonePanel(title, message, control) {
     cleanupAuthV4();
+    leaveProgressPhotos();
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.dock.hidden = true;
@@ -7808,6 +7812,7 @@
     cancelReview();
     if (standalone) resetStandaloneVoiceState(false);
     if (S.sheetOpen) closeSheet();
+    if (screenName !== 'progress') leaveProgressPhotos();
     S.screen = screenName;
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
@@ -8561,6 +8566,7 @@
     if (phase6) phase6.resetState();
     if (importUI) importUI.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+    if (ProgressPhotos) ProgressPhotos.reset();
     exerciseLib = { owner: '', list: null, pending: null };
     detachSheetDrag();
     motion('clearToasts');
@@ -9355,6 +9361,7 @@
       if (phase6) phase6.resetState();
       if (importUI) importUI.resetState();
       if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+      if (ProgressPhotos) ProgressPhotos.reset();
       motion('clearToasts');
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
@@ -9902,7 +9909,12 @@
 
   /* render / init ---------------------------------------------------------------------------- */
 
+  function leaveProgressPhotos() {
+    if (ProgressPhotos) ProgressPhotos.leave();
+  }
+
   function render() {
+    leaveProgressPhotos();
     clearRestAlert();
     strollStop(true);
     cancelReview(); // navigation (tab, date, restore) drops a review being prepared

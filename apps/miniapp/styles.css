@@ -5195,3 +5195,102 @@ body.is-auth-v4 #view {
   font-size: 11px;
   font-weight: 650;
 }
+
+/* Progress photos: private gallery and before/after comparator (90/8/2: neutral grid) ----- */
+
+.pp-card .chip-wrap { margin: 0 0 8px; }
+.pp-add-area { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.pp-add-area .btn-primary { margin-top: 0; }
+.pp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+}
+.pp-btn:disabled { opacity: 0.4; }
+.pp-consent, .pp-draft { display: flex; flex-direction: column; gap: 8px; }
+.pp-consent-text { margin: 0; font-size: 14px; line-height: 1.45; }
+.pp-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; font-weight: 650; color: var(--hint); }
+.pp-field .text-input { min-height: 44px; width: 100%; color: var(--text); }
+.pp-preview, .pp-detail-frame {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--fill);
+}
+.pp-preview { max-height: 320px; }
+.pp-preview .pp-img { max-width: 100%; max-height: 320px; }
+.pp-detail-frame { flex: 0 0 auto; min-height: 220px; margin: 8px 0; }
+.pp-detail-frame .pp-img { max-width: 100%; max-height: 48vh; }
+.pp-month-title { margin: 12px 0 6px; font-size: 13px; font-weight: 700; color: var(--hint); }
+.pp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pp-tile { display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 44px; text-align: left; }
+.pp-thumb, .pp-compare-frame {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+}
+.pp-thumb .pp-img, .pp-compare-frame .pp-img, .pp-layer .pp-img { width: 100%; height: 100%; object-fit: cover; }
+.pp-frame-state { font-size: 12px; color: var(--hint); text-align: center; padding: 4px; }
+.pp-tile-label { font-size: 12px; font-weight: 650; }
+.pp-tile-weight { font-size: 12px; color: var(--hint); font-variant-numeric: tabular-nums; }
+/* Long press reveals a photo: keep the browser's image menu and text selection out of the way. */
+.pp-tile, .pp-preview, .pp-detail-frame, .pp-slide, .pp-compare-frame {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pp-img { -webkit-user-drag: none; pointer-events: none; }
+/* No transition on purpose: hiding must be instant (app switcher thumbnail). */
+.is-concealed .pp-sensitive { filter: blur(28px); }
+.is-concealed .pp-sensitive.is-revealed, .is-concealed .is-revealed .pp-sensitive { filter: none; }
+.pp-compare-open { width: 100%; margin-top: 12px; }
+.pp-pref { display: flex; align-items: center; gap: 10px; min-height: 44px; margin-top: 8px; font-size: 13.5px; color: var(--hint); }
+.pp-pref input { width: 20px; height: 20px; accent-color: var(--text); }
+.pp-sheet { gap: 8px; overflow-y: auto; }
+.pp-sheet > * { flex-shrink: 0; }
+.pp-sheet .pp-veil-btn { align-self: flex-end; }
+.pp-sheet p { margin: 0; }
+.pp-actions { display: flex; flex-direction: column; gap: 8px; }
+.pp-pickers, .pp-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.pp-figure { margin: 0; min-width: 0; }
+.pp-slide-wrap { width: 100%; max-width: 320px; margin: 0 auto; }
+.pp-slide {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--fill);
+  touch-action: pan-y;
+  cursor: ew-resize;
+}
+.pp-layer { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.pp-layer-top { background: var(--bg); }
+.pp-divider { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4); }
+.pp-range { width: 100%; height: 44px; accent-color: var(--text); }
+.pp-legend { display: flex; flex-direction: column; gap: 2px; font-size: 13.5px; color: var(--text); font-variant-numeric: tabular-nums; }

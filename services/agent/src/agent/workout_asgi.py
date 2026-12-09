@@ -14,7 +14,7 @@ import secrets
 import sqlite3
 import time
 import unicodedata
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -33,7 +33,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from agent import progression
+from agent import progress_photos, progression
 from agent.budget import MemoryBudget
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
@@ -57,6 +57,7 @@ from agent.photo_meal import (
     sniff_image,
 )
 from agent.photo_meal import build_messages as build_photo_messages
+from agent.progress_photos import PhotoStorage, ProgressPhotoError
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
 from agent.storage.auth import hash_ip
@@ -1024,6 +1025,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "photoMeal": is_sqlite and _photo_services(request).analyzer is not None,
                 "progression": is_sqlite,
                 "workoutImport": is_sqlite,
+                "progressPhotos": is_sqlite and _photo_storage(request) is not None,
             },
         }
     )
@@ -3567,6 +3569,180 @@ async def import_delete(request: Request) -> JSONResponse:
     return _json({"importId": import_id, "removed": removed})
 
 
+# Progress photos: /api/progress/photos* (sqlite backend, web session only; no MCP tool). Logs carry
+# the operation, status, closed code, size and duration: never bytes, dates, angles or photo ids.
+
+PROGRESS_PHOTO_BODY_READ_TIMEOUT_S = 15.0
+_PROGRESS_PHOTO_DATE_YEARS = 5
+
+PhotoHandler = Callable[
+    [Request, SqliteShapeStore, SessionUser, PhotoStorage], Awaitable[tuple[Response, int]]
+]
+PhotoEndpoint = Callable[[Request], Awaitable[Response]]
+
+
+def _photo_storage(request: Request) -> PhotoStorage | None:
+    return getattr(request.app.state, "progress_photos", None)
+
+
+def _progress_photo_route(
+    operation: str, *, mutation: bool = False
+) -> Callable[[PhotoHandler], PhotoEndpoint]:
+    """Backend (501) -> configured (503) -> PAT (403) -> Origin (403) -> session (401) ->
+    account (409), then the handler, and one log line whatever happened."""
+
+    def decorate(handler: PhotoHandler) -> PhotoEndpoint:
+        async def endpoint(request: Request) -> Response:
+            started = time.perf_counter()
+            size = 0
+            code = "ok"
+            try:
+                if not _is_sqlite(request):
+                    code = "sqlite_only"
+                    response: Response = _unsupported_sqlite_only()
+                else:
+                    storage = _photo_storage(request)
+                    if storage is None:
+                        raise RequestError(503, "disabled")
+                    if _has_pat_authorization(request):
+                        raise RequestError(403, "pat_forbidden")
+                    if mutation:
+                        _mutation(request, request.app.state.config)
+                    store, user = await _authorize_sqlite(request, check_account=True)
+                    response, size = await handler(request, store, user, storage)
+            except (RequestError, ProgressPhotoError) as exc:
+                code = exc.code
+                response = _reject(exc.status_code, code)
+                if code == "rate_limited":
+                    response.headers["Retry-After"] = str(progress_photos.UPLOAD_WINDOW)
+            except OSError as exc:  # describe() never reads the message, which carries the path
+                log.warning("progress photo storage failed: cause=%s", describe(exc))
+                code = "storage_unavailable"
+                response = _reject(503, code)
+            log.info(
+                "progress photo %s: status=%d code=%s bytes=%d latency_ms=%d",
+                operation,
+                response.status_code,
+                code,
+                size,
+                max(0, round((time.perf_counter() - started) * 1000)),
+            )
+            return response
+
+        return endpoint
+
+    return decorate
+
+
+def _photo_upload_query(request: Request, user: SessionUser) -> tuple[str, str, str]:
+    query = request.query_params
+    if sorted(key for key, _ in query.multi_items()) != ["angle", "date", "id"]:
+        raise ProgressPhotoError(422, "invalid_query")
+    photo_id, angle, raw_date = query["id"], query["angle"], query["date"]
+    if progress_photos.ID_RE.fullmatch(photo_id) is None or angle not in progress_photos.ANGLES:
+        raise ProgressPhotoError(422, "invalid_query")
+    today = datetime.now(_user_timezone(user, request.app.state.config.timezone)).date()
+    try:
+        taken = date.fromisoformat(raw_date)
+    except ValueError:
+        raise ProgressPhotoError(422, "invalid_date") from None
+    year = today.year - _PROGRESS_PHOTO_DATE_YEARS
+    oldest = today.replace(year=year, day=28 if (today.month, today.day) == (2, 29) else today.day)
+    if taken.isoformat() != raw_date or not oldest <= taken <= today:
+        raise ProgressPhotoError(422, "invalid_date")
+    return photo_id, angle, raw_date
+
+
+def _photo_path_id(request: Request) -> str:
+    photo_id = request.path_params["photo_id"]
+    if progress_photos.ID_RE.fullmatch(photo_id) is None:
+        raise ProgressPhotoError(404, "not_found")
+    return photo_id
+
+
+@_progress_photo_route("upload", mutation=True)
+async def progress_photo_upload(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    # Query and headers before a single body byte.
+    photo_id, angle, taken_date = _photo_upload_query(request, user)
+    mime = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if mime not in progress_photos.EXTENSIONS:
+        raise ProgressPhotoError(415, "unsupported_format")
+    declared: int | None = None
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+            raise ProgressPhotoError(400, "bad_request")
+        declared = int(raw_length)
+        if declared > progress_photos.MAX_BYTES:
+            raise ProgressPhotoError(413, "too_large")
+    try:
+        data = await _read_audio(  # the shared bounded body reader
+            request,
+            max_bytes=progress_photos.MAX_BYTES,
+            declared=declared,
+            timeout_s=PROGRESS_PHOTO_BODY_READ_TIMEOUT_S,
+        )
+    except _VoiceError as exc:
+        raise ProgressPhotoError(_IMPORT_READ_ERRORS.get(exc.code, 400), exc.code) from None
+    photo = await run_in_threadpool(
+        progress_photos.save_photo,
+        store,
+        storage,
+        user.user_id,
+        photo_id=photo_id,
+        angle=angle,
+        taken_date=taken_date,
+        mime=mime,
+        data=data,
+    )
+    return _json({"status": "saved", "photo": photo}), len(data)
+
+
+@_progress_photo_route("list")
+async def progress_photo_list(
+    _request: Request, store: SqliteShapeStore, user: SessionUser, _storage: PhotoStorage
+) -> tuple[Response, int]:
+    return _json(await run_in_threadpool(progress_photos.list_photos, store, user.user_id)), 0
+
+
+@_progress_photo_route("get")
+async def progress_photo_get(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    data, mime = await run_in_threadpool(
+        progress_photos.read_photo, store, storage, user.user_id, _photo_path_id(request)
+    )
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline",
+    }
+    return Response(data, media_type=mime, headers=headers), len(data)
+
+
+@_progress_photo_route("delete", mutation=True)
+async def progress_photo_delete(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    photo_id = _photo_path_id(request)
+    await run_in_threadpool(progress_photos.delete_photo, store, storage, user.user_id, photo_id)
+    return _json({"deleted": True, "id": photo_id}), 0
+
+
+@_progress_photo_route("delete_all", mutation=True)
+async def progress_photo_delete_all(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    if await _body(request) != {"confirm": "APAGAR"}:
+        raise ProgressPhotoError(422, "confirm_required")
+    purge = await run_in_threadpool(progress_photos.delete_all_photos, store, storage, user.user_id)
+    if purge.failed:
+        raise ProgressPhotoError(503, "storage_unavailable")
+    return _json({"deleted": purge.photos}), 0
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -3582,7 +3758,8 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-    if request.url.path.startswith(("/api/voice/", "/api/meals/photo-draft", "/api/import/")):
+    no_store = ("/api/voice/", "/api/meals/photo-draft", "/api/import/", "/api/progress/photos")
+    if request.url.path.startswith(no_store):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -3604,8 +3781,10 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
     app.state.photo = build_photo_services(
         config.photo, backend=config.backend, completion=overrides.get("photo_completion")
     )
+    app.state.progress_photos = None
     if config.backend == "sqlite":
         app.state.store = await run_in_threadpool(SqliteShapeStore, config.db, config.session_pepper)
+        app.state.progress_photos = await run_in_threadpool(progress_photos.start, app.state.store)
         app.state.journal = None
         app.state.sheet = None
         yield
@@ -3642,6 +3821,11 @@ def _routes() -> list[Route]:
         Route("/api/exercises", create_exercise, methods=["POST"]),
         Route("/api/exercises/catalog", exercise_catalog, methods=["GET"]),
         Route("/api/progress", get_progress, methods=["GET"]),
+        Route("/api/progress/photos", progress_photo_list, methods=["GET"]),
+        Route("/api/progress/photos", progress_photo_upload, methods=["POST"]),
+        Route("/api/progress/photos", progress_photo_delete_all, methods=["DELETE"]),
+        Route("/api/progress/photos/{photo_id}", progress_photo_get, methods=["GET"]),
+        Route("/api/progress/photos/{photo_id}", progress_photo_delete, methods=["DELETE"]),
         Route("/api/checkins", post_checkin, methods=["POST"]),
         Route("/api/foods/custom", get_custom_foods, methods=["GET"]),
         Route("/api/foods/custom", post_custom_food, methods=["POST"]),

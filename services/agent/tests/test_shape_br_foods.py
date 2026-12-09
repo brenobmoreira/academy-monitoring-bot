@@ -165,7 +165,7 @@ def test_migration_from_v5_keeps_meals_and_totals(tmp_path: Path) -> None:
 
     migrated = SqliteShapeStore(path, PEPPER)
     with migrated.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
         rows = db.execute(
             "SELECT id, user_id, submission_id, meal_date, meal_name, items_json, kcal, protein_g, carbs_g, "
             "fat_g, created_at, fiber_g, source FROM meal_logs ORDER BY id"

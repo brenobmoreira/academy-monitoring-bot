@@ -101,9 +101,12 @@
   }
 
   // Patterns blocking body weight, measurements, body fat %, calories, macros, or absolute loads
-  var PRIVATE_UNIT_RE = /\d+(?:[.,]\d+)?\s*(?:%|kg|kgs|quilos?|lb|lbs|libras?|cm|mm|kcal|cal|calorias?|gr?|gramas?|mg|ml)(?=$|[^a-z])|\d+(?:[.,]\d+)?\s*%/i;
-  var PRIVATE_KEYWORD_RE = /(?:^|[^a-z])(?:bf|body\s*fat|gordura|imc|bmi|peso|massa\s*(?:magra|gorda|corporal|muscular)|cintura|quadril|abdom(?:en|inal)?|torax|kcal|calorias?|proteinas?|carbos?|carboidratos?|macros?|fibras?|kgs?|quilos?|lbs?|libras?|gramas?)(?=$|[^a-z])/i;
+  var PRIVATE_UNIT_RE = /\d+(?:[.,]\d+)?\s*(?:%|kg|kgs|quilos?|kilos?|lb|lbs|libras?|cm|mm|kcal|cal|calorias?|gr?|gramas?|mg|ml)(?=$|[^a-z])|\d+(?:[.,]\d+)?\s*%/i;
+  var PRIVATE_KEYWORD_RE = /(?:^|[^a-z])(?:bf|body\s*fat|gordura|imc|bmi|peso|massa\s*(?:magra|gorda|corporal|muscular)|cintura|quadril|abdom(?:en|inal)?|torax|kcal|calorias?|proteinas?|carbos?|carboidratos?|macros?|fibras?|kgs?|quilos?|kilos?|lbs?|libras?|gramas?)(?=$|[^a-z])/i;
   var LARGE_NUMBER_RE = /(?:^|[^a-z0-9])\d{2,}(?:[.,]\d+)?(?=$|[^a-z0-9])/i;
+  // "80x5", "80k", "5x80": sets/load shorthands glued to letters, missed by the pattern above
+  var LOAD_SHORTHAND_RE = /\d{2,}(?:[.,]\d+)?\s*[xk](?![a-z])|\d\s*x\s*\d{2,}/i;
+  var PR_TITLE_PREFIX = 'Novo recorde · ';
 
   function cleanStr(raw, maxLen) {
     var s = String(raw === null || raw === undefined ? '' : raw).replace(/\s+/g, ' ').trim();
@@ -119,8 +122,15 @@
     if (!folded) return false;
     if (PRIVATE_UNIT_RE.test(folded)) return true;
     if (PRIVATE_KEYWORD_RE.test(folded)) return true;
-    if (opts && opts.blockLargeNumbers && LARGE_NUMBER_RE.test(folded)) return true;
+    if (opts && opts.blockLargeNumbers && (LARGE_NUMBER_RE.test(folded) || LOAD_SHORTHAND_RE.test(folded))) return true;
     return false;
+  }
+
+  // Exercise names: "45°" is an angle, and "Peso Morto" is a lift ("peso" only leaks next to a number)
+  function isSafeExerciseName(name) {
+    var s = foldAscii(name).replace(/(^|\D)(30|45|90)\s*°/g, '$1');
+    if (!/\d/.test(s)) s = s.replace(/(^|[^a-z])peso(?=$|[^a-z])/gi, '$1');
+    return !hasPrivateMetricText(s, { blockLargeNumbers: true });
   }
 
   function sanitizeSafeText(raw, fallback, maxLen, opts) {
@@ -247,9 +257,7 @@
     var prExercise = cleanStr(src.prExercise, 44);
     var prCount = safeInt(src.prCount, 0);
     if (prExercise) {
-      // "45°" is a bench / leg press angle, not a load
-      var unsafeName = hasPrivateMetricText(prExercise.replace(/(^|\D)(30|45|90)\s*°/g, '$1'), { blockLargeNumbers: true });
-      title = unsafeName ? 'Novo recorde.' : ('Novo recorde · ' + prExercise);
+      title = isSafeExerciseName(prExercise) ? PR_TITLE_PREFIX + prExercise : 'Novo recorde.';
       prCount = Math.max(1, prCount);
     }
     var streakDays = safeInt(src.streakDays, 0);
@@ -468,7 +476,10 @@
     if (raw.exportable === false) {
       return { ok: false, reason: 'incomplete_model' };
     }
-    var title = sanitizeSafeText(raw.title, '', 64);
+    var rawTitle = cleanStr(raw.title, 64);
+    var title = rawTitle.indexOf(PR_TITLE_PREFIX) === 0
+      ? (isSafeExerciseName(rawTitle.slice(PR_TITLE_PREFIX.length)) ? rawTitle : '')
+      : sanitizeSafeText(rawTitle, '', 64);
     if (!title) {
       return { ok: false, reason: 'missing_title' };
     }
@@ -1131,12 +1142,14 @@
     blob: null,
     blobPromise: null,
     blobSeq: 0,
+    encodeFailed: false,
   };
 
   function dropPreparedBlob() {
     modalState.blobSeq++;
     modalState.blob = null;
     modalState.blobPromise = null;
+    modalState.encodeFailed = false;
   }
 
   function releasePhoto() {
@@ -1413,6 +1426,9 @@
       value: '50',
       oninput: function () { onSlider(); },
       onchange: function () { prepareExport(); },
+      onpointerup: function () { prepareIfStale(); },
+      onpointercancel: function () { prepareIfStale(); },
+      onblur: function () { prepareIfStale(); },
     });
     var frameRow = el(doc, 'label', { id: 'sc-photo-frame', class: 'sc-photo-frame' },
       el(doc, 'span', { 'aria-hidden': 'true', text: 'Enquadrar' }), slider);
@@ -1431,7 +1447,9 @@
     }
 
     function syncButtons() {
-      var off = !modalState.canRender || modalState.busy || modalState.loadingPhoto;
+      // Not tappable until the blob exists, so the share sheet opens inside the tap
+      var off = !modalState.canRender || modalState.busy || modalState.loadingPhoto
+        || (!modalState.blob && !modalState.encodeFailed);
       primaryBtn.disabled = off;
       if (downloadBtn) downloadBtn.disabled = off;
     }
@@ -1439,17 +1457,30 @@
     // Encode ahead of the tap: iOS Safari only opens the share sheet inside the user gesture
     function prepareExport() {
       dropPreparedBlob();
+      syncButtons();
       if (!modalState.canRender) return null;
       var seq = modalState.blobSeq;
       var kind = exportKind();
       var job = canvasToBlob(canvas, kind.type, kind.quality);
       modalState.blobPromise = job;
       job.then(function (blob) {
-        if (modalState.blobSeq === seq) modalState.blob = blob;
+        if (modalState.blobSeq !== seq) return;
+        modalState.blob = blob;
+        syncButtons();
+        if (focusWhenReady && doc.activeElement === closeTopBtn) primaryBtn.focus();
+        focusWhenReady = false;
       }, function () {
-        if (modalState.blobSeq === seq) modalState.blobPromise = null;
+        if (modalState.blobSeq !== seq) return;
+        modalState.blobPromise = null;
+        modalState.encodeFailed = true;
+        syncButtons();
       });
       return job;
+    }
+
+    // A slider can end without "change" (value dragged back to where it started)
+    function prepareIfStale() {
+      if (modalState.photo && !modalState.blob && !modalState.blobPromise) prepareExport();
     }
 
     function photoRect() {
@@ -1505,9 +1536,12 @@
       canvas.hidden = !modalState.canRender;
       fallbackMsg.hidden = modalState.canRender;
       syncPhotoControls();
-      syncButtons();
-      if (keepBlobStale) dropPreparedBlob();
-      else prepareExport();
+      if (keepBlobStale) {
+        dropPreparedBlob();
+        syncButtons();
+      } else {
+        prepareExport();
+      }
     }
 
     function pickPhoto() {
@@ -1558,6 +1592,7 @@
     }
 
     var drag = null;
+    var focusWhenReady = false;
     canvas.addEventListener('pointerdown', function (ev) {
       if (!modalState.photo || (ev.button !== undefined && ev.button > 0)) return;
       drag = {
@@ -1745,6 +1780,7 @@
     }
 
     var initialFocus = !primaryBtn.disabled ? primaryBtn : closeTopBtn;
+    focusWhenReady = primaryBtn.disabled && !!modalState.blobPromise;
     if (initialFocus && typeof initialFocus.focus === 'function') {
       try { initialFocus.focus({ preventScroll: true }); } catch (e) { try { initialFocus.focus(); } catch (_) { /* ignore */ } }
     }

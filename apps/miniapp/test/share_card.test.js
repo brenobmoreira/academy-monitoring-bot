@@ -763,6 +763,7 @@ test('Integration: Workout review & saved result share card, toggle format/theme
   assert.ok(lastBgFill.some((o) => o.fillStyle === '#F6F3EE'), 'expected Stone Claro background');
 
   // Share PNG -> Web Share + Shaping celebrates
+  await flush(4); // the button enables once the redrawn card is encoded
   env.doc.getElementById('sc-share-primary').click();
   await flush(10);
   assert.equal(env.sharedPayloads.length, 1);
@@ -1012,7 +1013,9 @@ test('Stale Web Share rejection after modal close or logout never triggers fallb
     exercisesCount: 4,
     handle: 'luan',
   });
+  await flush(20); // app boot closes any modal while it locks the session
   env.ctx.ShapeShareCard.openShareModal(model, { navigator: pendingNav });
+  await flush(4); // the share button enables once the image is encoded
   env.doc.getElementById('sc-share-primary').click();
   await flush(6);
   assert.equal(typeof rejectShare, 'function', 'expected pending navigator.share call');
@@ -1370,4 +1373,83 @@ test('Streak and league cards also accept a photo', async () => {
     ui.SC.reset();
     assert.equal(ui.bitmaps[0].closed, 1);
   }
+});
+
+test('PR exercise names: load shorthands are blocked, "Peso Morto" is a legitimate name', () => {
+  const build = (prExercise) => ShareCard.buildWorkoutCardModel({ validSets: 8, prExercise });
+  for (const bad of ['Supino 80x5', 'Supino 100kilos', 'Supino (80k)', 'Supino 80 K', 'Supino 5x80',
+    'Supino cem kilos', 'Peso Morto 140', 'Peso 8', 'Peso Morto 8 reps']) {
+    assert.equal(build(bad).title, 'Novo recorde.', bad);
+    const forged = Object.assign(build('Supino Reto'), { title: 'Novo recorde · ' + bad });
+    assert.equal(ShareCard.renderCardToCanvas(makeMockCanvas(), forged).ok, false, 'forged ' + bad);
+  }
+  for (const good of ['Peso Morto', 'Peso Morto Romeno', 'Leg Press 45°', 'Supino Reto']) {
+    const model = build(good);
+    assert.equal(model.title, 'Novo recorde · ' + good);
+    const canvas = makeMockCanvas();
+    assert.equal(ShareCard.renderCardToCanvas(canvas, model).ok, true, good);
+    assert.ok(canvas.texts.join(' ').includes(good.split(' ')[0]));
+  }
+  // The "peso" allowance is exercise-name only: other free text stays blocked
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 8, session: 'Meu peso' }).title, 'Treino feito.');
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 8, session: 'Supino 80x5' }).title, 'Treino feito.');
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 8, session: 'Treino 5x5' }).title, 'Treino 5x5 feito.');
+});
+
+test('Share buttons stay disabled until the image is encoded, and come back if encoding fails', async () => {
+  const ui = await bootPhotoModal({ webShare: true });
+  const { env, byId, canvas } = ui;
+  const primary = byId('sc-share-primary');
+  const download = byId('sc-download-btn');
+  await flush(6);
+  assert.equal(primary.disabled, false);
+
+  let finish;
+  canvas.toBlob = (cb) => { finish = cb; };
+  byId('sc-fmt-feed').click();
+  assert.equal(primary.disabled, true, 'disabled while encoding');
+  assert.equal(download.disabled, true);
+  primary.click();
+  assert.equal(env.sharedPayloads.length, 0);
+  finish(new Blob([new Uint8Array([1])], { type: 'image/png' }));
+  await flush(4);
+  assert.equal(primary.disabled, false);
+  primary.click();
+  assert.equal(env.sharedPayloads.length, 1, 'shares synchronously inside the tap');
+  await flush(6);
+
+  canvas.toBlob = (cb) => cb(null);
+  canvas.toDataURL = () => { throw new Error('tainted'); };
+  byId('sc-fmt-story').click();
+  await flush(6);
+  assert.equal(primary.disabled, false, 're-enabled after failure so the user can retry');
+  assert.equal(download.disabled, false);
+  primary.click();
+  await flush(6);
+  assert.equal(byId('sc-status').textContent, 'Não foi possível exportar o card agora.');
+  assert.equal(primary.disabled, false);
+});
+
+test('Slider without a "change" event still re-enables sharing on release', async () => {
+  const ui = await bootPhotoModal();
+  await ui.pick();
+  const slider = ui.byId('sc-photo-slider');
+  const primary = ui.byId('sc-share-primary');
+  for (const release of ['pointerup', 'blur']) {
+    slider.value = '70';
+    slider.dispatchEvent({ type: 'input' });
+    assert.equal(primary.disabled, true);
+    slider.dispatchEvent({ type: release });
+    await flush(4);
+    assert.equal(primary.disabled, false, release);
+  }
+});
+
+test('Initial focus reaches the share button once the image is ready', async () => {
+  const env = bootShareApp({ fetch: async () => jsonRes(404, {}) });
+  await flush(20);
+  const SC = env.ctx.ShapeShareCard;
+  SC.openShareModal(SC.buildWorkoutCardModel(PHOTO_MODEL_INPUT));
+  await flush(4);
+  assert.equal(env.doc.activeElement, env.doc.getElementById('sc-share-primary'));
 });

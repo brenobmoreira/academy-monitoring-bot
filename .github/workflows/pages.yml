@@ -51,6 +51,7 @@ jobs:
             apps/miniapp/src/avatar.js \
             apps/miniapp/src/body.js \
             apps/miniapp/src/core.js \
+            apps/miniapp/src/guides.js \
             apps/miniapp/src/motion.js \
             apps/miniapp/src/muscle-motion.js \
             apps/miniapp/src/phase5-ui.js \

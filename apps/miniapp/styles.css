@@ -5294,3 +5294,79 @@ body.is-auth-v4 #view {
 .pp-divider { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4); }
 .pp-range { width: 100%; height: 44px; accent-color: var(--text); }
 .pp-legend { display: flex; flex-direction: column; gap: 2px; font-size: 13.5px; color: var(--text); font-variant-numeric: tabular-nums; }
+/* Compartilhar / importar ficha por link (src/plan-share.js) */
+.plan-share-entry { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+.plan-share-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.plan-share-open { flex: 1 1 140px; min-height: 44px; }
+.plan-share-undo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+}
+.plan-share-undo-text { margin: 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.plan-share-screen { display: flex; flex-direction: column; gap: 12px; }
+.plan-share-lead, .plan-share-kept { margin: 0; font-size: 14px; line-height: 1.5; color: var(--hint); }
+.plan-share-kept { color: var(--text); font-weight: 600; }
+.plan-share-plan-name { margin: 0; font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
+.plan-share-subtitle { margin: 12px 0 4px; font-size: 15px; font-weight: 700; }
+.plan-share-preview { display: flex; flex-direction: column; gap: 10px; }
+.plan-share-sessions, .plan-share-exercises, .plan-share-list, .plan-share-warnings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.plan-share-session { padding: 10px 0; border-top: 1px solid var(--line); }
+.plan-share-session-name { margin: 0 0 4px; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.plan-share-exercise {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  padding: 4px 0;
+  font-size: 14px;
+}
+.plan-share-exercise.is-flagged { background: var(--fill); border-radius: var(--radius-sm); padding-inline: 6px; }
+.plan-share-ex-name { min-width: 0; overflow-wrap: anywhere; }
+.plan-share-ex-meta { color: var(--hint); font-size: 13px; }
+.plan-share-warnings { font-size: 13px; color: var(--hint); line-height: 1.4; }
+.plan-share-privacy {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  border: 1px solid var(--line);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.plan-share-privacy-title { margin: 0 0 6px; font-weight: 700; }
+.plan-share-mark { background: transparent; color: var(--text); text-decoration: underline wavy; font-weight: 650; }
+.plan-share-links { display: flex; flex-direction: column; gap: 4px; }
+.plan-share-link-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.plan-share-link-info { min-width: 0; font-size: 13px; color: var(--hint); overflow-wrap: anywhere; }
+.plan-share-created { display: flex; flex-direction: column; gap: 8px; }
+.plan-share-code { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: 0.08em; overflow-wrap: anywhere; }
+.plan-share-url {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.plan-share-url:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

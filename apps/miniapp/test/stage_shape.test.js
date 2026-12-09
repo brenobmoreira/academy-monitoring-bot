@@ -34,6 +34,8 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(await exists(join(dest, 'src/voice.js')), true, 'src/voice.js must be staged');
     assert.equal(await exists(join(dest, 'src/photo-meal.js')), true, 'src/photo-meal.js must be staged');
     assert.equal(await exists(join(dest, 'src/import.js')), true, 'src/import.js must be staged');
+    assert.equal(await exists(join(dest, 'src/plan-share.js')), true, 'src/plan-share.js must be staged');
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/plan-share.js'));
     assert.ok(html.indexOf('src/app.js') > html.indexOf('src/import.js'));
 
     for (const required of [
@@ -62,6 +64,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
     assert.match(sw, /src\/progress-photos\.js/);
     assert.match(sw, /src\/guides\.js/);
+    assert.match(sw, /src\/plan-share\.js/);
     assert.match(sw, /src\/stroll\.js/);
     assert.match(sw, /src\/voice\.js/);
     assert.match(sw, /assets\/plus-jakarta-sans-latin\.woff2/);

@@ -1168,12 +1168,12 @@ def test_v8_to_v9_keeps_the_data_and_is_idempotent(tmp_path: Path, half_applied:
             "VALUES (?, '2026-01-01', 80, 1)",
             (user_id,),
         )
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION >= 9
     _downgrade_to_v8(path, keep_table=half_applied)
     for _ in range(2):
         store = SqliteShapeStore(path, PEPPER)
         with store.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             cols = {r["name"]: r for r in db.execute("PRAGMA table_info(progress_photos)").fetchall()}
             assert list(cols) == [
                 "id",

@@ -213,7 +213,7 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues') ? 'base'
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues' || ctx.screen === 'import') ? 'base'
       : Avatar.formFor ? Avatar.formFor(ctx)
         : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
           : ctx.resting ? 'descanso'
@@ -927,7 +927,7 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
-    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues') {
+    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' || S.screen === 'import') {
       syncForm();
       return;
     }
@@ -3655,7 +3655,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (importUI && importUI.isBusy()) || (lastSaved && lastSaved.status === 'undoing'));
   }
   function isPhase6Busy() {
     return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
@@ -3696,7 +3696,8 @@
 
   function showForm() {
     var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
-      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues';
+      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' ||
+      S.screen === 'import';
     if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
       phase6.clearAiConnectSecret();
     }
@@ -6813,6 +6814,8 @@
       ? phase6.renderAiConnectSection()
       : null;
 
+    var importSection = importUI ? importUI.renderEntry() : null;
+
     els.view.replaceChildren(
       h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
         head,
@@ -6825,6 +6828,7 @@
         routineSection,
         goalsSection,
         footerActions.length ? h('div', { class: 'standalone-actions' }, footerActions) : null,
+        importSection,
         securitySection,
         aiConnectSection));
   }
@@ -7317,6 +7321,13 @@
     return owner + '\0' + C.fold(name);
   }
 
+  /** The import screens disable their actions while offline. */
+  function refreshImportScreens() {
+    if (!importUI || !hasFeature('workoutImport')) return;
+    if (S.screen === 'import') importUI.render();
+    else if (S.screen === 'profile') renderProfile();
+  }
+
   function clearExerciseHistoryCache() {
     exerciseHistoryCache = Object.create(null);
     historyCacheGen++;
@@ -7396,6 +7407,12 @@
     return maxKg !== null ? countText + ' · maior carga: ' + C.formatBR(maxKg) + ' kg' : countText;
   }
 
+  /** The quiet "Hevy"/"Strong" seal of an imported record. */
+  function importBadge(source) {
+    var label = window.ShapeImportUI ? window.ShapeImportUI.sourceLabel(source) : '';
+    return label ? h('span', { class: 'import-tag', text: label }) : null;
+  }
+
   function renderHistoryBody(bodyEl, state, onRetry) {
     if (state.kind === 'loading') {
       bodyEl.setAttribute('aria-busy', 'true');
@@ -7444,6 +7461,7 @@
       return h('li', { class: 'history-session' },
         h('div', { class: 'history-session-head' },
           h('strong', { class: 'history-date', text: formatHistoryDate(session.date) }),
+          importBadge(session.source),
           h('span', { class: 'history-session-meta', text: meta })),
         setsEl);
     }));
@@ -7774,6 +7792,7 @@
     if (name === 'signup' || name === 'foodPortions') return true;
     if (name === 'voice') return !!V;
     if (name === 'photoMeal') return !!Photo;
+    if (name === 'workoutImport') return !!importUI;
     if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
@@ -7948,6 +7967,7 @@
   }
 
   var phase6 = null;
+  var importUI = null;
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
     ? window.ShapePhase5UI.create({
       h: h,
@@ -8018,6 +8038,31 @@
       onBusyChange: function () {
         notifyUpdateGuard();
         if (account) renderSessionControls();
+      },
+    })
+    : null;
+
+  importUI = (standalone && window.ShapeImportUI && typeof window.ShapeImportUI.create === 'function')
+    ? window.ShapeImportUI.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      env: window,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      openProfile: openProfileScreen,
+      say: say,
+      onBusyChange: notifyUpdateGuard,
+      // Imported (or undone) workouts change "Última", the muscle map and the history sheet.
+      onHistoryChanged: function (owner) {
+        clearExerciseHistoryCache();
+        refreshStandaloneCatalog(owner);
       },
     })
     : null;
@@ -8514,6 +8559,7 @@
     clearStandaloneProfile();
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
+    if (importUI) importUI.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
     exerciseLib = { owner: '', list: null, pending: null };
     detachSheetDrag();
@@ -9307,6 +9353,7 @@
       clearStandaloneProfile();
       if (phase5) phase5.resetState();
       if (phase6) phase6.resetState();
+      if (importUI) importUI.resetState();
       if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
       motion('clearToasts');
       S.workout = { date: '', session: '', forms: {} };
@@ -9401,8 +9448,8 @@
     }
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
-      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); });
-      window.addEventListener('offline', refreshFoodScreen);
+      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); refreshImportScreens(); });
+      window.addEventListener('offline', function () { refreshFoodScreen(); refreshImportScreens(); });
       window.addEventListener('storage', function (event) {
         if (!account) return;
         if (event.key === sessionKey || event.key === null) {

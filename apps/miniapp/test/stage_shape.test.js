@@ -33,6 +33,8 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(await exists(join(dest, 'data/foods.taco.json')), false);
     assert.equal(await exists(join(dest, 'src/voice.js')), true, 'src/voice.js must be staged');
     assert.equal(await exists(join(dest, 'src/photo-meal.js')), true, 'src/photo-meal.js must be staged');
+    assert.equal(await exists(join(dest, 'src/import.js')), true, 'src/import.js must be staged');
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/import.js'));
 
     for (const required of [
       'manifest.webmanifest',

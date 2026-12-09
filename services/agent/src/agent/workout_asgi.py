@@ -78,6 +78,7 @@ from agent.storage.sqlite_store import (
     ApiTokenValidationError,
     BetaInviteError,
     FoodValidationError,
+    ImportMappingError,
     InvalidCredentialsError,
     PasswordValidationError,
     PasswordWhitespaceError,
@@ -119,6 +120,8 @@ from agent.voice_parser import (
     sanitize_food,
     sanitize_workout,
 )
+from agent.workout_csv_import import MAX_BYTES as CSV_MAX_BYTES
+from agent.workout_csv_import import WorkoutCsvError, parse_workout_csv
 
 log = logging.getLogger(__name__)
 COOKIE_NAME = "__Secure-shape_pilot_session"
@@ -1020,6 +1023,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "foodPortions": is_sqlite,
                 "photoMeal": is_sqlite and _photo_services(request).analyzer is not None,
                 "progression": is_sqlite,
+                "workoutImport": is_sqlite,
             },
         }
     )
@@ -3382,6 +3386,185 @@ def _log_photo(code: str, status: int, started: float, size: int, items: int) ->
     )
 
 
+# Hevy / Strong import: /api/import/* (sqlite backend, web session only). The CSV stays in memory:
+# it is never written to disk or the database, and logs carry counts only.
+
+IMPORT_PREVIEW_DAY_LIMIT = 5
+IMPORT_PREVIEW_WINDOW = 24 * 60 * 60
+IMPORT_BODY_READ_TIMEOUT_S = 15.0
+IMPORT_COMMIT_MAX_BYTES = 32 * 1024
+_IMPORT_ID_RE = re.compile(r"[0-9a-f]{32}")
+_IMPORT_READ_ERRORS = {"too_large": 413, "timeout": 408, "bad_request": 400}
+
+
+async def _import_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str]:
+    """PAT (403) -> Origin (403) -> session (401) -> account (409). Callers answer 501 first."""
+    if _has_pat_authorization(request):
+        raise RequestError(403, "pat_forbidden")
+    if mutation:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return store, user.user_id
+
+
+async def import_preview(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=True)
+    query = request.query_params
+    fmt = query.get("format", "auto")
+    unit = query.get("unit", "kg")
+    if (
+        set(query) - {"format", "unit"}
+        or len(query.getlist("format")) > 1
+        or len(query.getlist("unit")) > 1
+        or fmt not in ("auto", "hevy", "strong")
+        or unit not in ("kg", "lb")
+    ):
+        return _reject(422, "invalid_query")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/csv":
+        return _reject(415, "content_type")
+    declared: int | None = None
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+            return _reject(400, "bad_request")
+        declared = int(raw_length)
+        if declared > CSV_MAX_BYTES:
+            return _reject(413, "too_large")
+    try:
+        data = await _read_audio(  # the shared bounded body reader
+            request, max_bytes=CSV_MAX_BYTES, declared=declared, timeout_s=IMPORT_BODY_READ_TIMEOUT_S
+        )
+    except _VoiceError as exc:
+        return _reject(_IMPORT_READ_ERRORS.get(exc.code, 400), exc.code)
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"import_preview:{user_id}",
+        window=IMPORT_PREVIEW_WINDOW,
+        limit=IMPORT_PREVIEW_DAY_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(IMPORT_PREVIEW_WINDOW)
+        return response
+    try:
+        parsed = await run_in_threadpool(
+            parse_workout_csv,
+            data,
+            user_id,
+            fmt,
+            unit,
+        )
+    except WorkoutCsvError as exc:
+        log.info("import preview rejected: status=%d code=%s bytes=%d", exc.status, exc.code, len(data))
+        return _reject(exc.status, exc.code)
+    result = await run_in_threadpool(store.create_import_job, user_id, parsed)
+    log.info(
+        "import preview: format=%s bytes=%d workouts=%d sets=%d names=%d",
+        result["format"],
+        len(data),
+        result["workouts"],
+        result["sets"],
+        len(result["exercises"]),
+    )
+    return _json(result)
+
+
+def _parse_import_mapping(raw: Any) -> dict[str, dict[str, Any]] | None:
+    """Shape of the commit's `mapping`; None when any entry is malformed."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for name, target in raw.items():
+        if not isinstance(target, dict) or len(target) != 1:
+            return None
+        if target.get("skip") is True:
+            out[name] = {"skip": True}
+        elif type(target.get("exerciseId")) is int and 0 < target["exerciseId"] < 2**63:
+            out[name] = {"exerciseId": target["exerciseId"]}
+        elif isinstance(new := target.get("create"), dict):
+            parsed, errors = _validate_exercise_create(
+                {
+                    "name": new.get("name"),
+                    "muscleGroup": new.get("group"),
+                    "equipment": new.get("equipment") or None,
+                }
+            )
+            if parsed is None or errors or set(new) - {"name", "group", "equipment"}:
+                return None
+            exercise_name, group, equipment, _ = parsed
+            out[name] = {"create": {"name": exercise_name, "group": group, "equipment": equipment or ""}}
+        else:
+            return None
+    return out
+
+
+async def import_commit(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=IMPORT_COMMIT_MAX_BYTES)
+    mapping = _parse_import_mapping(data.get("mapping", {}))
+    remember = data.get("remember", True)
+    skip_duplicates = data.get("skipDuplicates", True)
+    if (
+        set(data) - {"mapping", "remember", "skipDuplicates"}
+        or mapping is None
+        or not isinstance(remember, bool)
+        or not isinstance(skip_duplicates, bool)
+    ):
+        return _reject(422, "invalid_mapping")
+    import_id = request.path_params["import_id"]
+    if _IMPORT_ID_RE.fullmatch(import_id) is None:
+        return _reject(404, "import_not_found")
+    try:
+        result = await run_in_threadpool(
+            store.commit_import_job,
+            user_id,
+            import_id,
+            mapping,
+            remember=remember,
+            skip_duplicates=skip_duplicates,
+        )
+    except ImportMappingError as exc:
+        return _json({"status": "rejected", "code": exc.code, "exercises": exc.names}, 422)
+    if result is None:
+        return _reject(404, "import_not_found")
+    log.info(
+        "import commit: imported=%d duplicates=%d created=%d",
+        result["imported"],
+        result["skippedDuplicates"],
+        result["createdExercises"],
+    )
+    return _json(result)
+
+
+async def import_list(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=False)
+    imports = await run_in_threadpool(store.list_import_jobs, user_id)
+    return _json({"imports": imports})
+
+
+async def import_delete(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=True)
+    import_id = request.path_params["import_id"]
+    removed = (
+        await run_in_threadpool(store.undo_import, user_id, import_id)
+        if _IMPORT_ID_RE.fullmatch(import_id)
+        else None
+    )
+    if removed is None:
+        return _reject(404, "import_not_found")
+    log.info("import undo: workouts=%d", removed)
+    return _json({"importId": import_id, "removed": removed})
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -3397,7 +3580,7 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-    if request.url.path.startswith(("/api/voice/", "/api/meals/photo-draft")):
+    if request.url.path.startswith(("/api/voice/", "/api/meals/photo-draft", "/api/import/")):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -3473,6 +3656,10 @@ def _routes() -> list[Route]:
         Route("/api/water", submit_nutrition, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
         Route("/api/workouts/{submission}/undo", undo_workout, methods=["POST"]),
+        Route("/api/import/workouts", import_list, methods=["GET"]),
+        Route("/api/import/workouts/preview", import_preview, methods=["POST"]),
+        Route("/api/import/workouts/{import_id}/commit", import_commit, methods=["POST"]),
+        Route("/api/import/{import_id}", import_delete, methods=["DELETE"]),
         Route("/api/tokens", list_api_tokens, methods=["GET"]),
         Route("/api/tokens", create_api_token, methods=["POST"]),
         Route("/api/tokens/{token_id}", delete_api_token, methods=["DELETE"]),

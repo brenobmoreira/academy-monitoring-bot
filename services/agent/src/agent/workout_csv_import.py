@@ -388,7 +388,7 @@ def _workout(group: _Group, source: Format, user_id: str) -> Workout:
         "start_time": group.start_time,
         "date": group.started.date().isoformat(),
         "session_name": _clean_name(group.title) or "Treino",
-        "exercises": [_exercise(group.names[key], sets) for key, sets in group.exercises.items()],
+        "exercises": [build_exercise(group.names[key], sets) for key, sets in group.exercises.items()],
     }
 
 
@@ -397,7 +397,8 @@ def _e1rm(item: SetEntry) -> float:
     return item["kg"] if item["reps"] <= 1 else item["kg"] * (1 + item["reps"] / 30)
 
 
-def _exercise(name: str, sets: list[SetEntry]) -> ExerciseEntry:
+def build_exercise(name: str, sets: list[SetEntry]) -> ExerciseEntry:
+    """One exercise from all its sets; also used when two exported names are the same exercise."""
     work = [s for s in sets if s["type"] in _WORK_TYPES]
     # Reps break the tie between bodyweight sets (e1RM 0); then the earlier set wins.
     best = sorted(range(len(work)), key=lambda i: (-_e1rm(work[i]), -work[i]["reps"], i))[:2]

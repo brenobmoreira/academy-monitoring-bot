@@ -5143,3 +5143,55 @@ body.is-auth-v4 #view {
     transition-duration: 120ms !important;
   }
 }
+
+/* Hevy / Strong import (src/import.js) */
+.import-entry { margin-top: 16px; }
+.import-title { margin: 20px 0 8px; font-size: 16px; font-weight: 700; }
+.import-steps { margin: 0; padding-left: 18px; color: var(--hint); font-size: 14px; line-height: 1.5; }
+.import-label { display: block; margin: 16px 0 6px; font-size: 14px; font-weight: 600; }
+.import-file, .import-select {
+  width: 100%;
+  min-height: 44px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+}
+.import-file { padding: 10px; }
+.import-select { padding: 0 12px; border: 0; }
+.import-file:focus-visible, .import-select:focus-visible, .import-check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.import-summary { margin: 12px 0 0; font-weight: 650; line-height: 1.4; }
+.import-names, .import-list { list-style: none; margin: 0; padding: 0; }
+.import-name { padding: 12px 0; border-top: 1px solid var(--line); }
+.import-name-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.import-name-head .hint { margin: 0; }
+.import-raw, .import-status, .import-item-text { min-width: 0; overflow-wrap: anywhere; }
+.import-status { margin: 4px 0 8px; font-size: 13px; color: var(--hint); }
+.import-name[data-done="true"] .import-status { color: var(--text); }
+.import-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.import-options .chip { flex: 0 1 auto; max-width: 100%; padding-block: 6px; white-space: normal; }
+.import-panel { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.import-panel .results { max-height: 220px; overflow-y: auto; margin: 0; }
+.import-check { display: flex; align-items: center; gap: 10px; min-height: 44px; margin-top: 8px; font-size: 14px; }
+.import-check input { width: 22px; height: 22px; accent-color: var(--accent); }
+.import-preview .import-confirm { margin-top: 12px; }
+.import-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.import-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--hint);
+  font-size: 11px;
+  font-weight: 650;
+}

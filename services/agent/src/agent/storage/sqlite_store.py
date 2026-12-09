@@ -33,8 +33,12 @@ from agent.storage.auth import (
     verify_secret,
 )
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
+from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
+IMPORT_JOB_SECONDS = 24 * 60 * 60  # how long a preview waits for its commit
+IMPORT_BATCH_WORKOUTS = 200  # workouts per write transaction
+IMPORT_LIST_LIMIT = 20
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
@@ -963,6 +967,104 @@ def _exercise_library(db: sqlite3.Connection, user_id: str) -> dict[str, dict[st
     return out
 
 
+def _muscle_group_by_norm(db: sqlite3.Connection, user_id: str) -> dict[str, str]:
+    """Muscle group of each known name: the catalog (own rows win), then the active plan."""
+    out: dict[str, str] = {}
+    for r in db.execute(
+        """
+        SELECT name_norm, muscle_group FROM exercises_catalog
+        WHERE user_id IS NULL OR user_id = ?
+        ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC
+        """,
+        (user_id,),
+    ).fetchall():
+        if r["muscle_group"]:
+            out[r["name_norm"]] = r["muscle_group"]
+    for r in db.execute(
+        """
+        SELECT pe.exercise_name, pe.muscle_group
+        FROM plan_exercises pe
+        JOIN training_plans tp ON tp.id = pe.plan_id
+        WHERE tp.user_id = ? AND tp.is_active = 1
+        """,
+        (user_id,),
+    ).fetchall():
+        if r["muscle_group"]:
+            out.setdefault(exercise_norm(r["exercise_name"]), r["muscle_group"])
+    return out
+
+
+def _app_exercises_by_date(
+    db: sqlite3.Connection, user_id: str, canonical: Callable[[str], str]
+) -> dict[str, set[str]]:
+    """Exercises logged in the app (never imported ones) per date, to spot repeated workouts."""
+    out: dict[str, set[str]] = {}
+    for r in db.execute(
+        """
+        SELECT wl.workout_date, we.exercise_norm
+        FROM workout_exercises we
+        JOIN workout_logs wl ON wl.id = we.workout_log_id
+        WHERE wl.user_id = ? AND wl.undone_at IS NULL AND wl.source NOT LIKE 'import%'
+        """,
+        (user_id,),
+    ).fetchall():
+        out.setdefault(r["workout_date"], set()).add(canonical(r["exercise_norm"]))
+    return out
+
+
+def _looks_repeated(imported: set[str], app: set[str] | None) -> bool:
+    """At least half of the imported workout's exercises were already logged in the app that day."""
+    return bool(imported and app) and len(imported & (app or set())) * 2 >= len(imported)
+
+
+def _prune_import_jobs(db: sqlite3.Connection, ts: int) -> None:
+    """Drop expired previews. One that was committed only in part is closed instead, so what it
+    did write can still be undone."""
+    db.execute(
+        """
+        UPDATE import_jobs SET status = 'committed', payload_json = NULL
+        WHERE status = 'preview' AND expires_at <= ? AND EXISTS (
+            SELECT 1 FROM workout_logs wl
+            WHERE wl.user_id = import_jobs.user_id AND wl.import_id = import_jobs.id
+        )
+        """,
+        (ts,),
+    )
+    db.execute(
+        """
+        DELETE FROM user_exercise_aliases WHERE import_id IN (
+            SELECT id FROM import_jobs WHERE status = 'preview' AND expires_at <= ?
+        )
+        """,
+        (ts,),
+    )
+    db.execute("DELETE FROM import_jobs WHERE status = 'preview' AND expires_at <= ?", (ts,))
+
+
+def _committed_import(db: sqlite3.Connection, user_id: str, import_id: str) -> dict[str, Any] | None:
+    """The result of this user's finished commit, or None (not theirs, undone, never finished)."""
+    row = db.execute(
+        "SELECT summary_json FROM import_jobs WHERE id = ? AND user_id = ? AND status = 'committed'",
+        (import_id, user_id),
+    ).fetchone()
+    summary = json.loads(row["summary_json"]) if row is not None else {}
+    if "imported" not in summary:  # closed by expiry after a partial write
+        return None
+    return {
+        "importId": import_id,
+        **{key: summary[key] for key in ("imported", "skippedDuplicates", "createdExercises")},
+    }
+
+
+class ImportMappingError(ValueError):
+    """A commit whose mapping cannot be applied. `names` are exported exercise names."""
+
+    def __init__(self, code: str, names: list[str]) -> None:
+        super().__init__(code)
+        self.code = code
+        self.names = names
+
+
 def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     if override is not None:
         return override
@@ -1200,8 +1302,51 @@ class SqliteShapeStore:
                     )
                     """
                 )
+            if version < 8:
+                # Hevy/Strong import: every imported set, where a workout came from, and the jobs.
+                we_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(workout_exercises)").fetchall()
+                }
+                if "sets_json" not in we_cols:
+                    db.execute(
+                        "ALTER TABLE workout_exercises ADD COLUMN sets_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                wl_cols = {row["name"] for row in db.execute("PRAGMA table_info(workout_logs)").fetchall()}
+                for col, ddl in (
+                    ("source", "source TEXT NOT NULL DEFAULT 'app'"),
+                    ("import_id", "import_id TEXT"),
+                ):
+                    if col not in wl_cols:
+                        db.execute(f"ALTER TABLE workout_logs ADD COLUMN {ddl}")
+                alias_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(user_exercise_aliases)").fetchall()
+                }
+                if "import_id" not in alias_cols:  # set when an import's mapping taught the alias
+                    db.execute("ALTER TABLE user_exercise_aliases ADD COLUMN import_id TEXT")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_workout_logs_import "
+                    "ON workout_logs(user_id, import_id) WHERE import_id IS NOT NULL"
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS import_jobs (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        format TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload_json TEXT,
+                        summary_json TEXT NOT NULL DEFAULT '{}',
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_import_jobs_user ON import_jobs(user_id, created_at DESC)"
+                )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
             if taco_count == 0:
                 taco_rows = _load_taco_rows()
@@ -1933,7 +2078,8 @@ class SqliteShapeStore:
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND wl.workout_date <= ?
-                ORDER BY wl.workout_date DESC, wl.id DESC, we.id DESC
+                  AND we.work_json != '[]'
+                ORDER BY wl.workout_date DESC, wl.source LIKE 'import%' ASC, wl.id DESC, we.id DESC
                 """,
                 (user_id, today_str),
             ).fetchall()
@@ -2032,6 +2178,7 @@ class SqliteShapeStore:
                     SELECT session_name
                     FROM workout_logs
                     WHERE user_id = ? AND complete = 1 AND undone_at IS NULL
+                      AND source NOT LIKE 'import%'
                     ORDER BY workout_date DESC, id DESC
                     LIMIT 1
                     """,
@@ -2306,11 +2453,12 @@ class SqliteShapeStore:
 
             hist_rows = db.execute(
                 """
-                SELECT wl.workout_date, we.exercise_name, we.work_json
+                SELECT wl.workout_date, wl.source, we.exercise_name, we.work_json
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.exercise_norm = ?
-                ORDER BY wl.workout_date DESC, wl.id DESC
+                  AND we.work_json != '[]'
+                ORDER BY wl.workout_date DESC, wl.source LIKE 'import%' ASC, wl.id DESC
                 LIMIT ?
                 """,
                 (user_id, norm, limit),
@@ -2325,7 +2473,10 @@ class SqliteShapeStore:
             for r in hist_rows:
                 raw_work = json.loads(r["work_json"])
                 work = [{"kg": w.get("kg"), "reps": w.get("reps"), "rir": w.get("rir")} for w in raw_work]
-                sessions.append({"date": r["workout_date"], "work": work})
+                session: dict[str, Any] = {"date": r["workout_date"], "work": work}
+                if r["source"].startswith("import"):
+                    session["source"] = r["source"]
+                sessions.append(session)
             return {"name": canonical, "sessions": sessions}
 
     def progression_inputs(
@@ -2383,12 +2534,13 @@ class SqliteShapeStore:
             by_date: dict[str, dict[str, dict[str, Any]]] = {}
             for r in db.execute(
                 """
-                SELECT we.exercise_norm, we.work_json, we.pain, wl.workout_date
+                SELECT we.exercise_norm, we.work_json, we.pain, wl.workout_date, wl.source
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
-                WHERE wl.user_id = ? AND wl.undone_at IS NULL
+                WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.work_json != '[]'
                   AND wl.workout_date >= ? AND wl.workout_date <= ?
-                ORDER BY wl.workout_date DESC, wl.id ASC, we.position ASC, we.id ASC
+                ORDER BY wl.workout_date DESC, wl.source LIKE 'import%' ASC, wl.id ASC,
+                         we.position ASC, we.id ASC
                 """,
                 (
                     user_id,
@@ -2397,8 +2549,12 @@ class SqliteShapeStore:
                 ),
             ):
                 entry = by_date.setdefault(r["exercise_norm"], {}).setdefault(
-                    r["workout_date"], {"date": r["workout_date"], "work": [], "pain": 0}
+                    r["workout_date"],
+                    {"date": r["workout_date"], "work": [], "pain": 0, "source": r["source"]},
                 )
+                # App rows come first: an imported copy of the same day adds nothing.
+                if r["source"].startswith("import") and not entry["source"].startswith("import"):
+                    continue
                 entry["work"].extend(json.loads(r["work_json"]))
                 entry["pain"] = max(entry["pain"], r["pain"] or 0)
 
@@ -2451,29 +2607,7 @@ class SqliteShapeStore:
             )
             log_id = cur.lastrowid
 
-            # Preload exercise -> muscle_group mapping for this user
-            grp_by_norm: dict[str, str] = {}
-            for r in db.execute(
-                """
-                SELECT name_norm, muscle_group FROM exercises_catalog
-                WHERE user_id IS NULL OR user_id = ?
-                ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC
-                """,
-                (user_id,),
-            ).fetchall():
-                if r["muscle_group"]:
-                    grp_by_norm[r["name_norm"]] = r["muscle_group"]
-            for r in db.execute(
-                """
-                SELECT pe.exercise_name, pe.muscle_group
-                FROM plan_exercises pe
-                JOIN training_plans tp ON tp.id = pe.plan_id
-                WHERE tp.user_id = ? AND tp.is_active = 1
-                """,
-                (user_id,),
-            ).fetchall():
-                if r["muscle_group"]:
-                    grp_by_norm.setdefault(exercise_norm(r["exercise_name"]), r["muscle_group"])
+            grp_by_norm = _muscle_group_by_norm(db, user_id)
 
             for pos, ex in enumerate(payload.get("exercises") or []):
                 ex_name = ex["name"]
@@ -2549,7 +2683,7 @@ class SqliteShapeStore:
             latest = db.execute(
                 """
                 SELECT id FROM workout_logs
-                WHERE user_id = ? AND undone_at IS NULL
+                WHERE user_id = ? AND undone_at IS NULL AND source NOT LIKE 'import%'
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -2567,6 +2701,417 @@ class SqliteShapeStore:
                 (user_id, submission_id),
             )
             return "undone"
+
+    # ---- Hevy / Strong import --------------------------------------------------------------------
+
+    def create_import_job(
+        self, user_id: str, parsed: ParsedImport, *, now: int | None = None
+    ) -> dict[str, Any]:
+        """Match the exported names, flag repeated workouts and keep the normalized result for 24 h.
+        Nothing is written to the workout history."""
+        ts = int(time.time()) if now is None else now
+        match = self.exercise_matcher(user_id)
+
+        def canonical(norm: str) -> str:
+            found = match(norm).name
+            return exercise_norm(found) if found else norm
+
+        with self.connect() as db:
+            library = _exercise_library(db, user_id)
+            imported_ids = {
+                r["submission_id"]
+                for r in db.execute(
+                    "SELECT submission_id FROM workout_logs WHERE user_id = ? AND undone_at IS NULL",
+                    (user_id,),
+                )
+            }
+            app_days = _app_exercises_by_date(db, user_id, canonical)
+
+        def public(name: str) -> dict[str, Any]:
+            item: dict[str, Any] | None = library.get(exercise_norm(name))
+            return {"id": item["id"] if item else None, "name": name}
+
+        names: dict[str, dict[str, Any]] = {}  # every exported name, by norm
+        listed: dict[str, dict[str, Any]] = {}  # the ones in workouts that are new
+        stored: list[dict[str, Any]] = []
+        duplicates = already = 0
+        for workout in parsed["workouts"]:
+            is_new = workout["submission_id"] not in imported_ids
+            norms: list[str] = []
+            for exercise in workout["exercises"]:
+                norm = exercise_norm(exercise["name"])
+                norms.append(norm)
+                if norm not in names:
+                    found = match(exercise["name"])
+                    names[norm] = {
+                        "raw": exercise["name"],
+                        "name": found.name,
+                        "via": found.method,
+                        "suggestions": found.suggestions,
+                    }
+                if not is_new:
+                    continue
+                known = names[norm]
+                if norm not in listed:
+                    listed[norm] = {
+                        "raw": known["raw"],
+                        "count": 0,
+                        "match": {**public(known["name"]), "via": known["via"]} if known["name"] else None,
+                        # Only catalog entries can be picked by id.
+                        "suggestions": [s for s in map(public, known["suggestions"]) if s["id"] is not None],
+                    }
+                listed[norm]["count"] += 1
+            resolved = {exercise_norm(names[n]["name"] or n) for n in norms}
+            repeated = is_new and _looks_repeated(resolved, app_days.get(workout["date"]))
+            already += not is_new
+            duplicates += repeated
+            stored.append(
+                {
+                    "id": workout["submission_id"],
+                    "date": workout["date"],
+                    "session": workout["session_name"],
+                    "duplicate": repeated,
+                    "exercises": [
+                        {"norm": norm, "sets": exercise["sets"]}
+                        for norm, exercise in zip(norms, workout["exercises"], strict=True)
+                    ],
+                }
+            )
+
+        dates = [w["date"] for w in stored]
+        date_range = {"from": min(dates), "to": max(dates)} if dates else None
+        import_id = uuid.uuid4().hex
+        payload = {
+            "names": {n: {"raw": v["raw"], "name": v["name"]} for n, v in names.items()},
+            "workouts": stored,
+        }
+        with self.connect(write=True) as db:
+            _prune_import_jobs(db, ts)
+            db.execute(
+                """
+                INSERT INTO import_jobs
+                    (id, user_id, format, status, payload_json, summary_json, created_at, expires_at)
+                VALUES (?, ?, ?, 'preview', ?, ?, ?, ?)
+                """,
+                (
+                    import_id,
+                    user_id,
+                    parsed["format"],
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps({"dateRange": date_range}),
+                    ts,
+                    ts + IMPORT_JOB_SECONDS,
+                ),
+            )
+        return {
+            "importId": import_id,
+            "format": parsed["format"],
+            "workouts": len(stored),
+            "dateRange": date_range,
+            "sets": parsed["sets"],
+            "skipped": dict(parsed["skipped"]),
+            "duplicates": duplicates,
+            "alreadyImported": already,
+            "exercises": list(listed.values()),
+        }
+
+    def commit_import_job(
+        self,
+        user_id: str,
+        import_id: str,
+        mapping: dict[str, dict[str, Any]],
+        *,
+        remember: bool = True,
+        skip_duplicates: bool = True,
+        now: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Write a previewed import. `mapping` values are {"exerciseId"}, {"create": {...}} or
+        {"skip": True}, already shape-checked. None when the job is not this user's, expired or
+        undone. Safe to repeat: a committed job answers with its saved summary (the response may
+        have been lost), and submission ids are deterministic.
+
+        Raises ImportMappingError (nothing written) when a name has no destination.
+        """
+        ts = int(time.time()) if now is None else now
+        match = self.exercise_matcher(user_id)
+
+        def canonical(norm: str) -> str:
+            found = match(norm).name
+            return exercise_norm(found) if found else norm
+
+        job_sql = (
+            "SELECT format, payload_json FROM import_jobs "
+            "WHERE id = ? AND user_id = ? AND status = 'preview' AND expires_at > ?"
+        )
+        with self.connect(write=True) as db:
+            _prune_import_jobs(db, ts)
+            job = db.execute(job_sql, (import_id, user_id, ts)).fetchone()
+            if job is None:
+                return _committed_import(db, user_id, import_id)
+            payload = json.loads(job["payload_json"])
+            imported_ids = {
+                r["submission_id"]
+                for r in db.execute(
+                    "SELECT submission_id FROM workout_logs WHERE user_id = ? AND undone_at IS NULL",
+                    (user_id,),
+                )
+            }
+            resolved, created = self._resolve_import_names(
+                db, user_id, payload, mapping, imported_ids, import_id=import_id, remember=remember, ts=ts
+            )
+
+        source = f"import_{job['format']}"
+        skipped_duplicates = 0
+        workouts = payload["workouts"]
+        for start in range(0, len(workouts), IMPORT_BATCH_WORKOUTS):
+            with self.connect(write=True) as db:
+                # Undone (or finished) meanwhile: write nothing more.
+                if db.execute(job_sql, (import_id, user_id, ts)).fetchone() is None:
+                    return _committed_import(db, user_id, import_id)
+                grp_by_norm = _muscle_group_by_norm(db, user_id)
+                app_days = _app_exercises_by_date(db, user_id, canonical)
+                for workout in workouts[start : start + IMPORT_BATCH_WORKOUTS]:
+                    # Names that resolve to the same exercise become one, with all their sets.
+                    merged: dict[str, tuple[str, list[Any]]] = {}
+                    for exercise in workout["exercises"]:
+                        name = resolved.get(exercise["norm"])
+                        if name is not None:
+                            merged.setdefault(exercise_norm(name), (name, []))[1].extend(exercise["sets"])
+                    if not merged:
+                        continue
+                    row = db.execute(
+                        "SELECT id, undone_at, source FROM workout_logs "
+                        "WHERE user_id = ? AND submission_id = ?",
+                        (user_id, workout["id"]),
+                    ).fetchone()
+                    if row is not None and (
+                        row["undone_at"] is None or not row["source"].startswith("import")
+                    ):
+                        continue
+                    repeated = workout["duplicate"] or _looks_repeated(
+                        set(merged), app_days.get(workout["date"])
+                    )
+                    if repeated and skip_duplicates:
+                        skipped_duplicates += 1
+                        continue
+                    if row is not None:  # an undone import of the same workout is replaced
+                        db.execute("DELETE FROM workout_logs WHERE id = ?", (row["id"],))
+                    self._insert_imported_workout(
+                        db, user_id, import_id, source, workout, merged, grp_by_norm, ts
+                    )
+
+        with self.connect(write=True) as db:
+            imported = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM workout_logs "
+                    "WHERE user_id = ? AND import_id = ? AND undone_at IS NULL",
+                    (user_id, import_id),
+                ).fetchone()[0]
+            )
+            if not imported:  # nothing to list or undo, so nothing is remembered either
+                db.execute(
+                    "DELETE FROM user_exercise_aliases WHERE user_id = ? AND import_id = ?",
+                    (user_id, import_id),
+                )
+            summary = {
+                "imported": imported,
+                "skippedDuplicates": skipped_duplicates,
+                "createdExercises": created,
+            }
+            closed = db.execute(
+                """
+                UPDATE import_jobs
+                SET status = 'committed', payload_json = NULL,
+                    summary_json = json_patch(summary_json, ?)
+                WHERE id = ? AND user_id = ? AND status = 'preview'
+                """,
+                (json.dumps(summary), import_id, user_id),
+            ).rowcount
+            if not closed:  # finished or undone by another request meanwhile
+                return _committed_import(db, user_id, import_id)
+        return {"importId": import_id, **summary}
+
+    def _resolve_import_names(
+        self,
+        db: sqlite3.Connection,
+        user_id: str,
+        payload: dict[str, Any],
+        mapping: dict[str, dict[str, Any]],
+        imported_ids: set[str],
+        *,
+        import_id: str,
+        remember: bool,
+        ts: int,
+    ) -> tuple[dict[str, str | None], int]:
+        """Exported norm -> exercise name to store (None = skip), creating the requested exercises."""
+        names = payload["names"]
+        chosen: dict[str, dict[str, Any]] = {}
+        unknown = [raw for raw in mapping if exercise_norm(raw) not in names]
+        if unknown:
+            raise ImportMappingError("invalid_mapping", unknown)
+        for raw, target in mapping.items():
+            chosen[exercise_norm(raw)] = target
+        needed = {
+            exercise["norm"]
+            for workout in payload["workouts"]
+            if workout["id"] not in imported_ids
+            for exercise in workout["exercises"]
+        }
+        unresolved = [
+            names[n]["raw"] for n in names if n in needed and n not in chosen and not names[n]["name"]
+        ]
+        if unresolved:
+            raise ImportMappingError("unresolved_exercises", unresolved)
+
+        library = _exercise_library(db, user_id)
+        by_id = {row_id: item for item in library.values() for row_id in item["ids"]}
+        resolved: dict[str, str | None] = {}
+        item: dict[str, Any] | None
+        created = 0
+        for norm, known in names.items():
+            target = chosen.get(norm)
+            if target is None:
+                resolved[norm] = known["name"]
+                continue
+            if target.get("skip"):
+                resolved[norm] = None
+                continue
+            if "exerciseId" in target:
+                item = by_id.get(target["exerciseId"])
+                if item is None:
+                    raise ImportMappingError("unknown_exercise", [known["raw"]])
+                exercise_id = target["exerciseId"]
+            else:
+                new = target["create"]
+                new_norm = exercise_norm(new["name"])
+                item = library.get(new_norm)  # an existing name is reused, never shadowed
+                if item is None:
+                    cur = db.execute(
+                        """
+                        INSERT INTO exercises_catalog
+                            (user_id, name, name_norm, muscle_group, equipment, source)
+                        VALUES (?, ?, ?, ?, ?, 'user')
+                        """,
+                        (user_id, new["name"], new_norm, new["group"], new["equipment"]),
+                    )
+                    created += 1
+                    item = library[new_norm] = {"id": int(cur.lastrowid or 0), "name": new["name"]}
+                exercise_id = item["id"]
+            resolved[norm] = item["name"]
+            if remember:
+                db.execute(
+                    """
+                    INSERT INTO user_exercise_aliases
+                        (user_id, alias_norm, exercise_id, created_at, import_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, alias_norm)
+                    DO UPDATE SET exercise_id = excluded.exercise_id, import_id = excluded.import_id
+                    WHERE user_exercise_aliases.exercise_id != excluded.exercise_id
+                    """,
+                    (user_id, norm, exercise_id, ts, import_id),
+                )
+        return resolved, created
+
+    @staticmethod
+    def _insert_imported_workout(
+        db: sqlite3.Connection,
+        user_id: str,
+        import_id: str,
+        source: str,
+        workout: dict[str, Any],
+        exercises: dict[str, tuple[str, list[Any]]],
+        grp_by_norm: dict[str, str],
+        ts: int,
+    ) -> None:
+        log_id = db.execute(
+            """
+            INSERT INTO workout_logs
+                (user_id, submission_id, workout_date, session_name, complete, created_at, source, import_id)
+            VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (user_id, workout["id"], workout["date"], workout["session"], ts, source, import_id),
+        ).lastrowid
+        for position, (norm, (name, sets)) in enumerate(exercises.items()):
+            built = build_exercise(name, sets)
+            _, best_e1rm, _ = compute_work_metrics([dict(s) for s in built["work"]])
+            # A heavy single may not be among the 2 best by e1RM; warm-ups and drop sets never count.
+            best_kg = max((s["kg"] for s in sets if s["type"] in ("normal", "failure")), default=None)
+            db.execute(
+                """
+                INSERT INTO workout_exercises (
+                    workout_log_id, position, exercise_name, exercise_norm, muscle_group,
+                    warmup_json, work_json, best_kg, best_e1rm, work_sets_count, sets_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    log_id,
+                    position,
+                    name,
+                    norm,
+                    grp_by_norm.get(norm, ""),
+                    json.dumps(built["warmup"]) if built["warmup"] is not None else None,
+                    json.dumps(built["work"]),
+                    best_kg,
+                    best_e1rm,
+                    built["work_sets_count"],
+                    json.dumps(sets),
+                ),
+            )
+
+    def list_import_jobs(self, user_id: str, *, now: int | None = None) -> list[dict[str, Any]]:
+        """Recent imports that still have workouts to undo. Counts only."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            _prune_import_jobs(db, ts)
+            rows = db.execute(
+                """
+                SELECT j.id, j.format, j.created_at, j.summary_json,
+                       COUNT(wl.id) AS workouts, MIN(wl.workout_date) AS first, MAX(wl.workout_date) AS last
+                FROM import_jobs j
+                JOIN workout_logs wl
+                  ON wl.user_id = j.user_id AND wl.import_id = j.id AND wl.undone_at IS NULL
+                WHERE j.user_id = ? AND j.status != 'undone'
+                GROUP BY j.id
+                ORDER BY j.created_at DESC, j.rowid DESC
+                LIMIT ?
+                """,
+                (user_id, IMPORT_LIST_LIMIT),
+            ).fetchall()
+        return [
+            {
+                "importId": r["id"],
+                "format": r["format"],
+                "createdAt": r["created_at"],
+                "workouts": r["workouts"],
+                "dateRange": {"from": r["first"], "to": r["last"]},
+                "skippedDuplicates": json.loads(r["summary_json"]).get("skippedDuplicates", 0),
+            }
+            for r in rows
+        ]
+
+    def undo_import(self, user_id: str, import_id: str, *, now: int | None = None) -> int | None:
+        """Undo every workout of an import. Returns how many, or None when it is not this user's."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            job = db.execute(
+                "SELECT 1 FROM import_jobs WHERE id = ? AND user_id = ?", (import_id, user_id)
+            ).fetchone()
+            if job is None:
+                return None
+            removed = db.execute(
+                "UPDATE workout_logs SET undone_at = ? "
+                "WHERE user_id = ? AND import_id = ? AND undone_at IS NULL",
+                (ts, user_id, import_id),
+            ).rowcount
+            db.execute(
+                "UPDATE import_jobs SET status = 'undone', payload_json = NULL WHERE id = ?",
+                (import_id,),
+            )
+            db.execute(
+                "DELETE FROM user_exercise_aliases WHERE user_id = ? AND import_id = ?",
+                (user_id, import_id),
+            )
+        return removed
 
     # ---- Nutrition (Meals & Water) -------------------------------------------------------------
 
@@ -3703,7 +4248,8 @@ class SqliteShapeStore:
                 """
                 INSERT INTO user_exercise_aliases (user_id, alias_norm, exercise_id, created_at)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, alias_norm) DO UPDATE SET exercise_id = excluded.exercise_id
+                ON CONFLICT(user_id, alias_norm)
+                DO UPDATE SET exercise_id = excluded.exercise_id, import_id = NULL
                 """,
                 (user_id, alias, exercise_id, int(time.time()) if now is None else now),
             )
@@ -3904,7 +4450,7 @@ class SqliteShapeStore:
             for r in db.execute(
                 """
                 SELECT we.exercise_norm, we.exercise_name, we.muscle_group,
-                       we.work_json, wl.workout_date
+                       we.work_json, wl.workout_date, wl.source
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL
@@ -3945,6 +4491,8 @@ class SqliteShapeStore:
                         "bestE1rm": _clean_num(best_set_e1rm),
                         "date": wdate,
                     }
+                    if r["source"].startswith("import"):
+                        pr_by_norm[norm]["source"] = r["source"]
 
             prs = sorted(
                 pr_by_norm.values(),
@@ -4336,6 +4884,7 @@ class SqliteShapeStore:
                 FROM workout_logs
                 WHERE user_id = ?
                   AND undone_at IS NULL
+                  AND source NOT LIKE 'import%'
                   AND workout_date >= ?
                   AND workout_date <= ?
                 """,
@@ -4415,23 +4964,31 @@ class SqliteShapeStore:
             streak_pts += (run_len // 7) * LEAGUE_SEASON_RULES["streak7Days"]
 
         # 6. Personal PRs: +25 per distinct exercise_norm (max 1x/exercise/month, active logs, e1rm > 0)
-        prior_max_by_norm: dict[str, float] = {
-            str(r["exercise_norm"]): float(r["prior_max"])
-            for r in db.execute(
-                """
-                SELECT we.exercise_norm, MAX(we.best_e1rm) AS prior_max
-                FROM workout_exercises we
-                JOIN workout_logs wl ON wl.id = we.workout_log_id
-                WHERE wl.user_id = ?
-                  AND wl.undone_at IS NULL
-                  AND wl.workout_date < ?
-                  AND we.best_e1rm IS NOT NULL
-                  AND we.best_e1rm > 0
-                GROUP BY we.exercise_norm
-                """,
-                (user_id, month_start),
-            ).fetchall()
-        }
+        # Imported history only raises the bar: it never stands in for the app's own history, so a
+        # made-up file with tiny loads cannot turn a first app workout into PRs.
+        prior_app_max: dict[str, float] = {}
+        prior_import_max: dict[str, float] = {}
+        for r in db.execute(
+            """
+            SELECT we.exercise_norm,
+                   MAX(CASE WHEN wl.source NOT LIKE 'import%' AND wl.workout_date < ?
+                            THEN we.best_e1rm END) AS app_max,
+                   MAX(CASE WHEN wl.source LIKE 'import%' THEN we.best_e1rm END) AS import_max
+            FROM workout_exercises we
+            JOIN workout_logs wl ON wl.id = we.workout_log_id
+            WHERE wl.user_id = ?
+              AND wl.undone_at IS NULL
+              AND wl.workout_date <= ?
+              AND we.best_e1rm IS NOT NULL
+              AND we.best_e1rm > 0
+            GROUP BY we.exercise_norm
+            """,
+            (month_start, user_id, month_end),
+        ).fetchall():
+            if r["app_max"] is not None:
+                prior_app_max[str(r["exercise_norm"])] = float(r["app_max"])
+            if r["import_max"] is not None:
+                prior_import_max[str(r["exercise_norm"])] = float(r["import_max"])
 
         month_days_by_norm: dict[str, list[tuple[str, float]]] = {}
         for r in db.execute(
@@ -4442,6 +4999,7 @@ class SqliteShapeStore:
             JOIN workout_logs wl ON wl.id = we.workout_log_id
             WHERE wl.user_id = ?
               AND wl.undone_at IS NULL
+              AND wl.source NOT LIKE 'import%'
               AND wl.workout_date >= ?
               AND wl.workout_date <= ?
               AND we.best_e1rm IS NOT NULL
@@ -4457,12 +5015,14 @@ class SqliteShapeStore:
 
         pr_count = 0
         for norm, day_entries in month_days_by_norm.items():
-            if norm in prior_max_by_norm:
-                if max(val for _d, val in day_entries) > prior_max_by_norm[norm]:
+            imported_max = prior_import_max.get(norm, 0.0)
+            if norm in prior_app_max:
+                if max(val for _d, val in day_entries) > max(prior_app_max[norm], imported_max):
                     pr_count += 1
             elif len(day_entries) >= 2:
                 first_date, first_e1rm = day_entries[0]
-                if any(d > first_date and val > first_e1rm for d, val in day_entries[1:]):
+                bar = max(first_e1rm, imported_max)
+                if any(d > first_date and val > bar for d, val in day_entries[1:]):
                     pr_count += 1
         pr_pts = pr_count * LEAGUE_SEASON_RULES["personalPr"]
 
@@ -5231,7 +5791,7 @@ class SqliteShapeStore:
             workouts: list[dict[str, Any]] = []
             for wl in db.execute(
                 """
-                SELECT id, submission_id, workout_date, session_name, complete, undone_at, created_at
+                SELECT id, submission_id, workout_date, session_name, complete, undone_at, created_at, source
                 FROM workout_logs WHERE user_id = ? ORDER BY workout_date ASC, id ASC
                 """,
                 (user_id,),
@@ -5249,11 +5809,12 @@ class SqliteShapeStore:
                         "pain": r["pain"],
                         "note": r["note"],
                         "equipment": r["equipment"],
+                        "sets": json.loads(r["sets_json"]),
                     }
                     for r in db.execute(
                         """
                         SELECT exercise_name, muscle_group, warmup_json, feeder_json, work_json,
-                               best_kg, best_e1rm, work_sets_count, pain, note, equipment
+                               best_kg, best_e1rm, work_sets_count, pain, note, equipment, sets_json
                         FROM workout_exercises WHERE workout_log_id = ? ORDER BY position ASC, id ASC
                         """,
                         (wl["id"],),
@@ -5267,6 +5828,7 @@ class SqliteShapeStore:
                         "complete": bool(wl["complete"]),
                         "undone_at": wl["undone_at"],
                         "created_at": wl["created_at"],
+                        "source": wl["source"],
                         "exercises": w_ex,
                     }
                 )

@@ -13,8 +13,8 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Literal, TypedDict
+from datetime import UTC, date, datetime, timedelta
+from typing import Literal, NotRequired, TypedDict
 
 from agent.progression import rpe_to_rir
 
@@ -22,11 +22,13 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 60_000
 MAX_WORKOUTS = 3_000
 MAX_EXERCISES_PER_WORKOUT = 40
+MAX_IMPORT_DISTINCT_EXERCISES = 500  # each one is fuzzy-matched
 MAX_NAME_CHARS = 120
 MAX_KG = 1000.0
 MAX_REPS = 100
 KG_PER_LB = 0.45359237
 _MAX_WARNING_LINES = 5
+_FUTURE_DATE = "data no futuro"
 
 SetType = Literal["normal", "warmup", "dropset", "failure"]
 Format = Literal["hevy", "strong"]
@@ -133,6 +135,7 @@ class Workout(TypedDict):
 class Skipped(TypedDict):
     cardio: int
     invalid: int
+    future: NotRequired[int]  # sets dated after tomorrow; only when there are any
 
 
 class ParsedImport(TypedDict):
@@ -183,6 +186,8 @@ def parse_workout_csv(
     user_id: str,
     fmt: Literal["auto", "hevy", "strong"] = "auto",
     unit: Literal["kg", "lb"] = "kg",
+    *,
+    today: date | None = None,
 ) -> ParsedImport:
     """Parse an export. `unit` is used only by a Strong file that does not state one.
 
@@ -193,6 +198,8 @@ def parse_workout_csv(
     if unit not in ("kg", "lb"):
         raise WorkoutCsvError("invalid_unit", "unit must be kg or lb")
     text = _decode(data)
+    # One day of slack: the file has no time zone.
+    latest = (today or datetime.now(UTC).date()) + timedelta(days=1)
     first_line = text.split("\n", 1)[0]
     delimiter = ";" if first_line.count(";") > first_line.count(",") else ","
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
@@ -202,21 +209,32 @@ def parse_workout_csv(
         source = _detect(header, fmt)
         groups: dict[tuple[str, str], _Group] = {}
         problems = _Problems()
-        cardio = invalid = 0
+        cardio = invalid = future = 0
         for count, cells in enumerate(reader, start=1):
             if count > MAX_ROWS:
                 raise WorkoutCsvError("too_many_rows", f"more than {MAX_ROWS} rows", 413)
             if not any(cell.strip() for cell in cells):
                 continue
             row = {column: cell.strip() for column, cell in zip(header, cells, strict=False)}
-            outcome = _add_row(groups, row, source, unit)
+            outcome = _add_row(groups, row, source, unit, latest)
             if outcome == "cardio":
                 cardio += 1
             elif outcome is not None:
-                invalid += 1
+                if outcome == _FUTURE_DATE:
+                    future += 1
+                else:
+                    invalid += 1
                 problems.add(outcome, reader.line_num)
     except csv.Error:
         raise WorkoutCsvError("invalid_csv", f"unreadable CSV near line {reader.line_num}") from None
+
+    if len({key for group in groups.values() for key in group.exercises}) > MAX_IMPORT_DISTINCT_EXERCISES:
+        raise WorkoutCsvError(
+            "too_many_exercises",
+            f"O arquivo tem mais de {MAX_IMPORT_DISTINCT_EXERCISES} nomes de exercício diferentes. "
+            "Exporte um período menor.",
+            413,
+        )
 
     workouts: list[Workout] = []
     total_sets = over_cap = 0
@@ -229,11 +247,14 @@ def parse_workout_csv(
     warnings = problems.warnings()
     if over_cap:
         warnings.append(f"{over_cap} × série além de {MAX_EXERCISES_PER_WORKOUT} exercícios no mesmo treino")
+    skipped: Skipped = {"cardio": cardio, "invalid": invalid + over_cap}
+    if future:
+        skipped["future"] = future
     return {
         "format": source,
         "workouts": workouts,
         "sets": total_sets,
-        "skipped": {"cardio": cardio, "invalid": invalid + over_cap},
+        "skipped": skipped,
         "warnings": warnings,
     }
 
@@ -271,7 +292,7 @@ def _detect(header: list[str], fmt: str) -> Format:
 
 
 def _add_row(
-    groups: dict[tuple[str, str], _Group], row: dict[str, str], source: Format, unit: str
+    groups: dict[tuple[str, str], _Group], row: dict[str, str], source: Format, unit: str, latest: date
 ) -> str | None:
     """Add one set. Returns None when kept (or not a set), "cardio", or why it is invalid."""
     hevy = source == "hevy"
@@ -302,6 +323,8 @@ def _add_row(
     started = _parse_time(start_time)
     if started is None:
         return "data ilegível"
+    if started.date() > latest:
+        return _FUTURE_DATE
     title = row.get("title" if hevy else "workout name", "")
     name = _clean_name(row.get("exercise_title" if hevy else "exercise name", ""))
     if not name:
@@ -388,7 +411,7 @@ def _workout(group: _Group, source: Format, user_id: str) -> Workout:
         "start_time": group.start_time,
         "date": group.started.date().isoformat(),
         "session_name": _clean_name(group.title) or "Treino",
-        "exercises": [_exercise(group.names[key], sets) for key, sets in group.exercises.items()],
+        "exercises": [build_exercise(group.names[key], sets) for key, sets in group.exercises.items()],
     }
 
 
@@ -397,7 +420,8 @@ def _e1rm(item: SetEntry) -> float:
     return item["kg"] if item["reps"] <= 1 else item["kg"] * (1 + item["reps"] / 30)
 
 
-def _exercise(name: str, sets: list[SetEntry]) -> ExerciseEntry:
+def build_exercise(name: str, sets: list[SetEntry]) -> ExerciseEntry:
+    """One exercise from all its sets; also used when two exported names are the same exercise."""
     work = [s for s in sets if s["type"] in _WORK_TYPES]
     # Reps break the tie between bodyweight sets (e1RM 0); then the earlier set wins.
     best = sorted(range(len(work)), key=lambda i: (-_e1rm(work[i]), -work[i]["reps"], i))[:2]

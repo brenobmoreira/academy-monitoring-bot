@@ -54,6 +54,13 @@
           leaguesState.actionError = '';
           renderLeagues();
           focusById('p6-confirm-rotate');
+          // The confirm box renders below the board; focus uses preventScroll, so bring it into view.
+          var box = els.view && typeof els.view.querySelector === 'function'
+            ? els.view.querySelector('#p6-confirm-rotate')
+            : null;
+          if (box && typeof box.scrollIntoView === 'function') {
+            try { box.scrollIntoView({ block: 'nearest' }); } catch (_) { /* old engines */ }
+          }
         },
       })
       : null;
@@ -1566,9 +1573,7 @@
         ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
         : null;
 
-      els.view.replaceChildren.apply(els.view, [
-        header,
-        tabs,
+      var boardParts = [
         monthSwitcher,
         noticeEl,
         removedNotice,
@@ -1582,7 +1587,12 @@
         confirmBox,
         footerActions,
         footerOptions,
-      ].filter(Boolean));
+      ].filter(Boolean);
+      // With the Placar/Marcos tabs on, the board is the Placar tab's panel.
+      var boardNodes = tabs
+        ? [h.apply(null, ['div', { id: 'lsoc-board-panel', role: 'tabpanel', 'aria-labelledby': 'lsoc-tab-board' }].concat(boardParts))]
+        : boardParts;
+      els.view.replaceChildren.apply(els.view, [header, tabs].concat(boardNodes).filter(Boolean));
     }
 
     function renderLeagues() {

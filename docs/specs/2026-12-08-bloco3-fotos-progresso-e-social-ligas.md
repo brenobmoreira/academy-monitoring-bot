@@ -331,6 +331,9 @@ Testes: ninguém aparece sem opt-in; nada anterior ao `feed_since`; **varredura 
 - Recorde: precisa de um dia anterior do próprio app naquele exercício; importados anteriores só sobem a régua.
 - Quem não compartilha também vê os marcos dos outros.
 - Desligar o compartilhamento apaga os 🔥 recebidos naquela liga. `PUT` e `DELETE` de reação exigem evento visível (`404`).
+- O convite de opt-in fica na aba **Marcos** (não no Placar), para não poluir o placar; decisão aceita na revisão R1.
+- As reações são chaveadas por dia (`workout:D`, `pr:D`): desfazer o treino esconde o evento, e registrar de novo no mesmo dia faz o 🔥 voltar. Aceito para não pôr gancho na escrita do treino.
+- A sequência é contada pelo histórico inteiro do app: quem liga o compartilhamento no 30º dia seguido publica "30 dias seguidos" no dia do opt-in (cumpre D7, pois o evento é do dia do opt-in).
 
 ## 7. PR 3C-3 — Desafios curtos na liga
 

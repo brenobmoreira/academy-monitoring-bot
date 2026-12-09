@@ -5504,7 +5504,10 @@ class SqliteShapeStore:
 
     @staticmethod
     def _purge_league_reactions(db: sqlite3.Connection, league_id: str, user_id: str) -> None:
-        """Fires given and received by this person in this league (leaving, removal, sharing off)."""
+        """Fires given and received by this person in this league (leaving, removal).
+
+        Turning sharing off removes only the fires received, in its own query.
+        """
         db.execute(
             "DELETE FROM league_reactions "
             "WHERE league_id = ? AND (subject_user_id = ? OR reactor_user_id = ?)",

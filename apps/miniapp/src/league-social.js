@@ -265,6 +265,7 @@
           id: 'lsoc-tab-' + key,
           class: 'lsoc-tab',
           role: 'tab',
+          'aria-controls': key === 'feed' ? 'lsoc-panel' : 'lsoc-board-panel',
           'aria-selected': String(selected),
           tabindex: selected ? '0' : '-1',
           text: label,

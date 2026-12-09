@@ -194,15 +194,95 @@ def test_water_days_use_the_participants_own_goal(env) -> None:
     assert _progress(env, "breno", today, cid) == 2  # 2.0 L goal: both days
 
 
-def test_water_goal_in_force_on_each_day_decides(env) -> None:
-    _goal(env, "luan", 3.0)
-    _, challenge = _create(env, kind="water_days", target=2)
-    assert challenge is not None
-    _goal(env, "luan", 2.0, start="2026-12-02")  # lowered from day 2 on
-    for offset in (0, 1):
+def _lower_goal_in_the_past(env, slug: str, liters: float) -> None:
+    """What the profile screen allows: save a water goal dated on an earlier day."""
+    env["store"].upsert_profile(
+        env["ids"][slug],
+        None,
+        None,
+        {"date": DAY0.isoformat(), "goals": {"waterL": liters}},
+        today=DAY0 + timedelta(days=6),
+    )
+
+
+def _seven_days_of_water(env, slug: str, liters: float) -> None:
+    for offset in range(7):
         day = DAY0 + timedelta(days=offset)
-        _water(env, "luan", day, "set", 2.5, _noon("luan", day))
-    assert _progress(env, "luan", DAY0 + timedelta(days=2), challenge["id"]) == 1
+        _water(env, slug, day, "set", liters, _noon(slug, day))
+
+
+def test_lowering_the_goal_with_a_past_date_does_not_change_done(env) -> None:
+    _goal(env, "luan", 3.0)
+    _, challenge = _create(env, kind="water_days", target=7)
+    assert challenge is not None
+    _seven_days_of_water(env, "luan", 2.5)
+    last = DAY0 + timedelta(days=6)
+    assert _progress(env, "luan", last, challenge["id"]) == 0
+    _lower_goal_in_the_past(env, "luan", 1.0)
+    assert _progress(env, "luan", last, challenge["id"]) == 0
+
+
+def test_leaving_lowering_the_goal_and_rejoining_does_not_change_done(env) -> None:
+    _goal(env, "luan", 2.0)
+    _goal(env, "breno", 3.0)
+    _, challenge = _create(env, kind="water_days", target=7)
+    assert challenge is not None
+    cid = challenge["id"]
+    assert _join(env, "breno", cid)[0] == "joined"
+    _seven_days_of_water(env, "breno", 2.5)
+    last = DAY0 + timedelta(days=6)
+    assert _join(env, "breno", cid, today=last, join=False)[0] == "left"
+    assert _progress(env, "breno", last, cid) is None
+    _lower_goal_in_the_past(env, "breno", 1.0)
+    assert _join(env, "breno", cid, today=last)[0] == "joined"
+    assert _progress(env, "breno", last, cid) == 0
+
+
+def test_rejoining_with_a_higher_goal_takes_the_higher_one(env) -> None:
+    _goal(env, "luan", 2.0)
+    _, challenge = _create(env, kind="water_days", target=7)
+    assert challenge is not None
+    cid = challenge["id"]
+    _seven_days_of_water(env, "luan", 2.5)
+    last = DAY0 + timedelta(days=6)
+    assert _progress(env, "luan", last, cid) == 7
+    assert _join(env, "luan", cid, today=last, join=False)[0] == "left"
+    _goal(env, "luan", 3.0, start=last.isoformat())
+    assert _join(env, "luan", cid, today=last)[0] == "joined"
+    assert _progress(env, "luan", last, cid) == 0
+
+
+def test_creator_name_is_hidden_once_they_left_or_were_deactivated(env) -> None:
+    store, ids, league = env["store"], env["ids"], env["league"]
+    _create(env, "breno")
+    _create(env, "ana")
+    names = [c["createdByName"] for c in _view(env, "luan", DAY0)["challenges"]]
+    assert names == ["Breno", "Ana"]
+    assert store.leave_league(ids["breno"], league)[0] == "left"
+    store.set_user_active("ana", False)
+    views = _view(env, "luan", DAY0)["challenges"]
+    assert [c["createdByName"] for c in views] == [None, None]
+    assert "Breno" not in json.dumps(views) and "Ana" not in json.dumps(views)
+
+
+def test_the_active_limit_is_the_same_from_every_time_zone(env) -> None:
+    store, ids, league = env["store"], env["ids"], env["league"]
+    for _ in range(LEAGUE_CHALLENGE_MAX_ACTIVE):
+        _create(env)  # all end on 2026-12-07
+
+    def create_at(moment: datetime) -> str:
+        return store.create_league_challenge(
+            ids["ana"],
+            league,
+            kind="workout_days",
+            duration_days=7,
+            target=2,
+            now=int(moment.timestamp()),
+        )[0]
+
+    # Already the 8th in Auckland, still the 7th at UTC-12.
+    assert create_at(datetime(2026, 12, 8, 0, 30, tzinfo=ZoneInfo(ZONES["ana"]))) == "challenge_limit"
+    assert create_at(datetime(2026, 12, 8, 13, 0, tzinfo=ZoneInfo("UTC"))) == "created"
 
 
 def test_water_challenge_needs_a_defined_goal_to_create_and_to_join(env) -> None:
@@ -409,7 +489,11 @@ def test_no_water_amount_or_goal_ever_reaches_the_json(env, monkeypatch) -> None
         text, keys = _all_text_and_keys(payload)
         for liters in LITERS:
             assert liters not in text
-        assert not {k for k in keys if "liter" in k.lower() or k in {"waterL", "goalL", "totalL", "totalMl"}}
+        assert not {
+            k
+            for k in keys
+            if "liter" in k.lower() or k in {"waterL", "goalL", "totalL", "totalMl", "water_goal_l"}
+        }
     with _client() as client:  # the same through the API, on the real calendar
         headers = _sign_in(client, env, "luan")
         today = datetime.now(ZoneInfo(ZONES["luan"])).date()
@@ -461,6 +545,8 @@ def test_migration_adds_the_challenge_tables_to_a_v10_database(env) -> None:
             "challenge_id",
             "user_id",
             "joined_at",
+            "water_goal_l",
+            "left_at",
         ]
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
@@ -528,6 +614,8 @@ def test_http_validation_of_the_creation_body(env) -> None:
         {**good, "target": 2.5},
         {**good, "target": None},
         {**good, "startOffset": "yesterday"},
+        {**good, "startOffset": []},
+        {**good, "startOffset": {}},
         {**good, "startDate": "2026-12-01"},  # both a date and an offset
         {**{k: v for k, v in good.items() if k != "startOffset"}, "startDate": "12/01/2026"},
         {**{k: v for k, v in good.items() if k != "startOffset"}, "startDate": "2026-13-45"},

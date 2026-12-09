@@ -2937,7 +2937,7 @@ async def create_league_challenge(request: Request) -> JSONResponse:
                 start_date = date.fromisoformat(raw_start)
             except ValueError:
                 errors.append({"path": "startDate", "message": "invalid date"})
-    elif offset not in {"today", "tomorrow"}:
+    elif not isinstance(offset, str) or offset not in {"today", "tomorrow"}:
         errors.append({"path": "startOffset", "message": "expected today or tomorrow"})
     if errors or target is None or duration is None:
         return _json({"status": "rejected", "code": "invalid_challenge", "errors": errors}, 422)

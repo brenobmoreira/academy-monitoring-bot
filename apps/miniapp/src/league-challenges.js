@@ -79,7 +79,7 @@
       epoch++;
       state = {
         leagueId: '', status: 'idle', error: '', challenges: [], notice: '', busyId: '', confirmId: '',
-        creator: freshCreator(),
+        creator: freshCreator(), loadSeq: 0, writes: 0,
       };
     }
 
@@ -136,22 +136,44 @@
 
     /* loading ----------------------------------------------------------------------------------- */
 
-    function load() {
+    /** A list already on screen stays there while it reloads. `keepError` keeps the message shown. */
+    function load(opts) {
       var current = guard();
-      state.status = 'loading';
-      state.error = '';
+      var seq = ++state.loadSeq;
+      var writes = state.writes;
+      var keepError = !!(opts && opts.keepError);
+      if (state.status !== 'ready') state.status = 'loading';
+      if (!keepError) state.error = '';
       request('', 'GET').then(function (data) {
-        if (!current()) return;
+        if (!current() || seq !== state.loadSeq) return;
+        // A write happened while this was in flight: the answer may predate it, so ask again.
+        if (writes !== state.writes) { load(opts); return; }
         var list = data && Array.isArray(data.challenges) ? data.challenges.filter(validChallenge) : [];
         state.challenges = list;
         state.status = 'ready';
         repaint();
       }, function (err) {
-        if (!current() || authFailed(err)) return;
-        state.status = 'error';
-        state.error = 'Não consegui carregar os desafios agora.';
+        if (!current() || seq !== state.loadSeq || authFailed(err)) return;
+        if (state.status !== 'ready') {
+          state.status = 'error';
+          state.error = 'Não consegui carregar os desafios agora.';
+        } else if (!keepError) {
+          state.error = 'Não consegui atualizar os desafios agora.';
+        }
         repaint();
       });
+    }
+
+    /**
+     * Called when a league detail is opened: other members may have joined, advanced or created
+     * since the last visit. A league not loaded yet is left to `renderBlock`.
+     */
+    function refresh(leagueId) {
+      if (!enabled() || offline() || state.leagueId !== String(leagueId) || state.status === 'loading') return;
+      state.notice = '';
+      state.confirmId = '';
+      if (!state.creator.busy) state.creator = freshCreator();
+      load();
     }
 
     /** Replaces (or adds) one challenge that came back from a write. */
@@ -206,6 +228,7 @@
       var current = guard();
       creator.busy = true;
       creator.error = '';
+      state.writes++;
       notifyBusy();
       repaint();
       request('', 'POST', {
@@ -215,6 +238,7 @@
         startOffset: creator.tomorrow ? 'tomorrow' : 'today',
       }).then(function (res) {
         if (!current()) return;
+        state.writes++;
         applyChallenge(res && res.challenge);
         state.creator = freshCreator();
         state.notice = 'Desafio criado. Você já está dentro.';
@@ -236,12 +260,14 @@
       if (state.busyId || offline()) return;
       var current = guard();
       state.busyId = id;
+      state.writes++;
       state.error = '';
       state.notice = '';
       notifyBusy();
       repaint();
       request(path, method).then(function (res) {
         if (!current()) return;
+        state.writes++;
         state.busyId = '';
         state.confirmId = '';
         onDone(res);
@@ -254,8 +280,8 @@
         notifyBusy();
         if (authFailed(err)) return;
         state.error = failure(err);
-        if (err && err.status === 404) load();
-        else repaint();
+        if (err && err.status === 404) load({ keepError: true });
+        repaint();
       });
     }
 
@@ -431,6 +457,7 @@
 
     return {
       renderBlock: renderBlock,
+      refresh: refresh,
       resetState: resetState,
       isBusy: isBusy,
     };

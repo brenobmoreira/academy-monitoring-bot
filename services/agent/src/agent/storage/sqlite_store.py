@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
@@ -1504,6 +1504,10 @@ class SqliteShapeStore:
                         challenge_id TEXT NOT NULL REFERENCES league_challenges(id) ON DELETE CASCADE,
                         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                         joined_at INTEGER NOT NULL,
+                        -- Private: the water goal frozen at entry. Never sent in any response.
+                        water_goal_l REAL,
+                        -- Soft leave, so that leaving and rejoining cannot lower the frozen goal.
+                        left_at INTEGER,
                         PRIMARY KEY (challenge_id, user_id)
                     )
                     """
@@ -5822,6 +5826,7 @@ class SqliteShapeStore:
         user_id: str,
         tz: ZoneInfo,
         today_str: str,
+        water_goal_l: float | None,
     ) -> int:
         start, end = str(challenge["start_date"]), str(challenge["end_date"])
         last = min(end, today_str)
@@ -5843,15 +5848,9 @@ class SqliteShapeStore:
                     days.add(day)
             return len(days)
 
-        goals = db.execute(
-            """
-            SELECT start_date, water_l
-            FROM user_goals
-            WHERE user_id = ? AND start_date <= ?
-            ORDER BY start_date DESC, created_at DESC, rowid DESC
-            """,
-            (user_id, last),
-        ).fetchall()
+        # The goal frozen when the person joined: editing the profile later never rewrites a day.
+        if water_goal_l is None or water_goal_l <= 0:
+            return 0
         totals: dict[str, float] = {}
         for r in db.execute(
             """
@@ -5869,15 +5868,11 @@ class SqliteShapeStore:
                 totals[day] = float(r["amount_l"])
             else:
                 totals[day] = totals.get(day, 0.0) + float(r["amount_l"])
-        done = 0
-        for day, total in totals.items():
-            goal = next((g["water_l"] for g in goals if g["start_date"] <= day), None)
-            if goal is not None and float(goal) > 0 and total + 1e-9 >= float(goal):
-                done += 1
-        return done
+        return sum(1 for total in totals.values() if total + 1e-9 >= water_goal_l)
 
     @staticmethod
-    def _has_water_goal(db: sqlite3.Connection, user_id: str, today_str: str) -> bool:
+    def _current_water_goal(db: sqlite3.Connection, user_id: str, today_str: str) -> float | None:
+        """The water goal in force today, or None when there is no positive one."""
         row = db.execute(
             """
             SELECT water_l FROM user_goals
@@ -5887,7 +5882,9 @@ class SqliteShapeStore:
             """,
             (user_id, today_str),
         ).fetchone()
-        return row is not None and row["water_l"] is not None and float(row["water_l"]) > 0
+        if row is None or row["water_l"] is None or float(row["water_l"]) <= 0:
+            return None
+        return float(row["water_l"])
 
     def _challenge_view(
         self,
@@ -5903,11 +5900,11 @@ class SqliteShapeStore:
         participants: list[dict[str, Any]] = []
         for p in db.execute(
             """
-            SELECT p.user_id, u.display_name, u.timezone
+            SELECT p.user_id, p.water_goal_l, u.display_name, u.timezone
             FROM league_challenge_participants p
             JOIN users u ON u.id = p.user_id
             JOIN league_members lm ON lm.league_id = ? AND lm.user_id = p.user_id
-            WHERE p.challenge_id = ? AND u.is_active = 1
+            WHERE p.challenge_id = ? AND p.left_at IS NULL AND u.is_active = 1
             ORDER BY p.joined_at ASC, p.rowid ASC
             """,
             (str(challenge["league_id"]), cid),
@@ -5915,7 +5912,8 @@ class SqliteShapeStore:
             tz = _zone_or_default(str(p["timezone"]))
             # Each participant's own civil day decides what is still in the future for them.
             member_today = _today_for_tz(str(p["timezone"]), today).isoformat()
-            done = min(self._challenge_done(db, challenge, str(p["user_id"]), tz, member_today), target)
+            done = self._challenge_done(db, challenge, str(p["user_id"]), tz, member_today, p["water_goal_l"])
+            done = min(done, target)
             participants.append(
                 {
                     "displayName": str(p["display_name"]),
@@ -5924,8 +5922,15 @@ class SqliteShapeStore:
                     "completed": done >= target,
                 }
             )
+        # No name for a creator who left the league or whose account was deactivated.
         creator = db.execute(
-            "SELECT display_name FROM users WHERE id = ?", (str(challenge["created_by"]),)
+            """
+            SELECT u.display_name
+            FROM league_members lm
+            JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND lm.user_id = ? AND u.is_active = 1
+            """,
+            (str(challenge["league_id"]), str(challenge["created_by"])),
         ).fetchone()
         start, end = str(challenge["start_date"]), str(challenge["end_date"])
         status = "upcoming" if start > viewer_today else ("ended" if end < viewer_today else "active")
@@ -5938,7 +5943,7 @@ class SqliteShapeStore:
             "startDate": start,
             "endDate": end,
             "status": status,
-            "createdByName": str(creator["display_name"]) if creator is not None else "",
+            "createdByName": str(creator["display_name"]) if creator is not None else None,
             "createdByMe": mine,
             "canCancel": mine or viewer_role == "owner",
             "joined": any(x["isMe"] for x in participants),
@@ -6015,19 +6020,27 @@ class SqliteShapeStore:
                 return "invalid_duration", None
             if not 1 <= target <= duration_days:
                 return "invalid_target", None
-            today_date = _today_for_tz(str(user["timezone"]), today)
+            # `today` pins the civil day (tests); otherwise everything derives from `now`.
+            now_utc = datetime.fromtimestamp(ts, UTC)
+            today_date = today or now_utc.astimezone(_zone_or_default(str(user["timezone"]))).date()
             if start_date is None:
                 start_date = today_date + timedelta(days=1 if start_offset == "tomorrow" else 0)
             if start_date not in (today_date, today_date + timedelta(days=1)):
                 return "invalid_start", None
-            if kind == "water_days" and not self._has_water_goal(db, user_id, today_date.isoformat()):
-                return "water_goal_required", None
+            water_goal_l = None
+            if kind == "water_days":
+                water_goal_l = self._current_water_goal(db, user_id, today_date.isoformat())
+                if water_goal_l is None:
+                    return "water_goal_required", None
+            # A challenge stays "active" for the limit until its end date is over everywhere (UTC-12),
+            # so the answer does not depend on the creator's time zone.
+            limit_day = today or (now_utc - timedelta(hours=12)).date()
             active = db.execute(
                 """
                 SELECT COUNT(*) FROM league_challenges
                 WHERE league_id = ? AND cancelled_at IS NULL AND end_date >= ?
                 """,
-                (league_id, today_date.isoformat()),
+                (league_id, limit_day.isoformat()),
             ).fetchone()[0]
             if active >= LEAGUE_CHALLENGE_MAX_ACTIVE:
                 return "challenge_limit", None
@@ -6053,10 +6066,10 @@ class SqliteShapeStore:
             )
             db.execute(
                 """
-                INSERT INTO league_challenge_participants (challenge_id, user_id, joined_at)
-                VALUES (?, ?, ?)
+                INSERT INTO league_challenge_participants (challenge_id, user_id, joined_at, water_goal_l)
+                VALUES (?, ?, ?, ?)
                 """,
-                (cid, user_id, ts),
+                (cid, user_id, ts, water_goal_l),
             )
             row = db.execute("SELECT * FROM league_challenges WHERE id = ?", (cid,)).fetchone()
             return "created", self._challenge_view(
@@ -6093,19 +6106,34 @@ class SqliteShapeStore:
             if join:
                 if str(challenge["end_date"]) < today_str:
                     return "challenge_closed", None
-                if challenge["kind"] == "water_days" and not self._has_water_goal(db, user_id, today_str):
-                    return "water_goal_required", None
+                water_goal_l = None
+                if challenge["kind"] == "water_days":
+                    water_goal_l = self._current_water_goal(db, user_id, today_str)
+                    if water_goal_l is None:
+                        return "water_goal_required", None
+                # Coming back keeps the higher of the old and the current goal.
                 db.execute(
                     """
-                    INSERT OR IGNORE INTO league_challenge_participants (challenge_id, user_id, joined_at)
-                    VALUES (?, ?, ?)
+                    INSERT INTO league_challenge_participants
+                        (challenge_id, user_id, joined_at, water_goal_l)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (challenge_id, user_id) DO UPDATE SET
+                        left_at = NULL,
+                        water_goal_l = MAX(
+                            COALESCE(water_goal_l, excluded.water_goal_l),
+                            COALESCE(excluded.water_goal_l, water_goal_l)
+                        )
+                    WHERE left_at IS NOT NULL
                     """,
-                    (challenge_id, user_id, ts),
+                    (challenge_id, user_id, ts, water_goal_l),
                 )
             else:
                 db.execute(
-                    "DELETE FROM league_challenge_participants WHERE challenge_id = ? AND user_id = ?",
-                    (challenge_id, user_id),
+                    """
+                    UPDATE league_challenge_participants SET left_at = ?
+                    WHERE challenge_id = ? AND user_id = ? AND left_at IS NULL
+                    """,
+                    (ts, challenge_id, user_id),
                 )
             return ("joined" if join else "left"), self._challenge_view(
                 db, challenge, user_id, str(member["role"]), today_str, today

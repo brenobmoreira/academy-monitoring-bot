@@ -252,6 +252,53 @@ test('the bar width follows done/target and is capped', async () => {
   assert.deepEqual(bars.map((x) => x.getAttribute('aria-valuenow')), ['1', '4']);
 });
 
+test('opening the league again reloads, keeping the list on screen meanwhile', async () => {
+  let gets = 0;
+  let release;
+  const first = challenge();
+  const fresh = [challenge({ id: 'c1' }), challenge({ id: 'c9', kind: 'water_days' })];
+  const t = await bootChallenges({
+    replies: {
+      'GET /api/leagues/lg-1/challenges': () => {
+        gets += 1;
+        if (gets === 1) return jsonRes(200, { challenges: [first] });
+        return new Promise((resolve) => { release = () => resolve(jsonRes(200, { challenges: fresh })); });
+      },
+    },
+  });
+  await t.openLeague();
+  assert.equal(t.doc.querySelectorAll('.lc-card').length, 1);
+  t.doc.querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  const row = t.doc.querySelectorAll('button').find((b) => b.textContent.includes('Turma Shape'));
+  row.click();
+  await flush();
+  assert.equal(gets, 2);
+  assert.equal(t.doc.querySelectorAll('.lc-card').length, 1, 'the old list stays while reloading');
+  assert.doesNotMatch(t.block().textContent, /Carregando/);
+  release();
+  await flush();
+  assert.equal(t.doc.querySelectorAll('.lc-card').length, 2);
+  assert.equal(gets, 2);
+});
+
+test('a 404 reloads the list and keeps saying the challenge is gone', async () => {
+  let gone = false;
+  const t = await bootChallenges({
+    replies: {
+      'GET /api/leagues/lg-1/challenges': () => jsonRes(200, { challenges: gone ? [] : [challenge()] }),
+      'PUT /api/leagues/lg-1/challenges/c1/participation': () => {
+        gone = true;
+        return jsonRes(404, { status: 'rejected', code: 'not_found' });
+      },
+    },
+  });
+  await t.openLeague();
+  await t.click('Entrar');
+  assert.equal(t.doc.querySelectorAll('.lc-card').length, 0);
+  assert.match(t.block().textContent, /Este desafio não existe mais\./);
+});
+
 test('goal choices stay within 1..duration', () => {
   for (const d of [7, 14, 30]) {
     const choices = L.targetChoices(d);

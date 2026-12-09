@@ -342,7 +342,7 @@ Testes: ninguém aparece sem opt-in; nada anterior ao `feed_since`; **varredura 
 | Tipo | Meta | Conta |
 |---|---|---|
 | `workout_days` | N dias de treino no período (a tela mostra "≈ X por semana") | Dia com treino não desfeito e não importado |
-| `water_days` | N dias batendo a **própria** meta de água | Total do dia ≥ meta vigente; a meta e os litros não aparecem |
+| `water_days` | N dias batendo a **própria** meta de água | Total do dia ≥ meta congelada na entrada no desafio (sair e voltar não baixa a meta); a meta e os litros não aparecem |
 
 - Duração: 7, 14 ou 30 dias, começando hoje ou amanhã. `1 ≤ N ≤ duração`.
 - Participação **voluntária**; entrar no desafio já é o consentimento para mostrar o próprio progresso nele (`feitos/N`), mesmo sem o feed ligado. Pode sair a qualquer momento.
@@ -354,7 +354,7 @@ Testes: ninguém aparece sem opt-in; nada anterior ao `feed_since`; **varredura 
 ### 7.2 Modelo (v12) e API
 
 - `league_challenges (id, league_id REFERENCES leagues ON DELETE CASCADE, created_by, kind CHECK, target, duration_days CHECK IN (7,14,30), start_date, end_date, created_at, cancelled_at)`
-- `league_challenge_participants (challenge_id, user_id, joined_at, PRIMARY KEY(challenge_id, user_id))`, com cascade.
+- `league_challenge_participants (challenge_id, user_id, joined_at, water_goal_l, left_at, PRIMARY KEY(challenge_id, user_id))`, com cascade. `water_goal_l` é privada; `left_at` marca a saída do desafio. Sair da liga apaga a linha.
 - `GET`/`POST /api/leagues/{id}/challenges`; `PUT`/`DELETE /api/leagues/{id}/challenges/{cid}/participation`; `DELETE /api/leagues/{id}/challenges/{cid}` (cancelar).
 - Progresso calculado na leitura, no fuso de cada participante. Sair da liga remove a participação.
 

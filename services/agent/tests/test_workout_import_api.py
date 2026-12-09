@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from agent import workout_asgi
+from agent import workout_asgi, workout_csv_import
 from agent.storage.sqlite_store import SCHEMA_VERSION, SqliteShapeStore
 from agent.workout_csv_import import parse_workout_csv
 
@@ -124,6 +124,7 @@ def _downgrade_to_v7(path: Path) -> None:
         db.execute("ALTER TABLE workout_exercises DROP COLUMN sets_json")
         db.execute("ALTER TABLE workout_logs DROP COLUMN source")
         db.execute("ALTER TABLE workout_logs DROP COLUMN import_id")
+        db.execute("ALTER TABLE user_exercise_aliases DROP COLUMN import_id")
         db.execute("PRAGMA user_version = 7")
     db.close()
 
@@ -237,8 +238,8 @@ def test_preview_commit_and_undo(env) -> None:
         ]
         assert "payload" not in json.dumps(listed) and SECRET_NOTE not in json.dumps(listed)
 
-        # The same job cannot be committed twice.
-        assert _commit(client, headers, preview["importId"]).status_code == 404
+        # Committing again changes nothing (see the retry test).
+        assert _commit(client, headers, preview["importId"]).status_code == 200
 
         undone = client.delete(f"/api/import/{preview['importId']}", headers=headers)
         assert undone.status_code == 200
@@ -251,8 +252,14 @@ def test_preview_commit_and_undo(env) -> None:
             "sessions": [],
         }
 
-        # After an undo the same file comes back.
-        again = _import(client, headers, data)
+        # After an undo the same file comes back. The learned alias is gone, so the name is asked
+        # again; the exercise created then is reused.
+        again = _import(
+            client,
+            headers,
+            data,
+            mapping={SECRET_NAME: {"create": {"name": "Meu aparelho", "group": "Peito"}}},
+        )
         assert again["imported"] == 2 and again["createdExercises"] == 0
         assert _rows(store, "SELECT COUNT(*) FROM workout_logs") == [(2,)]
 
@@ -476,3 +483,176 @@ def test_logs_and_database_never_hold_the_csv_or_notes(env, caplog) -> None:
         dump = "\n".join(db.iterdump())
     db.close()
     assert SECRET_NOTE not in dump and SECRET_NAME not in dump
+
+
+# ---- review R1 ----------------------------------------------------------------------------------
+
+RIG = "Meu Aparelho Zzz"
+
+
+def test_undo_forgets_the_aliases_the_import_taught(env) -> None:
+    store, luan = env["store"], env["luan"]
+    bench = _rows(store, "SELECT id FROM exercises_catalog WHERE name = 'Supino Reto Barra'")[0][0]
+    squat = _rows(store, "SELECT id FROM exercises_catalog WHERE name = 'Agachamento Livre'")[0][0]
+    # Confirmed outside any import: no undo may remove it.
+    assert store.set_user_exercise_alias(luan, "Meu agacho", squat)
+    data = _csv(_row(exercise=RIG))
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = _sign_in(client, luan)
+        done = _import(client, headers, data, mapping={RIG: {"exerciseId": bench}})
+        assert store.match_exercise(luan, RIG).name == "Supino Reto Barra"
+        assert client.delete(f"/api/import/{done['importId']}", headers=headers).status_code == 200
+        (again,) = _preview(client, headers, data).json()["exercises"]
+    assert again["raw"] == RIG and again["match"] is None
+    assert store.match_exercise(luan, RIG).name is None
+    assert store.match_exercise(luan, "Meu agacho").name == "Agachamento Livre"
+
+
+def test_a_commit_that_writes_nothing_teaches_nothing(env) -> None:
+    store, luan = env["store"], env["luan"]
+    bench = _rows(store, "SELECT id FROM exercises_catalog WHERE name = 'Supino Reto Barra'")[0][0]
+    _app_workout(store, luan, 1, "2024-03-04", "Supino Reto Barra", 60)
+    job = store.create_import_job(luan, parse_workout_csv(_csv(_row(exercise=RIG)), luan))
+    done = store.commit_import_job(luan, job["importId"], {RIG: {"exerciseId": bench}})
+    assert done is not None and (done["imported"], done["skippedDuplicates"]) == (0, 1)
+    assert store.match_exercise(luan, RIG).name is None
+
+
+def test_an_abandoned_partial_commit_leaves_no_alias(env) -> None:
+    store, luan = env["store"], env["luan"]
+    bench = _rows(store, "SELECT id FROM exercises_catalog WHERE name = 'Supino Reto Barra'")[0][0]
+    job = store.create_import_job(luan, parse_workout_csv(_csv(_row(exercise=RIG)), luan), now=1000)
+    with store.connect(write=True) as db:  # as if the process died after teaching the alias
+        db.execute(
+            "INSERT INTO user_exercise_aliases (user_id, alias_norm, exercise_id, created_at, import_id) "
+            "VALUES (?, ?, ?, 1000, ?)",
+            (luan, RIG.lower(), bench, job["importId"]),
+        )
+    store.list_import_jobs(luan, now=1000 + 24 * 60 * 60)
+    assert _rows(store, "SELECT COUNT(*) FROM user_exercise_aliases") == [(0,)]
+
+
+def _league_score(env, rows: list[str], app: list[tuple[str, str, float, int]]) -> dict[str, Any]:
+    store, luan = env["store"], env["luan"]
+    job = store.create_import_job(luan, parse_workout_csv(_csv(*rows), luan))
+    assert store.commit_import_job(luan, job["importId"], {}) is not None
+    for n, (day, name, kg, reps) in enumerate(app, start=1):
+        _app_workout(store, luan, n, day, name, kg, reps)
+    return _score(store, luan, "2024-03-01", "2024-03-31")
+
+
+def test_tiny_imported_loads_do_not_turn_a_first_app_workout_into_prs(env) -> None:
+    store, luan = env["store"], env["luan"]
+    names = [
+        r[0]
+        for r in _rows(
+            store,
+            "SELECT name FROM exercises_catalog WHERE user_id IS NULL AND slug IS NOT NULL "
+            "ORDER BY id LIMIT 15",
+        )
+    ]
+    job = store.create_import_job(
+        luan, parse_workout_csv(_csv(*[_row("2020-01-05", n, 1, 1) for n in names]), luan)
+    )
+    assert store.commit_import_job(luan, job["importId"], {})["imported"] == 1
+    payload = {
+        "date": "2024-03-05",
+        "session": "Treino A",
+        "complete": True,
+        "exercises": [{"name": n, "work": [{"kg": 100, "reps": 5}]} for n in names],
+    }
+    assert store.upsert_workout(luan, f"{1:032x}", "d1", payload).status == "saved"
+    score = _score(store, luan, "2024-03-01", "2024-03-31")
+    assert (score["prCount"], score["breakdown"]["prs"]) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("loads", "prs"),
+    [
+        ((90, 95), 0),  # still under the imported 100 x 5
+        ((100, 102.5), 25),  # two app days with progress, and past the imported best
+    ],
+)
+def test_without_app_history_a_pr_needs_two_app_days_and_the_imported_best(env, loads, prs) -> None:
+    bench = "Supino Reto Barra"
+    app = [(f"2024-03-{5 + 2 * i:02d}", bench, kg, 5) for i, kg in enumerate(loads)]
+    score = _league_score(env, [_row("2024-02-10", kg=100, reps=5)], app)
+    assert score["breakdown"]["prs"] == prs
+
+
+@pytest.mark.parametrize(("kg", "prs"), [(95, 0), (101, 25)])
+def test_with_app_history_the_imported_best_still_raises_the_bar(env, kg, prs) -> None:
+    store, luan = env["store"], env["luan"]
+    bench = "Supino Reto Barra"
+    _app_workout(store, luan, 9, "2024-02-15", bench, 80, 5)
+    score = _league_score(env, [_row("2024-02-10", kg=100, reps=5)], [("2024-03-05", bench, kg, 5)])
+    assert score["breakdown"]["prs"] == prs
+
+
+def test_too_many_distinct_exercise_names(env) -> None:
+    store, luan = env["store"], env["luan"]
+    limit = workout_csv_import.MAX_IMPORT_DISTINCT_EXERCISES
+    rows = [_row(f"2024-01-{1 + i // 40:02d}", f"Aparelho {i}") for i in range(limit + 1)]
+    assert len(parse_workout_csv(_csv(*rows[:limit]), luan)["workouts"]) > 1
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        res = _preview(client, _sign_in(client, luan), _csv(*rows))
+    assert (res.status_code, res.json()["code"]) == (413, "too_many_exercises")
+    assert "500 nomes" in res.json()["message"]
+    assert _rows(store, "SELECT COUNT(*) FROM import_jobs") == [(0,)]
+
+
+def test_repeating_a_commit_answers_with_the_saved_summary(env) -> None:
+    store, luan, breno = env["store"], env["luan"], env["breno"]
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        headers = _sign_in(client, luan)
+        import_id = _preview(client, headers, _csv(_row())).json()["importId"]
+        first = _commit(client, headers, import_id)
+        again = _commit(client, headers, import_id)
+        assert (first.status_code, again.status_code) == (200, 200)
+        assert again.json() == first.json()
+        assert _rows(store, "SELECT COUNT(*) FROM workout_logs") == [(1,)]
+        # Long after the preview window the answer is still the same.
+        assert store.commit_import_job(luan, import_id, {}, now=2**40) == first.json()
+
+        assert _commit(client, _sign_in(client, breno, "breno", OTHER_CODE), import_id).status_code == 404
+        headers = _sign_in(client, luan)
+        assert client.delete(f"/api/import/{import_id}", headers=headers).status_code == 200
+        assert _commit(client, headers, import_id).status_code == 404
+
+
+def test_future_dates_are_left_out(env) -> None:
+    store, luan = env["store"], env["luan"]
+    data = _csv(_row("2024-03-04"), _row("2031-01-01", kg=999))
+    parsed = parse_workout_csv(data, luan)
+    assert [w["date"] for w in parsed["workouts"]] == ["2024-03-04"]
+    assert parsed["skipped"] == {"cardio": 0, "invalid": 0, "future": 1}
+    assert any("data no futuro" in w for w in parsed["warnings"])
+    # One day ahead is a time zone, not the future.
+    edge = parse_workout_csv(_csv(_row("2024-03-05"), _row("2024-03-06")), luan, today=date(2024, 3, 4))
+    assert [w["date"] for w in edge["workouts"]] == ["2024-03-05"]
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        preview = _preview(client, _sign_in(client, luan), data).json()
+    assert preview["workouts"] == 1 and preview["skipped"]["future"] == 1
+    assert _rows(store, "SELECT COUNT(*) FROM workout_logs") == [(0,)]
+
+
+def test_opening_the_store_clears_expired_previews(env) -> None:
+    store, luan = env["store"], env["luan"]
+    store.create_import_job(luan, parse_workout_csv(_csv(_row()), luan), now=1000)
+    assert _rows(store, "SELECT COUNT(*) FROM import_jobs WHERE payload_json IS NOT NULL") == [(1,)]
+    reopened = SqliteShapeStore(env["path"], PEPPER)
+    assert _rows(reopened, "SELECT COUNT(*) FROM import_jobs") == [(0,)]
+
+
+def test_the_heaviest_work_set_is_the_best_load(env) -> None:
+    store, luan = env["store"], env["luan"]
+    data = _csv(
+        _row(kg=120, reps=3, set_type="warmup"),
+        _row(kg=100, reps=1),
+        _row(kg=85, reps=8),
+        _row(kg=80, reps=10),
+        _row(kg=110, reps=2, set_type="dropset"),
+    )
+    job = store.create_import_job(luan, parse_workout_csv(data, luan))
+    assert store.commit_import_job(luan, job["importId"], {}) is not None
+    assert _rows(store, "SELECT best_kg, best_e1rm FROM workout_exercises") == [(100.0, 107.67)]

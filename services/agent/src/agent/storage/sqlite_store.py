@@ -1030,7 +1030,30 @@ def _prune_import_jobs(db: sqlite3.Connection, ts: int) -> None:
         """,
         (ts,),
     )
+    db.execute(
+        """
+        DELETE FROM user_exercise_aliases WHERE import_id IN (
+            SELECT id FROM import_jobs WHERE status = 'preview' AND expires_at <= ?
+        )
+        """,
+        (ts,),
+    )
     db.execute("DELETE FROM import_jobs WHERE status = 'preview' AND expires_at <= ?", (ts,))
+
+
+def _committed_import(db: sqlite3.Connection, user_id: str, import_id: str) -> dict[str, Any] | None:
+    """The result of this user's finished commit, or None (not theirs, undone, never finished)."""
+    row = db.execute(
+        "SELECT summary_json FROM import_jobs WHERE id = ? AND user_id = ? AND status = 'committed'",
+        (import_id, user_id),
+    ).fetchone()
+    summary = json.loads(row["summary_json"]) if row is not None else {}
+    if "imported" not in summary:  # closed by expiry after a partial write
+        return None
+    return {
+        "importId": import_id,
+        **{key: summary[key] for key in ("imported", "skippedDuplicates", "createdExercises")},
+    }
 
 
 class ImportMappingError(ValueError):
@@ -1295,6 +1318,11 @@ class SqliteShapeStore:
                 ):
                     if col not in wl_cols:
                         db.execute(f"ALTER TABLE workout_logs ADD COLUMN {ddl}")
+                alias_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(user_exercise_aliases)").fetchall()
+                }
+                if "import_id" not in alias_cols:  # set when an import's mapping taught the alias
+                    db.execute("ALTER TABLE user_exercise_aliases ADD COLUMN import_id TEXT")
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_workout_logs_import "
                     "ON workout_logs(user_id, import_id) WHERE import_id IS NOT NULL"
@@ -1318,6 +1346,7 @@ class SqliteShapeStore:
                 )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
             if taco_count == 0:
                 taco_rows = _load_taco_rows()
@@ -2797,8 +2826,9 @@ class SqliteShapeStore:
         now: int | None = None,
     ) -> dict[str, Any] | None:
         """Write a previewed import. `mapping` values are {"exerciseId"}, {"create": {...}} or
-        {"skip": True}, already shape-checked. None when the job is not this user's, expired,
-        undone or already committed. Safe to repeat: submission ids are deterministic.
+        {"skip": True}, already shape-checked. None when the job is not this user's, expired or
+        undone. Safe to repeat: a committed job answers with its saved summary (the response may
+        have been lost), and submission ids are deterministic.
 
         Raises ImportMappingError (nothing written) when a name has no destination.
         """
@@ -2817,7 +2847,7 @@ class SqliteShapeStore:
             _prune_import_jobs(db, ts)
             job = db.execute(job_sql, (import_id, user_id, ts)).fetchone()
             if job is None:
-                return None
+                return _committed_import(db, user_id, import_id)
             payload = json.loads(job["payload_json"])
             imported_ids = {
                 r["submission_id"]
@@ -2827,7 +2857,7 @@ class SqliteShapeStore:
                 )
             }
             resolved, created = self._resolve_import_names(
-                db, user_id, payload, mapping, imported_ids, remember=remember, ts=ts
+                db, user_id, payload, mapping, imported_ids, import_id=import_id, remember=remember, ts=ts
             )
 
         source = f"import_{job['format']}"
@@ -2837,7 +2867,7 @@ class SqliteShapeStore:
             with self.connect(write=True) as db:
                 # Undone (or finished) meanwhile: write nothing more.
                 if db.execute(job_sql, (import_id, user_id, ts)).fetchone() is None:
-                    return None
+                    return _committed_import(db, user_id, import_id)
                 grp_by_norm = _muscle_group_by_norm(db, user_id)
                 app_days = _app_exercises_by_date(db, user_id, canonical)
                 for workout in workouts[start : start + IMPORT_BATCH_WORKOUTS]:
@@ -2878,12 +2908,17 @@ class SqliteShapeStore:
                     (user_id, import_id),
                 ).fetchone()[0]
             )
+            if not imported:  # nothing to list or undo, so nothing is remembered either
+                db.execute(
+                    "DELETE FROM user_exercise_aliases WHERE user_id = ? AND import_id = ?",
+                    (user_id, import_id),
+                )
             summary = {
                 "imported": imported,
                 "skippedDuplicates": skipped_duplicates,
                 "createdExercises": created,
             }
-            db.execute(
+            closed = db.execute(
                 """
                 UPDATE import_jobs
                 SET status = 'committed', payload_json = NULL,
@@ -2891,7 +2926,9 @@ class SqliteShapeStore:
                 WHERE id = ? AND user_id = ? AND status = 'preview'
                 """,
                 (json.dumps(summary), import_id, user_id),
-            )
+            ).rowcount
+            if not closed:  # finished or undone by another request meanwhile
+                return _committed_import(db, user_id, import_id)
         return {"importId": import_id, **summary}
 
     def _resolve_import_names(
@@ -2902,6 +2939,7 @@ class SqliteShapeStore:
         mapping: dict[str, dict[str, Any]],
         imported_ids: set[str],
         *,
+        import_id: str,
         remember: bool,
         ts: int,
     ) -> tuple[dict[str, str | None], int]:
@@ -2963,11 +3001,14 @@ class SqliteShapeStore:
             if remember:
                 db.execute(
                     """
-                    INSERT INTO user_exercise_aliases (user_id, alias_norm, exercise_id, created_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(user_id, alias_norm) DO UPDATE SET exercise_id = excluded.exercise_id
+                    INSERT INTO user_exercise_aliases
+                        (user_id, alias_norm, exercise_id, created_at, import_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, alias_norm)
+                    DO UPDATE SET exercise_id = excluded.exercise_id, import_id = excluded.import_id
+                    WHERE user_exercise_aliases.exercise_id != excluded.exercise_id
                     """,
-                    (user_id, norm, exercise_id, ts),
+                    (user_id, norm, exercise_id, ts, import_id),
                 )
         return resolved, created
 
@@ -2992,7 +3033,9 @@ class SqliteShapeStore:
         ).lastrowid
         for position, (norm, (name, sets)) in enumerate(exercises.items()):
             built = build_exercise(name, sets)
-            best_kg, best_e1rm, _ = compute_work_metrics([dict(s) for s in built["work"]])
+            _, best_e1rm, _ = compute_work_metrics([dict(s) for s in built["work"]])
+            # A heavy single may not be among the 2 best by e1RM; warm-ups and drop sets never count.
+            best_kg = max((s["kg"] for s in sets if s["type"] in ("normal", "failure")), default=None)
             db.execute(
                 """
                 INSERT INTO workout_exercises (
@@ -3063,6 +3106,10 @@ class SqliteShapeStore:
             db.execute(
                 "UPDATE import_jobs SET status = 'undone', payload_json = NULL WHERE id = ?",
                 (import_id,),
+            )
+            db.execute(
+                "DELETE FROM user_exercise_aliases WHERE user_id = ? AND import_id = ?",
+                (user_id, import_id),
             )
         return removed
 
@@ -4201,7 +4248,8 @@ class SqliteShapeStore:
                 """
                 INSERT INTO user_exercise_aliases (user_id, alias_norm, exercise_id, created_at)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, alias_norm) DO UPDATE SET exercise_id = excluded.exercise_id
+                ON CONFLICT(user_id, alias_norm)
+                DO UPDATE SET exercise_id = excluded.exercise_id, import_id = NULL
                 """,
                 (user_id, alias, exercise_id, int(time.time()) if now is None else now),
             )
@@ -4916,23 +4964,31 @@ class SqliteShapeStore:
             streak_pts += (run_len // 7) * LEAGUE_SEASON_RULES["streak7Days"]
 
         # 6. Personal PRs: +25 per distinct exercise_norm (max 1x/exercise/month, active logs, e1rm > 0)
-        prior_max_by_norm: dict[str, float] = {
-            str(r["exercise_norm"]): float(r["prior_max"])
-            for r in db.execute(
-                """
-                SELECT we.exercise_norm, MAX(we.best_e1rm) AS prior_max
-                FROM workout_exercises we
-                JOIN workout_logs wl ON wl.id = we.workout_log_id
-                WHERE wl.user_id = ?
-                  AND wl.undone_at IS NULL
-                  AND (wl.workout_date < ? OR (wl.source LIKE 'import%' AND wl.workout_date <= ?))
-                  AND we.best_e1rm IS NOT NULL
-                  AND we.best_e1rm > 0
-                GROUP BY we.exercise_norm
-                """,
-                (user_id, month_start, month_end),
-            ).fetchall()
-        }
+        # Imported history only raises the bar: it never stands in for the app's own history, so a
+        # made-up file with tiny loads cannot turn a first app workout into PRs.
+        prior_app_max: dict[str, float] = {}
+        prior_import_max: dict[str, float] = {}
+        for r in db.execute(
+            """
+            SELECT we.exercise_norm,
+                   MAX(CASE WHEN wl.source NOT LIKE 'import%' AND wl.workout_date < ?
+                            THEN we.best_e1rm END) AS app_max,
+                   MAX(CASE WHEN wl.source LIKE 'import%' THEN we.best_e1rm END) AS import_max
+            FROM workout_exercises we
+            JOIN workout_logs wl ON wl.id = we.workout_log_id
+            WHERE wl.user_id = ?
+              AND wl.undone_at IS NULL
+              AND wl.workout_date <= ?
+              AND we.best_e1rm IS NOT NULL
+              AND we.best_e1rm > 0
+            GROUP BY we.exercise_norm
+            """,
+            (month_start, user_id, month_end),
+        ).fetchall():
+            if r["app_max"] is not None:
+                prior_app_max[str(r["exercise_norm"])] = float(r["app_max"])
+            if r["import_max"] is not None:
+                prior_import_max[str(r["exercise_norm"])] = float(r["import_max"])
 
         month_days_by_norm: dict[str, list[tuple[str, float]]] = {}
         for r in db.execute(
@@ -4959,12 +5015,14 @@ class SqliteShapeStore:
 
         pr_count = 0
         for norm, day_entries in month_days_by_norm.items():
-            if norm in prior_max_by_norm:
-                if max(val for _d, val in day_entries) > prior_max_by_norm[norm]:
+            imported_max = prior_import_max.get(norm, 0.0)
+            if norm in prior_app_max:
+                if max(val for _d, val in day_entries) > max(prior_app_max[norm], imported_max):
                     pr_count += 1
             elif len(day_entries) >= 2:
                 first_date, first_e1rm = day_entries[0]
-                if any(d > first_date and val > first_e1rm for d, val in day_entries[1:]):
+                bar = max(first_e1rm, imported_max)
+                if any(d > first_date and val > bar for d, val in day_entries[1:]):
                     pr_count += 1
         pr_pts = pr_count * LEAGUE_SEASON_RULES["personalPr"]
 

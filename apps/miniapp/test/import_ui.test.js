@@ -268,3 +268,36 @@ test('imported sessions carry a quiet seal in the exercise history', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'import.js'), 'utf8');
   assert.doesNotMatch(source, /innerHTML|insertAdjacentHTML|outerHTML/);
 });
+
+test('a lost commit response can simply be repeated', async () => {
+  let attempts = 0;
+  const t = await bootImport({
+    commitReply: () => {
+      if (++attempts === 1) throw new TypeError('network');
+      return jsonRes(200, { importId: IMPORT_ID, imported: 136, skippedDuplicates: 6, createdExercises: 0 });
+    },
+  });
+  await t.openImport();
+  await t.pickFile();
+  for (let i = 0; i < 3; i++) t.inRow(t.rows()[i], 'Não importar').click();
+  t.doc.querySelector('.import-confirm').click();
+  await flush();
+  assert.match(t.text(), /Tente de novo: nada é duplicado/);
+  t.doc.querySelector('.import-confirm').click();
+  await flush();
+  assert.match(t.text(), /136 treinos importados/);
+});
+
+test('future-dated sets and too many names are explained', async () => {
+  const future = await bootImport({
+    previewReply: () => jsonRes(200, Object.assign({}, PREVIEW, { skipped: { cardio: 0, invalid: 0, future: 2 } })),
+  });
+  await future.openImport();
+  await future.pickFile();
+  assert.match(future.text(), /2 séries com data no futuro ignoradas/);
+
+  const many = await bootImport({ previewReply: () => jsonRes(413, { code: 'too_many_exercises' }) });
+  await many.openImport();
+  await many.pickFile();
+  assert.match(many.text(), /mais de 500 nomes de exercício/);
+});

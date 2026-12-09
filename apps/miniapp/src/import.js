@@ -25,6 +25,7 @@
     too_large: 'O arquivo passa de 5 MB. Exporte um período menor.',
     too_many_rows: 'O arquivo tem linhas demais. Exporte um período menor.',
     too_many_workouts: 'O arquivo tem treinos demais. Exporte um período menor.',
+    too_many_exercises: 'O arquivo tem mais de 500 nomes de exercício diferentes. Exporte um período menor.',
     unknown_format: 'Este arquivo não parece uma exportação do Hevy ou do Strong.',
     invalid_csv: 'Não consegui ler esse CSV. Exporte de novo, sem editar o arquivo.',
     invalid_encoding: 'Não consegui ler esse arquivo. Exporte de novo, sem editar o arquivo.',
@@ -74,6 +75,9 @@
     }
     if (skipped && skipped.invalid) {
       parts.push(count(skipped.invalid, 'linha inválida ignorada', 'linhas inválidas ignoradas'));
+    }
+    if (skipped && skipped.future) {
+      parts.push(count(skipped.future, 'série com data no futuro ignorada', 'séries com data no futuro ignoradas'));
     }
     return parts.join(' · ');
   }

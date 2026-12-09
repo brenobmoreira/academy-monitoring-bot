@@ -3459,6 +3459,8 @@ async def import_preview(request: Request) -> JSONResponse:
         )
     except WorkoutCsvError as exc:
         log.info("import preview rejected: status=%d code=%s bytes=%d", exc.status, exc.code, len(data))
+        if exc.code == "too_many_exercises":  # this message is written for the person
+            return _json({"status": "rejected", "code": exc.code, "message": str(exc)}, exc.status)
         return _reject(exc.status, exc.code)
     result = await run_in_threadpool(store.create_import_job, user_id, parsed)
     log.info(

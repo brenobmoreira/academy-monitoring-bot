@@ -32,7 +32,7 @@ export async function stageShape(destination) {
   const sourcePaths = [
     'styles.css', 'assets/shape.svg', 'assets/plus-jakarta-sans-latin.woff2', 'src/app.js',
     'src/avatar.js', 'src/body.js', 'src/core.js', 'src/guides.js', 'src/import.js', 'src/motion.js',
-    'src/muscle-motion.js', 'src/phase5-ui.js', 'src/photo-meal.js', 'src/phase6-ui.js', 'src/share-card.js', 'src/stroll.js', 'src/voice.js'
+    'src/muscle-motion.js', 'src/phase5-ui.js', 'src/photo-meal.js', 'src/phase6-ui.js', 'src/progress-photos.js', 'src/share-card.js', 'src/stroll.js', 'src/voice.js'
   ];
   for (const path of sourcePaths) publicFiles.set(path, await read(path));
   for (const path of ['manifest.webmanifest', 'register.js', 'assets/icon-192.png', 'assets/icon-512.png']) {

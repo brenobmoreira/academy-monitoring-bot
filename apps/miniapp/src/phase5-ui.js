@@ -1056,6 +1056,7 @@
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
         progressState.checkinNotice = 'Check-in registrado!';
+        if (root.ShapeProgressPhotos) root.ShapeProgressPhotos.invalidate();
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
           root.ShapeMotion.toast('Check-in registrado!');
         }
@@ -1166,6 +1167,34 @@
       ctx.openShareCard(model, triggerEl);
     }
 
+    // Private photos (PWA session + server flag). The card node and its cache live in the module,
+    // so the replaceChildren re-renders below do not download anything again.
+    function photosCard() {
+      var photos = root.ShapeProgressPhotos;
+      if (!photos) return null;
+      if (!ctx.hasFeature('progressPhotos')) {
+        photos.leave();
+        return null;
+      }
+      return photos.card({
+        env: root,
+        h: h,
+        getAccount: ctx.getAccount,
+        getSessionGen: currentGen,
+        getToday: function () {
+          return (progressState.data && progressState.data.today) || (S.catalog && S.catalog.today) || S.today || '';
+        },
+        request: function (path, method, owner) {
+          return ctx.standaloneRequest(path, method, undefined, owner);
+        },
+        handleAuthError: function (err) {
+          return handleAuthOrAccountError(err, ctx.getAccount(), currentGen());
+        },
+        openSheet: ctx.openSheet,
+        closeSheet: ctx.closeSheet,
+      });
+    }
+
     function renderProgress() {
       if (S.screen !== 'progress') return;
       var canShareCard = progressState.status === 'ready'
@@ -1272,6 +1301,7 @@
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
               onclick: function () { loadProgress(progressState.weeks); },
             })),
+          photosCard(),
         ].filter(Boolean));
         return;
       }
@@ -1353,7 +1383,7 @@
       var prsCard = buildPrCard(Array.isArray(data.prs) ? data.prs : [], data.today || (S.catalog && S.catalog.today) || '');
 
       els.view.replaceChildren.apply(els.view, [
-        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, weeklyCard, prsCard.el,
+        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, photosCard(), weeklyCard, prsCard.el,
       ].filter(Boolean));
       prsCard.align(); // needs layout, so only once the chips are on screen
     }

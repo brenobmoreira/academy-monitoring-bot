@@ -209,7 +209,7 @@ test('guides: each "?" opens its topic without triggering what surrounds it', as
     assert.equal(p.doc.activeElement, btn);
   };
   check('volume');
-  assert.equal(help(p.view, 'volume').parentNode.tagName, 'SUMMARY');
+  assert.equal(help(p.view, 'volume').parentNode.getAttribute('class'), 'body-panel-wrap');
   check('rir');
   assert.equal(p.view.querySelectorAll('.guide-help-btn').filter((b) => b.getAttribute('data-guide') === 'rir').length,
     p.view.querySelectorAll('.card.is-open').length, 'one RIR "?" per open card, not per series');
@@ -218,9 +218,77 @@ test('guides: each "?" opens its topic without triggering what surrounds it', as
   await flush();
   check('nutrition');
 
+  // Interactive content cannot nest: it breaks the accessibility tree (VoiceOver on iOS).
+  const noInteractiveAncestor = () => {
+    const all = p.view.querySelectorAll('.guide-help-btn');
+    assert.ok(all.length);
+    for (const btn of all) {
+      for (let el = btn.parentNode; el && el.tagName; el = el.parentNode) {
+        assert.ok(!['BUTTON', 'SUMMARY'].includes(el.tagName), `${btn.getAttribute('data-guide')} inside ${el.tagName}`);
+      }
+    }
+  };
+  noInteractiveAncestor();
+  p.$('tab-workout').click();
+  await flush();
+  noInteractiveAncestor();
+  p.$('tab-food').click();
+  await flush();
+
   help(p.view, 'nutrition').click();
   p.button(p.sheet, 'Ver todos os guias').click();
   assert.equal(p.$('sheet-title').textContent, 'Guias rápidos');
+});
+
+test('guides: half sets for secondary muscles are only promised where the backend counts them', async () => {
+  const volumeText = (doc) => {
+    doc.querySelectorAll('.guide-help-btn').find((b) => b.getAttribute('data-guide') === 'volume').click();
+    return doc.getElementById('sheet').textContent;
+  };
+  const web = await pilot();
+  assert.match(volumeText(web.doc), /0,5/);
+  const tg = await boot({ scripts: ['guides.js'], globals: (ctx) => ({ ShapeBody: bodyStub(ctx) }) });
+  const text = volumeText(tg.doc);
+  assert.match(text, /conta 1 série/);
+  assert.doesNotMatch(text, /0,5/);
+});
+
+test('PRs: a bodyweight record shows reps, without 0 kg or e1RM', async () => {
+  const p = await pilot({
+    prs: [{ ...pr('Barra fixa', 'Costas', 2, 0), bestKg: 0, bestReps: 12 }],
+    history: () => jsonRes(200, { sessions: [
+      { date: daysAgo(2), work: [{ kg: 0, reps: 12 }] },
+      { date: daysAgo(9), work: [{ kg: 0, reps: 10 }] },
+    ] }),
+  });
+  await p.openProgress();
+  const row = p.view.querySelector('.p5-pr-btn');
+  assert.match(row.textContent, /12 reps/);
+  assert.doesNotMatch(row.textContent, /kg|e1RM/);
+  row.click();
+  await flush();
+  const best = p.sheet.querySelector('.p5-evo-best').textContent;
+  assert.match(best, /Melhor: 12 reps · /);
+  assert.doesNotMatch(best, /kg|e1RM/);
+  assert.equal(p.sheet.querySelector('.p5-chart-current').textContent, '12 reps');
+  assert.equal(p.sheet.querySelector('.p5-evo-caption').textContent, 'Últimas 2 sessões');
+});
+
+test('PRs: unloaded sessions of a mixed exercise stay off the e1RM curve', async () => {
+  const p = await pilot({
+    history: () => jsonRes(200, { sessions: [
+      { date: daysAgo(1), work: [{ kg: 0, reps: 12 }] },
+      { date: daysAgo(5), work: [{ kg: 10, reps: 6 }] },
+      { date: daysAgo(9), work: [{ kg: 5, reps: 6 }] },
+    ] }),
+  });
+  await p.openProgress();
+  p.view.querySelector('.p5-pr-btn').click();
+  await flush();
+  assert.equal(p.sheet.querySelectorAll('.p5-chart-dot').length, 2);
+  assert.equal(p.sheet.querySelector('.p5-chart-current').textContent, '12,0 kg');
+  assert.equal(p.sheet.querySelector('.p5-evo-caption').textContent, 'Últimas 3 sessões · sem carga fora da curva: 1');
+  assert.equal(p.sheet.querySelectorAll('.p5-evo-list li').length, 3, 'the list keeps every session');
 });
 
 test('guides: the "?" also works inside Telegram', async () => {

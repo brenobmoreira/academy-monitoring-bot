@@ -42,8 +42,10 @@
       summary: 'Quantas séries cada músculo recebeu em 7 dias.',
       text: [
         'Volume é a soma das séries de trabalho por músculo na semana. Uma faixa prática é de 10 a 20 séries. Quem está começando evolui com menos.',
-        'O músculo principal do exercício conta 1 série. Os secundários contam 0,5, porque trabalham, mas recebem menos estímulo. No supino: peito 1, tríceps 0,5.',
+        'O músculo principal do exercício conta 1 série.',
       ],
+      // Shown only where the backend really counts it (see ctx.countsSecondary).
+      secondaryText: 'Os músculos secundários contam 0,5, porque trabalham, mas recebem menos estímulo. No supino: peito 1, tríceps 0,5.',
       tip: 'Use o mapa para achar o músculo esquecido, não para pintar tudo no máximo.',
     },
     {
@@ -126,7 +128,8 @@
           return h('div', { class: 'guide-row' }, h('dt', { text: row[0] }), h('dd', { text: row[1] }));
         }))
         : null;
-      var paragraphs = (topic.text || []).map(function (line) { return h('p', { class: 'guide-text', text: line }); });
+      var secondary = topic.secondaryText && ctx.countsSecondary() ? [topic.secondaryText] : [];
+      var paragraphs = (topic.text || []).concat(secondary).map(function (line) { return h('p', { class: 'guide-text', text: line }); });
       var lead = paragraphs.length ? paragraphs[0] : null;
       var body = h('div', { class: 'guide-body' },
         lead,

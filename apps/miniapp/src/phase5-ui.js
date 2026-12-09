@@ -1366,6 +1366,17 @@
       return age >= 0 && age <= PR_RECENT_DAYS;
     }
 
+    /** A bodyweight record has no load, so "0 kg" and "e1RM 0" would only be noise. */
+    function prSetText(pr) {
+      if (Number(pr.bestKg) === 0) return pr.bestReps + (Number(pr.bestReps) === 1 ? ' rep' : ' reps');
+      return fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps;
+    }
+
+    function prDetailText(pr) {
+      var e1rm = Number(pr.bestKg) === 0 ? '' : 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ';
+      return e1rm + shortIsoDate(pr.date);
+    }
+
     function prRow(pr, today) {
       var btn = h('button', {
         type: 'button',
@@ -1383,8 +1394,8 @@
           isRecentPr(pr.date, today) ? h('span', { class: 'p5-pr-recent', text: 'Recente' }) : null),
         pr.muscleGroup ? h('span', { class: 'p5-pr-group', text: pr.muscleGroup }) : null),
       h('span', { class: 'p5-pr-stats' },
-        h('strong', { text: fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps }),
-        h('span', { class: 'p5-pr-meta', text: 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ' + shortIsoDate(pr.date) })),
+        h('strong', { text: prSetText(pr) }),
+        h('span', { class: 'p5-pr-meta', text: prDetailText(pr) })),
       h('span', { class: 'p5-pr-chevron', 'aria-hidden': 'true', text: '›' }));
       return h('li', {}, btn);
     }
@@ -1513,14 +1524,20 @@
       var bests = sessions.map(sessionBest).reverse(); // the API sends newest first
       // Bodyweight moves have no load to estimate from, so they chart repetitions.
       var byReps = bests.every(function (b) { return b.e1rm <= 0; });
+      // In a mixed history, an unloaded session is not a drop to 0 kg: it stays off the curve.
+      var plotted = byReps ? bests : bests.filter(function (b) { return b.e1rm > 0; });
+      var omitted = bests.length - plotted.length;
+      var caption = (sessions.length === 1 ? 'Última sessão' : 'Últimas ' + sessions.length + ' sessões') +
+        (omitted ? ' · sem carga fora da curva: ' + omitted : '');
       return [
         buildLineChartCard({
           title: byReps ? 'Repetições por sessão' : 'Evolução do e1RM',
           unit: byReps ? 'reps' : 'kg',
           digits: byReps ? 0 : 1,
-          points: bests.map(function (b) { return { date: b.date, value: byReps ? b.reps : b.e1rm }; }),
+          points: plotted.map(function (b) { return { date: b.date, value: byReps ? b.reps : b.e1rm }; }),
           emptyText: 'Registre mais uma sessão para ver a curva de evolução.',
         }),
+        h('p', { class: 'p5-evo-caption', text: caption }),
         h('h3', { class: 'p5-evo-heading', text: 'Últimas sessões' }),
         h('ol', { class: 'p5-evo-list' }, sessions.map(function (session) {
           var work = Array.isArray(session.work) ? session.work : [];
@@ -1539,8 +1556,7 @@
       var body = h('div', { class: 'p5-evo-body', 'aria-live': 'polite' });
       var sheet = h('div', { class: 'sheet-col p5-evo' },
         h('div', { class: 'p5-evo-toolbar' },
-          h('p', { class: 'p5-evo-best', text: 'Melhor: ' + fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps +
-            ' · e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ' + shortIsoDate(pr.date) }),
+          h('p', { class: 'p5-evo-best', text: 'Melhor: ' + prSetText(pr) + ' · ' + prDetailText(pr) }),
           close),
         body);
 

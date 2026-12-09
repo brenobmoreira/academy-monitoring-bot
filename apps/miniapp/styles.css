@@ -3099,6 +3099,7 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 .p5-evo-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .p5-evo-best { margin: 0; font-size: 13.5px; color: var(--hint); font-variant-numeric: tabular-nums; }
 .p5-evo-body { min-height: 0; overflow-y: auto; padding-top: 4px; }
+.p5-evo-caption { margin: 6px 0 0; font-size: 12.5px; color: var(--hint); }
 .p5-evo-heading { margin: 14px 0 6px; font-size: 14px; font-weight: 700; }
 .p5-evo-list { list-style: none; margin: 0; padding: 0; }
 .p5-evo-list li {
@@ -3136,7 +3137,10 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   text-align: center;
 }
 .guide-help-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
-.body-panel summary .guide-help-btn { margin: 0 -8px 0 -12px; }
+/* Over the collapsed header (panel margin 6px + 1px border), left of the chevron. */
+.body-panel-wrap { position: relative; }
+.body-panel-wrap > .guide-help-btn { position: absolute; top: 7px; right: 16px; }
+.body-panel-wrap .body-summary-meta { margin-right: 44px; }
 .balance-title-wrap .guide-help-btn { align-self: center; margin: -13px -12px; }
 .step-label.has-help { display: flex; align-items: center; justify-content: center; }
 .step-label .guide-help-btn { margin: -6px -10px -10px -8px; }

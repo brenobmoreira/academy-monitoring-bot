@@ -55,7 +55,13 @@
   };
 
   // Quick guides ("?" buttons). h, openSheet and closeSheet are hoisted function declarations.
-  var guides = window.ShapeGuides ? window.ShapeGuides.create({ h: h, openSheet: openSheet, closeSheet: closeSheet }) : null;
+  var guides = window.ShapeGuides ? window.ShapeGuides.create({
+    h: h,
+    openSheet: openSheet,
+    closeSheet: closeSheet,
+    // Half sets for secondary muscles come from the SQLite backend only (not Telegram/Sheets).
+    countsSecondary: function () { return hasFeature('progress'); },
+  }) : null;
   function guideHelp(id) { return guides ? guides.helpButton(id) : null; }
 
   var S = {
@@ -1372,11 +1378,13 @@
     bodyNote = h('p', { class: 'body-note', text: Body.describe(levels) });
     bodyMeta = h('span', { class: 'body-summary-meta', text: bodyMetaText(levels) });
     var box = h('details', { class: 'body-panel', ontoggle: function () { S.bodyOpen = !!box.open; } },
-      h('summary', {}, h('span', { class: 'body-summary-title', text: 'Músculos nos últimos 7 dias' }), guideHelp('volume'), bodyMeta),
+      h('summary', {}, h('span', { class: 'body-summary-title', text: 'Músculos nos últimos 7 dias' }), bodyMeta),
       bodyEl, bodyNote);
     box.open = !!S.bodyOpen;
     if (!box.open && box.removeAttribute) box.removeAttribute('open');
-    return box;
+    // <summary> is itself a control, so the "?" is its sibling, laid over the header by CSS.
+    var help = guideHelp('volume');
+    return help ? h('div', { class: 'body-panel-wrap' }, box, help) : box;
   }
 
   function workoutEvolution() {

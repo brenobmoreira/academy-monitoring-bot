@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from agent.league_feed import EVENT_KEY_RE, member_events, sort_events
 from agent.miniapp import catalog_v1
 from agent.plan_share import (
     NO_RANGE_PRESCRIPTION,
@@ -42,7 +43,7 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 PLAN_SHARE_CODE_LEN = 12
 PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
 PLAN_SHARE_MAX_ACTIVE = 5
@@ -1433,6 +1434,27 @@ class SqliteShapeStore:
                 )
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_plan_shares_user ON plan_shares(user_id, created_at DESC)"
+                )
+            if version < 11:
+                # League feed: opt-in per league (NULL = not sharing) and one fire per person per event.
+                lm_cols = {row["name"] for row in db.execute("PRAGMA table_info(league_members)").fetchall()}
+                if "feed_since" not in lm_cols:
+                    db.execute("ALTER TABLE league_members ADD COLUMN feed_since TEXT")
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS league_reactions (
+                        league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+                        subject_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        event_key TEXT NOT NULL,
+                        reactor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (league_id, subject_user_id, event_key, reactor_user_id)
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_league_reactions_reactor "
+                    "ON league_reactions(reactor_user_id, league_id)"
                 )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -5446,6 +5468,7 @@ class SqliteShapeStore:
             if membership is None:
                 return "not_found", None
 
+            self._purge_league_reactions(db, league_id, user_id)
             db.execute(
                 "DELETE FROM league_members WHERE league_id = ? AND user_id = ?",
                 (league_id, user_id),
@@ -5476,6 +5499,213 @@ class SqliteShapeStore:
                     (next_owner_id, ts, league_id),
                 )
             return "left", {"ok": True, "leagueDeleted": False}
+
+    # ---- League milestones feed (spec bloco 3, section 6) -------------------------------------
+
+    @staticmethod
+    def _purge_league_reactions(db: sqlite3.Connection, league_id: str, user_id: str) -> None:
+        """Fires given and received by this person in this league (leaving, removal, sharing off)."""
+        db.execute(
+            "DELETE FROM league_reactions "
+            "WHERE league_id = ? AND (subject_user_id = ? OR reactor_user_id = ?)",
+            (league_id, user_id, user_id),
+        )
+
+    @staticmethod
+    def _league_viewer(db: sqlite3.Connection, league_id: str, user_id: str) -> sqlite3.Row | None:
+        return db.execute(
+            """
+            SELECT lm.role, lm.feed_since, u.timezone
+            FROM league_members lm JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND lm.user_id = ?
+            """,
+            (league_id, user_id),
+        ).fetchone()
+
+    def _visible_feed_events(
+        self,
+        db: sqlite3.Connection,
+        league_id: str,
+        *,
+        only_slug: str | None = None,
+        today: date | None = None,
+    ) -> list[dict[str, Any]]:
+        """Events of everyone in the league who shares and is active, each tagged with its owner."""
+        members = db.execute(
+            """
+            SELECT lm.user_id, lm.feed_since, u.slug, u.display_name, u.timezone
+            FROM league_members lm JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND lm.feed_since IS NOT NULL AND u.is_active = 1
+              AND (? IS NULL OR u.slug = ?)
+            """,
+            (league_id, only_slug, only_slug),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for m in members:
+            local_today = _today_for_tz(m["timezone"], today)
+            for ev in member_events(
+                db,
+                str(m["user_id"]),
+                local_today,
+                str(m["feed_since"]),
+                normalize_group=normalize_muscle_group,
+            ):
+                ev.update(
+                    {
+                        "slug": str(m["slug"]),
+                        "displayName": str(m["display_name"]),
+                        "_subject": str(m["user_id"]),
+                    }
+                )
+                out.append(ev)
+        return out
+
+    def get_league_feed(
+        self, user_id: str, league_id: str, *, today: date | None = None
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            db.execute("BEGIN")
+            try:
+                viewer = self._league_viewer(db, league_id, user_id)
+                if viewer is None:
+                    return None
+                events = sort_events(self._visible_feed_events(db, league_id, today=today))
+                fires: dict[tuple[str, str], int] = {}
+                mine: set[tuple[str, str]] = set()
+                for r in db.execute(
+                    """
+                    SELECT r.subject_user_id, r.event_key, r.reactor_user_id
+                    FROM league_reactions r JOIN users u ON u.id = r.reactor_user_id
+                    WHERE r.league_id = ? AND u.is_active = 1
+                    """,
+                    (league_id,),
+                ):
+                    pair = (str(r["subject_user_id"]), str(r["event_key"]))
+                    fires[pair] = fires.get(pair, 0) + 1
+                    if str(r["reactor_user_id"]) == user_id:
+                        mine.add(pair)
+                shown = []
+                for ev in events:
+                    pair = (ev["_subject"], ev["key"])
+                    shown.append(
+                        {
+                            "key": ev["key"],
+                            "slug": ev["slug"],
+                            "displayName": ev["displayName"],
+                            "kind": ev["kind"],
+                            "date": ev["date"],
+                            "label": ev["label"],
+                            "fires": fires.get(pair, 0),
+                            "mine": pair in mine,
+                        }
+                    )
+                return {"sharing": viewer["feed_since"] is not None, "events": shown}
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    def set_feed_sharing(
+        self, user_id: str, league_id: str, enabled: bool, *, today: date | None = None
+    ) -> dict[str, Any] | None:
+        with self.connect(write=True) as db:
+            viewer = self._league_viewer(db, league_id, user_id)
+            if viewer is None:
+                return None
+            if enabled:
+                if viewer["feed_since"] is None:  # already on: keep the original day
+                    since = _today_for_tz(viewer["timezone"], today).isoformat()
+                    db.execute(
+                        "UPDATE league_members SET feed_since = ? WHERE league_id = ? AND user_id = ?",
+                        (since, league_id, user_id),
+                    )
+            else:
+                db.execute(
+                    "UPDATE league_members SET feed_since = NULL WHERE league_id = ? AND user_id = ?",
+                    (league_id, user_id),
+                )
+                db.execute(
+                    "DELETE FROM league_reactions WHERE league_id = ? AND subject_user_id = ?",
+                    (league_id, user_id),
+                )
+            return {"sharing": enabled}
+
+    def set_league_reaction(
+        self,
+        user_id: str,
+        league_id: str,
+        slug: str,
+        key: str,
+        on: bool,
+        *,
+        now: int | None = None,
+        today: date | None = None,
+    ) -> str:
+        """`ok`, `not_found` (not a member / no such visible event) or `self` (own event)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            if self._league_viewer(db, league_id, user_id) is None:
+                return "not_found"
+            if EVENT_KEY_RE.fullmatch(key) is None:
+                return "not_found"
+            subject = db.execute(
+                """
+                SELECT lm.user_id FROM league_members lm JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.slug = ?
+                """,
+                (league_id, slug),
+            ).fetchone()
+            if subject is None:
+                return "not_found"
+            subject_id = str(subject["user_id"])
+            if subject_id == user_id:
+                return "self"
+            visible = self._visible_feed_events(db, league_id, only_slug=slug, today=today)
+            if not any(ev["key"] == key for ev in visible):
+                return "not_found"
+            if on:
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO league_reactions
+                        (league_id, subject_user_id, event_key, reactor_user_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (league_id, subject_id, key, user_id, ts),
+                )
+            else:
+                db.execute(
+                    """
+                    DELETE FROM league_reactions
+                    WHERE league_id = ? AND subject_user_id = ? AND event_key = ? AND reactor_user_id = ?
+                    """,
+                    (league_id, subject_id, key, user_id),
+                )
+            return "ok"
+
+    def remove_league_member(self, user_id: str, league_id: str, slug: str) -> str:
+        """Owner-only removal. `removed`, `not_found`, `forbidden` or `self`."""
+        with self.connect(write=True) as db:
+            viewer = self._league_viewer(db, league_id, user_id)
+            if viewer is None:
+                return "not_found"
+            if str(viewer["role"]) != "owner":
+                return "forbidden"
+            target = db.execute(
+                """
+                SELECT lm.user_id FROM league_members lm JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.slug = ?
+                """,
+                (league_id, slug),
+            ).fetchone()
+            if target is None:
+                return "not_found"
+            target_id = str(target["user_id"])
+            if target_id == user_id:
+                return "self"
+            self._purge_league_reactions(db, league_id, target_id)
+            db.execute(
+                "DELETE FROM league_members WHERE league_id = ? AND user_id = ?", (league_id, target_id)
+            )
+            return "removed"
 
     def rotate_league_code(
         self,

@@ -35,6 +35,7 @@ from starlette.routing import Route
 
 from agent import progress_photos, progression
 from agent.budget import MemoryBudget
+from agent.league_feed import EVENT_KEY_RE
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
@@ -62,7 +63,7 @@ from agent.plan_share import range_warnings
 from agent.progress_photos import PhotoStorage, ProgressPhotoError
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
-from agent.storage.auth import hash_ip
+from agent.storage.auth import hash_ip, validate_slug
 from agent.storage.exercise_match import EQUIPMENT, MAX_SECONDARY_MUSCLES
 from agent.storage.plan_templates import list_plan_templates
 from agent.storage.sqlite_store import (
@@ -1029,6 +1030,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "workoutImport": is_sqlite,
                 "progressPhotos": is_sqlite and _photo_storage(request) is not None,
                 "planShare": is_sqlite,
+                "leagueFeed": is_sqlite,
             },
         }
     )
@@ -2751,6 +2753,103 @@ async def delete_league(request: Request) -> JSONResponse:
     return _json({"ok": True, "deleted": True})
 
 
+LEAGUE_REACTION_WINDOW = 60
+LEAGUE_REACTION_LIMIT = 60  # fires given or taken back per minute, per person
+
+
+async def _league_social_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str, str]:
+    """Web session only: PAT (403) -> Origin (403) -> session (401) -> account (409) -> league id (404)."""
+    store, user_id = await _plan_share_preflight(request, mutation=mutation)
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        raise RequestError(404, "not_found")
+    return store, user_id, league_id
+
+
+async def get_league_feed(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=False)
+    feed = await run_in_threadpool(store.get_league_feed, user_id, league_id)
+    if feed is None:
+        return _reject(404, "not_found")
+    return _json(feed)
+
+
+async def put_league_feed_sharing(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=True)
+    data = await _body(request)
+    enabled = data.get("enabled")
+    if _body_keys(data, {"enabled"}) is not None or not isinstance(enabled, bool):
+        return _reject(422, "invalid_request")
+    result = await run_in_threadpool(store.set_feed_sharing, user_id, league_id, enabled)
+    if result is None:
+        return _reject(404, "not_found")
+    return _json(result)
+
+
+async def _league_reaction(request: Request, *, on: bool) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=True)
+    data = await _body(request)
+    slug, key = data.get("slug"), data.get("key")
+    if (
+        _body_keys(data, {"slug", "key"}) is not None
+        or not isinstance(slug, str)
+        or not validate_slug(slug)
+        or not isinstance(key, str)
+        or EVENT_KEY_RE.fullmatch(key) is None
+    ):
+        return _reject(422, "invalid_request")
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"league_react:{user_id}",
+        window=LEAGUE_REACTION_WINDOW,
+        limit=LEAGUE_REACTION_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(LEAGUE_REACTION_WINDOW)
+        return response
+    status = await run_in_threadpool(
+        store.set_league_reaction, user_id, league_id, slug, key, on, now=int(time.time())
+    )
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "self":
+        return _reject(400, "cannot_react_to_self")
+    return _json({"ok": True, "key": key, "slug": slug, "mine": on})
+
+
+async def put_league_reaction(request: Request) -> JSONResponse:
+    return await _league_reaction(request, on=True)
+
+
+async def delete_league_reaction(request: Request) -> JSONResponse:
+    return await _league_reaction(request, on=False)
+
+
+async def remove_league_member(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=True)
+    slug = request.path_params.get("slug", "")
+    if not validate_slug(slug):
+        return _reject(404, "not_found")
+    status = await run_in_threadpool(store.remove_league_member, user_id, league_id, slug)
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "forbidden":
+        return _reject(403, "forbidden")
+    if status == "self":
+        return _reject(400, "cannot_remove_self")
+    return _json({"ok": True, "removed": slug})
+
+
 _API_TOKEN_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
@@ -4036,6 +4135,11 @@ def _routes() -> list[Route]:
         Route("/api/leagues/{league_id}", delete_league, methods=["DELETE"]),
         Route("/api/leagues/{league_id}/leave", leave_league, methods=["POST"]),
         Route("/api/leagues/{league_id}/rotate-code", rotate_league_code, methods=["POST"]),
+        Route("/api/leagues/{league_id}/feed", get_league_feed, methods=["GET"]),
+        Route("/api/leagues/{league_id}/feed/sharing", put_league_feed_sharing, methods=["PUT"]),
+        Route("/api/leagues/{league_id}/feed/reactions", put_league_reaction, methods=["PUT"]),
+        Route("/api/leagues/{league_id}/feed/reactions", delete_league_reaction, methods=["DELETE"]),
+        Route("/api/leagues/{league_id}/members/{slug}", remove_league_member, methods=["DELETE"]),
         Route("/api/exercises", create_exercise, methods=["POST"]),
         Route("/api/exercises/catalog", exercise_catalog, methods=["GET"]),
         Route("/api/progress", get_progress, methods=["GET"]),

@@ -5370,3 +5370,108 @@ body.is-auth-v4 #view {
   font-size: 13px;
 }
 .plan-share-url:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* League social (src/league-social.js): Placar | Marcos, flat feed, one fire per milestone */
+.lsoc-tabs {
+  display: flex;
+  gap: 20px;
+  margin: 0 0 14px;
+  border-bottom: 1px solid var(--line);
+}
+.lsoc-tab {
+  min-height: 44px;
+  padding: 0 2px;
+  margin-bottom: -1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--hint);
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.lsoc-tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+.lsoc-tab:focus-visible,
+.lsoc-fire:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.lsoc-invite {
+  padding: 4px 0 16px;
+}
+.lsoc-invite-title {
+  margin: 0 0 4px;
+  font-weight: 650;
+}
+.lsoc-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+}
+.lsoc-main {
+  flex: 1;
+  min-width: 0;
+}
+.lsoc-text {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.lsoc-date {
+  font-size: 12.5px;
+  color: var(--hint);
+  font-variant-numeric: tabular-nums;
+}
+.lsoc-fire {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--hint);
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.lsoc-fire-icon {
+  font-size: 17px;
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+.lsoc-fire[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.lsoc-fire[aria-pressed="true"] .lsoc-fire-icon {
+  filter: none;
+  opacity: 1;
+}
+.lsoc-fire.is-own {
+  cursor: default;
+}
+.lsoc-empty {
+  padding: 12px 0;
+}
+.lsoc-stop {
+  min-height: 44px;
+  margin-top: 8px;
+}
+.lsoc-member-actions {
+  padding: 0 0 12px 42px;
+}
+.lsoc-removed .btn-text {
+  min-height: 44px;
+  margin-left: 6px;
+}

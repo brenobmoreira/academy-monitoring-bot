@@ -324,6 +324,14 @@ Em `phase6-ui.js` (ou módulo `league-social.js`, listado no `stage-shape.mjs` e
 
 Testes: ninguém aparece sem opt-in; nada anterior ao `feed_since`; **varredura do JSON do feed sem kg, kcal, medidas, notas ou nomes de texto livre**; importado não gera evento; desfazer treino remove evento; ex-membro e conta desativada somem; reação em evento inexistente `404`; só o dono remove; placar e pontos **idênticos aos de antes**. Tempo do feed com 30 membros e 1 ano de histórico sintético < 500 ms.
 
+### 6.8 Notas de implementação (PR 3C-2, `claude/liga-feed-marcos-fogo`)
+
+- Eventos em `agent/league_feed.py`; UI em `src/league-social.js`.
+- Sequência: dia ativo = treino não importado, refeição ou água > 0 (como na temporada). Histórico importado não gera marco.
+- Recorde: precisa de um dia anterior do próprio app naquele exercício; importados anteriores só sobem a régua.
+- Quem não compartilha também vê os marcos dos outros.
+- Desligar o compartilhamento apaga os 🔥 recebidos naquela liga. `PUT` e `DELETE` de reação exigem evento visível (`404`).
+
 ## 7. PR 3C-3 — Desafios curtos na liga
 
 ### 7.1 Regras

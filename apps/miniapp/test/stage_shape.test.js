@@ -51,7 +51,11 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.ok(html.indexOf('src/app.js') > html.indexOf('src/stroll.js'));
     assert.equal(await exists(join(dest, 'dev/exercise-transition-proto.html')), false, 'the prototype stays out of the release');
 
+    assert.equal(await exists(join(dest, 'src/guides.js')), true, 'src/guides.js must be staged');
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/guides.js'));
+
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
+    assert.match(sw, /src\/guides\.js/);
     assert.match(sw, /src\/stroll\.js/);
     assert.match(sw, /src\/voice\.js/);
     assert.match(sw, /assets\/plus-jakarta-sans-latin\.woff2/);

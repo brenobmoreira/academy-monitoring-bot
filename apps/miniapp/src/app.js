@@ -54,6 +54,16 @@
     sheet: $('sheet'), backdrop: $('sheet-backdrop'),
   };
 
+  // Quick guides ("?" buttons). h, openSheet and closeSheet are hoisted function declarations.
+  var guides = window.ShapeGuides ? window.ShapeGuides.create({
+    h: h,
+    openSheet: openSheet,
+    closeSheet: closeSheet,
+    // Half sets for secondary muscles come from the SQLite backend only (not Telegram/Sheets).
+    countsSecondary: function () { return hasFeature('progress'); },
+  }) : null;
+  function guideHelp(id) { return guides ? guides.helpButton(id) : null; }
+
   var S = {
     catalog: null,
     view: 'workout',
@@ -1315,7 +1325,7 @@
     var plus = h('button', { type: 'button', class: 'step-btn', 'aria-label': 'Mais ' + stepText + ' em ' + opts.label, onclick: function () { step(1); } }, opts.big ? '+' + stepText : '+');
     var field = h('label', { class: 'step-field' }, input, opts.unit ? h('span', { class: 'step-unit', text: opts.unit }) : null);
     var wrap = h('div', {}, h('div', { class: 'stepper' + (opts.big ? ' big' : '') }, minus, field, plus));
-    if (opts.caption) wrap.appendChild(h('span', { class: 'step-label', text: opts.caption }));
+    if (opts.caption) wrap.appendChild(h('span', { class: 'step-label' + (opts.help ? ' has-help' : ''), text: opts.caption }, opts.help));
     return wrap;
   }
 
@@ -1372,7 +1382,9 @@
       bodyEl, bodyNote);
     box.open = !!S.bodyOpen;
     if (!box.open && box.removeAttribute) box.removeAttribute('open');
-    return box;
+    // <summary> is itself a control, so the "?" is its sibling, laid over the header by CSS.
+    var help = guideHelp('volume');
+    return help ? h('div', { class: 'body-panel-wrap' }, box, help) : box;
   }
 
   function workoutEvolution() {
@@ -1955,7 +1967,8 @@
     if (!(age >= 1 && age <= 21)) return null;
     if (card.sets[0] && isSetConfirmed(card.sets[0])) return null;
     var label = 'Sugestão: ' + C.formatBR(next.kg) + ' kg × ' + next.reps;
-    var box = h('div', { class: 'suggest' },
+    var help = guideHelp('progression');
+    var box = h('div', { class: 'suggest' + (help ? ' has-help' : '') },
       h('button', {
         type: 'button', class: 'suggest-chip', text: label,
         'aria-label': label + '. Preencher a série 1 de ' + card.name,
@@ -1970,6 +1983,7 @@
           changed(true, { quiet: true });
         },
       }),
+      help,
       h('button', {
         type: 'button', class: 'btn-x', text: '×', 'aria-label': 'Esconder sugestão de ' + card.name,
         onclick: function () {
@@ -2061,7 +2075,7 @@
           stepper({ value: s.reps, step: 1, min: C.LIMITS.REPS_MIN, max: C.LIMITS.REPS_MAX, start: hint ? hint.reps : null, label: 'reps da série ' + (j + 1), integer: true, caption: 'reps',
             path: 'work[' + j + '].reps', say: 'Reps de trabalho, sem contar aquecimento.', onChange: function (v) { s.reps = v; liveCard(i, j); } }),
           stepper({ value: s.rir, step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint && hint.rir !== undefined ? hint.rir : null, label: 'RIR da série ' + (j + 1), caption: 'RIR (opcional)',
-            path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', onChange: function (v) { s.rir = v; liveCard(i); } }))));
+            path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', help: j === 0 ? guideHelp('rir') : null, onChange: function (v) { s.rir = v; liveCard(i); } }))));
     });
 
     var confirmBtn = h('button', {
@@ -2831,6 +2845,7 @@
       h('div', { class: 'balance-head' },
         h('div', { class: 'balance-title-wrap' },
           h('span', { class: 'balance-title', text: bal.isToday ? 'Hoje vs. meta' : 'Nesta refeição' }),
+          guideHelp('nutrition'),
           h('b', { class: 'balance-kcal', text: kcalText }),
           deltaEl),
         remEl),
@@ -6134,6 +6149,19 @@
         },
       }));
     }
+    if (guides) {
+      menuItems.push(h('button', {
+        type: 'button',
+        class: 'account-menu-item',
+        id: 'btn-guides',
+        text: 'Guias rápidos',
+        onclick: function () {
+          // Focus goes back to the avatar first, so closing the sheet returns it there.
+          closeAccountMenu(true);
+          guides.openIndex();
+        },
+      }));
+    }
     var logoutBlocked = isPhase6Busy();
     menuItems.push(h('button', {
       type: 'button',
@@ -7938,6 +7966,8 @@
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
       say: say,
+      openSheet: openSheet,
+      closeSheet: closeSheet,
       openShareCard: openShareCard,
       loadExerciseLibrary: loadExerciseLibrary,
       getExerciseLibrary: knownExerciseLibrary,

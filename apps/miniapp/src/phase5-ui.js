@@ -24,6 +24,9 @@
   var CHECKIN_WEIGHT_MAX = 350;
   var CHECKIN_WAIST_MIN = 10;
   var CHECKIN_WAIST_MAX = 250;
+  var PR_PAGE_SIZE = 5;
+  var PR_RECENT_DAYS = 30;
+  var PR_HISTORY_LIMIT = 10; // the most GET /api/exercises/history accepts
 
   function create(ctx) {
     var h = ctx.h;
@@ -35,6 +38,7 @@
     var planReqSeq = 0;
     var progressReqSeq = 0;
     var foodsReqSeq = 0;
+    var prReqSeq = 0;
 
     // -------------------------------------------------------------------------
     // Isolated in-memory state (cleared 100% on logout or account switch)
@@ -81,6 +85,9 @@
         checkinBusy: false,
         checkinError: '',
         checkinNotice: '',
+        prGroup: '', // '' = all muscle groups
+        prQuery: '',
+        prExpanded: false,
       };
     }
 
@@ -1061,10 +1068,11 @@
       var title = opts.title;
       var unit = opts.unit;
       var emptyText = opts.emptyText;
+      var digits = typeof opts.digits === 'number' ? opts.digits : 1;
 
       if (points.length < 2) {
         var latestOne = points.length === 1
-          ? h('p', { class: 'p5-chart-single', text: 'Último registro: ' + fmtNum(points[0].value, 1) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
+          ? h('p', { class: 'p5-chart-single', text: 'Último registro: ' + fmtNum(points[0].value, digits) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
           : null;
         return h('section', { class: 'p5-card p5-flat-section' },
           h('h2', { class: 'p5-section-title', text: title }),
@@ -1091,13 +1099,13 @@
       var first = points[0];
       var last = points[points.length - 1];
       var delta = Math.round((last.value - first.value) * 10) / 10;
-      var deltaText = (delta > 0 ? '+' : '') + fmtNum(delta, 1) + ' ' + unit;
+      var deltaText = (delta > 0 ? '+' : '') + fmtNum(delta, digits) + ' ' + unit;
 
       var svg = svgEl('svg', {
         class: 'p5-chart-svg',
         viewBox: '0 0 ' + W + ' ' + H,
         role: 'img',
-        'aria-label': title + ': atual ' + fmtNum(last.value, 1) + ' ' + unit + ', variação ' + deltaText,
+        'aria-label': title + ': atual ' + fmtNum(last.value, digits) + ' ' + unit + ', variação ' + deltaText,
       });
 
       // Baseline grid
@@ -1118,7 +1126,7 @@
       coords.forEach(function (c) {
         var dot = svgEl('circle', { cx: c.x, cy: c.y, r: 3.5, class: 'p5-chart-dot' });
         var t = svgEl('title');
-        t.textContent = shortIsoDate(c.date) + ': ' + fmtNum(c.value, 1) + ' ' + unit;
+        t.textContent = shortIsoDate(c.date) + ': ' + fmtNum(c.value, digits) + ' ' + unit;
         dot.appendChild(t);
         svg.appendChild(dot);
       });
@@ -1136,7 +1144,7 @@
         h('div', { class: 'p5-chart-head' },
           h('h2', { class: 'p5-section-title', text: title }),
           h('div', { class: 'p5-chart-stats' },
-            h('strong', { class: 'p5-chart-current', text: fmtNum(last.value, 1) + ' ' + unit }),
+            h('strong', { class: 'p5-chart-current', text: fmtNum(last.value, digits) + ' ' + unit }),
             h('span', { class: 'p5-chart-delta', text: 'Δ ' + deltaText }))),
         svg);
     }
@@ -1342,22 +1350,244 @@
         })) : h('p', { class: 'p5-muted', text: 'Ainda sem semanas registradas.' }));
 
       // PRs
-      var prs = Array.isArray(data.prs) ? data.prs : [];
-      var prsCard = h('section', { class: 'p5-card p5-flat-section' },
-        h('h2', { class: 'p5-section-title', text: 'Recordes pessoais (PRs)' }),
-        prs.length ? h('ul', { class: 'p5-pr-list' }, prs.map(function (pr) {
-          return h('li', { class: 'p5-pr-item' },
-            h('div', { class: 'p5-pr-main' },
-              h('strong', { class: 'p5-pr-name', text: pr.exercise }),
-              pr.muscleGroup ? h('span', { class: 'p5-pr-group', text: pr.muscleGroup }) : null),
-            h('div', { class: 'p5-pr-stats' },
-              h('strong', { text: fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps }),
-              h('span', { class: 'p5-pr-meta', text: 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ' + shortIsoDate(pr.date) })));
-        })) : h('p', { class: 'p5-muted', text: 'Registre seus treinos para acompanhar seus recordes por exercício.' }));
+      var prsCard = buildPrCard(Array.isArray(data.prs) ? data.prs : [], data.today || (S.catalog && S.catalog.today) || '');
 
       els.view.replaceChildren.apply(els.view, [
-        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, weeklyCard, prsCard,
+        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, weeklyCard, prsCard.el,
       ].filter(Boolean));
+      prsCard.align(); // needs layout, so only once the chips are on screen
+    }
+
+    // -------------------------------------------------------------------------
+    // Personal records: filter by muscle, search, newest first, tap for evolution
+    // -------------------------------------------------------------------------
+    function isRecentPr(date, today) {
+      var age = (Date.parse(today) - Date.parse(date)) / 86400000;
+      return age >= 0 && age <= PR_RECENT_DAYS;
+    }
+
+    /** A bodyweight record has no load, so "0 kg" and "e1RM 0" would only be noise. */
+    function prSetText(pr) {
+      if (Number(pr.bestKg) === 0) return pr.bestReps + (Number(pr.bestReps) === 1 ? ' rep' : ' reps');
+      return fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps;
+    }
+
+    function prDetailText(pr) {
+      var e1rm = Number(pr.bestKg) === 0 ? '' : 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ';
+      return e1rm + shortIsoDate(pr.date);
+    }
+
+    function prRow(pr, today) {
+      var btn = h('button', {
+        type: 'button',
+        class: 'p5-pr-btn',
+        'aria-haspopup': 'dialog',
+        onclick: function () {
+          // iOS does not focus a tapped button; the sheet returns focus to whatever has it now.
+          if (btn.focus) btn.focus();
+          openPrEvolution(pr);
+        },
+      },
+      h('span', { class: 'p5-pr-main' },
+        h('span', { class: 'p5-pr-title' },
+          h('strong', { class: 'p5-pr-name', text: pr.exercise }),
+          isRecentPr(pr.date, today) ? h('span', { class: 'p5-pr-recent', text: 'Recente' }) : null),
+        pr.muscleGroup ? h('span', { class: 'p5-pr-group', text: pr.muscleGroup }) : null),
+      h('span', { class: 'p5-pr-stats' },
+        h('strong', { text: prSetText(pr) }),
+        h('span', { class: 'p5-pr-meta', text: prDetailText(pr) })),
+      h('span', { class: 'p5-pr-chevron', 'aria-hidden': 'true', text: '›' }));
+      return h('li', {}, btn);
+    }
+
+    /** Filters redraw only the list, so the page does not jump and the keyboard stays up. */
+    function buildPrCard(all, today) {
+      var title = h('h2', { class: 'p5-section-title', text: 'Recordes pessoais (PRs)' });
+      if (!all.length) {
+        return {
+          el: h('section', { class: 'p5-card p5-flat-section' }, title,
+            h('p', { class: 'p5-muted', text: 'Registre seus treinos para acompanhar seus recordes por exercício.' })),
+          align: function () {},
+        };
+      }
+      var sorted = all.slice().sort(function (a, b) {
+        return String(b.date).localeCompare(String(a.date)) || Number(b.bestE1rm) - Number(a.bestE1rm);
+      });
+      var groups = [];
+      sorted.forEach(function (pr) {
+        if (pr.muscleGroup && groups.indexOf(pr.muscleGroup) < 0) groups.push(pr.muscleGroup);
+      });
+      groups.sort(function (a, b) { return a.localeCompare(b, 'pt-BR'); });
+      // A filter whose control is gone would hide records with no way back.
+      if (groups.length < 2 || groups.indexOf(progressState.prGroup) < 0) progressState.prGroup = '';
+      if (all.length <= PR_PAGE_SIZE) progressState.prQuery = '';
+
+      var listBox = h('div', { class: 'p5-pr-box' });
+      function fill() {
+        var query = C.fold(progressState.prQuery);
+        var found = sorted.filter(function (pr) {
+          if (progressState.prGroup && pr.muscleGroup !== progressState.prGroup) return false;
+          return !query || C.fold(pr.exercise).indexOf(query) >= 0 || C.fold(pr.muscleGroup).indexOf(query) >= 0;
+        });
+        var shown = query || progressState.prExpanded ? found : found.slice(0, PR_PAGE_SIZE);
+        var more = !query && found.length > PR_PAGE_SIZE
+          ? h('button', {
+            type: 'button',
+            class: 'btn-text p5-pr-more',
+            'aria-expanded': String(progressState.prExpanded),
+            text: progressState.prExpanded ? 'Mostrar menos' : 'Ver todos (' + found.length + ')',
+            onclick: function () {
+              progressState.prExpanded = !progressState.prExpanded;
+              fill();
+              var next = listBox.querySelector('.p5-pr-more');
+              if (next && next.focus) next.focus({ preventScroll: true });
+            },
+          })
+          : null;
+        listBox.replaceChildren.apply(listBox, [
+          found.length
+            ? h('ul', { class: 'p5-pr-list' }, shown.map(function (pr) { return prRow(pr, today); }))
+            : h('p', { class: 'p5-muted', role: 'status', text: 'Nenhum recorde encontrado com esse filtro.' }),
+          more,
+        ].filter(Boolean));
+      }
+
+      var chips = [];
+      var chipRow = null;
+      // Horizontal only: scrollIntoView would also move the page.
+      function align() {
+        var on = chips.filter(function (c) { return c.getAttribute('aria-pressed') === 'true'; })[0];
+        if (on && chipRow) chipRow.scrollLeft = Math.max(0, on.offsetLeft - (chipRow.clientWidth - on.offsetWidth) / 2) || 0;
+      }
+      if (groups.length >= 2) {
+        chips = [''].concat(groups).map(function (group) {
+          return h('button', {
+            type: 'button',
+            class: 'chip p5-pr-chip',
+            'data-group': group,
+            'aria-pressed': String(progressState.prGroup === group),
+            text: group || 'Todos',
+            onclick: function () {
+              progressState.prGroup = group;
+              progressState.prExpanded = false;
+              chips.forEach(function (c) { c.setAttribute('aria-pressed', String(c.getAttribute('data-group') === group)); });
+              align();
+              fill();
+            },
+          });
+        });
+        chipRow = h('div', { class: 'chip-row p5-pr-chips', role: 'group', 'aria-label': 'Filtrar recordes por músculo' }, chips);
+      }
+
+      var search = null;
+      if (all.length > PR_PAGE_SIZE) {
+        search = h('input', {
+          id: 'p5-pr-search',
+          type: 'search',
+          class: 'text-input p5-pr-search',
+          'aria-label': 'Buscar recorde por exercício ou músculo',
+          placeholder: 'Buscar exercício ou músculo',
+          autocomplete: 'off',
+          value: progressState.prQuery,
+          oninput: function () { progressState.prQuery = search.value; fill(); },
+        });
+      }
+
+      fill();
+      return { el: h('section', { class: 'p5-card p5-flat-section' }, title, chipRow, search, listBox), align: align };
+    }
+
+    function workSetText(set) {
+      var kg = set && typeof set.kg === 'number' ? set.kg : null;
+      var reps = set && typeof set.reps === 'number' ? set.reps : null;
+      if (kg !== null && reps !== null) return fmtNum(kg) + ' kg × ' + reps;
+      if (kg !== null) return fmtNum(kg) + ' kg';
+      return reps !== null ? reps + ' reps' : '—';
+    }
+
+    /** Best estimated 1RM (Epley, as the server computes it) and best reps of one session. */
+    function sessionBest(session) {
+      var best = { date: session.date, e1rm: 0, reps: 0 };
+      (Array.isArray(session.work) ? session.work : []).forEach(function (set) {
+        var kg = Number(set && set.kg) || 0;
+        var reps = Number(set && set.reps) || 0;
+        best.e1rm = Math.max(best.e1rm, reps <= 1 ? kg : Math.round(kg * (1 + reps / 30) * 100) / 100);
+        best.reps = Math.max(best.reps, reps);
+      });
+      return best;
+    }
+
+    function evolutionContent(sessions) {
+      if (!sessions.length) {
+        return [h('p', { class: 'p5-muted', role: 'status', text: 'Nenhuma sessão registrada para este exercício.' })];
+      }
+      var bests = sessions.map(sessionBest).reverse(); // the API sends newest first
+      // Bodyweight moves have no load to estimate from, so they chart repetitions.
+      var byReps = bests.every(function (b) { return b.e1rm <= 0; });
+      // In a mixed history, an unloaded session is not a drop to 0 kg: it stays off the curve.
+      var plotted = byReps ? bests : bests.filter(function (b) { return b.e1rm > 0; });
+      var omitted = bests.length - plotted.length;
+      var caption = (sessions.length === 1 ? 'Última sessão' : 'Últimas ' + sessions.length + ' sessões') +
+        (omitted ? ' · sem carga fora da curva: ' + omitted : '');
+      return [
+        buildLineChartCard({
+          title: byReps ? 'Repetições por sessão' : 'Evolução do e1RM',
+          unit: byReps ? 'reps' : 'kg',
+          digits: byReps ? 0 : 1,
+          points: plotted.map(function (b) { return { date: b.date, value: byReps ? b.reps : b.e1rm }; }),
+          emptyText: 'Registre mais uma sessão para ver a curva de evolução.',
+        }),
+        h('p', { class: 'p5-evo-caption', text: caption }),
+        h('h3', { class: 'p5-evo-heading', text: 'Últimas sessões' }),
+        h('ol', { class: 'p5-evo-list' }, sessions.map(function (session) {
+          var work = Array.isArray(session.work) ? session.work : [];
+          return h('li', {},
+            h('strong', { text: shortIsoDate(session.date) }),
+            h('span', { text: work.map(workSetText).join(' · ') || 'Sem séries registradas' }));
+        })),
+      ];
+    }
+
+    function openPrEvolution(pr) {
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var close = h('button', { type: 'button', class: 'btn-text p5-evo-close', text: 'Fechar', onclick: ctx.closeSheet });
+      var body = h('div', { class: 'p5-evo-body', 'aria-live': 'polite' });
+      var sheet = h('div', { class: 'sheet-col p5-evo' },
+        h('div', { class: 'p5-evo-toolbar' },
+          h('p', { class: 'p5-evo-best', text: 'Melhor: ' + prSetText(pr) + ' · ' + prDetailText(pr) }),
+          close),
+        body);
+
+      function load() {
+        var reqId = ++prReqSeq;
+        body.setAttribute('aria-busy', 'true');
+        body.replaceChildren(h('p', { class: 'p5-muted', role: 'status', text: 'Carregando evolução…' }));
+        var path = 'exercises/history?name=' + encodeURIComponent(pr.exercise) + '&limit=' + PR_HISTORY_LIMIT;
+        apiRequest(path, 'GET', undefined, owner, gen).then(function (res) {
+          // Closed, or the sheet now shows something else.
+          if (res.stale || res.handledAuth || reqId !== prReqSeq || !S.sheetOpen || sheet.parentNode !== els.sheet) return;
+          body.removeAttribute('aria-busy');
+          if (res.ok && res.data && Array.isArray(res.data.sessions)) {
+            body.replaceChildren.apply(body, evolutionContent(res.data.sessions));
+            return;
+          }
+          var missing = !!(res.err && res.err.status === 404);
+          body.replaceChildren.apply(body, [
+            h('p', { class: 'p5-error-text', role: 'alert', text: missing
+              ? 'Não encontramos o histórico deste exercício.'
+              : 'Não foi possível carregar a evolução agora. Confira sua conexão.' }),
+            missing ? null : h('button', {
+              type: 'button', class: 'btn-soft p5-evo-retry', text: 'Tentar novamente',
+              onclick: function () { if (close.focus) close.focus(); load(); },
+            }),
+          ].filter(Boolean));
+        });
+      }
+
+      ctx.openSheet(pr.exercise, sheet, close);
+      load();
     }
 
     // =========================================================================

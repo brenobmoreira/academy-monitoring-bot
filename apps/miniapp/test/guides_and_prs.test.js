@@ -1,0 +1,308 @@
+'use strict';
+/** Progress personal records (filters, evolution sheet) and the just-in-time quick guides. */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { boot, storageWith, SAMPLE, today } = require('./app_harness');
+const Guides = require('../src/guides.js');
+
+const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+// The real body map needs a fuller DOM; the same stand-in idea as app.test.js.
+const bodyStub = (ctx) => ({
+  levels: () => ({}),
+  create: () => ctx.document.createElement('div'),
+  update() {},
+  describe: () => '',
+});
+const flush = async () => { for (let i = 0; i < 16; i++) await new Promise((r) => setImmediate(r)); };
+const daysAgo = (n) => new Date(Date.parse(today()) - n * 86400000).toISOString().slice(0, 10);
+
+const pr = (exercise, muscleGroup, age, bestE1rm) => ({ exercise, muscleGroup, bestKg: 80, bestReps: 8, bestE1rm, date: daysAgo(age) });
+const PRS = [
+  pr('Agachamento livre', 'Quadríceps', 90, 180),
+  pr('Supino reto', 'Peito', 2, 101.3),
+  pr('Supino inclinado', 'Peito', 2, 110),
+  pr('Remada curvada', 'Costas', 5, 90),
+  pr('Puxada frontal', 'Costas', 40, 70),
+  pr('Elevação lateral', 'Ombro', 10, 20),
+  pr('Crucifixo', 'Peito', 60, 30),
+];
+
+const HISTORY = {
+  name: 'Supino inclinado',
+  sessions: [
+    { date: daysAgo(2), work: [{ kg: 80, reps: 8, rir: 1 }, { kg: 80, reps: 7, rir: 0 }] },
+    { date: daysAgo(9), work: [{ kg: 75, reps: 8, rir: 2 }] },
+  ],
+};
+
+async function pilot(opts = {}) {
+  const calls = [];
+  const plan = SAMPLE.plan.map((row, i) => (i === 0
+    ? { ...row, lastWork: { date: daysAgo(3), next: { kg: 62.5, reps: 8, kind: 'load', why: 'faixa batida' } } }
+    : row));
+  const catalog = { ...SAMPLE, view: 'workout', plan, today: today() };
+  const app = await boot({
+    telegram: null,
+    standalone: true,
+    scripts: ['guides.js', 'phase5-ui.js'],
+    navigator: { onLine: true },
+    globals: (ctx) => ({ URLSearchParams, AbortController, sessionStorage: storageWith(), ShapeBody: bodyStub(ctx) }),
+    fetch: async (url) => {
+      calls.push(url);
+      if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { progress: true } });
+      if (url.startsWith('/api/catalog')) return jsonRes(200, { account: 'luan', catalog });
+      if (url.startsWith('/api/progress')) return jsonRes(200, { today: today(), prs: opts.prs || PRS });
+      if (url.startsWith('/api/exercises/history')) {
+        return opts.history ? opts.history(url) : jsonRes(200, HISTORY);
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+  await flush();
+  const $ = (id) => app.doc.getElementById(id);
+  const view = $('view');
+  const sheet = $('sheet');
+  return {
+    ...app,
+    calls,
+    $,
+    view,
+    sheet,
+    names: () => view.querySelectorAll('.p5-pr-name').map((n) => n.textContent),
+    button: (root, text) => root.querySelectorAll('button').find((b) => b.textContent === text),
+    key: (key) => app.doc.dispatchEvent({ type: 'keydown', key, preventDefault() {} }),
+    async openProgress() {
+      $('btn-progress').click();
+      await flush();
+    },
+  };
+}
+
+test('PRs: newest first, 5 by default, recent badge, expand and collapse', async () => {
+  const p = await pilot();
+  await p.openProgress();
+  // Newest first; same day → higher e1RM first.
+  assert.deepEqual(p.names(), ['Supino inclinado', 'Supino reto', 'Remada curvada', 'Elevação lateral', 'Puxada frontal']);
+  assert.equal(p.view.querySelectorAll('.p5-pr-recent').length, 4, 'only the last 30 days are recent');
+
+  p.button(p.view, 'Ver todos (7)').click();
+  assert.equal(p.names().length, 7);
+  p.button(p.view, 'Mostrar menos').click();
+  assert.equal(p.names().length, 5);
+});
+
+test('PRs: muscle chips and accent-insensitive search', async () => {
+  const p = await pilot();
+  await p.openProgress();
+  const chips = () => p.view.querySelectorAll('.p5-pr-chip');
+  assert.deepEqual(chips().map((c) => c.textContent), ['Todos', 'Costas', 'Ombro', 'Peito', 'Quadríceps']);
+
+  chips()[3].click();
+  assert.deepEqual(p.names(), ['Supino inclinado', 'Supino reto', 'Crucifixo']);
+  assert.equal(chips()[3].getAttribute('aria-pressed'), 'true');
+  assert.equal(chips()[0].getAttribute('aria-pressed'), 'false');
+  chips()[0].click();
+
+  const search = p.$('p5-pr-search');
+  p.input(search, 'elevacao');
+  assert.deepEqual(p.names(), ['Elevação lateral']);
+  p.input(search, 'quadriceps');
+  assert.deepEqual(p.names(), ['Agachamento livre']);
+  p.input(search, 'zzz');
+  assert.match(p.view.textContent, /Nenhum recorde encontrado/);
+  assert.equal(p.button(p.view, 'Ver todos (7)'), undefined);
+});
+
+test('PRs: one muscle group and few records show neither chips nor search', async () => {
+  const p = await pilot({ prs: PRS.filter((x) => x.muscleGroup === 'Peito') });
+  await p.openProgress();
+  assert.equal(p.view.querySelectorAll('.p5-pr-chip').length, 0);
+  assert.equal(p.$('p5-pr-search'), null);
+  assert.equal(p.names().length, 3);
+});
+
+test('PRs: tapping a record charts its history; Escape and backdrop close and return focus', async () => {
+  const p = await pilot();
+  await p.openProgress();
+  const row = p.view.querySelector('.p5-pr-btn');
+  row.click();
+  assert.match(p.sheet.textContent, /Carregando evolução/);
+  await flush();
+  p.timers.run(100);
+
+  assert.ok(p.calls.includes('/api/exercises/history?name=Supino%20inclinado&limit=10'), p.calls.join(' '));
+  assert.equal(p.sheet.hidden, false);
+  assert.ok(p.sheet.querySelector('.p5-chart-svg'), 'evolution chart');
+  assert.equal(p.sheet.querySelector('.p5-chart-current').textContent, '101,3 kg', 'newest session is the last point');
+  assert.equal(p.sheet.querySelectorAll('.p5-evo-list li').length, 2);
+  assert.match(p.sheet.querySelector('.p5-evo-best').textContent, /80 kg × 8/);
+
+  p.key('Escape');
+  assert.equal(p.sheet.hidden, true);
+  assert.equal(p.doc.activeElement, row);
+
+  row.click();
+  await flush();
+  p.$('sheet-backdrop').click();
+  assert.equal(p.sheet.hidden, true);
+  assert.equal(p.doc.activeElement, row);
+});
+
+test('PRs: a failed history request offers a retry', async () => {
+  let fail = true;
+  const p = await pilot({ history: () => (fail ? jsonRes(500, { error: 'server' }) : jsonRes(200, HISTORY)) });
+  await p.openProgress();
+  p.view.querySelector('.p5-pr-btn').click();
+  await flush();
+  assert.match(p.sheet.textContent, /Não foi possível carregar a evolução/);
+  fail = false;
+  p.button(p.sheet, 'Tentar novamente').click();
+  await flush();
+  assert.ok(p.sheet.querySelector('.p5-chart-svg'));
+});
+
+test('guides: eight topics and no innerHTML', () => {
+  assert.deepEqual(Guides.TOPICS.map((t) => t.id),
+    ['rir', 'progression', 'volume', 'warmup_feeder', 'rest', 'nutrition', 'e1rm', 'leagues']);
+  assert.doesNotMatch(read('src/guides.js'), /innerHTML|insertAdjacentHTML|fetch\(/);
+});
+
+test('guides: account menu opens the index; topic and index navigate; Escape closes', async () => {
+  const p = await pilot();
+  p.$('btn-account-menu').click();
+  p.$('btn-guides').click();
+  assert.equal(p.$('account-menu').hidden, true);
+  assert.equal(p.$('sheet-title').textContent, 'Guias rápidos');
+  assert.equal(p.sheet.querySelectorAll('.guide-item').length, 8);
+
+  for (const topic of Guides.TOPICS) {
+    p.sheet.querySelectorAll('.guide-item').find((b) => b.getAttribute('data-guide') === topic.id).click();
+    assert.equal(p.$('sheet-title').textContent, topic.title);
+    p.button(p.sheet, 'Voltar aos guias').click();
+    p.timers.run(100);
+    assert.equal(p.doc.activeElement.getAttribute('data-guide'), topic.id, 'focus returns to the item');
+  }
+
+  p.key('Escape');
+  assert.equal(p.sheet.hidden, true);
+  assert.equal(p.doc.activeElement, p.$('btn-account-menu'));
+});
+
+test('guides: each "?" opens its topic without triggering what surrounds it', async () => {
+  const p = await pilot();
+  const help = (root, id) => root.querySelectorAll('.guide-help-btn').find((b) => b.getAttribute('data-guide') === id);
+  const check = (id) => {
+    const btn = help(p.view, id);
+    assert.ok(btn, `trigger for ${id}`);
+    let bubbled = 0;
+    const count = () => { bubbled++; };
+    btn.parentNode.addEventListener('click', count);
+    btn.click();
+    btn.parentNode.removeEventListener('click', count);
+    assert.equal(bubbled, 0, `${id} stops propagation`);
+    assert.equal(p.$('sheet-title').textContent, Guides.TOPICS.find((t) => t.id === id).title);
+    assert.ok(p.button(p.sheet, 'Ver todos os guias'));
+    p.key('Escape');
+    assert.equal(p.doc.activeElement, btn);
+  };
+  check('volume');
+  assert.equal(help(p.view, 'volume').parentNode.getAttribute('class'), 'body-panel-wrap');
+  check('rir');
+  assert.equal(p.view.querySelectorAll('.guide-help-btn').filter((b) => b.getAttribute('data-guide') === 'rir').length,
+    p.view.querySelectorAll('.card.is-open').length, 'one RIR "?" per open card, not per series');
+  check('progression');
+  p.$('tab-food').click();
+  await flush();
+  check('nutrition');
+
+  // Interactive content cannot nest: it breaks the accessibility tree (VoiceOver on iOS).
+  const noInteractiveAncestor = () => {
+    const all = p.view.querySelectorAll('.guide-help-btn');
+    assert.ok(all.length);
+    for (const btn of all) {
+      for (let el = btn.parentNode; el && el.tagName; el = el.parentNode) {
+        assert.ok(!['BUTTON', 'SUMMARY'].includes(el.tagName), `${btn.getAttribute('data-guide')} inside ${el.tagName}`);
+      }
+    }
+  };
+  noInteractiveAncestor();
+  p.$('tab-workout').click();
+  await flush();
+  noInteractiveAncestor();
+  p.$('tab-food').click();
+  await flush();
+
+  help(p.view, 'nutrition').click();
+  p.button(p.sheet, 'Ver todos os guias').click();
+  assert.equal(p.$('sheet-title').textContent, 'Guias rápidos');
+});
+
+test('guides: half sets for secondary muscles are only promised where the backend counts them', async () => {
+  const volumeText = (doc) => {
+    doc.querySelectorAll('.guide-help-btn').find((b) => b.getAttribute('data-guide') === 'volume').click();
+    return doc.getElementById('sheet').textContent;
+  };
+  const web = await pilot();
+  assert.match(volumeText(web.doc), /0,5/);
+  const tg = await boot({ scripts: ['guides.js'], globals: (ctx) => ({ ShapeBody: bodyStub(ctx) }) });
+  const text = volumeText(tg.doc);
+  assert.match(text, /conta 1 série/);
+  assert.doesNotMatch(text, /0,5/);
+});
+
+test('PRs: a bodyweight record shows reps, without 0 kg or e1RM', async () => {
+  const p = await pilot({
+    prs: [{ ...pr('Barra fixa', 'Costas', 2, 0), bestKg: 0, bestReps: 12 }],
+    history: () => jsonRes(200, { sessions: [
+      { date: daysAgo(2), work: [{ kg: 0, reps: 12 }] },
+      { date: daysAgo(9), work: [{ kg: 0, reps: 10 }] },
+    ] }),
+  });
+  await p.openProgress();
+  const row = p.view.querySelector('.p5-pr-btn');
+  assert.match(row.textContent, /12 reps/);
+  assert.doesNotMatch(row.textContent, /kg|e1RM/);
+  row.click();
+  await flush();
+  const best = p.sheet.querySelector('.p5-evo-best').textContent;
+  assert.match(best, /Melhor: 12 reps · /);
+  assert.doesNotMatch(best, /kg|e1RM/);
+  assert.equal(p.sheet.querySelector('.p5-chart-current').textContent, '12 reps');
+  assert.equal(p.sheet.querySelector('.p5-evo-caption').textContent, 'Últimas 2 sessões');
+});
+
+test('PRs: unloaded sessions of a mixed exercise stay off the e1RM curve', async () => {
+  const p = await pilot({
+    history: () => jsonRes(200, { sessions: [
+      { date: daysAgo(1), work: [{ kg: 0, reps: 12 }] },
+      { date: daysAgo(5), work: [{ kg: 10, reps: 6 }] },
+      { date: daysAgo(9), work: [{ kg: 5, reps: 6 }] },
+    ] }),
+  });
+  await p.openProgress();
+  p.view.querySelector('.p5-pr-btn').click();
+  await flush();
+  assert.equal(p.sheet.querySelectorAll('.p5-chart-dot').length, 2);
+  assert.equal(p.sheet.querySelector('.p5-chart-current').textContent, '12,0 kg');
+  assert.equal(p.sheet.querySelector('.p5-evo-caption').textContent, 'Últimas 3 sessões · sem carga fora da curva: 1');
+  assert.equal(p.sheet.querySelectorAll('.p5-evo-list li').length, 3, 'the list keeps every session');
+});
+
+test('guides: the "?" also works inside Telegram', async () => {
+  const app = await boot({ scripts: ['guides.js'], globals: (ctx) => ({ ShapeBody: bodyStub(ctx) }) });
+  const btn = app.doc.querySelector('.guide-help-btn');
+  assert.ok(btn);
+  btn.click();
+  assert.equal(app.doc.getElementById('sheet').hidden, false);
+});
+
+test('guides and PR controls keep 44px targets', () => {
+  const css = read('styles.css');
+  const rule = (sel) => new RegExp(`\\n${sel.replace('.', '\\.')} \\{([^}]*)\\}`).exec(css.replace(/\r/g, ''))[1];
+  assert.match(rule('.guide-help-btn'), /width: 44px;\s*height: 44px/);
+  assert.match(rule('.p5-pr-btn'), /min-height: 54px/);
+  assert.match(rule('.p5-pr-more'), /min-height: 44px/);
+});

@@ -71,6 +71,9 @@ function matchesSimple(el, part) {
     if (!el.parentNode || el.parentNode.children.at(-1) !== el) return false;
     part = part.slice(0, -11);
   }
+  const attrs = [];
+  part = part.replace(/\[([a-z0-9_-]+)="([^"]*)"\]/gi, (_, k, v) => { attrs.push([k, v]); return ''; });
+  if (attrs.some(([k, v]) => el.getAttribute(k) !== v)) return false;
   const m = /^([a-z0-9-]*)((?:\.[\w-]+)*)(?:#([\w-]+))?$/i.exec(part);
   if (!m) throw new Error(`fake DOM: unsupported selector ${part}`);
   if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
@@ -225,6 +228,7 @@ class FakeDocument extends FakeElement {
     this.body = this.documentElement.appendChild(new FakeElement(this, 'body'));
   }
   createElement(tag) { return new FakeElement(this, tag); }
+  createElementNS(ns, tag) { return new FakeElement(this, tag); }
   createTextNode(text) { return new FakeText(this, String(text)); }
   createRange() { return { selectNodeContents() {} }; }
   getElementById(id) { return this.querySelectorAll(`#${id}`)[0] || null; }
@@ -338,13 +342,19 @@ function blob(catalog) {
 
 /**
  * Starts the page inside "Telegram". opts: {view: 'workout'|'food', storage, catalog, globals, loadAvatar,
- * loadStroll}
+ * loadStroll, scripts: src/*.js files loaded before app.js, standalone: the installed PWA (no Telegram)}
  * (`globals`: extra page globals, or a function of the page context returning them).
  * Resolves once the catalog is decoded and the form rendered.
  */
 async function boot(opts = {}) {
   const doc = new FakeDocument();
   page(doc);
+  if (opts.standalone) {
+    const meta = doc.createElement('meta');
+    meta.setAttribute('name', 'shape-mode');
+    meta.setAttribute('content', 'standalone');
+    doc.head.appendChild(meta);
+  }
   const timers = fakeTimers();
   const tg = opts.telegram === null ? null : (opts.telegram || fakeTelegram());
   const storage = opts.storage || storageWith();
@@ -376,6 +386,9 @@ async function boot(opts = {}) {
   vm.createContext(ctx);
   if (opts.loadAvatar) vm.runInContext(AVATAR, ctx, { filename: 'avatar.js' });
   if (opts.loadStroll) vm.runInContext(STROLL, ctx, { filename: 'stroll.js' });
+  for (const file of opts.scripts || []) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', file), 'utf8'), ctx, { filename: file });
+  }
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   // DecompressionStream completes off-thread. Count elapsed time rather than event-loop turns:
   // 500 immediates could elapse before zlib got CPU when the sheet suite ran concurrently.

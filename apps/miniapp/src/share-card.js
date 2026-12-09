@@ -1,5 +1,6 @@
 /**
- * Shape Phase 6 · PR 3: Shareable Ember PNG Cards (100% client-side Canvas 1080px).
+ * Shape Phase 6 · PR 3: Shareable Ember Cards (100% client-side Canvas 1080px, PNG or JPEG).
+ * Bloco 3 · PR 3B: optional photo background that never leaves the device (no upload, no storage).
  * Classic browser script exposing global `ShapeShareCard` (and `module.exports` under Node).
  * Zero external deps, strict privacy (no body weight, measurements, calories, macros, or absolute kg),
  * and strict DOM/XSS safety (exclusively createElement + textContent; Canvas fillText only).
@@ -55,6 +56,27 @@
     },
   };
 
+  // Colours for text drawn over a photo, checked against the worst case: a white photo under
+  // the scrim at scrimTextAlpha. The theme's #F97316 and #A39A93 fail there and are not used.
+  var PHOTO_PALETTE = {
+    scrim: '#0B0A09',
+    scrimRgb: '11, 10, 9',
+    scrimTextAlpha: 0.72,
+    scrimOpenAlpha: 0.25,
+    text: '#FAF7F5',
+    secondary: '#E7E0DA',
+    accent: '#FDBA74',
+  };
+  var PHOTO_THEME = Object.assign({}, THEMES.dark, {
+    text: PHOTO_PALETTE.text,
+    secondary: PHOTO_PALETTE.secondary,
+    accent: PHOTO_PALETTE.accent,
+    border: 'rgba(255,255,255,0.18)',
+    highlightBg: 'rgba(11, 10, 9, 0.32)',
+  });
+  var PHOTO_MAX_SIDE = 2160;
+  var JPEG_QUALITY = 0.9;
+
   var MONTH_SHORT = ['JAN', 'FEV', 'MAR', 'ABR', 'MAI', 'JUN', 'JUL', 'AGO', 'SET', 'OUT', 'NOV', 'DEZ'];
   var MONTH_FULL = [
     'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
@@ -79,9 +101,12 @@
   }
 
   // Patterns blocking body weight, measurements, body fat %, calories, macros, or absolute loads
-  var PRIVATE_UNIT_RE = /\d+(?:[.,]\d+)?\s*(?:%|kg|kgs|quilos?|lb|lbs|libras?|cm|mm|kcal|cal|calorias?|gr?|gramas?|mg|ml)(?=$|[^a-z])|\d+(?:[.,]\d+)?\s*%/i;
-  var PRIVATE_KEYWORD_RE = /(?:^|[^a-z])(?:bf|body\s*fat|gordura|imc|bmi|peso|massa\s*(?:magra|gorda|corporal|muscular)|cintura|quadril|abdom(?:en|inal)?|torax|kcal|calorias?|proteinas?|carbos?|carboidratos?|macros?|fibras?|kgs?|quilos?|lbs?|libras?|gramas?)(?=$|[^a-z])/i;
+  var PRIVATE_UNIT_RE = /\d+(?:[.,]\d+)?\s*(?:%|kg|kgs|quilos?|kilos?|lb|lbs|libras?|cm|mm|kcal|cal|calorias?|gr?|gramas?|mg|ml)(?=$|[^a-z])|\d+(?:[.,]\d+)?\s*%/i;
+  var PRIVATE_KEYWORD_RE = /(?:^|[^a-z])(?:bf|body\s*fat|gordura|imc|bmi|peso|massa\s*(?:magra|gorda|corporal|muscular)|cintura|quadril|abdom(?:en|inal)?|torax|kcal|calorias?|proteinas?|carbos?|carboidratos?|macros?|fibras?|kgs?|quilos?|kilos?|lbs?|libras?|gramas?)(?=$|[^a-z])/i;
   var LARGE_NUMBER_RE = /(?:^|[^a-z0-9])\d{2,}(?:[.,]\d+)?(?=$|[^a-z0-9])/i;
+  // "80x5", "80k", "5x80": sets/load shorthands glued to letters, missed by the pattern above
+  var LOAD_SHORTHAND_RE = /\d{2,}(?:[.,]\d+)?\s*[xk](?![a-z])|\d\s*x\s*\d{2,}/i;
+  var PR_TITLE_PREFIX = 'Novo recorde · ';
 
   function cleanStr(raw, maxLen) {
     var s = String(raw === null || raw === undefined ? '' : raw).replace(/\s+/g, ' ').trim();
@@ -97,8 +122,15 @@
     if (!folded) return false;
     if (PRIVATE_UNIT_RE.test(folded)) return true;
     if (PRIVATE_KEYWORD_RE.test(folded)) return true;
-    if (opts && opts.blockLargeNumbers && LARGE_NUMBER_RE.test(folded)) return true;
+    if (opts && opts.blockLargeNumbers && (LARGE_NUMBER_RE.test(folded) || LOAD_SHORTHAND_RE.test(folded))) return true;
     return false;
+  }
+
+  // Exercise names: "45°" is an angle, and "Peso Morto" is a lift ("peso" only leaks next to a number)
+  function isSafeExerciseName(name) {
+    var s = foldAscii(name).replace(/(^|\D)(30|45|90)\s*°/g, '$1');
+    if (!/\d/.test(s)) s = s.replace(/(^|[^a-z])peso(?=$|[^a-z])/gi, '$1');
+    return !hasPrivateMetricText(s, { blockLargeNumbers: true });
   }
 
   function sanitizeSafeText(raw, fallback, maxLen, opts) {
@@ -221,7 +253,13 @@
       ? safeInt(src.exercisesCount, 0)
       : (Array.isArray(src.exercises) ? src.exercises.length : 0);
 
+    // "PR batido" variant: exercise name only, never the load
+    var prExercise = cleanStr(src.prExercise, 44);
     var prCount = safeInt(src.prCount, 0);
+    if (prExercise) {
+      title = isSafeExerciseName(prExercise) ? PR_TITLE_PREFIX + prExercise : 'Novo recorde.';
+      prCount = Math.max(1, prCount);
+    }
     var streakDays = safeInt(src.streakDays, 0);
     var hasWorkoutData = validSets > 0 || exercisesCount > 0;
     var complete = hasWorkoutData && src.complete !== false;
@@ -262,7 +300,7 @@
       metrics: [metric1, metric2, metric3],
       highlight: highlight,
       footerLeft: footerLeft,
-      footerRight: 'shape.app',
+      footerRight: 'Shape',
       progress: progress,
       filename: 'shape-treino-' + safeFilenameSlug(dateToken || 'card') + '.png',
       shareTitle: 'Shape · Card de treino',
@@ -332,7 +370,7 @@
         metrics: [lm1, lm2, lm3],
         highlight: leagueHighlight,
         footerLeft: footerLeft,
-        footerRight: 'shape.app',
+        footerRight: 'Shape',
         progress: leagueProgress,
         filename: 'shape-liga-' + safeFilenameSlug(monthToken || 'mensal') + '.png',
         shareTitle: 'Shape · Card da liga',
@@ -423,7 +461,7 @@
       metrics: [pm1, pm2, pm3],
       highlight: pHighlight,
       footerLeft: footerLeft,
-      footerRight: 'shape.app',
+      footerRight: 'Shape',
       progress: pProgress,
       filename: 'shape-progresso-' + safeFilenameSlug(pDateToken || (weeks + 's')) + '.png',
       shareTitle: 'Shape · Card de consistência',
@@ -438,7 +476,10 @@
     if (raw.exportable === false) {
       return { ok: false, reason: 'incomplete_model' };
     }
-    var title = sanitizeSafeText(raw.title, '', 64);
+    var rawTitle = cleanStr(raw.title, 64);
+    var title = rawTitle.indexOf(PR_TITLE_PREFIX) === 0
+      ? (isSafeExerciseName(rawTitle.slice(PR_TITLE_PREFIX.length)) ? rawTitle : '')
+      : sanitizeSafeText(rawTitle, '', 64);
     if (!title) {
       return { ok: false, reason: 'missing_title' };
     }
@@ -477,7 +518,7 @@
         metrics: safeMetrics,
         highlight: sanitizeSafeText(raw.highlight, 'Mais um tijolo na constância.', 96) || 'Mais um tijolo na constância.',
         footerLeft: sanitizeSafeText(raw.footerLeft, '@shape', 32, { blockLargeNumbers: true }) || '@shape',
-        footerRight: 'shape.app',
+        footerRight: 'Shape',
         progress: clamp01(raw.progress),
         filename: safeFile,
         shareTitle: sanitizeSafeText(raw.shareTitle, 'Shape', 60) || 'Shape',
@@ -633,6 +674,73 @@
     ctx.restore();
   }
 
+  // opts.photo = { background, focusX, focusY }. Kept as an object so a later cut-out layer
+  // ({ background, subject }) can slot in with the texts drawn between the two.
+  function normalizePhoto(photo) {
+    var bg = photo && photo.background;
+    if (!bg) return null;
+    var width = Number(bg.naturalWidth || bg.width);
+    var height = Number(bg.naturalHeight || bg.height);
+    if (!(width > 0) || !(height > 0)) return null;
+    return {
+      background: bg,
+      width: width,
+      height: height,
+      focusX: photo.focusX === undefined ? 0.5 : clamp01(photo.focusX),
+      focusY: photo.focusY === undefined ? 0.5 : clamp01(photo.focusY),
+    };
+  }
+
+  // "cover" framing without zoom: only the axis that overflows can be repositioned
+  function coverRect(iw, ih, W, H, focusX, focusY) {
+    var scale = Math.max(W / iw, H / ih);
+    var w = iw * scale;
+    var h = ih * scale;
+    var overflowX = w - W > 0.5 ? w - W : 0;
+    var overflowY = h - H > 0.5 ? h - H : 0;
+    return {
+      x: overflowX ? 0 - overflowX * focusX : 0,
+      y: overflowY ? 0 - overflowY * focusY : 0,
+      w: w,
+      h: h,
+      overflowX: overflowX,
+      overflowY: overflowY,
+    };
+  }
+
+  // Photo layout anchors texts to the top and bottom so the middle of the picture stays visible.
+  // Positions assume the tallest copy (2 title, 2 subtitle and 2 highlight lines).
+  function photoLayout(isStory, H) {
+    var footerLineY = H - (isStory ? 210 : 148);
+    var calloutY = footerLineY - (isStory ? 192 : 178);
+    var div1Y = calloutY - (isStory ? 240 : 198);
+    return {
+      topEnd: isStory ? 800 : 600,
+      fade: isStory ? 120 : 70,
+      div1Y: div1Y,
+      bottomStart: div1Y - 12,
+      calloutY: calloutY,
+    };
+  }
+
+  function drawPhotoBackdrop(ctx, photo, W, H, layout) {
+    var r = coverRect(photo.width, photo.height, W, H, photo.focusX, photo.focusY);
+    ctx.drawImage(photo.background, r.x, r.y, r.w, r.h);
+
+    function ink(alpha) { return 'rgba(' + PHOTO_PALETTE.scrimRgb + ', ' + alpha + ')'; }
+    var solid = PHOTO_PALETTE.scrimTextAlpha;
+    var open = PHOTO_PALETTE.scrimOpenAlpha;
+    var scrim = ctx.createLinearGradient(0, 0, 0, H);
+    scrim.addColorStop(0, ink(solid));
+    scrim.addColorStop(layout.topEnd / H, ink(solid));
+    scrim.addColorStop((layout.topEnd + layout.fade) / H, ink(open));
+    scrim.addColorStop((layout.bottomStart - layout.fade) / H, ink(open));
+    scrim.addColorStop(layout.bottomStart / H, ink(solid));
+    scrim.addColorStop(1, ink(solid));
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, W, H);
+  }
+
   function renderCardToCanvas(canvas, model, opts) {
     if (!canvas || typeof canvas.getContext !== 'function') {
       return { ok: false, reason: 'no_canvas' };
@@ -650,7 +758,8 @@
 
     var o = opts || {};
     var fmt = FORMATS[o.format] || FORMATS.story;
-    var theme = THEMES[o.theme] || THEMES.dark;
+    var photo = normalizePhoto(o.photo);
+    var theme = photo ? PHOTO_THEME : (THEMES[o.theme] || THEMES.dark);
     var m = checked.model;
     var isStory = fmt.id === 'story';
 
@@ -663,16 +772,26 @@
     ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, W, H);
 
-    // 2. Subtle radial Ember glow top-right
-    var glowGrad = ctx.createRadialGradient(
-      W * 0.88, H * 0.11, 20,
-      W * 0.88, H * 0.11, W * 0.72
-    );
-    glowGrad.addColorStop(0, theme.glowRgbaStart);
-    glowGrad.addColorStop(0.45, theme.glowRgbaMid);
-    glowGrad.addColorStop(1, theme.glowRgbaEnd);
-    ctx.fillStyle = glowGrad;
-    ctx.fillRect(0, 0, W, H);
+    var layout = photo ? photoLayout(isStory, H) : null;
+    if (photo) {
+      // 2. Photo + editorial scrim
+      try {
+        drawPhotoBackdrop(ctx, photo, W, H, layout);
+      } catch (e) {
+        return { ok: false, reason: 'photo_draw_failed' };
+      }
+    } else {
+      // 2. Subtle radial Ember glow top-right
+      var glowGrad = ctx.createRadialGradient(
+        W * 0.88, H * 0.11, 20,
+        W * 0.88, H * 0.11, W * 0.72
+      );
+      glowGrad.addColorStop(0, theme.glowRgbaStart);
+      glowGrad.addColorStop(0.45, theme.glowRgbaMid);
+      glowGrad.addColorStop(1, theme.glowRgbaEnd);
+      ctx.fillStyle = glowGrad;
+      ctx.fillRect(0, 0, W, H);
+    }
 
     var padX = isStory ? 92 : 84;
     var contentW = W - padX * 2;
@@ -682,7 +801,8 @@
     var mascotRadius = isStory ? 56 : 50;
     var mascotCx = W - padX - mascotRadius * 1.24;
     var mascotCy = topY + mascotRadius * 0.6;
-    drawShapingMascot(ctx, mascotCx, mascotCy, mascotRadius, m.progress, theme);
+    // Over a photo Shaping is painted after the texts (layer order), otherwise right away
+    if (!photo) drawShapingMascot(ctx, mascotCx, mascotCy, mascotRadius, m.progress, theme);
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
@@ -719,7 +839,7 @@
     });
 
     // 5. Hairline divider above metrics
-    var div1Y = isStory ? 840 : 610;
+    var div1Y = layout ? layout.div1Y : (isStory ? 840 : 610);
     ctx.fillStyle = theme.border;
     ctx.fillRect(padX, div1Y, contentW, 2);
 
@@ -732,16 +852,16 @@
     metrics.forEach(function (item, idx) {
       var colX = padX + idx * colW;
       ctx.font = '600 22px ' + MONO_FONT;
-      ctx.fillStyle = theme.secondary;
+      ctx.fillStyle = photo ? theme.accent : theme.secondary;
       ctx.fillText(truncateToWidth(ctx, String(item.label || ''), colW - 20), colX, metricLabelY);
 
       ctx.font = '800 ' + (isStory ? 76 : 68) + 'px ' + MONO_FONT;
-      ctx.fillStyle = item.accent ? theme.accent : theme.text;
+      ctx.fillStyle = item.accent && !photo ? theme.accent : theme.text;
       ctx.fillText(truncateToWidth(ctx, String(item.value || '—'), colW - 20), colX, metricValY);
     });
 
     // 7. Highlight callout with vertical Ember bar
-    var calloutY = isStory ? 1190 : 860;
+    var calloutY = layout ? layout.calloutY : (isStory ? 1190 : 860);
     ctx.font = '600 ' + (isStory ? 34 : 31) + 'px ' + SANS_FONT;
     var hlTextMaxW = contentW - 64;
     var hlLines = wrapLines(ctx, m.highlight || 'Mais um tijolo na constância.', hlTextMaxW, 2);
@@ -762,6 +882,8 @@
       ctx.fillText(line, padX + 36, hlStartY + idx * hlLineH);
     });
 
+    if (photo) drawShapingMascot(ctx, mascotCx, mascotCy, mascotRadius, m.progress, theme);
+
     // 8. Footer hairline + handle + brand
     var footerLineY = H - (isStory ? 210 : 148);
     ctx.fillStyle = theme.border;
@@ -776,14 +898,80 @@
     ctx.font = '600 28px ' + MONO_FONT;
     ctx.fillStyle = theme.secondary;
     ctx.textAlign = 'right';
-    ctx.fillText(String(m.footerRight || 'shape.app'), W - padX, footerTextY);
+    ctx.fillText(String(m.footerRight || 'Shape'), W - padX, footerTextY);
 
     ctx.textAlign = 'left';
     return { ok: true, width: W, height: H, format: fmt.id, theme: theme.id };
   }
 
   // ---------------------------------------------------------------------------
-  // PNG Blob & native Web Share / download export
+  // Local photo decoding (the file is only read by this page; nothing is sent anywhere)
+  // ---------------------------------------------------------------------------
+
+  function loadImageElement(file) {
+    return new Promise(function (resolve, reject) {
+      var ImageCtor = root.Image;
+      var urlApi = root.URL;
+      if (typeof ImageCtor !== 'function' || !urlApi || typeof urlApi.createObjectURL !== 'function') {
+        reject(new Error('Foto indisponível neste navegador.'));
+        return;
+      }
+      var url = urlApi.createObjectURL(file);
+      var img = new ImageCtor();
+      function done() {
+        img.onload = null;
+        img.onerror = null;
+        try { urlApi.revokeObjectURL(url); } catch (e) { /* ignore */ }
+      }
+      img.onload = function () { done(); resolve(img); };
+      img.onerror = function () { done(); reject(new Error('Foto ilegível.')); };
+      img.src = url;
+    });
+  }
+
+  function decodeSource(file) {
+    var make = root.createImageBitmap;
+    if (typeof make !== 'function') return loadImageElement(file);
+    return new Promise(function (resolve) { resolve(make.call(root, file, { imageOrientation: 'from-image' })); })
+      .catch(function () { return loadImageElement(file); });
+  }
+
+  // Returns { background, release() } with the long side capped (iOS canvas memory)
+  function decodePhoto(file, doc) {
+    if (!file || (file.type && (!/^image\//i.test(file.type) || /svg/i.test(file.type)))) {
+      return Promise.reject(new Error('Arquivo não é uma foto.'));
+    }
+    return decodeSource(file).then(function (source) {
+      function closeSource() {
+        if (source && typeof source.close === 'function') source.close();
+      }
+      var width = Number(source && (source.naturalWidth || source.width));
+      var height = Number(source && (source.naturalHeight || source.height));
+      if (!(width > 0) || !(height > 0)) {
+        closeSource();
+        throw new Error('Foto ilegível.');
+      }
+      var scale = PHOTO_MAX_SIDE / Math.max(width, height);
+      if (scale >= 1) return { background: source, release: closeSource };
+
+      var small = doc.createElement('canvas');
+      small.width = Math.max(1, Math.round(width * scale));
+      small.height = Math.max(1, Math.round(height * scale));
+      function dropSmall() { small.width = 0; small.height = 0; }
+      try {
+        small.getContext('2d').drawImage(source, 0, 0, small.width, small.height);
+      } catch (e) {
+        dropSmall();
+        throw e;
+      } finally {
+        closeSource();
+      }
+      return { background: small, release: dropSmall };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Image Blob & native Web Share / download export
   // ---------------------------------------------------------------------------
 
   function dataUrlToBlob(dataUrl) {
@@ -792,10 +980,12 @@
     var bin = typeof atob === 'function' ? atob(b64) : Buffer.from(b64, 'base64').toString('binary');
     var bytes = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new Blob([bytes], { type: 'image/png' });
+    var mime = /^data:(image\/[a-z]+)/.exec(dataUrl);
+    return new Blob([bytes], { type: mime ? mime[1] : 'image/png' });
   }
 
-  function canvasToPngBlob(canvas) {
+  function canvasToBlob(canvas, type, quality) {
+    var mime = type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
     return new Promise(function (resolve, reject) {
       if (!canvas) {
         reject(new Error('Canvas indisponível.'));
@@ -804,18 +994,18 @@
       function fallbackDataUrl() {
         try {
           if (typeof canvas.toDataURL === 'function') {
-            var blob = dataUrlToBlob(canvas.toDataURL('image/png'));
+            var blob = dataUrlToBlob(canvas.toDataURL(mime, quality));
             if (blob) { resolve(blob); return; }
           }
         } catch (e) { /* fall through */ }
-        reject(new Error('Não foi possível gerar a imagem PNG.'));
+        reject(new Error('Não foi possível gerar a imagem.'));
       }
       if (typeof canvas.toBlob === 'function') {
         try {
           canvas.toBlob(function (blob) {
             if (blob) resolve(blob);
             else fallbackDataUrl();
-          }, 'image/png');
+          }, mime, quality);
         } catch (e) {
           fallbackDataUrl();
         }
@@ -825,12 +1015,18 @@
     });
   }
 
-  function canNativeShareFile(nav) {
+  function canvasToPngBlob(canvas) {
+    return canvasToBlob(canvas, 'image/png');
+  }
+
+  function canNativeShareFile(nav, type) {
     var n = nav || (typeof root.navigator !== 'undefined' ? root.navigator : null);
     if (!n || typeof n.share !== 'function' || typeof n.canShare !== 'function') return false;
     if (typeof File !== 'function') return false;
+    var jpeg = type === 'image/jpeg';
     try {
-      var probe = new File([new Uint8Array([137, 80, 78, 71])], 'shape-probe.png', { type: 'image/png' });
+      var probe = new File([new Uint8Array(jpeg ? [255, 216, 255, 224] : [137, 80, 78, 71])],
+        jpeg ? 'shape-probe.jpg' : 'shape-probe.png', { type: jpeg ? 'image/jpeg' : 'image/png' });
       return !!n.canShare({ files: [probe] });
     } catch (e) {
       return false;
@@ -866,10 +1062,13 @@
     return Promise.resolve({ status: 'downloaded', filename: filename });
   }
 
-  function shareOrDownloadPng(blob, filename, meta) {
+  // Extension and MIME follow the blob (JPEG with a photo, PNG otherwise)
+  function shareOrDownloadBlob(blob, filename, meta) {
+    var type = blob && blob.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
     var rawName = typeof filename === 'string' && !hasPrivateMetricText(filename) ? filename : '';
-    var safeBase = safeFilenameSlug(rawName.replace(/\.png$/i, ''));
-    var safeName = (safeBase && safeBase !== 'card' ? safeBase : 'shape-card') + '.png';
+    var safeBase = safeFilenameSlug(rawName.replace(/\.(png|jpe?g)$/i, ''));
+    var safeName = (safeBase && safeBase !== 'card' ? safeBase : 'shape-card')
+      + (type === 'image/jpeg' ? '.jpg' : '.png');
     var m = meta || {};
     var forceDownload = !!m.forceDownload;
     var isStale = typeof m.isStale === 'function' ? m.isStale : null;
@@ -881,7 +1080,7 @@
 
     if (!forceDownload && nav && typeof nav.share === 'function' && typeof nav.canShare === 'function' && typeof File === 'function') {
       try {
-        var file = new File([blob], safeName, { type: 'image/png' });
+        var file = new File([blob], safeName, { type: type });
         if (nav.canShare({ files: [file] })) {
           var shareData = {
             files: [file],
@@ -937,7 +1136,28 @@
     detachDrag: null,
     exitingNodes: [],
     opts: null,
+    photo: null,
+    photoSeq: 0,
+    loadingPhoto: false,
+    blob: null,
+    blobPromise: null,
+    blobSeq: 0,
+    encodeFailed: false,
   };
+
+  function dropPreparedBlob() {
+    modalState.blobSeq++;
+    modalState.blob = null;
+    modalState.blobPromise = null;
+    modalState.encodeFailed = false;
+  }
+
+  function releasePhoto() {
+    var photo = modalState.photo;
+    modalState.photo = null;
+    if (!photo) return;
+    try { photo.release(); } catch (e) { /* ignore */ }
+  }
 
   function el(doc, tag, attrs) {
     var node = doc.createElement(tag);
@@ -993,6 +1213,10 @@
 
   function teardownModal(restoreFocus, animateOut) {
     modalState.gen++;
+    releasePhoto();
+    dropPreparedBlob();
+    modalState.photoSeq++;
+    modalState.loadingPhoto = false;
     flushExitingNodes();
     var doc = root.document;
     if (modalState.keydownHandler && doc && typeof doc.removeEventListener === 'function') {
@@ -1166,18 +1390,237 @@
       onclick: closeShareModal,
     });
 
-    function redraw() {
+    var photoInput = el(doc, 'input', {
+      type: 'file',
+      accept: 'image/*',
+      id: 'sc-photo-input',
+      class: 'sc-photo-input',
+      tabindex: '-1',
+      'aria-hidden': 'true',
+      onchange: function () { pickPhoto(); },
+    });
+    photoInput.hidden = true;
+    var addPhotoBtn = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-photo-add',
+      class: 'btn-soft sc-photo-btn',
+      text: 'Adicionar foto',
+      onclick: function () { if (typeof photoInput.click === 'function') photoInput.click(); },
+    });
+    var removePhotoBtn = el(doc, 'button', {
+      type: 'button',
+      id: 'sc-photo-remove',
+      class: 'btn-text sc-photo-btn',
+      'aria-label': 'Remover foto',
+      text: 'Remover',
+      onclick: function () { removePhoto(); },
+    });
+    removePhotoBtn.hidden = true;
+    var slider = el(doc, 'input', {
+      type: 'range',
+      id: 'sc-photo-slider',
+      class: 'sc-photo-slider',
+      min: '0',
+      max: '100',
+      step: '2',
+      value: '50',
+      oninput: function () { onSlider(); },
+      onchange: function () { prepareExport(); },
+      onpointerup: function () { prepareIfStale(); },
+      onpointercancel: function () { prepareIfStale(); },
+      onblur: function () { prepareIfStale(); },
+    });
+    var frameRow = el(doc, 'label', { id: 'sc-photo-frame', class: 'sc-photo-frame' },
+      el(doc, 'span', { 'aria-hidden': 'true', text: 'Enquadrar' }), slider);
+    frameRow.hidden = true;
+    var themeNote = el(doc, 'p', {
+      id: 'sc-theme-note',
+      class: 'sc-note',
+      text: 'Com foto, o card usa o visual escuro. Arraste a foto para enquadrar.',
+    });
+    themeNote.hidden = true;
+
+    function exportKind() {
+      return modalState.photo
+        ? { type: 'image/jpeg', quality: JPEG_QUALITY, label: 'JPG' }
+        : { type: 'image/png', quality: undefined, label: 'PNG' };
+    }
+
+    function syncButtons() {
+      // Not tappable until the blob exists, so the share sheet opens inside the tap
+      var off = !modalState.canRender || modalState.busy || modalState.loadingPhoto
+        || (!modalState.blob && !modalState.encodeFailed);
+      primaryBtn.disabled = off;
+      if (downloadBtn) downloadBtn.disabled = off;
+    }
+
+    // Encode ahead of the tap: iOS Safari only opens the share sheet inside the user gesture
+    function prepareExport() {
+      dropPreparedBlob();
+      syncButtons();
+      if (!modalState.canRender) return null;
+      var seq = modalState.blobSeq;
+      var kind = exportKind();
+      var job = canvasToBlob(canvas, kind.type, kind.quality);
+      modalState.blobPromise = job;
+      job.then(function (blob) {
+        if (modalState.blobSeq !== seq) return;
+        modalState.blob = blob;
+        syncButtons();
+        if (focusWhenReady && doc.activeElement === closeTopBtn) primaryBtn.focus();
+        focusWhenReady = false;
+      }, function () {
+        if (modalState.blobSeq !== seq) return;
+        modalState.blobPromise = null;
+        modalState.encodeFailed = true;
+        syncButtons();
+      });
+      return job;
+    }
+
+    // A slider can end without "change" (value dragged back to where it started)
+    function prepareIfStale() {
+      if (modalState.photo && !modalState.blob && !modalState.blobPromise) prepareExport();
+    }
+
+    function photoRect() {
+      var p = modalState.photo;
+      var bg = p.background;
+      return coverRect(bg.naturalWidth || bg.width, bg.naturalHeight || bg.height,
+        canvas.width, canvas.height, p.focusX, p.focusY);
+    }
+
+    function syncPhotoControls() {
+      var has = !!modalState.photo;
+      addPhotoBtn.textContent = has ? 'Trocar' : 'Adicionar foto';
+      if (has) addPhotoBtn.setAttribute('aria-label', 'Trocar foto');
+      else addPhotoBtn.removeAttribute('aria-label');
+      addPhotoBtn.disabled = !modalState.canRender;
+      removePhotoBtn.hidden = !has;
+      themeNote.hidden = !has;
+
+      var shownTheme = has ? 'dark' : modalState.theme;
+      btnDark.setAttribute('aria-pressed', String(shownTheme === 'dark'));
+      btnLight.setAttribute('aria-pressed', String(shownTheme === 'light'));
+      themeGroup.setAttribute('data-active-idx', shownTheme === 'light' ? '1' : '0');
+      btnLight.disabled = has;
+      if (has) btnLight.setAttribute('aria-describedby', 'sc-theme-note');
+      else btnLight.removeAttribute('aria-describedby');
+
+      var rect = has && modalState.canRender ? photoRect() : null;
+      var horizontal = !!(rect && rect.overflowX);
+      frameRow.hidden = !(rect && (rect.overflowX || rect.overflowY));
+      if (!frameRow.hidden) {
+        slider.setAttribute('aria-label', horizontal ? 'Posição horizontal da foto' : 'Posição vertical da foto');
+        slider.value = String(Math.round((horizontal ? modalState.photo.focusX : modalState.photo.focusY) * 100));
+      }
+
+      var label = exportKind().label;
+      primaryBtn.textContent = (supportsShare ? 'Compartilhar ' : 'Baixar ') + label;
+      if (downloadBtn) downloadBtn.textContent = 'Baixar ' + label;
+    }
+
+    function paint() {
       var res = renderCardToCanvas(canvas, modalState.model, {
         format: modalState.format,
         theme: modalState.theme,
+        photo: modalState.photo,
       });
       modalState.canRender = !!(res && res.ok);
-      previewWrap.className = 'sc-preview-wrap is-' + modalState.format;
+    }
+
+    // keepBlobStale: skip encoding while the user is still dragging / sliding
+    function redraw(keepBlobStale) {
+      paint();
+      previewWrap.className = 'sc-preview-wrap is-' + modalState.format + (modalState.photo ? ' has-photo' : '');
       canvas.hidden = !modalState.canRender;
       fallbackMsg.hidden = modalState.canRender;
-      primaryBtn.disabled = !modalState.canRender || modalState.busy;
-      if (downloadBtn) downloadBtn.disabled = !modalState.canRender || modalState.busy;
+      syncPhotoControls();
+      if (keepBlobStale) {
+        dropPreparedBlob();
+        syncButtons();
+      } else {
+        prepareExport();
+      }
     }
+
+    function pickPhoto() {
+      var file = photoInput.files && photoInput.files[0];
+      photoInput.value = '';
+      if (!file) return;
+      var seq = ++modalState.photoSeq;
+      function stale() { return !modalState.open || modalState.gen !== gen || modalState.photoSeq !== seq; }
+      modalState.loadingPhoto = true;
+      statusEl.textContent = 'Abrindo foto…';
+      syncButtons();
+      decodePhoto(file, doc).then(function (photo) {
+        if (stale()) {
+          photo.release();
+          return;
+        }
+        releasePhoto();
+        photo.focusX = 0.5;
+        photo.focusY = 0.5;
+        modalState.photo = photo;
+        modalState.loadingPhoto = false;
+        statusEl.textContent = 'Foto adicionada. Ela fica só neste aparelho.';
+        redraw();
+      }).catch(function () {
+        if (stale()) return;
+        modalState.loadingPhoto = false;
+        statusEl.textContent = 'Não consegui abrir essa foto.';
+        syncButtons();
+      });
+    }
+
+    function removePhoto() {
+      modalState.photoSeq++;
+      modalState.loadingPhoto = false;
+      drag = null;
+      releasePhoto();
+      statusEl.textContent = 'Foto removida.';
+      redraw();
+      if (typeof addPhotoBtn.focus === 'function') addPhotoBtn.focus();
+    }
+
+    function onSlider() {
+      if (!modalState.photo) return;
+      var value = clamp01(Number(slider.value) / 100);
+      if (photoRect().overflowX) modalState.photo.focusX = value;
+      else modalState.photo.focusY = value;
+      redraw(true);
+    }
+
+    var drag = null;
+    var focusWhenReady = false;
+    canvas.addEventListener('pointerdown', function (ev) {
+      if (!modalState.photo || (ev.button !== undefined && ev.button > 0)) return;
+      drag = {
+        id: ev.pointerId,
+        x: ev.clientX,
+        y: ev.clientY,
+        focusX: modalState.photo.focusX,
+        focusY: modalState.photo.focusY,
+      };
+      if (typeof canvas.setPointerCapture === 'function') {
+        try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      }
+    });
+    canvas.addEventListener('pointermove', function (ev) {
+      if (!drag || !modalState.photo || ev.pointerId !== drag.id) return;
+      var rect = photoRect();
+      var ratio = canvas.width / (canvas.clientWidth || canvas.width); // CSS px -> canvas px
+      if (rect.overflowX) modalState.photo.focusX = clamp01(drag.focusX - ((ev.clientX - drag.x) * ratio) / rect.overflowX);
+      if (rect.overflowY) modalState.photo.focusY = clamp01(drag.focusY - ((ev.clientY - drag.y) * ratio) / rect.overflowY);
+      redraw(true);
+    });
+    function endDrag(ev) {
+      if (!drag || ev.pointerId !== drag.id) return;
+      drag = null;
+      prepareExport();
+    }
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
 
     function setFormat(next) {
       if (!FORMATS[next] || modalState.format === next) return;
@@ -1190,43 +1633,49 @@
     }
 
     function setTheme(next) {
-      if (!THEMES[next] || modalState.theme === next) return;
+      if (modalState.photo || !THEMES[next] || modalState.theme === next) return;
       modalState.theme = next;
-      btnDark.setAttribute('aria-pressed', String(next === 'dark'));
-      btnLight.setAttribute('aria-pressed', String(next === 'light'));
-      themeGroup.setAttribute('data-active-idx', next === 'light' ? '1' : '0');
       statusEl.textContent = '';
       redraw();
     }
 
     function runExport(forceDownload) {
-      if (modalState.busy || !modalState.canRender) return;
+      if (modalState.busy || modalState.loadingPhoto || !modalState.canRender) return;
       modalState.busy = true;
-      primaryBtn.disabled = true;
-      if (downloadBtn) downloadBtn.disabled = true;
-      statusEl.textContent = 'Gerando PNG…';
-
-      canvasToPngBlob(canvas).then(function (blob) {
-        if (!modalState.open || modalState.gen !== gen) return null;
-        return shareOrDownloadPng(blob, modalState.model.filename, {
+      syncButtons();
+      var label = exportKind().label;
+      var isStale = function () { return !modalState.open || modalState.gen !== gen; };
+      function send(blob) {
+        if (isStale()) return null;
+        return shareOrDownloadBlob(blob, modalState.model.filename, {
           forceDownload: forceDownload,
           title: modalState.model.shareTitle || 'Shape',
           text: modalState.model.shareText || '',
           navigator: o.navigator,
-          isStale: function () { return !modalState.open || modalState.gen !== gen; },
+          isStale: isStale,
         });
-      }).then(function (res) {
-        if (!res || res.status === 'stale' || !modalState.open || modalState.gen !== gen) return;
+      }
+
+      var job;
+      if (modalState.blob) {
+        // Synchronous on purpose: navigator.share must run inside this tap
+        job = new Promise(function (resolve) { resolve(send(modalState.blob)); });
+      } else {
+        statusEl.textContent = 'Gerando ' + label + '…';
+        job = (modalState.blobPromise || prepareExport()).then(send);
+      }
+
+      job.then(function (res) {
+        if (!res || res.status === 'stale' || isStale()) return;
         modalState.busy = false;
-        primaryBtn.disabled = false;
-        if (downloadBtn) downloadBtn.disabled = false;
+        syncButtons();
         if (res.status === 'cancelled') {
           statusEl.textContent = '';
           return;
         }
         var doneMsg = res.status === 'shared'
           ? 'Card compartilhado!'
-          : 'PNG salvo no dispositivo.';
+          : label + ' salvo no dispositivo.';
         statusEl.textContent = doneMsg;
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
           root.ShapeMotion.toast(doneMsg);
@@ -1240,10 +1689,9 @@
           } catch (e) { /* ignore */ }
         }
       }).catch(function () {
-        if (!modalState.open || modalState.gen !== gen) return;
+        if (isStale()) return;
         modalState.busy = false;
-        primaryBtn.disabled = false;
-        if (downloadBtn) downloadBtn.disabled = false;
+        syncButtons();
         statusEl.textContent = 'Não foi possível exportar o card agora.';
       });
     }
@@ -1286,6 +1734,9 @@
       closeTopBtn),
     el(doc, 'div', { class: 'sc-controls' }, fmtGroup, themeGroup),
     previewWrap,
+    el(doc, 'div', { class: 'sc-photo', role: 'group', 'aria-label': 'Foto de fundo do card' },
+      addPhotoBtn, removePhotoBtn, frameRow, photoInput),
+    themeNote,
     statusEl,
     el(doc, 'div', { class: 'sc-actions' }, primaryBtn, downloadBtn));
 
@@ -1329,6 +1780,7 @@
     }
 
     var initialFocus = !primaryBtn.disabled ? primaryBtn : closeTopBtn;
+    focusWhenReady = primaryBtn.disabled && !!modalState.blobPromise;
     if (initialFocus && typeof initialFocus.focus === 'function') {
       try { initialFocus.focus({ preventScroll: true }); } catch (e) { try { initialFocus.focus(); } catch (_) { /* ignore */ } }
     }
@@ -1347,13 +1799,17 @@
   var api = {
     FORMATS: FORMATS,
     THEMES: THEMES,
+    PHOTO_PALETTE: PHOTO_PALETTE,
     formatCardDate: formatCardDate,
     formatSeasonMonth: formatSeasonMonth,
     buildWorkoutCardModel: buildWorkoutCardModel,
     buildStreakCardModel: buildStreakCardModel,
     renderCardToCanvas: renderCardToCanvas,
+    canvasToBlob: canvasToBlob,
     canvasToPngBlob: canvasToPngBlob,
-    shareOrDownloadPng: shareOrDownloadPng,
+    canNativeShareFile: canNativeShareFile,
+    shareOrDownloadBlob: shareOrDownloadBlob,
+    shareOrDownloadPng: shareOrDownloadBlob,
     openShareModal: openShareModal,
     closeShareModal: closeShareModal,
     close: closeShareModal,

@@ -354,9 +354,11 @@ Testes: ninguém aparece sem opt-in; nada anterior ao `feed_since`; **varredura 
 ### 7.2 Modelo (v12) e API
 
 - `league_challenges (id, league_id REFERENCES leagues ON DELETE CASCADE, created_by, kind CHECK, target, duration_days CHECK IN (7,14,30), start_date, end_date, created_at, cancelled_at)`
-- `league_challenge_participants (challenge_id, user_id, joined_at, water_goal_l, left_at, PRIMARY KEY(challenge_id, user_id))`, com cascade. `water_goal_l` é privada; `left_at` marca a saída do desafio. Sair da liga apaga a linha.
+- `league_challenge_participants (challenge_id, user_id, joined_at, water_goal_l, left_at, PRIMARY KEY(challenge_id, user_id))`, com cascade. `water_goal_l` é privada; `left_at` marca a saída do desafio. Sair da liga ou ser removido pelo dono também só marca `left_at` (a linha e a meta congelada ficam).
 - `GET`/`POST /api/leagues/{id}/challenges`; `PUT`/`DELETE /api/leagues/{id}/challenges/{cid}/participation`; `DELETE /api/leagues/{id}/challenges/{cid}` (cancelar).
-- Progresso calculado na leitura, no fuso de cada participante. Sair da liga remove a participação.
+- Progresso calculado na leitura, no fuso de cada participante. Sair da liga ou ser removido tira a pessoa da lista de cada desafio; quem volta pelo convite precisa entrar de novo no desafio, e a meta vale a **maior** entre a congelada antes e a atual (a mesma regra de sair e voltar ao desafio).
+- Migração v11 → v12 só acrescenta as duas tabelas; roda de banco novo, da v10 e da v11 do 3C-2. Ela também refaz, sem efeito se já feito, o passo da v11 e as colunas `water_goal_l`/`left_at`, para um banco de desenvolvimento que chegou à v11 pelo ramo antigo do 3C-3.
+- **Caso aceito:** na **primeira** entrada num desafio já começado, a meta congelada é a vigente no dia da entrada e vale também para os dias anteriores do desafio. Quem baixa a meta antes de entrar pela primeira vez é avaliado nos dias passados com a meta baixa. Não fechado agora: o perfil atualiza a meta no lugar quando a data efetiva é a mesma da meta mais recente, então não há histórico confiável para recuperar a meta antiga sem uma tabela de auditoria. O alcance é pequeno (só os próprios dias da pessoa, sem pontos na temporada, e os registros continuam presos à janela de 48 h).
 
 ### 7.3 PWA e Pronto quando
 

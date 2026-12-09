@@ -1,5 +1,6 @@
 """Short league challenges (spec bloco 3, section 7): rules, anti-backfill window, time zones,
-privacy of the water goal, authorization and the v10 -> v11 migration. All data is synthetic."""
+privacy of the water goal, leaving or being removed from the league, authorization and the
+v10/v11 -> v12 migration. All data is synthetic."""
 
 from __future__ import annotations
 
@@ -60,7 +61,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SHAPE_PILOT_ORIGIN", ORIGIN)
     monkeypatch.setenv("SHAPE_SQLITE_DB", str(path))
     monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
-    return {"store": store, "path": path, "league": league["id"], "ids": ids}
+    return {"store": store, "path": path, "league": league["id"], "ids": ids, "code": league["inviteCode"]}
 
 
 def _client() -> TestClient:
@@ -382,18 +383,138 @@ def test_only_participants_appear_and_leaving_removes_the_progress(env) -> None:
     assert [p["displayName"] for p in _view(env, "luan", DAY0)["challenges"][0]["participants"]] == ["Luan"]
 
 
-def test_leaving_the_league_drops_the_participation(env) -> None:
+def _participation_rows(env, cid: str) -> dict[str, tuple[float | None, int | None]]:
+    """user slug -> (frozen water goal, left_at), read straight from the database."""
+    by_id = {uid: slug for slug, uid in env["ids"].items()}
+    with sqlite3.connect(env["path"]) as db:
+        rows = db.execute(
+            "SELECT user_id, water_goal_l, left_at FROM league_challenge_participants WHERE challenge_id = ?",
+            (cid,),
+        ).fetchall()
+    return {by_id[r[0]]: (r[1], r[2]) for r in rows}
+
+
+def test_leaving_the_league_is_a_soft_leave_of_its_challenges(env) -> None:
     store, ids, league = env["store"], env["ids"], env["league"]
     _, challenge = _create(env)
     assert challenge is not None
     assert _join(env, "breno", challenge["id"])[0] == "joined"
-    assert store.leave_league(ids["breno"], league)[0] == "left"
-    with sqlite3.connect(env["path"]) as db:
-        rows = db.execute(
-            "SELECT user_id FROM league_challenge_participants WHERE challenge_id = ?", (challenge["id"],)
-        ).fetchall()
-    assert rows == [(ids["luan"],)]
+    assert store.leave_league(ids["breno"], league, now=500)[0] == "left"
+    rows = _participation_rows(env, challenge["id"])
+    assert rows["luan"] == (None, None) and rows["breno"] == (None, 500)  # the row stays, marked as left
     assert store.list_league_challenges(ids["breno"], league) is None  # no longer a member
+    names = [p["displayName"] for p in _view(env, "luan", DAY0)["challenges"][0]["participants"]]
+    assert names == ["Luan"]
+
+
+def _water_challenge_with_breno(env) -> str:
+    """Breno joins a 7-day water challenge with a 3 L goal and drinks 2.5 L on each of the 7 days."""
+    _goal(env, "luan", 2.0)
+    _goal(env, "breno", 3.0)
+    _, challenge = _create(env, kind="water_days", target=7)
+    assert challenge is not None
+    cid = challenge["id"]
+    assert _join(env, "breno", cid)[0] == "joined"
+    _seven_days_of_water(env, "breno", 2.5)
+    assert _progress(env, "luan", DAY0 + timedelta(days=6), cid, who="breno") == 0
+    return cid
+
+
+def _back_with_a_lower_goal(env, cid: str) -> None:
+    """Breno rejoins through the invite with a 1 L goal and re-enters the challenge."""
+    last = DAY0 + timedelta(days=6)
+    assert _participation_rows(env, cid)["breno"][1] is not None  # marked as left, goal kept
+    assert _progress(env, "luan", last, cid, who="breno") is None
+    _lower_goal_in_the_past(env, "breno", 1.0)
+    assert env["store"].join_league(env["ids"]["breno"], env["code"])[0] == "joined"
+    # Back in the league but not in the challenge until they enter it again.
+    assert _progress(env, "luan", last, cid, who="breno") is None
+    assert _join(env, "breno", cid, today=last)[0] == "joined"
+    assert _participation_rows(env, cid)["breno"] == (3.0, None)  # the higher goal is kept
+    # 2.5 L on each past day still misses the frozen 3 L goal: nothing completes retroactively.
+    assert _progress(env, "luan", last, cid, who="breno") == 0
+    assert _progress(env, "breno", last, cid) == 0
+
+
+def test_leaving_the_league_lowering_the_goal_and_rejoining_does_not_change_done(env) -> None:
+    cid = _water_challenge_with_breno(env)
+    assert env["store"].leave_league(env["ids"]["breno"], env["league"])[0] == "left"
+    _back_with_a_lower_goal(env, cid)
+
+
+def test_owner_removal_lowering_the_goal_and_reinvite_does_not_change_done(env) -> None:
+    cid = _water_challenge_with_breno(env)
+    assert env["store"].remove_league_member(env["ids"]["luan"], env["league"], "breno", now=600) == "removed"
+    assert _participation_rows(env, cid)["breno"] == (3.0, 600)
+    _back_with_a_lower_goal(env, cid)
+
+
+def test_rejoining_the_league_with_a_higher_goal_takes_the_higher_one(env) -> None:
+    _goal(env, "luan", 2.0)
+    _goal(env, "breno", 2.0)
+    _, challenge = _create(env, kind="water_days", target=7)
+    assert challenge is not None
+    cid = challenge["id"]
+    assert _join(env, "breno", cid)[0] == "joined"
+    last = DAY0 + timedelta(days=6)
+    assert env["store"].leave_league(env["ids"]["breno"], env["league"])[0] == "left"
+    _goal(env, "breno", 3.5, start=last.isoformat())
+    assert env["store"].join_league(env["ids"]["breno"], env["code"])[0] == "joined"
+    assert _join(env, "breno", cid, today=last)[0] == "joined"
+    assert _participation_rows(env, cid)["breno"] == (3.5, None)
+
+
+def test_removed_or_departed_members_leave_no_trace_in_the_standings(env) -> None:
+    store, ids, league = env["store"], env["ids"], env["league"]
+    for slug in ("luan", "breno", "ana", "lia"):
+        _goal(env, slug, 3.14)
+    _, challenge = _create(env, kind="water_days", target=2)
+    assert challenge is not None
+    cid = challenge["id"]
+    for slug in ("breno", "ana", "lia"):
+        assert _join(env, slug, cid)[0] == "joined"
+        _water(env, slug, DAY0, "set", 3.5, _noon(slug, DAY0))
+    assert store.remove_league_member(ids["luan"], league, "breno") == "removed"
+    assert store.leave_league(ids["ana"], league)[0] == "left"
+    for viewer in ("luan", "lia"):
+        shown = next(c for c in _view(env, viewer, DAY0 + timedelta(days=1))["challenges"] if c["id"] == cid)
+        assert [p["displayName"] for p in shown["participants"]] == ["Luan", "Lia"]
+        text, keys = _all_text_and_keys(shown)
+        assert "Breno" not in text and "Ana" not in text and "breno" not in text and "ana" not in text
+        assert "3.14" not in text
+        assert not keys & {"water_goal_l", "waterGoalL", "left_at", "leftAt"}
+    # The people outside the league get 404 (None), never the standings.
+    for slug in ("breno", "ana"):
+        assert store.list_league_challenges(ids[slug], league) is None
+        assert _join(env, slug, cid)[0] == "not_found"
+
+
+def test_the_feed_and_its_purge_still_work_with_challenges(env) -> None:
+    store, ids, league = env["store"], env["ids"], env["league"]
+    _, challenge = _create(env, target=2)
+    assert challenge is not None
+    assert _join(env, "breno", challenge["id"])[0] == "joined"
+    for slug in ("luan", "breno", "ana"):
+        assert store.set_feed_sharing(ids[slug], league, True, today=DAY0) == {"sharing": True}
+        _workout(env, slug, DAY0, _noon(slug, DAY0))
+    key = f"workout:{DAY0.isoformat()}"
+    assert store.set_league_reaction(ids["luan"], league, "breno", key, True, today=DAY0) == "ok"
+    assert store.set_league_reaction(ids["breno"], league, "ana", key, True, today=DAY0) == "ok"
+    assert store.set_league_reaction(ids["breno"], league, "luan", key, True, today=DAY0) == "ok"
+    feed = store.get_league_feed(ids["luan"], league, today=DAY0)
+    assert feed is not None and {e["slug"] for e in feed["events"]} == {"luan", "breno", "ana"}
+    assert "challenge" not in json.dumps(feed).lower()
+    assert store.remove_league_member(ids["luan"], league, "breno") == "removed"
+    with sqlite3.connect(env["path"]) as db:  # fires given and received by Breno are gone
+        assert db.execute("SELECT COUNT(*) FROM league_reactions").fetchone()[0] == 0
+    feed = store.get_league_feed(ids["luan"], league, today=DAY0)
+    assert feed is not None and {e["slug"] for e in feed["events"]} == {"luan", "ana"}
+    assert all(e["fires"] == 0 for e in feed["events"])
+    assert store.set_league_reaction(ids["ana"], league, "luan", key, True, today=DAY0) == "ok"
+    assert store.leave_league(ids["ana"], league)[0] == "left"
+    with sqlite3.connect(env["path"]) as db:
+        assert db.execute("SELECT COUNT(*) FROM league_reactions").fetchone()[0] == 0
+    assert _progress(env, "luan", DAY0 + timedelta(days=1), challenge["id"]) == 1
 
 
 def test_non_members_see_nothing_and_cannot_act(env) -> None:
@@ -555,6 +676,88 @@ def test_migration_adds_the_challenge_tables_to_a_v10_database(env) -> None:
             )
 
 
+def _seed_social_data(env) -> None:
+    """3C-2 data that must survive the v12 step: feed opt-in, a fire and a workout."""
+    store, ids, league = env["store"], env["ids"], env["league"]
+    for slug in ("luan", "breno"):
+        assert store.set_feed_sharing(ids[slug], league, True, today=DAY0) == {"sharing": True}
+    _workout(env, "breno", DAY0, _noon("breno", DAY0))
+    key = f"workout:{DAY0.isoformat()}"
+    assert store.set_league_reaction(ids["luan"], league, "breno", key, True, today=DAY0) == "ok"
+
+
+def _snapshot(path) -> dict[str, list[tuple]]:
+    with sqlite3.connect(path) as db:
+        return {
+            table: sorted(db.execute(f"SELECT * FROM {table}").fetchall(), key=repr)
+            for table in (
+                "users",
+                "leagues",
+                "league_members",
+                "league_reactions",
+                "workout_logs",
+                "user_goals",
+            )
+        }
+
+
+@pytest.mark.parametrize("from_version", [10, 11])
+def test_migration_to_v12_keeps_the_data_and_the_feed(env, from_version: int) -> None:
+    """v10 (3C-1) and v11 as built by main 35cc1b2 (3C-2, no challenge tables) both reach v12."""
+    path, ids, league = env["path"], env["ids"], env["league"]
+    _goal(env, "breno", 2.0)
+    _seed_social_data(env)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE league_challenge_participants")
+        db.execute("DROP TABLE league_challenges")
+        if from_version == 10:  # what v10 lacked: the 3C-2 objects (no rows to keep yet)
+            db.execute("DELETE FROM league_reactions")
+            db.execute("UPDATE league_members SET feed_since = NULL")
+            db.execute("DROP TABLE league_reactions")
+            db.execute("ALTER TABLE league_members DROP COLUMN feed_since")
+        db.execute(f"PRAGMA user_version = {from_version}")
+    before = _snapshot(path) if from_version == 11 else None
+    store = SqliteShapeStore(path, PEPPER)
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"league_challenges", "league_challenge_participants", "league_reactions"} <= tables
+    if before is not None:
+        assert _snapshot(path) == before  # members, feed opt-in, fires and logs untouched
+        feed = store.get_league_feed(ids["luan"], league, today=DAY0)
+        assert feed is not None and feed["sharing"] is True
+        assert [(e["slug"], e["fires"]) for e in feed["events"] if e["slug"] == "breno"] == [("breno", 1)]
+    else:
+        assert store.get_league_feed(ids["luan"], league, today=DAY0) == {"sharing": False, "events": []}
+    # The new tables work right away, and a second open is a no-op.
+    _, challenge = _create(env, kind="water_days", target=1, slug="breno")
+    assert challenge is not None and challenge["participants"][0]["displayName"] == "Breno"
+    SqliteShapeStore(path, PEPPER)
+    assert _participation_rows(env, challenge["id"]) == {"breno": (2.0, None)}
+
+
+def test_migration_v12_repairs_a_database_from_the_pre_rebase_branch(env) -> None:
+    """Dev only: the old 3C-3 branch reached v11 with the challenge tables and without 3C-2."""
+    path = env["path"]
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE league_challenge_participants")
+        db.execute(
+            "CREATE TABLE league_challenge_participants (challenge_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+            "joined_at INTEGER NOT NULL, PRIMARY KEY (challenge_id, user_id))"
+        )
+        db.execute("DROP TABLE league_reactions")
+        db.execute("ALTER TABLE league_members DROP COLUMN feed_since")
+        db.execute("PRAGMA user_version = 11")
+    SqliteShapeStore(path, PEPPER)
+    with sqlite3.connect(path) as db:
+        assert [r[1] for r in db.execute("PRAGMA table_info(league_challenge_participants)")][-2:] == [
+            "water_goal_l",
+            "left_at",
+        ]
+        assert "feed_since" in [r[1] for r in db.execute("PRAGMA table_info(league_members)")]
+        assert db.execute("SELECT COUNT(*) FROM league_reactions").fetchone()[0] == 0
+
+
 def test_deleting_the_league_cascades_to_challenges(env) -> None:
     store, ids, league = env["store"], env["ids"], env["league"]
     _, challenge = _create(env)
@@ -651,6 +854,40 @@ def test_http_water_goal_required_and_the_active_limit(env) -> None:
             headers=luan,
         )
         assert (res.status_code, res.json()["code"]) == (409, "challenge_limit")
+
+
+def test_http_removal_and_rejoin_never_show_the_frozen_goal(env) -> None:
+    """Owner removal over HTTP, re-invite with a lower goal: no goal in any JSON on the way."""
+    store, ids, league = env["store"], env["ids"], env["league"]
+    _goal(env, "breno", 3.14)
+    with _client() as owner, _client() as member:  # one session cookie per client
+        luan = _sign_in(owner, env, "luan")
+        breno = _sign_in(member, env, "breno")
+        today = datetime.now(ZoneInfo(ZONES["luan"])).date()
+        _goal(env, "luan", 3.14, start=(today - timedelta(days=1)).isoformat())
+        made = _make_via_api(owner, env, luan, kind="water_days", durationDays=7, target=1)
+        cid = made["id"]
+        bodies = [json.dumps(made)]
+        res = member.put(_url(env, f"/{cid}/participation"), headers=breno)
+        assert res.status_code == 200
+        bodies.append(res.text)
+        res = owner.delete(f"/api/leagues/{league}/members/breno", headers=luan)
+        assert res.status_code == 200
+        bodies.append(res.text)
+        assert member.get(_url(env), headers=breno).status_code == 404
+        _goal(env, "breno", 1.23, start=today.isoformat())
+        assert store.join_league(ids["breno"], env["code"])[0] == "joined"
+        res = member.put(_url(env, f"/{cid}/participation"), headers=breno)
+        assert res.status_code == 200 and res.json()["challenge"]["joined"] is True
+        bodies.append(res.text)
+        for client, headers in ((owner, luan), (member, breno)):
+            res = client.get(_url(env), headers=headers)
+            assert res.status_code == 200
+            bodies.append(res.text)
+    assert _participation_rows(env, cid)["breno"] == (3.14, None)
+    for body in bodies:
+        for secret in ("3.14", "1.23", "water_goal", "waterGoal", "left_at", "leftAt"):
+            assert secret not in body
 
 
 def test_http_non_members_get_404_and_malformed_ids_too(env) -> None:

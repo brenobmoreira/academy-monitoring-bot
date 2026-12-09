@@ -2786,6 +2786,11 @@ async def put_league_feed_sharing(request: Request) -> JSONResponse:
     if _body_keys(data, {"enabled"}) is not None or not isinstance(enabled, bool):
         return _reject(422, "invalid_request")
     result = await run_in_threadpool(store.set_feed_sharing, user_id, league_id, enabled)
+    if result is None:
+        return _reject(404, "not_found")
+    return _json(result)
+
+
 _CHALLENGE_ID_RE = re.compile(r"[0-9a-f]{32}")
 _CHALLENGE_KINDS = ("workout_days", "water_days")
 _CHALLENGE_DURATIONS = (7, 14, 30)
@@ -2901,6 +2906,8 @@ async def remove_league_member(request: Request) -> JSONResponse:
     if status == "self":
         return _reject(400, "cannot_remove_self")
     return _json({"ok": True, "removed": slug})
+
+
 def _int_field(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 

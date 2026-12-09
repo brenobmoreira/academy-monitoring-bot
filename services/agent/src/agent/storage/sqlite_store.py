@@ -1171,6 +1171,31 @@ def _onboarding_summary(
     }
 
 
+def _migrate_league_feed(db: sqlite3.Connection) -> None:
+    """Schema v11 (PR 3C-2). Idempotent: v12 runs it again for a dev database that reached
+    user_version 11 through the pre-rebase 3C-3 branch, which numbered its challenges v11."""
+    # League feed: opt-in per league (NULL = not sharing) and one fire per person per event.
+    lm_cols = {row["name"] for row in db.execute("PRAGMA table_info(league_members)").fetchall()}
+    if "feed_since" not in lm_cols:
+        db.execute("ALTER TABLE league_members ADD COLUMN feed_since TEXT")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS league_reactions (
+            league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+            subject_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            event_key TEXT NOT NULL,
+            reactor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (league_id, subject_user_id, event_key, reactor_user_id)
+        )
+        """
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_league_reactions_reactor "
+        "ON league_reactions(reactor_user_id, league_id)"
+    )
+
+
 class SqliteShapeStore:
     """Multi-user SQLite backend for Shape Pilot."""
 
@@ -1455,29 +1480,11 @@ class SqliteShapeStore:
                     "CREATE INDEX IF NOT EXISTS idx_plan_shares_user ON plan_shares(user_id, created_at DESC)"
                 )
             if version < 11:
-                # League feed: opt-in per league (NULL = not sharing) and one fire per person per event.
-                lm_cols = {row["name"] for row in db.execute("PRAGMA table_info(league_members)").fetchall()}
-                if "feed_since" not in lm_cols:
-                    db.execute("ALTER TABLE league_members ADD COLUMN feed_since TEXT")
-                db.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS league_reactions (
-                        league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
-                        subject_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                        event_key TEXT NOT NULL,
-                        reactor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                        created_at INTEGER NOT NULL,
-                        PRIMARY KEY (league_id, subject_user_id, event_key, reactor_user_id)
-                    )
-                    """
-                )
-                db.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_league_reactions_reactor "
-                    "ON league_reactions(reactor_user_id, league_id)"
-                )
+                _migrate_league_feed(db)
             if version < 12:
                 # Short league challenges (spec bloco 3, section 7). Progress is computed on read;
                 # nothing here ever feeds the season score (D10).
+                _migrate_league_feed(db)
                 db.execute(
                     """
                     CREATE TABLE IF NOT EXISTS league_challenges (
@@ -1516,6 +1523,15 @@ class SqliteShapeStore:
                     "CREATE INDEX IF NOT EXISTS idx_league_challenge_participants_user "
                     "ON league_challenge_participants(user_id)"
                 )
+                # The same dev database may hold the participants table without the R1 columns.
+                lcp_cols = {
+                    row["name"]
+                    for row in db.execute("PRAGMA table_info(league_challenge_participants)").fetchall()
+                }
+                if "water_goal_l" not in lcp_cols:
+                    db.execute("ALTER TABLE league_challenge_participants ADD COLUMN water_goal_l REAL")
+                if "left_at" not in lcp_cols:
+                    db.execute("ALTER TABLE league_challenge_participants ADD COLUMN left_at INTEGER")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
@@ -5529,17 +5545,10 @@ class SqliteShapeStore:
                 return "not_found", None
 
             self._purge_league_reactions(db, league_id, user_id)
+            self._leave_league_challenges(db, league_id, user_id, ts)
             db.execute(
                 "DELETE FROM league_members WHERE league_id = ? AND user_id = ?",
                 (league_id, user_id),
-            )
-            db.execute(
-                """
-                DELETE FROM league_challenge_participants
-                WHERE user_id = ?
-                  AND challenge_id IN (SELECT id FROM league_challenges WHERE league_id = ?)
-                """,
-                (user_id, league_id),
             )
             next_member = db.execute(
                 """
@@ -5567,6 +5576,23 @@ class SqliteShapeStore:
                     (next_owner_id, ts, league_id),
                 )
             return "left", {"ok": True, "leagueDeleted": False}
+
+    @staticmethod
+    def _leave_league_challenges(db: sqlite3.Connection, league_id: str, user_id: str, ts: int) -> None:
+        """Leaving the league or being removed is a soft leave of every challenge in it.
+
+        The row and its frozen (private) water goal stay, so coming back through a new invite and
+        re-entering a challenge keeps the higher of the old and the current goal, exactly like
+        leaving and re-entering the challenge itself (spec bloco 3, section 7).
+        """
+        db.execute(
+            """
+            UPDATE league_challenge_participants SET left_at = ?
+            WHERE user_id = ? AND left_at IS NULL
+              AND challenge_id IN (SELECT id FROM league_challenges WHERE league_id = ?)
+            """,
+            (ts, user_id, league_id),
+        )
 
     # ---- League milestones feed (spec bloco 3, section 6) -------------------------------------
 
@@ -5752,8 +5778,9 @@ class SqliteShapeStore:
                 )
             return "ok"
 
-    def remove_league_member(self, user_id: str, league_id: str, slug: str) -> str:
+    def remove_league_member(self, user_id: str, league_id: str, slug: str, *, now: int | None = None) -> str:
         """Owner-only removal. `removed`, `not_found`, `forbidden` or `self`."""
+        ts = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
             viewer = self._league_viewer(db, league_id, user_id)
             if viewer is None:
@@ -5773,6 +5800,7 @@ class SqliteShapeStore:
             if target_id == user_id:
                 return "self"
             self._purge_league_reactions(db, league_id, target_id)
+            self._leave_league_challenges(db, league_id, target_id, ts)
             db.execute(
                 "DELETE FROM league_members WHERE league_id = ? AND user_id = ?", (league_id, target_id)
             )

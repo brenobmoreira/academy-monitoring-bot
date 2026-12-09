@@ -56,6 +56,7 @@ jobs:
             apps/miniapp/src/motion.js \
             apps/miniapp/src/muscle-motion.js \
             apps/miniapp/src/phase5-ui.js \
+            apps/miniapp/src/league-social.js \
             apps/miniapp/src/phase6-ui.js \
             apps/miniapp/src/photo-meal.js \
             apps/miniapp/src/progress-photos.js \

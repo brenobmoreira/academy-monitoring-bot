@@ -5419,6 +5419,7 @@
       voice: false,
       photoMeal: false,
       progressPhotos: false,
+      leagueFeed: false,
     },
   };
   var pendingInviteCode = '';
@@ -7804,7 +7805,7 @@
     if (name === 'photoMeal') return !!Photo;
     if (name === 'workoutImport') return !!importUI;
     if (name === 'planShare') return !!planShareUI;
-    if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
+    if (name === 'leagues' || name === 'leagueFeed' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
 

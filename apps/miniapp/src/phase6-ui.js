@@ -34,6 +34,43 @@
     var aiConnectState = makeEmptyAiConnectState();
     var passwordState = makeEmptyPasswordState();
 
+    // Feed tab, fire reaction and member removal (src/league-social.js).
+    var social = root.ShapeLeagueSocial
+      ? root.ShapeLeagueSocial.create({
+        h: h,
+        hasFeature: ctx.hasFeature,
+        todayIso: todayIso,
+        request: function (path, method, body) {
+          return apiRequest(path, method, body, ctx.getAccount(), currentGen());
+        },
+        isViewing: function (leagueId) {
+          return S.screen === 'leagues' && leaguesState.mode === 'detail' && leaguesState.detailId === leagueId;
+        },
+        render: function () { renderLeagues(); },
+        focus: focusById,
+        reloadDetail: function () { loadLeagueDetail(leaguesState.detailId, leaguesState.detailMonth); },
+        askRotateCode: function () {
+          leaguesState.confirmAction = 'rotate';
+          leaguesState.actionError = '';
+          renderLeagues();
+          focusById('p6-confirm-rotate');
+          // The confirm box renders below the board; focus uses preventScroll, so bring it into view.
+          var box = els.view && typeof els.view.querySelector === 'function'
+            ? els.view.querySelector('#p6-confirm-rotate')
+            : null;
+          if (box && typeof box.scrollIntoView === 'function') {
+            try { box.scrollIntoView({ block: 'nearest' }); } catch (_) { /* old engines */ }
+          }
+        },
+      })
+      : null;
+
+    function focusById(id) {
+      var node = els.view && typeof els.view.querySelector === 'function' ? els.view.querySelector('#' + id) : null;
+      if (!node || typeof node.focus !== 'function') return;
+      try { node.focus({ preventScroll: true }); } catch (_) { node.focus(); }
+    }
+
     function makeEmptyTemplatesState() {
       return {
         open: false,
@@ -139,6 +176,7 @@
       aiCopySeq += 1;
       templatesState = makeEmptyTemplatesState();
       leaguesState = makeEmptyLeaguesState();
+      if (social) social.reset('');
       aiConnectState = makeEmptyAiConnectState();
       passwordState = makeEmptyPasswordState();
     }
@@ -605,6 +643,7 @@
     }
 
     function leaveDetailToList(notice) {
+      if (social) social.reset('');
       detailViewSeq++;
       leaguesState.detail = null;
       leaguesState.detailId = '';
@@ -672,6 +711,7 @@
       leaguesState.optionsOpen = false;
       leaguesState.confirmAction = '';
       leaguesState.actionError = '';
+      if (social) social.reset(leaguesState.detailId);
       loadLeagueDetail(leaguesState.detailId, leaguesState.detailMonth);
     }
 
@@ -1262,6 +1302,17 @@
         : null;
 
       var me = leaderboard.find(function (m) { return !!m.isMe; }) || null;
+      var tabs = social ? social.renderTabs() : null;
+      var removedNotice = social ? social.renderRemovedNotice() : null;
+      if (social && social.isFeedActive()) {
+        els.view.replaceChildren.apply(els.view, [
+          header,
+          tabs,
+          noticeEl,
+          social.renderFeed(me ? me.slug : ''),
+        ].filter(Boolean));
+        return;
+      }
       var leaderPoints = leaderboard.length ? (Number(leaderboard[0].totalPoints) || 0) : 0;
       var allZero = leaderPoints === 0;
 
@@ -1334,7 +1385,8 @@
           breakdownEl = h('p', { class: 'p6-lb-breakdown', text: bdText });
         }
 
-        return h('li', { class: 'p6-flat-row p6-lb-item' }, rowBtn, breakdownEl);
+        var memberAction = isExpanded && social ? social.renderMemberAction(m, league.role === 'owner') : null;
+        return h('li', { class: 'p6-flat-row p6-lb-item' }, rowBtn, breakdownEl, memberAction);
       }));
 
       var privacyNote = h('p', {
@@ -1521,10 +1573,10 @@
         ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
         : null;
 
-      els.view.replaceChildren.apply(els.view, [
-        header,
+      var boardParts = [
         monthSwitcher,
         noticeEl,
+        removedNotice,
         heroEl,
         zeroStateEl,
         meStripEl,
@@ -1535,7 +1587,12 @@
         confirmBox,
         footerActions,
         footerOptions,
-      ].filter(Boolean));
+      ].filter(Boolean);
+      // With the Placar/Marcos tabs on, the board is the Placar tab's panel.
+      var boardNodes = tabs
+        ? [h.apply(null, ['div', { id: 'lsoc-board-panel', role: 'tabpanel', 'aria-labelledby': 'lsoc-tab-board' }].concat(boardParts))]
+        : boardParts;
+      els.view.replaceChildren.apply(els.view, [header, tabs].concat(boardNodes).filter(Boolean));
     }
 
     function renderLeagues() {
@@ -2221,7 +2278,7 @@
     }
 
     function isBusy() {
-      return !!passwordState.busy;
+      return !!passwordState.busy || !!(social && social.isBusy());
     }
 
     function renderSecuritySection() {

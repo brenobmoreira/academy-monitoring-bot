@@ -97,6 +97,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "workoutImport": True,
                 "progressPhotos": False,
                 "planShare": True,
+                "leagueFeed": True,
             },
         }
 
@@ -133,6 +134,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "workoutImport": False,
                 "progressPhotos": False,
                 "planShare": False,
+                "leagueFeed": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

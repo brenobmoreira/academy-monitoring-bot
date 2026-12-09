@@ -214,7 +214,7 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues' || ctx.screen === 'import') ? 'base'
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues' || ctx.screen === 'import' || ctx.screen === 'plan_share') ? 'base'
       : Avatar.formFor ? Avatar.formFor(ctx)
         : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
           : ctx.resting ? 'descanso'
@@ -928,7 +928,7 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
-    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' || S.screen === 'import') {
+    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' || S.screen === 'import' || S.screen === 'plan_share') {
       syncForm();
       return;
     }
@@ -1593,7 +1593,8 @@
 
     var reset = h('div', { class: 'foot-actions' }, restoreButton('workout'), h('button', { type: 'button', class: 'btn-text', onclick: resetWorkout, text: 'Limpar este treino' }));
 
-    els.view.replaceChildren.apply(els.view, [head, renderVoiceBanner('workout'), chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset] : [cardsBox], workoutEvolution())
+    var shareEntry = planShareUI ? planShareUI.renderEntry({ hasPlan: !!w.session }) : null;
+    els.view.replaceChildren.apply(els.view, [head, planShareUI ? planShareUI.renderUndo() : null, renderVoiceBanner('workout'), chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset, shareEntry] : [cardsBox, shareEntry], workoutEvolution())
       .filter(function (el) { return !!el; }));
     if (!w.session) bodyEl = bodyNote = null;
     if (isVoiceActive()) setFormLocked(true);
@@ -3656,7 +3657,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (importUI && importUI.isBusy()) || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (importUI && importUI.isBusy()) || (planShareUI && planShareUI.isBusy()) || (lastSaved && lastSaved.status === 'undoing'));
   }
   function isPhase6Busy() {
     return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
@@ -3698,7 +3699,7 @@
   function showForm() {
     var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
       S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' ||
-      S.screen === 'import';
+      S.screen === 'import' || S.screen === 'plan_share';
     if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
       phase6.clearAiConnectSecret();
     }
@@ -3719,6 +3720,7 @@
     if (back) motion('settle', els.view);
     updateBack();
     syncVoiceDock();
+    if (standalone) maybeOpenPlanShare();
   }
 
   function send(json) {
@@ -5935,11 +5937,14 @@
       }
       if (autoOpenOnboarding && canAutoOpenOnboarding(data)) {
         openOnboardingScreen(false, { auto: true });
+        return;
       }
+      maybeOpenPlanShare();
     }).catch(function () {
       if (reqId !== profileReqSeq || owner !== account) return;
       profileState = 'error';
       if (S.screen === 'profile') renderProfile();
+      else maybeOpenPlanShare();
     });
   }
 
@@ -7798,6 +7803,7 @@
     if (name === 'voice') return !!V;
     if (name === 'photoMeal') return !!Photo;
     if (name === 'workoutImport') return !!importUI;
+    if (name === 'planShare') return !!planShareUI;
     if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
@@ -7974,6 +7980,7 @@
 
   var phase6 = null;
   var importUI = null;
+  var planShareUI = null;
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
     ? window.ShapePhase5UI.create({
       h: h,
@@ -8072,6 +8079,50 @@
       },
     })
     : null;
+
+  planShareUI = (standalone && window.ShapePlanShare && typeof window.ShapePlanShare.create === 'function')
+    ? window.ShapePlanShare.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      env: window,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      showForm: showForm,
+      say: say,
+      onBusyChange: notifyUpdateGuard,
+      // A new active plan (or the old one back) changes the sessions, "next" and the plan screen.
+      onPlanChanged: function (owner, gen) { return reloadCatalogAfterPlanSave(owner, gen); },
+      rerender: function () { if (S.screen === 'form' && S.view === 'workout') renderWorkout(); },
+    })
+    : null;
+
+  /** `#ficha=CODE`: read once and taken off the address bar; the code waits for a signed-in person. */
+  function consumePlanShareFromUrl() {
+    if (standalone && window.ShapePlanShare) window.ShapePlanShare.consumeFromUrl(window);
+  }
+
+  /** The confirmation of a received link, once the person is in and nothing else holds the screen. */
+  function maybeOpenPlanShare() {
+    if (!planShareUI || !account || !S.catalog || S.catalog.view || S.screen !== 'form') return;
+    if (!planShareUI.hasPending() || !hasFeature('planShare')) return;
+    if (profileState === 'loading') return; // onboarding goes first
+    if (pending || sending || standaloneBusy || S.sheetOpen || nutritionSubmitting || profileSubmitting) return;
+    if (rest.active || rest.alertActive || isStrollActive() || isVoiceActive()) return;
+    planShareUI.openPending();
+  }
+
+  function refreshPlanShareScreens() {
+    if (!planShareUI || !hasFeature('planShare')) return;
+    if (S.screen === 'plan_share') planShareUI.render();
+    else if (S.screen === 'form' && S.view === 'workout') renderWorkout();
+  }
 
   function fetchStandaloneCapabilities() {
     if (capabilitiesPromise) return capabilitiesPromise;
@@ -8551,6 +8602,7 @@
   function lockStandalone(message, writeLock) {
     cleanupAuthV4();
     consumeInviteFromUrl();
+    consumePlanShareFromUrl();
     sessionGen++;
     resetStandaloneVoiceState(true);
     resetPhotoState();
@@ -8566,6 +8618,7 @@
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
     if (importUI) importUI.resetState();
+    if (planShareUI) planShareUI.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
     if (ProgressPhotos) ProgressPhotos.reset();
     exerciseLib = { owner: '', list: null, pending: null };
@@ -9287,6 +9340,8 @@
     saveDraft();
     clearProfileDraftLocal();
     clearPendingDismissLocal();
+    // A received plan link belongs to the visit that opened it, not to whoever signs in next.
+    if (window.ShapePlanShare) window.ShapePlanShare.clearPending(window);
     lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
     var loginBtns = els.view.querySelectorAll('.standalone-login button');
@@ -9361,6 +9416,7 @@
       if (phase5) phase5.resetState();
       if (phase6) phase6.resetState();
       if (importUI) importUI.resetState();
+      if (planShareUI) planShareUI.resetState();
       if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
       if (ProgressPhotos) ProgressPhotos.reset();
       motion('clearToasts');
@@ -9403,6 +9459,7 @@
             if (S.view === 'workout') renderWorkout();
             else if (S.view === 'food') renderFood();
           }
+          maybeOpenPlanShare();
         });
       }
     }
@@ -9447,6 +9504,7 @@
 
   function initStandalone() {
     consumeInviteFromUrl();
+    consumePlanShareFromUrl();
     sessionControls = h('div', { class: 'standalone-controls' });
     var coachHost = els.coach || (els.shape && els.shape.parentNode);
     if (coachHost && coachHost.appendChild) {
@@ -9456,8 +9514,12 @@
     }
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
-      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); refreshImportScreens(); });
-      window.addEventListener('offline', function () { refreshFoodScreen(); refreshImportScreens(); });
+      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); maybeOpenPlanShare(); });
+      window.addEventListener('offline', function () { refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); });
+      window.addEventListener('hashchange', function () {
+        consumePlanShareFromUrl();
+        maybeOpenPlanShare();
+      });
       window.addEventListener('storage', function (event) {
         if (!account) return;
         if (event.key === sessionKey || event.key === null) {

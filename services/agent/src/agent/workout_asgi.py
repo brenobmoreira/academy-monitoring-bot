@@ -57,6 +57,8 @@ from agent.photo_meal import (
     sniff_image,
 )
 from agent.photo_meal import build_messages as build_photo_messages
+from agent.plan_share import plan_payload as share_plan_payload
+from agent.plan_share import range_warnings
 from agent.progress_photos import PhotoStorage, ProgressPhotoError
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
@@ -1026,6 +1028,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "progression": is_sqlite,
                 "workoutImport": is_sqlite,
                 "progressPhotos": is_sqlite and _photo_storage(request) is not None,
+                "planShare": is_sqlite,
             },
         }
     )
@@ -3743,6 +3746,207 @@ async def progress_photo_delete_all(
     return _json({"deleted": purge.photos}), 0
 
 
+# Plan links: /api/plan-shares/* and /api/plan/activate (sqlite backend, web session only).
+# The code travels in POST bodies only, so it never lands in a URL or a log.
+
+PLAN_SHARE_WINDOW = 60
+PLAN_SHARE_LIMIT = 10  # preview + import attempts per minute, per person
+PLAN_SHARE_MAX_BYTES = 4096
+_SHARE_ID_RE = re.compile(r"[0-9a-f]{32}")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _validated_share_payload(snapshot: Any) -> dict[str, Any] | None:
+    payload, _, _ = _validate_plan_put(share_plan_payload(snapshot))
+    return payload
+
+
+def _body_keys(data: dict, allowed: set[str]) -> JSONResponse | None:
+    if set(data) - allowed:
+        return _reject(422, "invalid_request")
+    return None
+
+
+async def _plan_share_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str]:
+    """PAT (403) -> Origin (403) -> session (401) -> account (409). Callers answer 501 first."""
+    if _has_pat_authorization(request):
+        raise RequestError(403, "pat_forbidden")
+    if mutation:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return store, user.user_id
+
+
+async def _share_draft_or_error(
+    store: SqliteShapeStore, user_id: str
+) -> tuple[tuple[dict, list, list] | None, JSONResponse | None]:
+    snapshot, warnings, privacy = await run_in_threadpool(store.plan_share_draft, user_id)
+    if not any(session["exercises"] for session in snapshot["sessions"]):
+        return None, _reject(422, "empty_plan")
+    payload, _, errors = _validate_plan_put(share_plan_payload(snapshot))
+    if payload is None:
+        return None, _json({"status": "rejected", "code": "plan_not_shareable", "errors": errors[:10]}, 422)
+    return (snapshot, warnings, privacy), None
+
+
+async def plan_share_draft(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    if (bad := _body_keys(data, set())) is not None:
+        return bad
+    result, error = await _share_draft_or_error(store, user_id)
+    if error is not None or result is None:
+        assert error is not None
+        return error
+    snapshot, warnings, privacy = result
+    return _json(
+        {
+            "snapshot": snapshot,
+            "warnings": warnings,
+            "privacyWarnings": privacy,
+            "digest": _canonical_digest(snapshot),
+        }
+    )
+
+
+async def create_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    if (bad := _body_keys(data, {"digest"})) is not None:
+        return bad
+    digest = data.get("digest")
+    if digest is not None and (not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest)):
+        return _reject(422, "invalid_request")
+    result, error = await _share_draft_or_error(store, user_id)
+    if error is not None or result is None:
+        assert error is not None
+        return error
+    snapshot, warnings, privacy = result
+    if digest is not None and digest != _canonical_digest(snapshot):
+        return _reject(409, "plan_changed")  # what was previewed is no longer what would be sent
+    created = await run_in_threadpool(store.create_plan_share, user_id, snapshot, now=int(time.time()))
+    if created is None:
+        return _reject(409, "share_limit")
+    log.info("plan share created")
+    return _json({**created, "warnings": warnings, "privacyWarnings": privacy}, 201)
+
+
+async def list_plan_shares(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=False)
+    shares = await run_in_threadpool(store.list_plan_shares, user_id, now=int(time.time()))
+    return _json({"shares": shares})
+
+
+async def revoke_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    share_id = request.path_params["share_id"]
+    revoked = (
+        await run_in_threadpool(store.revoke_plan_share, user_id, share_id, now=int(time.time()))
+        if _SHARE_ID_RE.fullmatch(share_id)
+        else False
+    )
+    if not revoked:
+        return _reject(404, "share_not_found")
+    return _json({"ok": True, "id": share_id})
+
+
+async def _plan_share_rate_limited(store: SqliteShapeStore, user_id: str) -> JSONResponse | None:
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"plan_share:{user_id}",
+        window=PLAN_SHARE_WINDOW,
+        limit=PLAN_SHARE_LIMIT,
+        now=int(time.time()),
+    )
+    if allowed:
+        return None
+    response = _reject(429, "rate_limited")
+    response.headers["Retry-After"] = str(PLAN_SHARE_WINDOW)
+    return response
+
+
+def _share_not_found() -> JSONResponse:
+    # One answer for invalid, expired, revoked and a deactivated author: nothing to tell them apart.
+    return _reject(404, "share_not_found")
+
+
+async def preview_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    if _body_keys(data, {"code"}) is not None or not isinstance(data.get("code"), str):
+        return _reject(422, "invalid_request")
+    if (limited := await _plan_share_rate_limited(store, user_id)) is not None:
+        return limited
+    found = await run_in_threadpool(store.get_plan_share, data["code"], now=int(time.time()))
+    if found is None:
+        return _share_not_found()
+    snapshot = found["snapshot"]
+    return _json(
+        {"snapshot": snapshot, "warnings": range_warnings(snapshot), "expiresAt": found["expiresAt"]}
+    )
+
+
+async def import_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    request_id = data.get("id")
+    if (
+        _body_keys(data, {"code", "id"}) is not None
+        or not isinstance(data.get("code"), str)
+        or not isinstance(request_id, str)
+        or not SUBMISSION_ID.fullmatch(request_id)
+    ):
+        return _reject(422, "invalid_request")
+    if (limited := await _plan_share_rate_limited(store, user_id)) is not None:
+        return limited
+    status, body = await run_in_threadpool(
+        store.import_plan_share,
+        user_id,
+        data["code"],
+        request_id,
+        _validated_share_payload,
+        now=int(time.time()),
+    )
+    if status == "conflict":
+        return _reject(409, "submission_conflict")
+    if status == "invalid":
+        return _reject(422, "invalid_share")
+    if body is None:
+        return _share_not_found()
+    log.info("plan share imported: replayed=%s", status == "replayed")
+    return _json(body)
+
+
+async def activate_plan(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    plan_id = data.get("planId")
+    if (
+        _body_keys(data, {"planId"}) is not None
+        or not isinstance(plan_id, str)
+        or not 1 <= len(plan_id) <= 64
+    ):
+        return _reject(422, "invalid_request")
+    plan = await run_in_threadpool(store.activate_training_plan, user_id, plan_id)
+    if plan is None:  # someone else's plan looks exactly like one that does not exist
+        return _reject(404, "plan_not_found")
+    return _json({"plan": plan})
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -3758,7 +3962,14 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-    no_store = ("/api/voice/", "/api/meals/photo-draft", "/api/import/", "/api/progress/photos")
+    no_store = (
+        "/api/voice/",
+        "/api/meals/photo-draft",
+        "/api/import/",
+        "/api/progress/photos",
+        "/api/plan-shares",
+        "/api/plan/activate",
+    )
     if request.url.path.startswith(no_store):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -3811,6 +4022,13 @@ def _routes() -> list[Route]:
         Route("/api/plan", get_plan, methods=["GET"]),
         Route("/api/plan", put_plan, methods=["PUT"]),
         Route("/api/plan/templates", get_plan_templates, methods=["GET"]),
+        Route("/api/plan/activate", activate_plan, methods=["POST"]),
+        Route("/api/plan-shares", list_plan_shares, methods=["GET"]),
+        Route("/api/plan-shares", create_plan_share, methods=["POST"]),
+        Route("/api/plan-shares/draft", plan_share_draft, methods=["POST"]),
+        Route("/api/plan-shares/preview", preview_plan_share, methods=["POST"]),
+        Route("/api/plan-shares/import", import_plan_share, methods=["POST"]),
+        Route("/api/plan-shares/{share_id}", revoke_plan_share, methods=["DELETE"]),
         Route("/api/leagues", list_leagues, methods=["GET"]),
         Route("/api/leagues", create_league, methods=["POST"]),
         Route("/api/leagues/join", join_league, methods=["POST"]),

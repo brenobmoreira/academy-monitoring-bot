@@ -104,7 +104,7 @@ def test_atomic_migration_v4_to_v5_preserves_users_leagues_and_tokens(tmp_path: 
 
     store = SqliteShapeStore(db_path, PEPPER)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 10
         tables = {
             r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }

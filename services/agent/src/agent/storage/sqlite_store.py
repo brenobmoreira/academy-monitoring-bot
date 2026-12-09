@@ -24,6 +24,13 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from agent.miniapp import catalog_v1
+from agent.plan_share import (
+    NO_RANGE_PRESCRIPTION,
+    build_snapshot,
+    has_full_range,
+    normalize_code,
+    privacy_warnings,
+)
 from agent.storage.auth import (
     hash_ip,
     hash_secret,
@@ -35,7 +42,11 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+PLAN_SHARE_CODE_LEN = 12
+PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
+PLAN_SHARE_MAX_ACTIVE = 5
+PLAN_SHARE_LIST_LIMIT = 20
 IMPORT_JOB_SECONDS = 24 * 60 * 60  # how long a preview waits for its commit
 IMPORT_BATCH_WORKOUTS = 200  # workouts per write transaction
 IMPORT_LIST_LIMIT = 20
@@ -967,6 +978,43 @@ def _exercise_library(db: sqlite3.Connection, user_id: str) -> dict[str, dict[st
     return out
 
 
+def _build_exercise_matcher(db: sqlite3.Connection, user_id: str) -> Callable[[str], ExerciseMatch]:
+    """Load the user's names once and return a matcher for them (section 2.4 of the spec)."""
+    library = _exercise_library(db, user_id)
+    entries = [
+        ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
+        for norm, item in library.items()
+    ]
+    # Names the user already trains with count as canonical, so history is never split.
+    known = set(library)
+    for r in db.execute(
+        """
+        SELECT pe.exercise_name AS name
+        FROM plan_exercises pe
+        JOIN training_plans tp ON tp.id = pe.plan_id
+        WHERE tp.user_id = ? AND tp.is_active = 1
+        UNION ALL
+        SELECT we.exercise_name AS name
+        FROM workout_exercises we
+        JOIN workout_logs wl ON wl.id = we.workout_log_id
+        WHERE wl.user_id = ? AND wl.undone_at IS NULL
+        """,
+        (user_id, user_id),
+    ).fetchall():
+        norm = exercise_norm(r["name"])
+        if norm not in known:
+            known.add(norm)
+            entries.append(ExerciseEntry(r["name"], norm))
+    user_aliases = {
+        r["alias_norm"]: int(r["exercise_id"])
+        for r in db.execute(
+            "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+    }
+    return lambda raw: match_name(exercise_norm(raw), entries, user_aliases)
+
+
 def _muscle_group_by_norm(db: sqlite3.Connection, user_id: str) -> dict[str, str]:
     """Muscle group of each known name: the catalog (own rows win), then the active plan."""
     out: dict[str, str] = {}
@@ -1366,6 +1414,25 @@ class SqliteShapeStore:
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_progress_photos_user_date "
                     "ON progress_photos(user_id, taken_date DESC, created_at DESC)"
+                )
+            if version < 10:
+                # Plan links: an immutable snapshot, found by the HMAC of a 12-character code.
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS plan_shares (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        code_hash TEXT NOT NULL UNIQUE,
+                        snapshot_json TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        revoked_at INTEGER,
+                        import_count INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_plan_shares_user ON plan_shares(user_id, created_at DESC)"
                 )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -4217,39 +4284,7 @@ class SqliteShapeStore:
     def exercise_matcher(self, user_id: str) -> Callable[[str], ExerciseMatch]:
         """Load the user's names once and return a matcher for them (section 2.4 of the spec)."""
         with self.connect() as db:
-            library = _exercise_library(db, user_id)
-            entries = [
-                ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
-                for norm, item in library.items()
-            ]
-            # Names the user already trains with count as canonical, so history is never split.
-            known = set(library)
-            for r in db.execute(
-                """
-                SELECT pe.exercise_name AS name
-                FROM plan_exercises pe
-                JOIN training_plans tp ON tp.id = pe.plan_id
-                WHERE tp.user_id = ? AND tp.is_active = 1
-                UNION ALL
-                SELECT we.exercise_name AS name
-                FROM workout_exercises we
-                JOIN workout_logs wl ON wl.id = we.workout_log_id
-                WHERE wl.user_id = ? AND wl.undone_at IS NULL
-                """,
-                (user_id, user_id),
-            ).fetchall():
-                norm = exercise_norm(r["name"])
-                if norm not in known:
-                    known.add(norm)
-                    entries.append(ExerciseEntry(r["name"], norm))
-            user_aliases = {
-                r["alias_norm"]: int(r["exercise_id"])
-                for r in db.execute(
-                    "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
-                    (user_id,),
-                ).fetchall()
-            }
-        return lambda raw: match_name(exercise_norm(raw), entries, user_aliases)
+            return _build_exercise_matcher(db, user_id)
 
     def match_exercise(self, user_id: str, raw: str) -> ExerciseMatch:
         return self.exercise_matcher(user_id)(raw)
@@ -5478,6 +5513,277 @@ class SqliteShapeStore:
                 return "forbidden"
             db.execute("DELETE FROM leagues WHERE id = ?", (league_id,))
             return "deleted"
+
+    # ---- Plan links (spec bloco 3, section 5) --------------------------------------------------
+
+    def plan_share_draft(
+        self, user_id: str
+    ) -> tuple[dict[str, Any], list[dict[str, str]], list[dict[str, str]]]:
+        """What a link would carry now: the snapshot, what was left out and what looks private."""
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            plan = self._build_plan_snapshot(db, user_id)["plan"]
+            known_groups = _muscle_group_by_norm(db, user_id)
+            global_norms = {
+                r["name_norm"]
+                for r in db.execute("SELECT name_norm FROM exercises_catalog WHERE user_id IS NULL")
+            }
+
+        def group_of(name: str, stored: str) -> str | None:
+            return normalize_muscle_group(stored) or normalize_muscle_group(
+                known_groups.get(exercise_norm(name))
+            )
+
+        snapshot, warnings = build_snapshot(plan, group_of)
+        privacy = privacy_warnings(snapshot, lambda name: exercise_norm(name) not in global_norms)
+        return snapshot, warnings, privacy
+
+    def create_plan_share(
+        self, user_id: str, snapshot: dict[str, Any], *, now: int | None = None
+    ) -> dict[str, Any] | None:
+        """Store the snapshot and return the link's code, which is never kept. None at the limit."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            db.execute(
+                "DELETE FROM plan_shares WHERE user_id = ? AND (revoked_at IS NOT NULL OR expires_at <= ?)",
+                (user_id, ts),
+            )
+            active = db.execute("SELECT COUNT(*) FROM plan_shares WHERE user_id = ?", (user_id,)).fetchone()[
+                0
+            ]
+            if active >= PLAN_SHARE_MAX_ACTIVE:
+                return None
+            share_id = uuid.uuid4().hex
+            expires_at = ts + PLAN_SHARE_TTL_SECONDS
+            for _ in range(5):
+                code = "".join(secrets.choice(LEAGUE_INVITE_ALPHABET) for _ in range(PLAN_SHARE_CODE_LEN))
+                try:
+                    db.execute(
+                        """
+                        INSERT INTO plan_shares
+                            (id, user_id, code_hash, snapshot_json, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            share_id,
+                            user_id,
+                            hash_session_token(code, self._pepper),
+                            json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+                            ts,
+                            expires_at,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    continue
+                return {
+                    "id": share_id,
+                    "code": code,
+                    "createdAt": ts,
+                    "expiresAt": expires_at,
+                    "snapshot": snapshot,
+                }
+            raise RuntimeError("could not generate a unique plan share code")
+
+    def list_plan_shares(self, user_id: str, *, now: int | None = None) -> list[dict[str, Any]]:
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT id, snapshot_json, created_at, expires_at, import_count FROM plan_shares
+                WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+                ORDER BY created_at DESC, id ASC LIMIT ?
+                """,
+                (user_id, ts, PLAN_SHARE_LIST_LIMIT),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            snapshot = json.loads(row["snapshot_json"])
+            out.append(
+                {
+                    "id": row["id"],
+                    "name": snapshot["name"],
+                    "sessionCount": len(snapshot["sessions"]),
+                    "exerciseCount": sum(len(s["exercises"]) for s in snapshot["sessions"]),
+                    "createdAt": int(row["created_at"]),
+                    "expiresAt": int(row["expires_at"]),
+                    "importCount": int(row["import_count"]),
+                }
+            )
+        return out
+
+    def revoke_plan_share(self, user_id: str, share_id: str, *, now: int | None = None) -> bool:
+        """False when the link is not this user's (or does not exist)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                "UPDATE plan_shares SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND user_id = ?",
+                (ts, share_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def _active_plan_share(self, db: sqlite3.Connection, code: str | None, ts: int) -> sqlite3.Row | None:
+        """The link for `code` while it is valid. Invalid, expired, revoked and a deactivated author
+        all look the same: None."""
+        normalized = normalize_code(code)
+        if normalized is None:
+            return None
+        return db.execute(
+            """
+            SELECT ps.id, ps.snapshot_json, ps.expires_at, ps.code_hash
+            FROM plan_shares ps JOIN users u ON u.id = ps.user_id
+            WHERE ps.code_hash = ? AND ps.revoked_at IS NULL AND ps.expires_at > ? AND u.is_active = 1
+            """,
+            (hash_session_token(normalized, self._pepper), ts),
+        ).fetchone()
+
+    def get_plan_share(self, code: str, *, now: int | None = None) -> dict[str, Any] | None:
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            row = self._active_plan_share(db, code, ts)
+        if row is None:
+            return None
+        return {"snapshot": json.loads(row["snapshot_json"]), "expiresAt": int(row["expires_at"])}
+
+    def import_plan_share(
+        self,
+        user_id: str,
+        code: str,
+        request_id: str,
+        build_payload: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Create a NEW active plan from the link; the current one is kept, inactive. Idempotent by
+        `request_id`. `build_payload` validates the snapshot (None = refused).
+
+        Returns ("imported" | "replayed", {plan, previousPlanId}), or ("not_found" | "conflict" |
+        "invalid", None). Workout logs, history and PRs are never touched."""
+        ts = int(time.time()) if now is None else now
+        normalized = normalize_code(code)
+        if normalized is None:
+            return "not_found", None
+        code_hash = hash_session_token(normalized, self._pepper)
+        with self.connect(write=True) as db:
+            receipt = db.execute(
+                """
+                SELECT digest, response_json FROM idempotency_receipts
+                WHERE user_id = ? AND kind = 'plan_import' AND submission_id = ?
+                """,
+                (user_id, request_id),
+            ).fetchone()
+            if receipt is not None:
+                if receipt["digest"] != code_hash:
+                    return "conflict", None
+                return "replayed", json.loads(receipt["response_json"])
+            row = self._active_plan_share(db, normalized, ts)
+            if row is None:
+                return "not_found", None
+            payload = build_payload(json.loads(row["snapshot_json"]))
+            if payload is None:
+                return "invalid", None
+
+            match = _build_exercise_matcher(db, user_id)
+            known_groups = _muscle_group_by_norm(db, user_id)
+            previous = db.execute(
+                "SELECT id FROM training_plans WHERE user_id = ? AND is_active = 1 "
+                "ORDER BY created_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            db.execute("UPDATE training_plans SET is_active = 0 WHERE user_id = ?", (user_id,))
+            plan_id = f"P{uuid.uuid4().hex[:8].upper()}"
+            db.execute(
+                "INSERT INTO training_plans (id, user_id, name, is_active, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (plan_id, user_id, payload["name"], ts),
+            )
+            position = 0
+            for s_idx, session in enumerate(payload["sessions"]):
+                db.execute(
+                    "INSERT INTO plan_sessions (plan_id, name, position) VALUES (?, ?, ?)",
+                    (plan_id, session["name"], s_idx),
+                )
+                for ex in session["exercises"]:
+                    found = match(ex["name"])
+                    if found.name:
+                        name = found.name
+                        group = (
+                            normalize_muscle_group(known_groups.get(exercise_norm(name))) or ex["muscleGroup"]
+                        )
+                    else:
+                        name, group = ex["name"], ex["muscleGroup"]
+                        db.execute(
+                            """
+                            INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group, source)
+                            VALUES (?, ?, ?, ?, 'user')
+                            ON CONFLICT(user_id, name_norm) DO NOTHING
+                            """,
+                            (user_id, name, exercise_norm(name), group),
+                        )
+                    prescription = (
+                        format_prescription(
+                            ex["setsTarget"], ex["repsMin"], ex["repsMax"], ex["rirTarget"], ex["restSeconds"]
+                        )
+                        if has_full_range(ex)
+                        else NO_RANGE_PRESCRIPTION
+                    )
+                    db.execute(
+                        """
+                        INSERT INTO plan_exercises (
+                            plan_id, session_name, position, exercise_name, muscle_group,
+                            work_sets, reps_min, reps_max, rir_max, rest_s,
+                            alternative, prescription, active
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1)
+                        """,
+                        (
+                            plan_id,
+                            session["name"],
+                            position,
+                            name,
+                            group,
+                            ex["setsTarget"],
+                            ex["repsMin"],
+                            ex["repsMax"],
+                            ex["rirTarget"],
+                            ex["restSeconds"],
+                            prescription,
+                        ),
+                    )
+                    position += 1
+            db.execute("UPDATE plan_shares SET import_count = import_count + 1 WHERE id = ?", (row["id"],))
+            body = {
+                "plan": self._build_plan_snapshot(db, user_id)["plan"],
+                "previousPlanId": previous["id"] if previous is not None else None,
+            }
+            db.execute(
+                """
+                INSERT INTO idempotency_receipts
+                    (user_id, kind, submission_id, digest, status, response_json, created_at)
+                VALUES (?, 'plan_import', ?, ?, 'imported', ?, ?)
+                """,
+                (
+                    user_id,
+                    request_id,
+                    code_hash,
+                    json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                    ts,
+                ),
+            )
+            return "imported", body
+
+    def activate_training_plan(self, user_id: str, plan_id: str) -> dict[str, Any] | None:
+        """Make one of the user's own plans the active one. None when it is not theirs."""
+        with self.connect(write=True) as db:
+            owned = db.execute(
+                "SELECT id FROM training_plans WHERE id = ? AND user_id = ?", (plan_id, user_id)
+            ).fetchone()
+            if owned is None:
+                return None
+            db.execute("UPDATE training_plans SET is_active = 0 WHERE user_id = ?", (user_id,))
+            db.execute(
+                "UPDATE training_plans SET is_active = 1 WHERE id = ? AND user_id = ?", (plan_id, user_id)
+            )
+            return self._build_plan_snapshot(db, user_id)["plan"]
 
     # ---- Catalog / Plan / Food / Check-in helpers (used by import CLI & tests) -----------------
 

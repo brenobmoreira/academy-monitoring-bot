@@ -39,6 +39,7 @@ PRODUCTION_FILES = {
     "src/phase6-ui.js",
     "src/photo-meal.js",
     "src/progress-photos.js",
+    "src/plan-share.js",
     "src/share-card.js",
     "src/stroll.js",
     "src/voice.js",

@@ -30,6 +30,11 @@
     function announce(key, text) {
       if (typeof deps.announce === 'function') deps.announce(text, 'lsoc:' + key);
     }
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof deps.forgetAnnouncement === 'function') deps.forgetAnnouncement('lsoc:' + key);
+    }
+
     function messageEl(key, className, text) {
       announce(key, text);
       return text ? h('p', { class: className, text: text }) : null;
@@ -112,6 +117,7 @@
         if (reqId !== seq) return;
         if (!res.ok) {
           state.status = 'error';
+          forget('feed-error');
           state.error = res.err && res.err.status === 404
             ? 'Liga não encontrada ou você não faz mais parte dela.'
             : 'Não foi possível carregar os marcos.';
@@ -144,6 +150,7 @@
       call('/feed/sharing', 'PUT', { enabled: on }, function (res) {
         state.shareBusy = false;
         if (!res.ok) {
+          forget('feed-notice');
           state.notice = errorText(res.err, 'Não foi possível mudar o compartilhamento. Tente de novo.');
           redraw('lsoc-share');
           return;
@@ -169,10 +176,12 @@
           ev.mine = before.mine;
           ev.fires = before.fires;
           if (res.err && res.err.status === 404) {
+            forget('feed-notice');
             state.notice = 'Esse marco não está mais visível.';
             loadFeed();
             return;
           }
+          forget('feed-notice');
           state.notice = errorText(res.err, 'Não foi possível reagir. Tente de novo.');
         }
         redraw(focusId);
@@ -317,6 +326,7 @@
         state.removeBusy = false;
         var gone = !res.ok && res.err && res.err.status === 404;
         if (!res.ok && !gone) {
+          forget('removeError');
           state.removeError = res.err && res.err.status === 403
             ? 'Só quem é dono da liga pode remover alguém.'
             : errorText(res.err, 'Não foi possível remover. Tente de novo.');

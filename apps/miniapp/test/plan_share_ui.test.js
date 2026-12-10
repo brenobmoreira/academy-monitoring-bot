@@ -552,3 +552,100 @@ test('the privacy warning has no live role and is announced once, not on every R
   await flush();
   assert.equal(announcer.textContent, '', 'not spoken again');
 });
+
+test('R2 M1: a second identical invalid code is announced again (cleared, then rewritten)', async () => {
+  const t = await bootPlanShare();
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.app.input(t.$('plan-share-code'), 'não é código');
+  t.button('Ver ficha').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /não parece válido/);
+  t.button('Ver ficha').click();
+  await flush();
+  assert.equal(announcer.textContent, '', 'cleared first');
+  t.app.timers.run(100);
+  assert.match(announcer.textContent, /não parece válido/, 'written again');
+});
+
+test('R2 B1: "Link copiado." is announced on every copy', async () => {
+  const t = await bootPlanShare();
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Criar link').click();
+  await flush();
+  t.button('Copiar link').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /Link copiado/);
+  t.button('Copiar link').click();
+  await flush();
+  assert.equal(announcer.textContent, '', 'cleared first');
+  t.app.timers.run(100);
+  assert.match(announcer.textContent, /Link copiado/);
+});
+
+test('R2 B2: leaving the screen empties the live region', async () => {
+  const t = await bootPlanShare();
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.app.input(t.$('plan-share-code'), 'não é código');
+  t.button('Ver ficha').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /não parece válido/);
+  t.doc.querySelector('.profile-back-btn').click();
+  await flush();
+  assert.doesNotMatch(announcer.textContent, /não parece válido/);
+});
+
+test('R2 B2: a locked session empties the live region', async () => {
+  const t = await bootPlanShare({ replies: { 'POST /api/plan-shares': () => jsonRes(401, { code: 'unauthenticated' }) } });
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.app.input(t.$('plan-share-code'), 'não é código');
+  t.button('Ver ficha').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /não parece válido/);
+  t.doc.querySelector('.profile-back-btn').click();
+  await flush();
+  t.button('Compartilhar ficha').click();
+  await flush();
+  announcer.textContent = 'Código ABCD-1234'; // whatever this screen last said
+  t.button('Criar link').click();
+  await flush();
+  assert.ok(t.$('standalone-code'), 'locked');
+  assert.equal(announcer.textContent, '');
+});
+
+test('R2 B4: after a revoke, focus goes to the next Revogar, then to the "Links ativos" title', async () => {
+  const OTHER = Object.assign({}, LISTED, { id: 'share-2', name: 'Full Body' });
+  const t = await bootPlanShare({
+    shares: [LISTED, OTHER],
+    replies: {
+      'DELETE /api/plan-shares/share-1': () => jsonRes(200, { ok: true }),
+      'DELETE /api/plan-shares/share-2': () => jsonRes(200, { ok: true }),
+    },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.buttons('Revogar')[0].click();
+  await flush();
+  slide(t.doc.querySelector('.plan-share-revoke-yes'));
+  await flush();
+  assert.match(t.text(), /Link cancelado/);
+  const next = t.doc.querySelector('.plan-share-revoke');
+  assert.ok(next);
+  assert.equal(t.doc.activeElement, next, 'the next Revogar');
+
+  t.button('Revogar').click();
+  await flush();
+  slide(t.doc.querySelector('.plan-share-revoke-yes'));
+  await flush();
+  const title = t.$('plan-share-links-title');
+  assert.equal(t.doc.querySelector('.plan-share-revoke'), null);
+  assert.equal(title.getAttribute('tabindex'), '-1');
+  assert.equal(t.doc.activeElement, title, 'no link left: the title');
+});

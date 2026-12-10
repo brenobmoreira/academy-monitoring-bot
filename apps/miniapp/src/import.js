@@ -168,6 +168,7 @@
         render();
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
+        forget('importsError');
         state.importsError = 'Não consegui listar as importações agora.';
         render();
       });
@@ -177,6 +178,7 @@
 
     function fail(message) {
       state.stage = 'start';
+      forget('error');
       state.error = message;
       render();
       say('alert', message);
@@ -391,6 +393,7 @@
         if (!current() || authFailed(err)) return;
         var code = err && err.code;
         state.stage = code === 'import_not_found' ? 'start' : 'preview';
+        forget('error');
         state.error = COMMIT_ERRORS[code] || 'Não consegui importar agora. Tente de novo: nada é duplicado.';
         render();
         say('alert', state.error);
@@ -416,6 +419,7 @@
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
         state.undoing = '';
+        forget('importsError');
         state.importsError = 'Não consegui desfazer agora. Tente de novo.';
         render();
       });
@@ -501,6 +505,11 @@
     /** Spoken once through the app's fixed live region (ctx.announce, one slot per key). */
     function announce(key, text) {
       if (typeof ctx.announce === 'function') ctx.announce(text, 'import:' + key);
+    }
+
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('import:' + key);
     }
 
     function recentPanel(off) {

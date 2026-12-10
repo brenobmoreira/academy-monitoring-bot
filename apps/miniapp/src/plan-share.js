@@ -316,9 +316,11 @@
         if (pair[0].e) {
           if (authFailed(pair[0].e)) return;
           state.share.stage = 'error';
+          forget('shareError');
           state.share.error = SHARE_ERRORS[pair[0].e.code] || sharedError(pair[0].e) || 'Não consegui preparar a prévia agora. Tente de novo.';
         } else if (!pair[0].d || !validSnapshot(pair[0].d.snapshot)) {
           state.share.stage = 'error';
+          forget('shareError');
           state.share.error = 'Não consegui preparar a prévia agora. Tente de novo.';
         } else {
           state.share.draft = pair[0].d;
@@ -349,10 +351,12 @@
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
         share.stage = err && err.code === 'plan_changed' ? 'error' : 'ready';
+        forget('shareError');
         share.error = SHARE_ERRORS[err && err.code] || sharedError(err) || 'Não consegui criar o link. Tente de novo.';
         notifyBusy();
         if (err && err.code === 'plan_changed') {
           // The preview is reloaded; the reason stays visible so the new preview is not a silent swap.
+          forget('shareNotice');
           share.notice = share.error;
           share.error = '';
           loadShare();
@@ -390,13 +394,16 @@
         state.share.busyId = '';
         state.share.confirmId = '';
         state.share.shares = state.share.shares.filter(function (s) { return s.id !== id; });
+        forget('revokeNotice');
         state.share.revokeNotice = 'Link cancelado. Quem tiver o código não consegue mais abrir.';
         notifyBusy();
         render();
+        focusAfterRevoke();
         return true;
       }).catch(function (err) {
         if (!current() || authFailed(err)) return false;
         state.share.busyId = '';
+        forget('revokeError');
         state.share.revokeError = err && err.status === 404 ? 'Este link já não existe.' : 'Não consegui cancelar o link. Tente de novo.';
         notifyBusy();
         if (err && err.status === 404) {
@@ -417,6 +424,15 @@
       var doc = env.document || root.document;
       var el = doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
       if (el && typeof el.focus === 'function') el.focus();
+    }
+
+    /** The revoked row is gone: focus the next "Revogar", else the "Links ativos" title. */
+    function focusAfterRevoke() {
+      var doc = env.document || root.document;
+      if (!doc || typeof doc.querySelector !== 'function') return;
+      var next = doc.querySelector('.plan-share-revoke');
+      var target = next && !next.disabled && !next.hasAttribute('disabled') ? next : doc.getElementById('plan-share-links-title');
+      if (target && typeof target.focus === 'function') target.focus();
     }
 
     function revokeRow(s) {
@@ -471,8 +487,12 @@
 
     function copyLink(link) {
       var nav = env.navigator || {};
-      var done = function () { state.share.notice = 'Link copiado.'; render(); };
-      var failed = function () { state.share.notice = 'Não consegui copiar. Segure o link para copiar à mão.'; render(); };
+      var done = function () { forget('shareNotice'); state.share.notice = 'Link copiado.'; render(); };
+      var failed = function () {
+        forget('shareNotice');
+        state.share.notice = 'Não consegui copiar. Segure o link para copiar à mão.';
+        render();
+      };
       if (nav.clipboard && typeof nav.clipboard.writeText === 'function') {
         nav.clipboard.writeText(link).then(done, failed);
       } else {
@@ -530,7 +550,7 @@
     function activeLinks() {
       var shares = state.share.shares;
       return h('section', { class: 'plan-share-links', 'aria-label': 'Links ativos' },
-        h('h2', { class: 'plan-share-subtitle', text: 'Links ativos' }),
+        h('h2', { class: 'plan-share-subtitle', id: 'plan-share-links-title', tabindex: '-1', text: 'Links ativos' }),
         state.share.revokeError ? h('p', { class: 'errors plan-share-revoke-error', text: state.share.revokeError }) : null,
         state.share.revokeNotice ? h('p', { class: 'hint plan-share-revoke-notice', text: state.share.revokeNotice }) : null,
         shares.length
@@ -606,6 +626,7 @@
       render();
       say('idle', 'Cole o código ou o link que você recebeu.');
       if (prefill === INVALID) {
+        forget('importError');
         state.imp.error = 'Este link não é válido. Peça um novo a quem enviou.';
         render();
       } else if (code) {
@@ -647,6 +668,7 @@
         if (!current() || authFailed(err)) return;
         imp.stage = 'input';
         imp.code = '';
+        forget('importError');
         imp.error = LINK_ERRORS[err && err.code] || 'Não consegui abrir a ficha agora. Tente de novo.';
         if (err && err.code === 'share_not_found') clearPending(env);
         notifyBusy();
@@ -660,6 +682,7 @@
       if (imp.stage === 'loading') return;
       var code = extractCode(imp.input);
       if (!code) {
+        forget('importError');
         imp.error = 'Esse código não parece válido. São 12 letras e números, ou o link completo.';
         render();
         say('alert', imp.error);
@@ -696,6 +719,7 @@
         // Unknown outcome (network, timeout, 5xx): the same id is kept, so trying again cannot duplicate.
         imp.stage = known ? 'input' : 'preview';
         if (known) imp.code = '';
+        forget('importError');
         imp.error = known || 'Não consegui confirmar a importação. Toque de novo para tentar: não duplica.';
         if (err && err.code === 'share_not_found') clearPending(env);
         notifyBusy();
@@ -807,6 +831,11 @@
      */
     function announce(key, text) {
       if (typeof ctx.announce === 'function') ctx.announce(text, 'ps:' + key);
+    }
+
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('ps:' + key);
     }
 
     function privacyText(items) {

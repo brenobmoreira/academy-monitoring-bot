@@ -78,6 +78,11 @@
      * A visible message without a live role: the whole league view is redrawn on every change, so
      * the text is spoken once through the app's fixed live region (ctx.announce, one slot per key).
      */
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('lc:' + key);
+    }
+
     function note(key, className, text) {
       if (typeof ctx.announce === 'function') ctx.announce(text, 'lc:' + key);
       return text ? h('p', { class: className, text: text }) : null;
@@ -159,8 +164,10 @@
         if (!current() || seq !== state.loadSeq || authFailed(err)) return;
         if (state.status !== 'ready') {
           state.status = 'error';
+          forget('error');
           state.error = 'Não consegui carregar os desafios agora.';
         } else if (!keepError) {
+          forget('error');
           state.error = 'Não consegui atualizar os desafios agora.';
         }
         repaint();
@@ -247,6 +254,7 @@
         state.writes++;
         applyChallenge(res && res.challenge);
         state.creator = freshCreator();
+        forget('notice');
         state.notice = 'Desafio criado. Você já está dentro.';
         notifyBusy();
         repaint();
@@ -255,6 +263,7 @@
         creator.busy = false;
         notifyBusy();
         if (authFailed(err)) return;
+        forget('creator-error');
         creator.error = failure(err);
         repaint();
       });
@@ -286,6 +295,7 @@
         state.confirmId = '';
         notifyBusy();
         if (authFailed(err)) return;
+        forget('error');
         state.error = failure(err);
         if (err && err.status === 404) load({ keepError: true });
         repaint();
@@ -319,6 +329,7 @@
     function cancelChallenge(c) {
       return refused(act(c.id, 'DELETE', '/' + encodeURIComponent(c.id), function () {
         state.challenges = state.challenges.filter(function (x) { return x.id !== c.id; });
+        forget('notice');
         state.notice = 'Desafio cancelado.';
       }));
     }

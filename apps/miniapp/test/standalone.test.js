@@ -1261,7 +1261,9 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(p.view, 'Desfazer treino').click();
   button(p.view, 'Confirmar desfazimento').click();
   assert.equal(p.calls.filter((c) => c.url.endsWith('/undo')).length, 0, 'offline blocks undo request');
-  assert.match(p.view.querySelector('[role="alert"]').textContent, /Sem conexão/i);
+  assert.match(p.view.querySelector('.standalone-undo-error').textContent, /Sem conexão/i);
+  assert.equal(p.view.querySelector('.standalone-undo-error').getAttribute('role'), null, 'redrawn: no live role of its own');
+  assert.match(p.doc.getElementById('sr-announcer').textContent, /Sem conexão/i, 'spoken through the fixed live region');
   assert.ok(button(p.view, 'Desfazer treino'), 'undo remains available once back online');
 
   // Timeout while online -> neutral message (never claims offline)
@@ -1271,7 +1273,7 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(p.view, 'Confirmar desfazimento').click();
   await flush();
   assert.equal(
-    p.view.querySelector('[role="alert"]').textContent,
+    p.view.querySelector('.standalone-undo-error').textContent,
     'Não foi possível confirmar o desfazimento. Confira a planilha ou tente novamente.',
   );
   assert.ok(button(p.view, 'Desfazer treino'));
@@ -1281,7 +1283,7 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(p.view, 'Desfazer treino').click();
   button(p.view, 'Confirmar desfazimento').click();
   await flush();
-  assert.match(p.view.querySelector('[role="alert"]').textContent, /Erro no servidor/i);
+  assert.match(p.view.querySelector('.standalone-undo-error').textContent, /Erro no servidor/i);
   assert.ok(button(p.view, 'Desfazer treino'));
 
   // 503 uncertain
@@ -1289,7 +1291,7 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(p.view, 'Desfazer treino').click();
   button(p.view, 'Confirmar desfazimento').click();
   await flush();
-  assert.match(p.view.querySelector('[role="alert"]').textContent, /Não foi possível confirmar/i);
+  assert.match(p.view.querySelector('.standalone-undo-error').textContent, /Não foi possível confirmar/i);
   assert.ok(button(p.view, 'Desfazer treino'));
 
   // 409 not_latest -> marks unavailable and hides undo button
@@ -1297,7 +1299,7 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(p.view, 'Desfazer treino').click();
   button(p.view, 'Confirmar desfazimento').click();
   await flush();
-  assert.match(p.view.querySelector('[role="alert"]').textContent, /registro mais recente/i);
+  assert.match(p.view.querySelector('.standalone-undo-error').textContent, /registro mais recente/i);
   assert.equal(button(p.view, 'Desfazer treino'), undefined);
   assert.equal(storage.getItem(otherDraftKey), otherBefore, 'other draft untouched across undo errors');
 
@@ -1317,7 +1319,7 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(pRejected.view, 'Desfazer treino').click();
   button(pRejected.view, 'Confirmar desfazimento').click();
   await flush();
-  assert.match(pRejected.view.querySelector('[role="alert"]').textContent, /Não foi possível desfazer este treino na planilha/i);
+  assert.match(pRejected.view.querySelector('.standalone-undo-error').textContent, /Não foi possível desfazer este treino na planilha/i);
   assert.equal(button(pRejected.view, 'Desfazer treino'), undefined);
 
   // 3) 409 account -> locks current tab without overwriting other account sessionKey
@@ -1360,7 +1362,7 @@ test('standalone workout undo: handles offline, timeout/network error, 5xx, 409/
   button(p404.view, 'Desfazer treino').click();
   button(p404.view, 'Confirmar desfazimento').click();
   await flush();
-  assert.match(p404.view.querySelector('[role="alert"]').textContent, /não está mais disponível/i);
+  assert.match(p404.view.querySelector('.standalone-undo-error').textContent, /não está mais disponível/i);
   assert.equal(button(p404.view, 'Desfazer treino'), undefined);
 
   // 3) 401 unauthorized -> locks standalone session without losing drafts

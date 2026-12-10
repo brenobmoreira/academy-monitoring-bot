@@ -362,6 +362,12 @@ async function bootPhase6(opts = {}) {
     say: () => doc.getElementById('say').textContent,
     confirmCalled: () => confirmCalled,
     announcer: () => doc.getElementById('sr-announcer'),
+    runTimers: (ms) => {
+      now += ms;
+      for (const [id, t] of [...timers.entries()].sort((a, b) => a[1].at - b[1].at)) {
+        if (t.at <= now) { timers.delete(id); t.fn(); }
+      }
+    },
     setOnline: async (value) => {
       navigatorObj.onLine = value;
       (windowListeners[value ? 'online' : 'offline'] || []).forEach((fn) => fn({}));
@@ -1857,4 +1863,52 @@ test('online/offline leave the league list (and its create form) alone; the deta
   assert.ok(before);
   await p.setOnline(false);
   assert.notEqual(p.doc.getElementById('p6-copy-code'), before, 'the detail is redrawn for the connection');
+});
+
+test('R2 M1/B1: a second identical invalid name and a second "Código copiado" are announced again', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && method === 'GET') {
+        return jsonRes(200, { leagues: [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }] });
+      }
+      if (url === '/api/leagues/lg-1' && method === 'GET') return jsonRes(200, detail);
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.doc.getElementById('p6-open-create').click();
+  p.doc.getElementById('p6-create-name').input('x'); // too short: refused before any request
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  const NAME = /Informe um nome entre 2 e 50 caracteres/;
+  assert.match(p.announcer().textContent, NAME);
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  assert.equal(p.announcer().textContent, '', 'cleared first');
+  p.runTimers(100);
+  assert.match(p.announcer().textContent, NAME, 'written again');
+
+  p.doc.getElementById('p6-create-name').input('');
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  p.doc.getElementById('p6-copy-code').click();
+  await flush();
+  assert.match(p.announcer().textContent, /Código copiado/);
+  p.doc.getElementById('p6-copy-code').click();
+  await flush();
+  assert.equal(p.announcer().textContent, '', 'cleared first');
+  p.runTimers(100);
+  assert.match(p.announcer().textContent, /Código copiado/);
 });

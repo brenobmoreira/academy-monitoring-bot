@@ -2882,11 +2882,14 @@
       var stateHead = h('div', { class: 'view-head' },
         h('h1', { class: 'view-title', text: 'Refeição' }),
         h('p', { class: 'view-sub', text: loading ? 'Carregando catálogo nutricional…' : 'Não foi possível carregar os alimentos.' }));
+      var nutritionLoadText = (nutritionError && nutritionError.message) || 'Não foi possível carregar os alimentos agora. Tente novamente.';
+      // The food screen is redrawn on every change: the error is spoken once, not on each redraw.
+      announce(loading ? '' : nutritionLoadText, 'app:nutritionLoadError');
       var stateBody = loading
         ? h('section', { class: 'standalone-nutrition-state is-loading', role: 'status', 'aria-busy': 'true' },
           h('p', { class: 'standalone-nutrition-state-text', text: 'Carregando alimentos e saldo do dia…' }))
-        : h('section', { class: 'standalone-nutrition-state is-error', role: 'alert' },
-          h('p', { class: 'standalone-nutrition-state-text', text: (nutritionError && nutritionError.message) || 'Não foi possível carregar os alimentos agora. Tente novamente.' }),
+        : h('section', { class: 'standalone-nutrition-state is-error' },
+          h('p', { class: 'standalone-nutrition-state-text', text: nutritionLoadText }),
           h('button', {
             type: 'button',
             class: 'btn-soft standalone-nutrition-retry',
@@ -3714,6 +3717,7 @@
     clearCopyTimer();
     endSend();
     S.screen = 'form';
+    resetAnnouncer();
     S.reviewView = '';
     els.review.hidden = true;
     els.view.hidden = false;
@@ -4483,7 +4487,7 @@
     });
     return h('section', { class: 'photo-meal' }, button, photoInput,
       offline ? h('p', { class: 'hint photo-meal-offline', text: 'Precisa de internet' }) : hint,
-      photoError ? h('p', { class: 'field-error', role: 'alert', text: photoError }) : null);
+      fieldError('photo', photoError));
   }
 
   /** The seal over the plate while it still holds estimated items. */
@@ -4583,6 +4587,7 @@
           lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
           return;
         }
+        forgetAnnouncement('app:field:photo');
         photoError = out.message;
         refreshFoodScreen();
         setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', photoError);
@@ -4794,6 +4799,7 @@
     if (!standalone || !account || !S.catalog) return;
     if (voiceParsing) return;
     if (isMutationInFlight()) {
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Aguarde o salvamento em andamento terminar para preencher.';
       syncVoiceUi();
       return;
@@ -4805,11 +4811,13 @@
 
     var trimmed = String(rawText || '').trim();
     if (!trimmed) {
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Digite ou grave o que deseja preencher.';
       syncVoiceUi();
       return;
     }
     if (trimmed.length > 2000) {
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Texto muito longo (máximo de 2000 caracteres).';
       syncVoiceUi();
       return;
@@ -4875,6 +4883,7 @@
           lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
           return;
         }
+        forgetAnnouncement('app:field:voice-text');
         voiceTextError = voiceParseErrorMessage(res ? res.status : 0, body);
         syncVoiceUi();
         setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
@@ -4883,6 +4892,7 @@
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         voiceParsing = false;
         notifyUpdateGuard();
+        forgetAnnouncement('app:field:voice-text');
         voiceTextError = 'Resposta inválida ao interpretar o texto. Tente novamente.';
         syncVoiceUi();
         setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
@@ -4907,6 +4917,7 @@
         syncVoiceUi();
         return;
       }
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Sem conexão para interpretar o texto. Tente novamente.';
       syncVoiceUi();
       setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
@@ -4986,7 +4997,8 @@
           }
         },
       });
-      var textErrEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: voiceTextError || '' });
+      announce(voiceTextError, 'app:field:voice-text');
+      var textErrEl = h('p', { id: 'voice-text-error', class: 'field-error', text: voiceTextError || '' });
       textErrEl.hidden = !voiceTextError;
       var textActions = [];
       if (hasRealVoiceMedia() && voiceCtrl) {
@@ -5128,7 +5140,8 @@
           voiceCtrl.editText(ta.value);
         },
       });
-      var errEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: shownErr || '' });
+      announce(shownErr, 'app:field:voice-text');
+      var errEl = h('p', { id: 'voice-text-error', class: 'field-error', text: shownErr || '' });
       errEl.hidden = !shownErr;
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Entendi:' })),
@@ -5173,7 +5186,7 @@
       buttons.push(h('button', { type: 'button', class: 'btn-text', text: 'Cancelar', onclick: function () { voiceCtrl.cancel(); } }));
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Não deu para gravar' })),
-        h('p', { class: 'voice-error', role: 'alert', text: err.message }),
+        voiceErrorEl(err.message),
         h('div', { class: 'voice-actions' }, buttons)
       );
     }
@@ -5491,6 +5504,7 @@
   var profileError = '';
   var profileErrors = {};
   var profileNotice = '';
+  var PROFILE_LOAD_ERROR = 'Não foi possível carregar seu perfil agora. Tente novamente para evitar sobrescrever seus dados.';
   var onboardingStep = 1;
   var onboardingError = '';
   var onboardingErrors = {};
@@ -6311,6 +6325,7 @@
     }
     leaveProgressPhotos();
     S.screen = 'onboarding';
+    resetAnnouncer();
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
     detachSessionPickerKey();
@@ -6341,6 +6356,7 @@
     ensureProfileDraftFor('profile');
     leaveProgressPhotos();
     S.screen = 'profile';
+    resetAnnouncer();
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
     detachSessionPickerKey();
@@ -6388,7 +6404,7 @@
       h('div', { class: 'profile-input-wrap' },
         input,
         opts.unit ? h('span', { class: 'profile-unit', text: opts.unit }) : null),
-      errText ? h('p', { id: opts.id + '-err', class: 'field-error', role: 'alert', text: errText }) : null);
+      fieldError(opts.id, errText, opts.id + '-err'));
   }
 
   function routineStepper(opts) {
@@ -6419,7 +6435,7 @@
         h('button', { type: 'button', class: 'step-btn', disabled: !!opts.disabled, 'aria-label': 'Diminuir ' + opts.label.toLowerCase(), text: '−', onclick: function () { step(-1); } }),
         h('span', { class: 'step-field' }, input, h('span', { class: 'step-unit', text: '×/sem' })),
         h('button', { type: 'button', class: 'step-btn', disabled: !!opts.disabled, 'aria-label': 'Aumentar ' + opts.label.toLowerCase(), text: '+', onclick: function () { step(1); } })),
-      errText ? h('p', { class: 'field-error', role: 'alert', text: errText }) : null);
+      fieldError(opts.id, errText));
   }
 
   function emberOnboardingLine(step) {
@@ -6490,7 +6506,7 @@
             h('strong', { class: 'objective-card-title', text: opt.label }),
             h('span', { class: 'objective-card-desc', text: opt.desc }));
         })),
-        onboardingErrors.analysisType ? h('p', { class: 'field-error', role: 'alert', text: onboardingErrors.analysisType }) : null);
+        fieldError('onboarding-analysisType', onboardingErrors.analysisType));
     } else if (step === 2) {
       body = h('div', { class: 'onboarding-step-body' },
         h('h1', { class: 'view-title', text: 'Peso e medidas' }),
@@ -6574,8 +6590,9 @@
           })));
     }
 
+    announce(onboardingError, 'app:onboardingError');
     var errBanner = onboardingError
-      ? h('p', { class: 'standalone-profile-error', role: 'alert', text: onboardingError })
+      ? h('p', { class: 'standalone-profile-error', text: onboardingError })
       : null;
 
     var actions = [];
@@ -6627,6 +6644,7 @@
     if (profileSubmitting || !profileDraft) return;
     var check = validateOnboardingStep(profileDraft, onboardingStep);
     if (!check.ok) {
+      forgetAnnouncement('app:field:*');
       onboardingErrors = check.errors;
       var firstKey = Object.keys(check.errors)[0];
       haptic('error');
@@ -6683,12 +6701,13 @@
         onclick: showForm,
       }));
 
+    announce(isLoadErrorInitial ? PROFILE_LOAD_ERROR : '', 'app:profileLoadError');
     if (isLoadErrorInitial) {
       els.view.replaceChildren(
         h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
           head,
-          h('div', { class: 'standalone-nutrition-state is-error', role: 'alert' },
-            h('p', { class: 'standalone-nutrition-state-text', text: 'Não foi possível carregar seu perfil agora. Tente novamente para evitar sobrescrever seus dados.' }),
+          h('div', { class: 'standalone-nutrition-state is-error' },
+            h('p', { class: 'standalone-nutrition-state-text', text: PROFILE_LOAD_ERROR }),
             h('button', {
               type: 'button',
               class: 'btn-soft standalone-nutrition-retry',
@@ -6706,12 +6725,15 @@
       ? h('p', { class: 'profile-readonly-notice', role: 'status', text: 'Edição indisponível nesta versão da planilha (@12). Assim que atualizar para @13, você poderá salvar alterações por aqui.' })
       : null;
 
+    // Redrawn on every change: no live role, spoken once through the fixed live region instead.
+    announce(profileNotice, 'app:profileNotice');
+    announce(profileError, 'app:profileError');
     var noticeBanner = profileNotice
-      ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: profileNotice })
+      ? h('p', { class: 'standalone-nutrition-status', text: profileNotice })
       : null;
 
     var errBanner = profileError
-      ? h('p', { class: 'standalone-profile-error', role: 'alert', text: profileError })
+      ? h('p', { class: 'standalone-profile-error', text: profileError })
       : null;
 
     var opts = objectiveOptionsFor(d);
@@ -6735,7 +6757,7 @@
           },
         }, h('strong', { class: 'objective-card-title', text: opt.label }));
       })),
-      profileErrors.analysisType ? h('p', { class: 'field-error', role: 'alert', text: profileErrors.analysisType }) : null);
+      fieldError('profile-analysisType', profileErrors.analysisType));
 
     var bodySection = h('div', { class: 'profile-section' },
       h('h2', { class: 'section-title m-0', text: 'Dados e medidas' }),
@@ -6858,9 +6880,11 @@
     var built = buildProfilePayload(profileDraft, isOnboarding);
     if (!built.ok) {
       if (isOnboarding) {
+        forgetAnnouncement('app:field:*');
         onboardingErrors = built.errors;
         onboardingError = '';
       } else {
+        forgetAnnouncement('app:field:*');
         profileErrors = built.errors;
         profileError = '';
       }
@@ -6881,8 +6905,8 @@
 
     if (navigator.onLine === false) {
       var offMsg = 'Sem conexão para salvar o perfil. Seu rascunho foi guardado neste dispositivo; tente novamente quando a internet voltar.';
-      if (isOnboarding) { onboardingError = offMsg; renderOnboarding(); }
-      else { profileError = offMsg; renderProfile(); }
+      if (isOnboarding) { forgetAnnouncement('app:onboardingError'); onboardingError = offMsg; renderOnboarding(); }
+      else { forgetAnnouncement('app:profileError'); profileError = offMsg; renderProfile(); }
       haptic('error');
       say('alert', offMsg);
       return;
@@ -6907,8 +6931,8 @@
       setProfileSubmitting(false);
       if (!res || res.ok !== true) {
         var uncMsg = 'Não foi possível confirmar o salvamento do perfil. Tente novamente sem alterar os dados.';
-        if (isOnboarding) { onboardingError = uncMsg; renderOnboarding(); }
-        else { profileError = uncMsg; renderProfile(); }
+        if (isOnboarding) { forgetAnnouncement('app:onboardingError'); onboardingError = uncMsg; renderOnboarding(); }
+        else { forgetAnnouncement('app:profileError'); profileError = uncMsg; renderProfile(); }
         haptic('error');
         say('alert', uncMsg);
         return;
@@ -6934,6 +6958,7 @@
       } else {
         profileError = '';
         profileErrors = {};
+        forgetAnnouncement('app:profileNotice');
         profileNotice = 'Perfil salvo na planilha.';
         renderProfile();
         say('happy', 'Perfil atualizado na planilha!');
@@ -6979,8 +7004,8 @@
       } else {
         msg = 'Não foi possível salvar o perfil agora. Seu rascunho está guardado — tente novamente.';
       }
-      if (isOnboarding) { onboardingError = msg; renderOnboarding(); }
-      else { profileError = msg; renderProfile(); }
+      if (isOnboarding) { forgetAnnouncement('app:onboardingError'); onboardingError = msg; renderOnboarding(); }
+      else { forgetAnnouncement('app:profileError'); profileError = msg; renderProfile(); }
       haptic('error');
       say('alert', msg);
     });
@@ -7747,6 +7772,9 @@
 
   var announcerKeys = Object.create(null);
   var announcerTimer = null;
+  var announcerPending = ''; // text waiting for the repeat timer
+  var announcerBatch = null; // messages spoken in the current tick
+  var announcerScreen = '';
 
   /** The fixed live region of index.html (created empty if an older page lacks it). */
   function announcerEl() {
@@ -7759,15 +7787,105 @@
   }
 
   /**
+   * Empties the region and forgets every slot: on a screen change and when the session locks, so
+   * nothing (an invite code, a member's name) stays in the page for the next screen or account.
+   */
+  function resetAnnouncer() {
+    announcerKeys = Object.create(null);
+    if (announcerTimer) { clearTimeout(announcerTimer); announcerTimer = null; }
+    announcerPending = '';
+    announcerBatch = null;
+    announcerScreen = S.screen;
+    var el = document.getElementById('sr-announcer');
+    if (el) el.textContent = '';
+  }
+
+  /**
+   * Forgets one slot, so its next text is spoken even when it is the same as before. Called when
+   * a submit or an action starts: a second identical failure (or a second "Link copiado.") must
+   * be read again, and local validations set the same error without a render in between.
+   */
+  function forgetAnnouncement(key) {
+    if (!key) return;
+    var k = String(key);
+    if (k.charAt(k.length - 1) !== '*') { delete announcerKeys[k]; return; }
+    var prefix = k.slice(0, -1); // 'app:field:*' forgets every field slot
+    Object.keys(announcerKeys).forEach(function (slot) {
+      if (slot.indexOf(prefix) === 0) delete announcerKeys[slot];
+    });
+  }
+
+  /** A field error under its input: no live role (the form is redrawn), spoken once instead. */
+  function voiceErrorEl(text) {
+    announce(text, 'app:voiceError');
+    return h('p', { class: 'voice-error', text: text });
+  }
+
+  function fieldError(slot, text, id) {
+    announce(text, 'app:field:' + slot);
+    return text ? h('p', { id: id || undefined, class: 'field-error', text: text }) : null;
+  }
+
+  function joinAnnouncements(list) {
+    return list.map(function (m, i) {
+      return i < list.length - 1 && !/[.!?…:]$/.test(m) ? m + '.' : m;
+    }).join(' ');
+  }
+
+  /** Writes the messages of this tick together; the same text as the region is cleared first. */
+  function speakAnnouncement(msg, repeat) {
+    var el = announcerEl();
+    if (!el) return;
+    if (!announcerBatch) {
+      // One batch per tick (one render): its messages are read together. `before` is what the
+      // region held (or was about to hold) when the tick began, so a batch that rebuilds the same
+      // text is a repeat even when its first message alone differed.
+      var batch = {
+        msgs: announcerPending ? [announcerPending] : [],
+        before: announcerPending || el.textContent,
+        folding: !!announcerTimer,
+        repeat: false,
+      };
+      announcerBatch = batch;
+      Promise.resolve().then(function () { if (announcerBatch === batch) announcerBatch = null; });
+    }
+    var b = announcerBatch;
+    b.repeat = b.repeat || repeat;
+    if (b.msgs.indexOf(msg) < 0) b.msgs.push(msg);
+    var text = joinAnnouncements(b.msgs);
+    if (announcerTimer) { clearTimeout(announcerTimer); announcerTimer = null; announcerPending = ''; }
+    // A repeat in flight (region cleared, write pending) takes this message along instead of
+    // losing it or writing early over the clear; the same text again on purpose is cleared now
+    // and written on the next tick so it is read again.
+    if (b.folding || (b.repeat && text === b.before)) {
+      el.textContent = '';
+      scheduleAnnouncement(el, text);
+      return;
+    }
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function scheduleAnnouncement(el, text) {
+    announcerPending = text;
+    announcerTimer = setTimeout(function () {
+      announcerTimer = null;
+      announcerPending = '';
+      el.textContent = text;
+    }, 60);
+  }
+
+  /**
    * Speaks `text` through the one live region. The screens redraw their messages on every render,
    * so the visible paragraphs carry no role and call this instead.
    * - Without `key`: written only when it differs from what the region holds.
    * - With `key` (one per message slot, e.g. 'p6:createError'): called on every render with the
-   *   slot's current text (or ''); only a change of that slot is spoken, and a slot that comes back
-   *   with the same text as the region (a second identical failure) is cleared and written again on
-   *   the next tick, so it is read again.
+   *   slot's current text (or ''); only a change of that slot is spoken. A slot that went back to
+   *   '' or was forgotten (forgetAnnouncement, at the start of a submit) speaks its text again even
+   *   when it is the same as the region's: cleared, then written on the next tick.
+   * - Several messages in the same tick are read together.
    */
   function announce(text, key) {
+    if (announcerScreen !== S.screen) resetAnnouncer();
     var msg = text ? String(text) : '';
     if (key) {
       var slot = String(key);
@@ -7775,13 +7893,7 @@
       announcerKeys[slot] = msg;
     }
     if (!msg) return;
-    var el = announcerEl();
-    if (!el) return;
-    if (announcerTimer) { clearTimeout(announcerTimer); announcerTimer = null; }
-    if (el.textContent !== msg) { el.textContent = msg; return; }
-    if (!key) return;
-    el.textContent = '';
-    announcerTimer = setTimeout(function () { announcerTimer = null; el.textContent = msg; }, 60);
+    speakAnnouncement(msg, !!key);
   }
 
   function standAuthFailure(error) { return error && (error.status === 401 || error.status === 403); }
@@ -7894,6 +8006,7 @@
     if (S.sheetOpen) closeSheet();
     if (screenName !== 'progress') leaveProgressPhotos();
     S.screen = screenName;
+    resetAnnouncer();
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
     detachSessionPickerKey();
@@ -8069,6 +8182,7 @@
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
       announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8095,6 +8209,7 @@
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
       announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       onBusyChange: notifyUpdateGuard,
@@ -8116,6 +8231,7 @@
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
       announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8163,6 +8279,7 @@
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
       announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8190,6 +8307,7 @@
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
       announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8704,6 +8822,7 @@
   }
 
   function lockStandalone(message, writeLock) {
+    resetAnnouncer();
     cleanupAuthV4();
     consumeInviteFromUrl();
     consumePlanShareFromUrl();
@@ -9765,12 +9884,14 @@
     var owner = account;
     if (!C.isSubmissionId(id) || !lastSaved.removed || isQueuedLocally(id)) {
       lastSaved.status = 'unavailable';
+      forgetAnnouncement('app:undoError');
       lastSaved.error = 'Este treino ainda não foi sincronizado e não pode ser desfeito no servidor.';
       renderStandaloneSavedResult();
       return;
     }
     if (navigator.onLine === false) {
       lastSaved.status = 'saved';
+      forgetAnnouncement('app:undoError');
       lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
       renderStandaloneSavedResult();
       return;
@@ -9791,6 +9912,7 @@
         return;
       }
       lastSaved.status = 'saved';
+      forgetAnnouncement('app:undoError');
       lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
       setStandaloneBusy(false);
       renderStandaloneSavedResult();
@@ -9810,10 +9932,13 @@
       if (err && (err.status === 404 || err.status === 409)) {
         lastSaved.status = 'unavailable';
         if (err.code === 'not_latest') {
+          forgetAnnouncement('app:undoError');
           lastSaved.error = 'Não é possível desfazer: já existe um registro mais recente na planilha.';
         } else if (err.status === 404 || err.code === 'unavailable') {
+          forgetAnnouncement('app:undoError');
           lastSaved.error = 'Este treino não está mais disponível para desfazer.';
         } else {
+          forgetAnnouncement('app:undoError');
           lastSaved.error = 'Não foi possível desfazer este treino na planilha.';
         }
         renderStandaloneSavedResult();
@@ -9821,12 +9946,16 @@
       }
       lastSaved.status = 'saved';
       if (err && err.status === 503) {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
       } else if (err && err.status >= 500) {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Erro no servidor ao desfazer o treino. Tente novamente em instantes.';
       } else if (navigator.onLine === false) {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
       } else {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Não foi possível confirmar o desfazimento. Confira a planilha ou tente novamente.';
       }
       renderStandaloneSavedResult();
@@ -9854,8 +9983,10 @@
     var confirmBtn = null;
     var undoBtn = null;
     var controls = h('div', { class: 'standalone-actions' });
+    // Redrawn with every status change of the saved card: spoken once through the live region.
+    announce(lastSaved.error, 'app:undoError');
     if (lastSaved.error) {
-      controls.appendChild(h('p', { class: 'standalone-undo-error', role: 'alert', text: lastSaved.error }));
+      controls.appendChild(h('p', { class: 'standalone-undo-error', text: lastSaved.error }));
     }
     if (isConfirming || isUndoing) {
       confirmBtn = h('button', {

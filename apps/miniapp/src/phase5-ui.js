@@ -57,6 +57,10 @@
     function announce(key, text) {
       if (typeof ctx.announce === 'function') ctx.announce(text, 'p5:' + key);
     }
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('p5:' + key);
+    }
     function messageEl(key, className, text) {
       announce(key, text);
       return text ? h('p', { class: className, text: text }) : null;
@@ -347,6 +351,7 @@
       planState.newExError = '';
       markPlanDirty();
       planState.submitId = C.newSubmissionId();
+      forget('templateNotice');
       planState.templateNotice = 'Ficha pronta carregada — revise ou toque em Salvar ficha.';
       if (S.screen === 'plan_editor') renderPlanEditor();
       return true;
@@ -484,11 +489,13 @@
       var name = String(planState.newExName || '').trim();
       var group = String(planState.newExGroup || '').trim();
       if (!name) {
+        forget('newExError');
         planState.newExError = 'Informe o nome do exercício.';
         renderPlanEditor();
         return;
       }
       if (!group) {
+        forget('newExError');
         planState.newExError = 'Escolha o grupo muscular.';
         renderPlanEditor();
         return;
@@ -500,6 +507,7 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         planState.newExBusy = false;
         if (!res.ok) {
+          forget('newExError');
           planState.newExError = formatApiError(res.err, 'Não foi possível criar o exercício.');
           if (S.screen === 'plan_editor') renderPlanEditor();
           return;
@@ -601,6 +609,7 @@
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             planState.submitId = '';
           }
+          forget('planSaveError');
           planState.saveError = formatApiError(res.err, 'Não foi possível salvar a ficha. Tente novamente.');
           if (S.screen === 'plan_editor') renderPlanEditor();
           return;
@@ -970,9 +979,7 @@
         }));
 
       var templatesPanel = (p6 && p6.isTemplatesOpen()) ? p6.renderTemplatesPanel() : null;
-      var templateNotice = planState.templateNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: planState.templateNotice })
-        : null;
+      var templateNotice = messageEl('templateNotice', 'p6-notice', planState.templateNotice);
 
       els.view.replaceChildren.apply(els.view, [header, templatesPanel, templateNotice, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
     }
@@ -1033,18 +1040,21 @@
       var weightRes = parseCheckinMetric(progressState.checkinWeight, CHECKIN_WEIGHT_MIN, CHECKIN_WEIGHT_MAX, 'Peso inválido', 'kg');
       var waistRes = parseCheckinMetric(progressState.checkinWaist, CHECKIN_WAIST_MIN, CHECKIN_WAIST_MAX, 'Cintura inválida', 'cm');
       if (weightRes.error) {
+        forget('checkinError');
         progressState.checkinError = weightRes.error;
         progressState.checkinNotice = '';
         renderProgress();
         return;
       }
       if (waistRes.error) {
+        forget('checkinError');
         progressState.checkinError = waistRes.error;
         progressState.checkinNotice = '';
         renderProgress();
         return;
       }
       if (weightRes.empty && waistRes.empty) {
+        forget('checkinError');
         progressState.checkinError = 'Informe ao menos o peso ou a cintura.';
         progressState.checkinNotice = '';
         renderProgress();
@@ -1069,6 +1079,7 @@
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             progressState.checkinSubmitId = '';
           }
+          forget('checkinError');
           progressState.checkinError = formatApiError(res.err, 'Não foi possível registrar o check-in.');
           if (S.screen === 'progress') renderProgress();
           return;
@@ -1076,6 +1087,7 @@
         progressState.checkinSubmitId = '';
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
+        forget('checkinNotice');
         progressState.checkinNotice = 'Check-in registrado!';
         if (root.ShapeProgressPhotos) root.ShapeProgressPhotos.invalidate();
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
@@ -1200,6 +1212,8 @@
       return photos.card({
         env: root,
         h: h,
+        announce: ctx.announce,
+        forgetAnnouncement: ctx.forgetAnnouncement,
         getAccount: ctx.getAccount,
         getSessionGen: currentGen,
         getToday: function () {
@@ -1717,6 +1731,7 @@
         foodsState.catalogReloadBusy = false;
         if (reloadRes.ok) {
           foodsState.catalogReloadWarning = '';
+          forget('foodNotice');
           foodsState.foodNotice = 'Catálogo de alimentos atualizado!';
         } else {
           foodsState.catalogReloadWarning = 'Ainda não foi possível atualizar o catálogo de alimentos. Tente novamente.';
@@ -1742,6 +1757,7 @@
       var altUnitQty = parseNum(d.altUnitQty);
 
       if (!name || baseQty === null || kcal === null || protein === null || carbs === null || fat === null) {
+        forget('foodError');
         foodsState.foodError = 'Preencha nome, quantidade base e todos os macros (kcal, proteína, carbo e gordura).';
         renderCustomFoods();
         return;
@@ -1771,12 +1787,14 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.foodBusy = false;
         if (!res.ok) {
+          forget('foodError');
           foodsState.foodError = formatApiError(res.err, 'Não foi possível salvar o alimento.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
         foodsState.foodFormOpen = false;
         foodsState.foodDraft = freshFoodDraft();
+        forget('foodNotice');
         foodsState.foodNotice = 'Alimento salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1795,10 +1813,12 @@
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFoodId = null;
         if (!res.ok) {
+          forget('foodError');
           foodsState.foodError = formatApiError(res.err, 'Não foi possível remover o alimento.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
+        forget('foodNotice');
         foodsState.foodNotice = 'Alimento removido.';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1820,6 +1840,7 @@
         return obj;
       });
       if (!name || !items.length || items.some(function (it) { return !it.food || it.qty === null || it.qty <= 0; })) {
+        forget('favError');
         foodsState.favError = 'Informe o nome do combo e preencha alimento e quantidade (> 0) de cada ingrediente.';
         renderCustomFoods();
         return;
@@ -1834,12 +1855,14 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.favBusy = false;
         if (!res.ok) {
+          forget('favError');
           foodsState.favError = formatApiError(res.err, 'Não foi possível salvar o combo favorito.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
         foodsState.favFormOpen = false;
         foodsState.favDraft = freshFavDraft();
+        forget('favNotice');
         foodsState.favNotice = 'Combo favorito salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1858,10 +1881,12 @@
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFavId = null;
         if (!res.ok) {
+          forget('favError');
           foodsState.favError = formatApiError(res.err, 'Não foi possível remover o favorito.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
+        forget('favNotice');
         foodsState.favNotice = 'Favorito removido.';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();

@@ -63,6 +63,19 @@ UMask=0077
 WantedBy=multi-user.target
 ```
 
+### Árvores de código na VPS OVH (o que cada deploy atualiza)
+
+O exemplo acima é genérico. Na VPS OVH há **duas árvores Python separadas**:
+
+| Serviço | Código | Ambiente |
+|---|---|---|
+| `shape-pilot` (API + PWA, `127.0.0.1:18082`) | `/opt/shape-pilot/src/agent/` | venv do pilot |
+| `shape-bot` e `shape-voice` (bot do Telegram e voz) | `/opt/shape-bot/src/` | `/opt/shape-bot/.venv` (`agent.pth` aponta para `/opt/shape-bot/src`) |
+
+- O deploy do pilot (sincronizar `services/agent/src/agent/` → `/opt/shape-pilot/src/agent/`, backup `agent.pre-<sha>`, `systemctl restart shape-pilot`) **não** atualiza o bot nem a voz. Mudanças em módulos compartilhados (`miniapp.py`, `voice_parser.py`, `auth.py`…) só chegam a eles num deploy à parte para `/opt/shape-bot/src/`.
+- O frontend é servido de `/srv/shape/current` → `/srv/shape/releases/<release>` (gerado por `scripts/stage-shape.mjs`).
+- Deploys feitos a partir de um checkout Windows (`core.autocrlf=true`) levam arquivos com CRLF; o Python e o systemd toleram, mas compare SHAs normalizando fim de linha, e lembre que o hash do release do frontend muda conforme a máquina que gerou o pacote.
+
 ### Código de acesso (`SHAPE_PILOT_ACCESS_CODE`)
 
 Gere um segredo com 32 a 256 caracteres (por exemplo, 48 caracteres URL-safe) e salve em `/etc/shape/pilot.env` com permissão `0600`:

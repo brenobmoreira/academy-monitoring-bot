@@ -36,9 +36,18 @@ jobs:
               - 'clients/**'
               - 'tools/**'
               - 'package.json'
+              - 'scripts/*.mjs'
+              - '.github/workflows/pages.yml'
               - '.github/workflows/ci.yml'
             agent:
               - 'services/agent/**'
+              - 'scripts/*.py'
+              - 'scripts/*.sh'
+              # tests/test_pages_workflow.py checks the Pages bundle against index.html
+              - '.github/workflows/pages.yml'
+              - 'apps/miniapp/index.html'
+              - 'apps/miniapp/src/**'
+              - 'docs/setup/README.md'
               - 'e2e/**'
               - 'apps/sheet4/src/**'
               - 'apps/sheet4/test/harness.js'
@@ -104,6 +113,8 @@ jobs:
       - run: uv run ruff format --check . ../../e2e
       - run: uv run ty check . ../../e2e
       - run: uv run pytest
+      # scripts/ is outside testpaths: the admin CLI and the sheet importer have their own tests.
+      - run: uv run pytest -c pyproject.toml ../../scripts/test_shape_admin_and_import.py
       # Scripted provider only: no LLM key, no network.
       - run: uv run python ../../e2e/run.py
       - run: uv run python ../../e2e/run.py --server uvicorn

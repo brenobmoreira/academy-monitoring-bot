@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import litellm
 
 from agent.budget import Budget
+from agent.json_text import has_lone_surrogate
 from agent.logs import describe
 
 if TYPE_CHECKING:
@@ -585,7 +586,7 @@ def parse_json_object(content: Any) -> dict[str, Any]:
         data = json.loads(text)
     except (ValueError, RecursionError):
         raise VoiceParseError("parse_failed") from None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or has_lone_surrogate(data):
         raise VoiceParseError("parse_failed")
     return data
 

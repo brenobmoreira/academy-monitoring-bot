@@ -35,6 +35,7 @@ from starlette.routing import Route
 
 from agent import progress_photos, progression
 from agent.budget import MemoryBudget
+from agent.json_text import has_lone_surrogate
 from agent.league_feed import EVENT_KEY_RE
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
@@ -654,7 +655,16 @@ class RequestError(Exception):
 
 
 def _json(data: dict, status: int = 200) -> JSONResponse:
-    return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+    try:
+        return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+    except UnicodeEncodeError:
+        # Text that is not valid Unicode (a lone surrogate) reached a response: answer a generic
+        # client error and never echo the offending text.
+        return JSONResponse(
+            {"status": "rejected", "code": "invalid_text"},
+            status_code=422,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def _reject(http_status: int, code: str) -> JSONResponse:
@@ -679,7 +689,9 @@ async def _body(request: Request, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> dict
         data = json.loads(body.decode("utf-8"))
     except (ValueError, RecursionError, ClientDisconnect):
         raise RequestError(400, "json") from None
-    if not isinstance(data, dict):
+    # A lone surrogate ("\\ud800") parses but is not text: refused like malformed JSON, before
+    # any handler can echo it, store it or fail to encode it.
+    if not isinstance(data, dict) or has_lone_surrogate(data):
         raise RequestError(400, "json")
     return data
 
@@ -4225,6 +4237,11 @@ async def request_error(_request: Request, exc: Exception) -> JSONResponse:
 async def server_error(request: Request, call_next: RequestResponseEndpoint) -> Response:
     try:
         response = await call_next(request)
+    except UnicodeEncodeError:
+        # Only text that is not valid Unicode raises this (response encoding, SQLite binds): a
+        # client error, never an outage, and the offending text is not logged or echoed.
+        log.warning("Shape pilot request refused: text is not valid Unicode")
+        response = _reject(422, "invalid_text")
     except Exception as exc:
         log.warning("Shape pilot request failed: %s", describe(exc))
         response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)

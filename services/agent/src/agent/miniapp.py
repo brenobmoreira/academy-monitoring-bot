@@ -51,6 +51,7 @@ from pydantic import (
 from agent import buttons
 from agent.bot import WRITE_UNCERTAIN
 from agent.commands import Reply
+from agent.json_text import has_lone_surrogate
 from agent.logs import describe
 from agent.sheet_client import request_id_scope, write_outcome
 from agent.summary import confirmation
@@ -435,6 +436,8 @@ def parse_payload(raw: str, today: date) -> tuple[Payload | None, list[str]]:
     try:
         data = json.loads(raw)
     except ValueError:
+        return None, ["os dados do formulário não são um JSON válido"]
+    if has_lone_surrogate(data):
         return None, ["os dados do formulário não são um JSON válido"]
     if not isinstance(data, dict):
         return None, ["os dados do formulário devem ser um objeto"]

@@ -34,6 +34,8 @@ from datetime import datetime
 from typing import Literal, Protocol
 from urllib.parse import unquote
 
+from agent.json_text import has_lone_surrogate
+
 AuthCode = Literal["unauthenticated", "auth_expired", "credential_used", "forbidden"]
 
 VOICE = "voice"
@@ -147,8 +149,8 @@ def _no_constants(_name: str) -> object:
 
 def strict_json_object(raw: bytes | str) -> dict[str, object]:
     """A JSON object from UTF-8 bytes (or text), refusing duplicate keys at any depth, NaN and
-    Infinity, and anything that is not an object. Raises ValueError, whose message never quotes
-    the input."""
+    Infinity, lone UTF-16 surrogates ("\\ud800") in any key or string, and anything that is not
+    an object. Raises ValueError, whose message never quotes the input."""
     value: object = None
     try:
         text = raw.decode("utf-8", errors="strict") if isinstance(raw, bytes) else raw
@@ -157,7 +159,7 @@ def strict_json_object(raw: bytes | str) -> dict[str, object]:
         value = None
     # Raised here, outside the handler: the JSON error keeps the whole document in `doc`, and must
     # not travel as the `__context__` of what callers see.
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or has_lone_surrogate(value):
         raise ValueError("not a JSON object")
     return value
 

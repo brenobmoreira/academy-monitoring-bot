@@ -43,6 +43,11 @@ jobs:
               - 'services/agent/**'
               - 'scripts/*.py'
               - 'scripts/*.sh'
+              # tests/test_pages_workflow.py checks the Pages bundle against index.html
+              - '.github/workflows/pages.yml'
+              - 'apps/miniapp/index.html'
+              - 'apps/miniapp/src/**'
+              - 'docs/setup/README.md'
               - 'e2e/**'
               - 'apps/sheet4/src/**'
               - 'apps/sheet4/test/harness.js'

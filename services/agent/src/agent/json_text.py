@@ -30,3 +30,10 @@ def has_lone_surrogate(value: object) -> bool:
         elif isinstance(item, list | tuple):
             stack.extend(item)
     return False
+
+
+def is_lone_surrogate_error(exc: UnicodeEncodeError) -> bool:
+    """True when *exc* is UTF-8 refusing a surrogate code point: the only encoding failure that
+    untrusted text can cause (response JSON, SQLite binds). Anything else is a server bug."""
+    codec = exc.encoding.lower().replace("-", "").replace("_", "")
+    return codec == "utf8" and "surrogate" in exc.reason

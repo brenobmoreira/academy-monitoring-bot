@@ -35,7 +35,7 @@ from starlette.routing import Route
 
 from agent import progress_photos, progression
 from agent.budget import MemoryBudget
-from agent.json_text import has_lone_surrogate
+from agent.json_text import has_lone_surrogate, is_lone_surrogate_error
 from agent.league_feed import EVENT_KEY_RE
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
@@ -657,7 +657,9 @@ class RequestError(Exception):
 def _json(data: dict, status: int = 200) -> JSONResponse:
     try:
         return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
-    except UnicodeEncodeError:
+    except UnicodeEncodeError as exc:
+        if not is_lone_surrogate_error(exc):
+            raise
         # Text that is not valid Unicode (a lone surrogate) reached a response: answer a generic
         # client error and never echo the offending text.
         return JSONResponse(
@@ -4237,14 +4239,21 @@ async def request_error(_request: Request, exc: Exception) -> JSONResponse:
 async def server_error(request: Request, call_next: RequestResponseEndpoint) -> Response:
     try:
         response = await call_next(request)
-    except UnicodeEncodeError:
-        # Only text that is not valid Unicode raises this (response encoding, SQLite binds): a
-        # client error, never an outage, and the offending text is not logged or echoed.
-        log.warning("Shape pilot request refused: text is not valid Unicode")
-        response = _reject(422, "invalid_text")
     except Exception as exc:
-        log.warning("Shape pilot request failed: %s", describe(exc))
-        response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
+        if isinstance(exc, UnicodeEncodeError) and is_lone_surrogate_error(exc):
+            # Untrusted text that is not valid Unicode (response encoding, SQLite binds): a client
+            # error, never an outage. Neither the offending text nor str(exc) is logged or echoed.
+            log.warning("Shape pilot request refused: text is not valid Unicode (%s)", request.url.path)
+            response = _reject(422, "invalid_text")
+        elif isinstance(exc, UnicodeEncodeError):
+            # Any other codec failure is a server bug: keep it an outage, log only the codec.
+            log.warning(
+                "Shape pilot request failed: UnicodeEncodeError (%s, %s)", exc.encoding, request.url.path
+            )
+            response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
+        else:
+            log.warning("Shape pilot request failed: %s", describe(exc))
+            response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)

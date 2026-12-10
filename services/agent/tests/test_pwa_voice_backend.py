@@ -629,9 +629,10 @@ def test_parse_refuses_a_lone_surrogate_as_bad_request(
             "/api/voice/parse", content=raw, headers={"Origin": ORIGIN, "Content-Type": "application/json"}
         )
         assert resp.status_code == 400 and _code(resp) == "bad_request", raw
+    assert completion.calls == []  # refused before the model is ever called
     resp = _parse(client, {"text": "Pão de queijo 💪 豆腐", "view": "food"})
-    assert resp.status_code < 500
-    assert len(completion.calls) == (1 if resp.status_code == 200 else 0)
+    assert resp.status_code == 200, resp.text
+    assert len(completion.calls) == 1  # valid non-ASCII text does reach the model
 
 
 def test_parse_auth_origin_pat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_client: Any) -> None:

@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 
 from agent import workout_asgi
 from agent.auth import strict_json_object
-from agent.json_text import has_lone_surrogate
+from agent.json_text import has_lone_surrogate, is_lone_surrogate_error
 from agent.miniapp import parse_payload
 from agent.storage.sqlite_store import SqliteShapeStore
 from agent.voice_parser import VoiceParseError, parse_json_object
@@ -271,6 +271,52 @@ def test_the_json_helper_never_turns_an_encoding_error_into_a_5xx() -> None:
     res = workout_asgi._json({"errors": [{"path": f"x{LONE}"}]}, 422)
     assert res.status_code == 422
     assert json.loads(bytes(res.body)) == {"status": "rejected", "code": "invalid_text"}
+
+
+def test_the_json_helper_lets_other_encoding_errors_surface(monkeypatch) -> None:
+    def explode(*_a: Any, **_k: Any) -> Any:
+        raise UnicodeEncodeError("latin-1", "ção", 0, 1, "ordinal not in range")
+
+    monkeypatch.setattr(workout_asgi, "JSONResponse", explode)
+    with pytest.raises(UnicodeEncodeError):
+        workout_asgi._json({"ok": True})
+
+
+def test_is_lone_surrogate_error() -> None:
+    with pytest.raises(UnicodeEncodeError) as caught:
+        LONE.encode("utf-8")
+    assert is_lone_surrogate_error(caught.value)
+    with pytest.raises(UnicodeEncodeError) as caught:
+        "ção".encode("ascii")
+    assert not is_lone_surrogate_error(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (UnicodeEncodeError("utf-8", f"a{LONE}", 1, 2, "surrogates not allowed"), 422, "invalid_text"),
+        (
+            UnicodeEncodeError("latin-1", "secret-ção", 7, 8, "ordinal not in range"),
+            503,
+            "service_unavailable",
+        ),
+    ],
+)
+def test_the_middleware_maps_only_surrogate_errors_to_422(
+    env, monkeypatch, caplog, error, status, code
+) -> None:
+    def explode(*_a: Any, **_k: Any) -> Any:
+        raise error
+
+    with _client() as client:
+        headers = _sign_in(client, env)
+        monkeypatch.setattr(workout_asgi.SqliteShapeStore, "list_custom_foods_and_favorites", explode)
+        with caplog.at_level("WARNING"):
+            res = client.get("/api/foods/custom", headers=headers)
+    assert res.status_code == status
+    assert res.json()["code"] == code
+    assert res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert "secret" not in caplog.text and LONE not in caplog.text
 
 
 def test_has_lone_surrogate() -> None:

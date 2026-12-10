@@ -587,6 +587,7 @@
       if (planState.saving || planState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      forget('planReload'); // the same failure again must be read again
       var gen = currentGen();
       runCatalogReloadAfterPlanSave(owner, gen);
     }
@@ -1717,6 +1718,7 @@
       if (foodsState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      forget('nutritionReload'); // the same failure again must be read again
       var gen = currentGen();
       foodsState.catalogReloadBusy = true;
       renderCustomFoods();

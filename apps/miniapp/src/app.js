@@ -5165,6 +5165,7 @@
           class: btn.id === 'plan_b' ? 'btn-soft' : 'btn-primary',
           text: label,
           onclick: function () {
+            if (btn.id !== 'plan_b') forgetAnnouncement('app:voiceError'); // a repeat failure is read again
             if (btn.id === 'retry') voiceCtrl.retry();
             else if (btn.id === 'retry_permission') voiceCtrl.retryPermission();
             else if (btn.id === 'rerecord') voiceCtrl.rerecord();

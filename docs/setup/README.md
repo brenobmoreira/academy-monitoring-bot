@@ -156,7 +156,7 @@ the chat.
 
 ## Mini App (GitHub Pages)
 
-O bundle estático de produção da Mini App (`apps/miniapp/`) é publicado via GitHub Pages usando o workflow [`.github/workflows/pages.yml`](../../.github/workflows/pages.yml):
+O bundle estático de produção da Mini App (`apps/miniapp/`) pode ser publicado via GitHub Pages usando o workflow [`.github/workflows/pages.yml`](../../.github/workflows/pages.yml):
 
 1. No GitHub do repositório → **Settings → Pages → Build and deployment → Source**, selecione **GitHub Actions**.
 2. Rode o workflow **Deploy Mini App (Pages)** manualmente em **Actions → Deploy Mini App (Pages) → Run workflow** (a partir da branch `main`). Ele só roda manualmente: o Pages não está ativado neste repositório e a PWA é servida pela VPS OVH (`/shape/`). A lista de scripts copiados é conferida contra o `index.html` por `apps/miniapp/test/pages_bundle.test.js`.

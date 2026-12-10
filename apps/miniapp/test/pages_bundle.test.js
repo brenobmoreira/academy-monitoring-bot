@@ -12,11 +12,12 @@ const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 const pages = fs.readFileSync(path.join(ROOT, '..', '..', '.github', 'workflows', 'pages.yml'), 'utf8').replace(/\r\n/g, '\n');
 
 test('the Pages bundle copies every src/ script that index.html loads', () => {
-  const scripts = [...html.matchAll(/<script src="(src\/[^"]+\.js)"><\/script>/g)].map((m) => m[1]);
+  const scripts = [...html.matchAll(/<script\b[^>]*\bsrc="(src\/[^"?]+\.js)[^"]*"/g)].map((m) => m[1]);
   assert.ok(scripts.length > 10);
-  for (const src of scripts) {
-    assert.match(pages, new RegExp(`apps/miniapp/${src.replace(/[.]/g, '\\.')}\\b`), `${src} missing from pages.yml`);
-  }
+  const copied = /\n\s*cp \\\n([\s\S]*?)_site\/src\//.exec(pages); // the multi-line `cp ... _site/src/` step
+  assert.ok(copied, 'the src/ copy step is still there');
+  const list = copied[1].split(/\s+/).filter((f) => f && f !== '\\');
+  for (const src of scripts) assert.ok(list.includes(`apps/miniapp/${src}`), `${src} missing from pages.yml`);
 });
 
 test('the Pages workflow only runs by hand while Pages is not enabled', () => {

@@ -60,13 +60,19 @@ class ClientConfigTest(unittest.TestCase):
         self.assertEqual(codex["args"][-1], "codex-shape")
         self.assertEqual(project["args"][-1], "t3-shape")
 
-    def test_openbot_preview_is_disabled_and_denies_sources(self):
+    def test_openbot_preview_is_disabled_and_reads_only_the_shape_fixture(self):
         config = json.loads(emit("openbot-pc", self.database("openbot-pc")))
         self.assertEqual(config["transport"], "stdio")
         self.assertFalse(config["enabled"])
-        self.assertEqual(config["args"][-1], "restrito")
-        data = payload(probe([config["command"], *config["args"]])[4])
-        self.assertEqual(data["status"], "sem_permissao")
+        self.assertEqual(config["args"][-1], "openbot-shape")
+        command = [config["command"], *config["args"]]
+        responses = probe(command, "fixture")
+        data = payload(responses[4])
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual([item["fonte"] for item in data["resultados"]], ["shape-fixture"])
+        other = payload(responses[5])
+        self.assertEqual(other["status"], "sem_permissao")
+        self.assertEqual(other["resultados"], [])
 
     def test_rejects_implicit_projects_and_missing_database(self):
         database = self.database("antigravity")

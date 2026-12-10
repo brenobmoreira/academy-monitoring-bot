@@ -4,6 +4,7 @@
     "claude-shape": ["shape-fixture"],
     "codex-shape": ["shape-fixture"],
     "t3-shape": ["shape-fixture"],
+    "openbot-shape": ["shape-fixture"],
     "restrito": [],
     "controle-outro": ["outro-fixture"]
   },

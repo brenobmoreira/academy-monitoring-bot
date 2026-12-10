@@ -16,7 +16,7 @@ IDENTITIES = {
     "claude": "claude-shape",
     "codex": "codex-shape",
     "t3": "t3-shape",
-    "openbot-pc": "restrito",
+    "openbot-pc": "openbot-shape",
 }
 
 

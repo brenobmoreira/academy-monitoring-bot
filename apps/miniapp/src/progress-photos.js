@@ -25,6 +25,7 @@
   var TIMEOUT_MS = 45000;
 
   var ctx = null;
+  var LIST_ERROR = 'Não foi possível carregar suas fotos agora.';
   var epoch = 0; // bumps on every leave/reset: late responses are dropped
   var concealed = null; // null = take the stored preference on the next mount
   var memoryConsent = {};
@@ -60,6 +61,18 @@
   function env() { return (ctx && ctx.env) || root; }
   function doc() { return env().document; }
   function h() { return ctx.h.apply(null, arguments); }
+  /**
+   * Messages are plain paragraphs (every render recreates them); their text is spoken once through
+   * the app's fixed live region (ctx.announce, one slot per key; see src/app.js).
+   */
+  function announce(key, text) {
+    if (ctx && typeof ctx.announce === 'function') ctx.announce(text, 'pp:' + key);
+  }
+  /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+  function forget(key) {
+    if (ctx && typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('pp:' + key);
+  }
+
   function isOffline() { return !!(env().navigator && env().navigator.onLine === false); }
   /** Deleting a photo ends on the shared slide-to-confirm (src/slide-confirm.js). */
   function slideConfirm(opts) {
@@ -479,6 +492,7 @@
     }).catch(function (err) {
       if (!s.live()) return;
       state.preparing = false;
+      forget('error');
       state.error = (err && err.userMessage) || DECODE_MSG;
       render();
     });
@@ -503,6 +517,7 @@
     var draft = state.draft;
     if (!draft || state.sending || isOffline()) return;
     if (!fullDate(draft.date) || draft.date > todayIso() || draft.date < oldestDate()) {
+      forget('error');
       state.error = 'Escolha uma data entre ' + fullDate(oldestDate()) + ' e hoje.';
       render();
       return;
@@ -520,6 +535,7 @@
       if (!s.live()) return;
       state.sending = false;
       dropDraft();
+      forget('notice');
       state.notice = 'Foto enviada.';
       loadList();
     }, function (err) {
@@ -527,6 +543,7 @@
       state.sending = false;
       if (authFailed(err)) return;
       if (err && err.status === 409 && err.code !== 'quota') draft.id = randomId();
+      forget('error');
       state.error = uploadMessage(err);
       render();
     });
@@ -612,9 +629,13 @@
       }));
       if (quotaFull()) parts.push(h('p', { class: 'p5-muted', text: 'Limite de fotos atingido. Apague alguma para enviar outra.' }));
     }
-    if (offline) parts.push(h('p', { class: 'p5-muted pp-offline', role: 'status', text: 'Sem conexão. Fotos não ficam na fila offline: envie quando a internet voltar.' }));
-    if (state.error) parts.push(h('p', { class: 'p5-error', role: 'alert', text: state.error }));
-    if (state.notice) parts.push(h('p', { class: 'p5-muted', role: 'status', text: state.notice }));
+    var offlineText = offline ? 'Sem conexão. Fotos não ficam na fila offline: envie quando a internet voltar.' : '';
+    announce('offline', offlineText);
+    announce('error', state.error);
+    announce('notice', state.notice);
+    if (offlineText) parts.push(h('p', { class: 'p5-muted pp-offline', text: offlineText }));
+    if (state.error) parts.push(h('p', { class: 'p5-error', text: state.error }));
+    if (state.notice) parts.push(h('p', { class: 'p5-muted', text: state.notice }));
     return h('div', { class: 'pp-add-area' }, parts);
   }
 
@@ -639,12 +660,13 @@
   }
 
   function renderGallery() {
+    announce('listError', state.status === 'error' ? LIST_ERROR : '');
     if (state.status === 'loading' || state.status === 'idle') {
       return h('p', { class: 'p5-muted', role: 'status', text: 'Carregando fotos…' });
     }
     if (state.status === 'error') {
       return h('div', { class: 'pp-gallery' },
-        h('p', { class: 'p5-error', role: 'alert', text: 'Não foi possível carregar suas fotos agora.' }),
+        h('p', { class: 'p5-error', text: LIST_ERROR }),
         h('button', { type: 'button', class: 'pp-btn', text: 'Tentar novamente', onclick: loadList }));
     }
     if (!state.photos.length) {
@@ -740,6 +762,7 @@
       if (cached) revokeUrl(cached.url);
       delete state.blobs[photo.id];
       state.photos = state.photos.filter(function (p) { return p.id !== photo.id; });
+      forget('notice');
       state.notice = 'Foto apagada.';
       closeOwnSheet();
       loadList(); // refreshes the quota
@@ -766,6 +789,8 @@
       type: 'button', class: 'pp-btn pp-save', text: 'Salvar no aparelho', disabled: true,
       onclick: function () { if (entryReady) saveToDevice(photo, entryReady); },
     });
+    // role=alert kept: inserted empty with the photo sheet and filled in place (no redraw), which
+    // is exactly when an alert is announced.
     var problem = h('p', { class: 'p5-error', role: 'alert' });
     problem.hidden = true;
     var actions = h('div', { class: 'pp-actions' });

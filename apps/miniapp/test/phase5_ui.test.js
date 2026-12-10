@@ -1154,3 +1154,95 @@ test('Telegram picker never asks for the full catalog', async () => {
   await flush();
   assert.ok(tg.doc.getElementById('sheet').querySelectorAll('.result').length > 0);
 });
+
+test('creation limits and rate limits read in plain Portuguese: custom food, favorite and custom exercise', async () => {
+  let reply = { status: 409, code: 'limit_reached' };
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog' || url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/foods/custom' && method === 'GET') return jsonRes(200, { foods: [], favorites: [] });
+      if (url === '/api/plan' && method === 'GET') {
+        return jsonRes(200, {
+          plan: { id: 1, name: 'Ficha', sessions: [{ id: 10, name: 'Upper A', sortOrder: 0, exercises: [] }] },
+          exercisesCatalog: [], muscleGroups: ['Peito', 'Ombro'],
+        });
+      }
+      if (method === 'POST' && (url === '/api/foods/custom' || url === '/api/foods/favorites' || url === '/api/exercises')) {
+        return jsonRes(reply.status, { status: 'rejected', code: reply.code });
+      }
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  const LIMIT = /Você chegou ao limite de itens\. Apague alguns antes de criar novos\./;
+  const RATE = /Muitas tentativas seguidas\. Aguarde um pouco e tente de novo\./;
+
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  p.doc.getElementById('btn-custom-foods').click();
+  await flush();
+  const submitFood = async () => {
+    p.doc.getElementById('p5-food-name').input('Whey isolado');
+    p.doc.getElementById('p5-food-kcal').input('120');
+    p.doc.getElementById('p5-food-protein').input('25');
+    p.doc.getElementById('p5-food-carbs').input('2');
+    p.doc.getElementById('p5-food-fat').input('1');
+    p.doc.getElementById('p5-submit-food').click();
+    await flush();
+  };
+  p.doc.getElementById('p5-open-food-form').click();
+  await submitFood();
+  assert.match(p.view.textContent, LIMIT);
+  assert.equal(p.view.querySelector('.p5-error').getAttribute('role'), null, 'no live role on a redrawn paragraph');
+  assert.match(p.doc.getElementById('sr-announcer').textContent, LIMIT, 'spoken through the fixed live region');
+  reply = { status: 429, code: 'rate_limited' };
+  await submitFood();
+  assert.match(p.view.textContent, RATE);
+  reply = { status: 422, code: 'invalid_text' };
+  await submitFood();
+  assert.match(p.view.textContent, /Há caracteres inválidos no texto\. Revise e tente de novo\./);
+
+  reply = { status: 409, code: 'limit_reached' };
+  p.doc.getElementById('p5-open-fav-form').click();
+  p.doc.getElementById('p5-fav-name').input('Shake pós');
+  p.view.querySelector('.p5-fav-food').input('Banana prata');
+  p.doc.getElementById('p5-submit-fav').click();
+  await flush();
+  assert.match(p.view.textContent, LIMIT);
+  reply = { status: 429, code: 'rate_limited' };
+  p.doc.getElementById('p5-submit-fav').click();
+  await flush();
+  assert.match(p.view.textContent, RATE);
+
+  reply = { status: 409, code: 'limit_reached' };
+  p.doc.getElementById('tab-workout') && p.doc.getElementById('tab-workout').click();
+  await flush();
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  findBtn(p.view, '+ Adicionar exercício').click();
+  findBtn(p.view, '+ Novo exercício').click();
+  p.doc.getElementById('p5-new-ex-name').input('Elevação lateral cabo');
+  p.doc.getElementById('p5-new-ex-group').change('Ombro');
+  findBtn(p.view, 'Criar e adicionar').click();
+  await flush();
+  assert.match(p.view.textContent, LIMIT);
+  reply = { status: 429, code: 'rate_limited' };
+  findBtn(p.view, 'Criar e adicionar').click();
+  await flush();
+  assert.match(p.view.textContent, RATE);
+});
+
+test('screen messages carry no live role: redrawn alerts were re-announced, the app has one fixed live region', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8');
+  for (const file of ['phase5-ui.js', 'phase6-ui.js', 'plan-share.js', 'league-challenges.js', 'league-social.js']) {
+    assert.doesNotMatch(read(file), /role: 'alert'/, file);
+  }
+  // import.js keeps one alert: the "create exercise" error, inserted empty and filled in place.
+  assert.equal((read('import.js').match(/role: 'alert'/g) || []).length, 1);
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.match(html, /<div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"><\/div>/);
+});

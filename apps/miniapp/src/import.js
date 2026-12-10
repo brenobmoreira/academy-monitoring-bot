@@ -130,18 +130,9 @@
       };
     }
 
+    /** Session errors follow the app-wide rule (app.js handleSessionError): 401/403, 409 account. */
     function authFailed(err) {
-      if (err && err.status === 401) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function say(mood, text) {
@@ -177,6 +168,7 @@
         render();
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
+        forget('importsError');
         state.importsError = 'Não consegui listar as importações agora.';
         render();
       });
@@ -186,6 +178,7 @@
 
     function fail(message) {
       state.stage = 'start';
+      forget('error');
       state.error = message;
       render();
       say('alert', message);
@@ -311,6 +304,8 @@
     }
 
     function createPanel(item) {
+      // role=alert kept: inserted empty and filled in place by the button below (no redraw), which
+      // is exactly when an alert is announced.
       var error = h('p', { class: 'hint warn', role: 'alert' });
       var name = h('input', { class: 'text-input', type: 'text', maxlength: '80', 'aria-label': 'Nome do exercício', value: item.raw.slice(0, 80) });
       var select = function (label, blank, options) {
@@ -398,6 +393,7 @@
         if (!current() || authFailed(err)) return;
         var code = err && err.code;
         state.stage = code === 'import_not_found' ? 'start' : 'preview';
+        forget('error');
         state.error = COMMIT_ERRORS[code] || 'Não consegui importar agora. Tente de novo: nada é duplicado.';
         render();
         say('alert', state.error);
@@ -423,6 +419,7 @@
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
         state.undoing = '';
+        forget('importsError');
         state.importsError = 'Não consegui desfazer agora. Tente de novo.';
         render();
       });
@@ -505,12 +502,23 @@
         h('p', { class: 'import-summary', text: parts.join(' · ') }));
     }
 
+    /** Spoken once through the app's fixed live region (ctx.announce, one slot per key). */
+    function announce(key, text) {
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'import:' + key);
+    }
+
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('import:' + key);
+    }
+
     function recentPanel(off) {
       var items = state.imports || [];
+      announce('importsError', state.importsError);
       if (!items.length && !state.importsError) return null;
       return h('div', { class: 'import-recent' },
         h('h2', { class: 'import-title', text: 'Importações recentes' }),
-        state.importsError ? h('p', { class: 'hint warn', role: 'alert', text: state.importsError }) : null,
+        state.importsError ? h('p', { class: 'hint warn', text: state.importsError }) : null,
         h('ul', { class: 'import-list' }, items.map(function (item) {
           var busy = state.undoing === item.importId;
           var confirming = state.confirmUndo === item.importId;
@@ -535,6 +543,8 @@
       ctx.onBusyChange();
       if (S.screen !== 'import') return;
       var off = offline();
+      announce('offline', off ? OFFLINE_HINT : '');
+      announce('error', state.error);
       var body = state.stage === 'preview' || state.stage === 'committing' ? previewPanel(off)
         : state.stage === 'done' ? donePanel() : startPanel(off);
       els.view.replaceChildren(h('section', { class: 'standalone-panel import-screen', 'aria-label': ENTRY_TITLE },
@@ -544,8 +554,8 @@
             type: 'button', class: 'btn-soft profile-back-btn', disabled: state.stage === 'committing', text: 'Voltar',
             onclick: ctx.openProfile,
           })),
-        off ? h('p', { class: 'hint warn', role: 'status', text: OFFLINE_HINT }) : null,
-        state.error ? h('p', { class: 'errors', role: 'alert', text: state.error }) : null,
+        off ? h('p', { class: 'hint warn', text: OFFLINE_HINT }) : null,
+        state.error ? h('p', { class: 'errors', text: state.error }) : null,
         body,
         recentPanel(off)));
     }

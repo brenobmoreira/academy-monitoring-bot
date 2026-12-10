@@ -6,7 +6,7 @@
  */
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { boot, storageWith, SAMPLE } = require('./app_harness');
+const { boot, storageWith, SAMPLE, slide } = require('./app_harness');
 const P = require('../src/plan-share.js');
 
 const CODE = 'ABCDEFGHJKMN';
@@ -111,7 +111,7 @@ async function bootPlanShare({ planShare = true, hash = '', onLine = true, repli
     (windowListeners[value ? 'online' : 'offline'] || []).forEach((fn) => fn({}));
   };
   const planCalls = () => calls.filter((c) => c.url.startsWith('/api/plan'));
-  return { app, calls, doc, $, button, buttons, text, setOnline, replaceCalls, sessionStorage, planCalls, windowListeners };
+  return { app, calls, doc, $, button, buttons, text, setOnline, replaceCalls, sessionStorage, planCalls, windowListeners, navigator };
 }
 
 const importCalls = (calls) => calls.filter((c) => c.url === '/api/plan-shares/import');
@@ -320,8 +320,76 @@ test('share flow: draft preview, create once, link built from the page, copy and
 
   t.button('Revogar').click();
   await flush();
-  assert.ok(t.calls.some((c) => c.method === 'DELETE' && c.url === '/api/plan-shares/share-1'));
+  const revokeDeletes = () => t.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/plan-shares/share-1');
+  assert.equal(revokeDeletes().length, 0, 'one tap on Revogar only opens the slide-to-confirm');
+  const group = t.doc.querySelector('.plan-share-revoke-confirm');
+  assert.equal(group.getAttribute('role'), 'group');
+  assert.match(group.getAttribute('aria-label'), /Revogar o link de/);
+  const thumb = () => t.doc.querySelector('.plan-share-revoke-yes .slide-confirm-thumb');
+  thumb().click();
+  await flush();
+  assert.equal(revokeDeletes().length, 0, 'a tap on the thumb confirms nothing');
+  slide(thumb());
+  await flush();
+  assert.equal(revokeDeletes().length, 1);
   assert.match(t.text(), /Link cancelado/);
+});
+
+test('revoke: Voltar backs out, offline sends nothing, a failed request brings the slider back', async () => {
+  let fail = true;
+  const t = await bootPlanShare({
+    shares: [LISTED],
+    replies: {
+      'DELETE /api/plan-shares/share-1': () => (fail ? jsonRes(500, { code: 'internal' }) : jsonRes(200, { ok: true })),
+    },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  const deletes = () => t.calls.filter((c) => c.method === 'DELETE');
+  const track = () => t.doc.querySelector('.plan-share-revoke-yes');
+
+  t.button('Revogar').click();
+  await flush();
+  assert.ok(track());
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.equal(track(), null);
+  assert.equal(deletes().length, 0);
+
+  t.button('Revogar').click();
+  await flush();
+  t.navigator.onLine = false; // dropped without an 'offline' event reaching the page yet
+  slide(track());
+  await flush();
+  assert.equal(deletes().length, 0, 'offline: nothing sent');
+  assert.match(t.text(), /Você está sem internet/);
+  t.setOnline(true);
+  await flush();
+
+  slide(track());
+  await flush();
+  assert.equal(deletes().length, 1);
+  assert.match(t.text(), /Não consegui cancelar o link/);
+  assert.ok(track(), 'the confirmation stays open after a failure');
+  assert.equal(track().querySelector('.slide-confirm-thumb').getAttribute('aria-valuenow'), '0', 'slider back at the start');
+
+  fail = false;
+  slide(track());
+  await flush();
+  assert.equal(deletes().length, 2);
+  assert.match(t.text(), /Link cancelado/);
+  assert.equal(track(), null);
+});
+
+test('creating a link reads limit_reached (409) and rate_limited (429) in plain Portuguese', async () => {
+  for (const [status, code, re] of [[409, 'limit_reached', /limite de links ativos\. Revogue um para criar outro/], [429, 'rate_limited', /Muitas tentativas seguidas/]]) {
+    const t = await bootPlanShare({ replies: { 'POST /api/plan-shares': () => jsonRes(status, { code }) } });
+    t.button('Compartilhar ficha').click();
+    await flush();
+    t.button('Criar link').click();
+    await flush();
+    assert.match(t.text(), re, code);
+  }
 });
 
 test('privacy warnings highlight the names that would carry a load and are rendered as text', async () => {
@@ -406,4 +474,178 @@ test('the module never writes server text as markup', () => {
   const path = require('node:path');
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'plan-share.js'), 'utf8');
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+});
+
+test('session errors follow the app-wide rule: 401/403 and 409 account lock, a 403 forbidden does not', async () => {
+  for (const [status, code, locks] of [[401, 'unauthenticated', true], [403, 'origin', true], [409, 'account', true], [403, 'forbidden', false]]) {
+    const t = await bootPlanShare({ replies: { 'POST /api/plan-shares': () => jsonRes(status, { code }) } });
+    t.button('Compartilhar ficha').click();
+    await flush();
+    t.button('Criar link').click();
+    await flush();
+    assert.equal(!!t.$('standalone-code'), locks, `${status} ${code}`);
+  }
+});
+
+test('a failed revoke right after creating the link says so (created stage) and is announced', async () => {
+  const t = await bootPlanShare({
+    replies: { 'DELETE /api/plan-shares/share-1': () => jsonRes(500, { code: 'internal' }) },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Criar link').click();
+  await flush();
+  assert.match(t.text(), /O código aparece só agora/, 'created stage');
+  t.button('Revogar').click();
+  await flush();
+  slide(t.doc.querySelector('.plan-share-revoke-yes'));
+  await flush();
+  assert.match(t.text(), /Não consegui cancelar o link/);
+  const shown = t.doc.querySelector('.plan-share-revoke-error');
+  assert.ok(shown, 'shown with the links');
+  assert.equal(shown.getAttribute('role'), null);
+  assert.match(t.doc.getElementById('sr-announcer').textContent, /Não consegui cancelar o link/);
+  assert.equal(t.doc.querySelector('.plan-share-revoke-yes .slide-confirm-thumb').getAttribute('aria-valuenow'), '0');
+});
+
+test('Revogar / Voltar keep the reason of the error stage on screen', async () => {
+  const t = await bootPlanShare({
+    shares: [LISTED],
+    replies: { 'POST /api/plan-shares/draft': () => jsonRes(422, { code: 'empty_plan' }) },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  const REASON = /Sua ficha ainda não tem exercícios/;
+  assert.match(t.text(), REASON);
+  t.button('Revogar').click();
+  await flush();
+  assert.match(t.text(), REASON);
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.match(t.text(), REASON);
+});
+
+test('focus: the slider thumb when the confirmation opens, Revogar again after Voltar', async () => {
+  const t = await bootPlanShare({ shares: [LISTED] });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Revogar').click();
+  await flush();
+  assert.equal(t.doc.activeElement, t.doc.querySelector('.plan-share-revoke-yes .slide-confirm-thumb'));
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.equal(t.doc.activeElement, t.button('Revogar'));
+});
+
+test('the privacy warning has no live role and is announced once, not on every Revogar / Voltar', async () => {
+  const flagged = Object.assign({}, DRAFT, { privacyWarnings: [{ field: 'exercise', text: 'Supino 80kg' }] });
+  const t = await bootPlanShare({ shares: [LISTED], replies: { 'POST /api/plan-shares/draft': () => jsonRes(200, flagged) } });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  assert.equal(t.doc.querySelector('.plan-share-privacy').getAttribute('role'), null);
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /Supino 80kg/);
+  announcer.textContent = '';
+  t.button('Revogar').click();
+  await flush();
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.equal(announcer.textContent, '', 'not spoken again');
+});
+
+test('R2 M1: a second identical invalid code is announced again (cleared, then rewritten)', async () => {
+  const t = await bootPlanShare();
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.app.input(t.$('plan-share-code'), 'não é código');
+  t.button('Ver ficha').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /não parece válido/);
+  t.button('Ver ficha').click();
+  await flush();
+  assert.equal(announcer.textContent, '', 'cleared first');
+  t.app.timers.run(100);
+  assert.match(announcer.textContent, /não parece válido/, 'written again');
+});
+
+test('R2 B1: "Link copiado." is announced on every copy', async () => {
+  const t = await bootPlanShare();
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Criar link').click();
+  await flush();
+  t.button('Copiar link').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /Link copiado/);
+  t.button('Copiar link').click();
+  await flush();
+  assert.equal(announcer.textContent, '', 'cleared first');
+  t.app.timers.run(100);
+  assert.match(announcer.textContent, /Link copiado/);
+});
+
+test('R2 B2: leaving the screen empties the live region', async () => {
+  const t = await bootPlanShare();
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.app.input(t.$('plan-share-code'), 'não é código');
+  t.button('Ver ficha').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /não parece válido/);
+  t.doc.querySelector('.profile-back-btn').click();
+  await flush();
+  assert.doesNotMatch(announcer.textContent, /não parece válido/);
+});
+
+test('R2 B2: a locked session empties the live region', async () => {
+  const t = await bootPlanShare({ replies: { 'POST /api/plan-shares': () => jsonRes(401, { code: 'unauthenticated' }) } });
+  t.button('Importar ficha por código').click();
+  await flush();
+  t.app.input(t.$('plan-share-code'), 'não é código');
+  t.button('Ver ficha').click();
+  await flush();
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /não parece válido/);
+  t.doc.querySelector('.profile-back-btn').click();
+  await flush();
+  t.button('Compartilhar ficha').click();
+  await flush();
+  announcer.textContent = 'Código ABCD-1234'; // whatever this screen last said
+  t.button('Criar link').click();
+  await flush();
+  assert.ok(t.$('standalone-code'), 'locked');
+  assert.equal(announcer.textContent, '');
+});
+
+test('R2 B4: after a revoke, focus goes to the next Revogar, then to the "Links ativos" title', async () => {
+  const OTHER = Object.assign({}, LISTED, { id: 'share-2', name: 'Full Body' });
+  const t = await bootPlanShare({
+    shares: [LISTED, OTHER],
+    replies: {
+      'DELETE /api/plan-shares/share-1': () => jsonRes(200, { ok: true }),
+      'DELETE /api/plan-shares/share-2': () => jsonRes(200, { ok: true }),
+    },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.buttons('Revogar')[0].click();
+  await flush();
+  slide(t.doc.querySelector('.plan-share-revoke-yes'));
+  await flush();
+  assert.match(t.text(), /Link cancelado/);
+  const next = t.doc.querySelector('.plan-share-revoke');
+  assert.ok(next);
+  assert.equal(t.doc.activeElement, next, 'the next Revogar');
+
+  t.button('Revogar').click();
+  await flush();
+  slide(t.doc.querySelector('.plan-share-revoke-yes'));
+  await flush();
+  const title = t.$('plan-share-links-title');
+  assert.equal(t.doc.querySelector('.plan-share-revoke'), null);
+  assert.equal(title.getAttribute('tabindex'), '-1');
+  assert.equal(t.doc.activeElement, title, 'no link left: the title');
 });

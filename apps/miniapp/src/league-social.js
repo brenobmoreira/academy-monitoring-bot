@@ -22,6 +22,23 @@
    */
   function create(deps) {
     var h = deps.h;
+
+    /**
+     * A visible message without a live role: the view is redrawn on every change, so the text is
+     * spoken once through the app's fixed live region (announce, one slot per key, src/app.js).
+     */
+    function announce(key, text) {
+      if (typeof deps.announce === 'function') deps.announce(text, 'lsoc:' + key);
+    }
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof deps.forgetAnnouncement === 'function') deps.forgetAnnouncement('lsoc:' + key);
+    }
+
+    function messageEl(key, className, text) {
+      announce(key, text);
+      return text ? h('p', { class: className, text: text }) : null;
+    }
     var seq = 0;
     var state = makeState('');
 
@@ -100,6 +117,7 @@
         if (reqId !== seq) return;
         if (!res.ok) {
           state.status = 'error';
+          forget('feed-error');
           state.error = res.err && res.err.status === 404
             ? 'Liga não encontrada ou você não faz mais parte dela.'
             : 'Não foi possível carregar os marcos.';
@@ -132,6 +150,7 @@
       call('/feed/sharing', 'PUT', { enabled: on }, function (res) {
         state.shareBusy = false;
         if (!res.ok) {
+          forget('feed-notice');
           state.notice = errorText(res.err, 'Não foi possível mudar o compartilhamento. Tente de novo.');
           redraw('lsoc-share');
           return;
@@ -157,10 +176,12 @@
           ev.mine = before.mine;
           ev.fires = before.fires;
           if (res.err && res.err.status === 404) {
+            forget('feed-notice');
             state.notice = 'Esse marco não está mais visível.';
             loadFeed();
             return;
           }
+          forget('feed-notice');
           state.notice = errorText(res.err, 'Não foi possível reagir. Tente de novo.');
         }
         redraw(focusId);
@@ -220,12 +241,12 @@
     /** Nodes of the "Marcos" tab. `mySlug` is the viewer's own slug in this league. */
     function renderFeed(mySlug) {
       var panel = { class: 'lsoc-panel', id: 'lsoc-panel', role: 'tabpanel', 'aria-labelledby': 'lsoc-tab-feed' };
-      var notice = state.notice ? h('p', { class: 'p6-error', role: 'alert', text: state.notice }) : null;
+      var notice = messageEl('feed-notice', 'p6-error', state.notice);
 
       if (state.status === 'error') {
         return h('div', panel,
-          h('div', { class: 'p6-state is-error', role: 'alert' },
-            h('p', { class: 'p6-error', text: state.error }),
+          h('div', { class: 'p6-state is-error' },
+            messageEl('feed-error', 'p6-error', state.error),
             h('button', {
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
               onclick: function () { loadFeed(); },
@@ -305,6 +326,7 @@
         state.removeBusy = false;
         var gone = !res.ok && res.err && res.err.status === 404;
         if (!res.ok && !gone) {
+          forget('removeError');
           state.removeError = res.err && res.err.status === 403
             ? 'Só quem é dono da liga pode remover alguém.'
             : errorText(res.err, 'Não foi possível remover. Tente de novo.');
@@ -341,7 +363,7 @@
       // A group, not an alert: redraws (a fire tap elsewhere) must not announce it again.
       return h('div', { class: 'p6-inline-confirm lsoc-member-actions', role: 'group', 'aria-label': question },
         h('span', { class: 'p6-confirm-label', text: question }),
-        state.removeError ? h('p', { class: 'p6-error', role: 'status', text: state.removeError }) : null,
+        messageEl('removeError', 'p6-error', state.removeError),
         h('div', { class: 'p6-confirm-btns' },
           slideConfirm(h, {
             id: 'lsoc-confirm-remove',
@@ -368,12 +390,12 @@
 
     /** After a removal: the old code would let the person back in, so offer a new one. */
     function renderRemovedNotice() {
-      if (!state.removedName) return null;
-      return h('div', { class: 'p6-notice lsoc-removed', role: 'status' },
-        h('span', {
-          text: state.removedName + ' não faz mais parte da liga. Troque o código do convite para que '
-            + 'o antigo não permita voltar.',
-        }),
+      var text = state.removedName ? state.removedName + ' não faz mais parte da liga. Troque o código do convite para que '
+        + 'o antigo não permita voltar.' : '';
+      announce('removed', text);
+      if (!text) return null;
+      return h('div', { class: 'p6-notice lsoc-removed' },
+        h('span', { text: text }),
         h('button', {
           type: 'button',
           id: 'lsoc-rotate',

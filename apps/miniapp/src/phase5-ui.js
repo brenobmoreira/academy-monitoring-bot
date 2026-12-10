@@ -48,6 +48,23 @@
       return SlideConfirm.render(h, opts);
     }
     var C = ctx.C;
+
+    /**
+     * Messages are plain paragraphs: every render recreates them, so a live role would announce
+     * them again on each redraw. Their text is spoken once through the app's fixed live region
+     * (ctx.announce, one slot per key; see src/app.js).
+     */
+    function announce(key, text) {
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'p5:' + key);
+    }
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('p5:' + key);
+    }
+    function messageEl(key, className, text) {
+      announce(key, text);
+      return text ? h('p', { class: className, text: text }) : null;
+    }
     var els = ctx.els;
     var S = ctx.S;
 
@@ -199,6 +216,8 @@
       if (err.status === 409 && err.code === 'exercise_conflict') {
         return 'Já existe um exercício com este nome no catálogo.';
       }
+      var shared = C && typeof C.apiErrorText === 'function' ? C.apiErrorText(err) : '';
+      if (shared) return shared;
       if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
         var parts = err.errors.slice(0, 3).map(function (item) {
           var p = item && item.path ? String(item.path) : '';
@@ -206,9 +225,6 @@
           return p && m ? (p + ': ' + m) : (m || p);
         }).filter(Boolean);
         if (parts.length) return 'Dados inválidos: ' + parts.join(' · ');
-      }
-      if (err.message === 'timeout') {
-        return 'O servidor demorou para responder. Tente novamente.';
       }
       return fallback;
     }
@@ -225,17 +241,8 @@
       // Always validate session generation and account BEFORE interpreting 401/409
       // or triggering any side effect (saveDraft / lockStandalone).
       if (!isCurrentSession(gen, owner)) return true;
-      if (ctx.standAuthFailure(err)) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      // One rule for every PWA screen (app.js handleSessionError): 401/403 lock, except 403 forbidden.
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function apiRequest(path, method, body, owner, gen) {
@@ -344,6 +351,7 @@
       planState.newExError = '';
       markPlanDirty();
       planState.submitId = C.newSubmissionId();
+      forget('templateNotice');
       planState.templateNotice = 'Ficha pronta carregada — revise ou toque em Salvar ficha.';
       if (S.screen === 'plan_editor') renderPlanEditor();
       return true;
@@ -481,11 +489,13 @@
       var name = String(planState.newExName || '').trim();
       var group = String(planState.newExGroup || '').trim();
       if (!name) {
+        forget('newExError');
         planState.newExError = 'Informe o nome do exercício.';
         renderPlanEditor();
         return;
       }
       if (!group) {
+        forget('newExError');
         planState.newExError = 'Escolha o grupo muscular.';
         renderPlanEditor();
         return;
@@ -497,6 +507,7 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         planState.newExBusy = false;
         if (!res.ok) {
+          forget('newExError');
           planState.newExError = formatApiError(res.err, 'Não foi possível criar o exercício.');
           if (S.screen === 'plan_editor') renderPlanEditor();
           return;
@@ -576,6 +587,7 @@
       if (planState.saving || planState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      forget('planReload'); // the same failure again must be read again
       var gen = currentGen();
       runCatalogReloadAfterPlanSave(owner, gen);
     }
@@ -598,6 +610,7 @@
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             planState.submitId = '';
           }
+          forget('planSaveError');
           planState.saveError = formatApiError(res.err, 'Não foi possível salvar a ficha. Tente novamente.');
           if (S.screen === 'plan_editor') renderPlanEditor();
           return;
@@ -670,7 +683,7 @@
           nameInput,
           h('label', { class: 'field-label mt-8', for: 'p5-new-ex-group', text: 'Grupo muscular' }),
           groupSelect,
-          planState.newExError ? h('p', { class: 'p5-error', role: 'alert', text: planState.newExError }) : null,
+          messageEl('newExError', 'p5-error', planState.newExError),
           h('div', { class: 'p5-row-actions mt-8' },
             h('button', {
               type: 'button',
@@ -835,13 +848,16 @@
           h('p', { class: 'view-sub', text: 'Monte suas sessões e exercícios sem sair do app.' })),
         tplBtn ? h('div', { class: 'p6-head-actions' }, tplBtn, backBtn) : backBtn);
 
+      announce('planError', planState.status === 'error' ? planState.error : '');
+      announce('planSaveError', planState.saveError);
+      announce('planReload', planState.catalogReloadPending ? planState.catalogReloadError : '');
       if (planState.status === 'loading') {
         els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state', role: 'status', 'aria-busy': 'true' },
           h('p', { class: 'p5-muted', text: 'Carregando sua ficha…' })));
         return;
       }
       if (planState.status === 'error') {
-        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: planState.error }),
           h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadPlan })));
         return;
@@ -930,12 +946,10 @@
         onclick: addSession,
       });
 
-      var saveErr = planState.saveError
-        ? h('p', { class: 'p5-error', role: 'alert', text: planState.saveError })
-        : null;
+      var saveErr = planState.saveError ? h('p', { class: 'p5-error', text: planState.saveError }) : null;
 
       var reloadBanner = planState.catalogReloadPending
-        ? h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        ? h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: planState.catalogReloadError }),
           h('button', {
             type: 'button',
@@ -966,9 +980,7 @@
         }));
 
       var templatesPanel = (p6 && p6.isTemplatesOpen()) ? p6.renderTemplatesPanel() : null;
-      var templateNotice = planState.templateNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: planState.templateNotice })
-        : null;
+      var templateNotice = messageEl('templateNotice', 'p6-notice', planState.templateNotice);
 
       els.view.replaceChildren.apply(els.view, [header, templatesPanel, templateNotice, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
     }
@@ -1029,18 +1041,21 @@
       var weightRes = parseCheckinMetric(progressState.checkinWeight, CHECKIN_WEIGHT_MIN, CHECKIN_WEIGHT_MAX, 'Peso inválido', 'kg');
       var waistRes = parseCheckinMetric(progressState.checkinWaist, CHECKIN_WAIST_MIN, CHECKIN_WAIST_MAX, 'Cintura inválida', 'cm');
       if (weightRes.error) {
+        forget('checkinError');
         progressState.checkinError = weightRes.error;
         progressState.checkinNotice = '';
         renderProgress();
         return;
       }
       if (waistRes.error) {
+        forget('checkinError');
         progressState.checkinError = waistRes.error;
         progressState.checkinNotice = '';
         renderProgress();
         return;
       }
       if (weightRes.empty && waistRes.empty) {
+        forget('checkinError');
         progressState.checkinError = 'Informe ao menos o peso ou a cintura.';
         progressState.checkinNotice = '';
         renderProgress();
@@ -1065,6 +1080,7 @@
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             progressState.checkinSubmitId = '';
           }
+          forget('checkinError');
           progressState.checkinError = formatApiError(res.err, 'Não foi possível registrar o check-in.');
           if (S.screen === 'progress') renderProgress();
           return;
@@ -1072,6 +1088,7 @@
         progressState.checkinSubmitId = '';
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
+        forget('checkinNotice');
         progressState.checkinNotice = 'Check-in registrado!';
         if (root.ShapeProgressPhotos) root.ShapeProgressPhotos.invalidate();
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
@@ -1196,6 +1213,8 @@
       return photos.card({
         env: root,
         h: h,
+        announce: ctx.announce,
+        forgetAnnouncement: ctx.forgetAnnouncement,
         getAccount: ctx.getAccount,
         getSessionGen: currentGen,
         getToday: function () {
@@ -1296,10 +1315,11 @@
               text: progressState.checkinBusy ? 'Salvando…' : 'Registrar',
               onclick: submitCheckin,
             })),
-          progressState.checkinError ? h('p', { class: 'p5-error mt-8', role: 'alert', text: progressState.checkinError }) : null,
-          progressState.checkinNotice ? h('p', { class: 'p5-notice mt-8', role: 'status', text: progressState.checkinNotice }) : null);
+          messageEl('checkinError', 'p5-error mt-8', progressState.checkinError),
+          messageEl('checkinNotice', 'p5-notice mt-8', progressState.checkinNotice));
       }
 
+      announce('progressError', progressState.status === 'error' ? progressState.error : '');
       if (progressState.status === 'loading') {
         els.view.replaceChildren.apply(els.view, [
           header, periodBar, checkinCard,
@@ -1312,7 +1332,7 @@
       if (progressState.status === 'error') {
         els.view.replaceChildren.apply(els.view, [
           header, periodBar, checkinCard,
-          h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+          h('section', { class: 'p5-card p5-state is-error' },
             h('p', { class: 'p5-error-text', text: progressState.error }),
             h('button', {
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
@@ -1622,7 +1642,8 @@
           }
           var missing = !!(res.err && res.err.status === 404);
           body.replaceChildren.apply(body, [
-            h('p', { class: 'p5-error-text', role: 'alert', text: missing
+            // No role: the sheet body is itself a fixed aria-live region, written once per request.
+            h('p', { class: 'p5-error-text', text: missing
               ? 'Não encontramos o histórico deste exercício.'
               : 'Não foi possível carregar a evolução agora. Confira sua conexão.' }),
             missing ? null : h('button', {
@@ -1697,6 +1718,7 @@
       if (foodsState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      forget('nutritionReload'); // the same failure again must be read again
       var gen = currentGen();
       foodsState.catalogReloadBusy = true;
       renderCustomFoods();
@@ -1711,6 +1733,7 @@
         foodsState.catalogReloadBusy = false;
         if (reloadRes.ok) {
           foodsState.catalogReloadWarning = '';
+          forget('foodNotice');
           foodsState.foodNotice = 'Catálogo de alimentos atualizado!';
         } else {
           foodsState.catalogReloadWarning = 'Ainda não foi possível atualizar o catálogo de alimentos. Tente novamente.';
@@ -1736,6 +1759,7 @@
       var altUnitQty = parseNum(d.altUnitQty);
 
       if (!name || baseQty === null || kcal === null || protein === null || carbs === null || fat === null) {
+        forget('foodError');
         foodsState.foodError = 'Preencha nome, quantidade base e todos os macros (kcal, proteína, carbo e gordura).';
         renderCustomFoods();
         return;
@@ -1765,12 +1789,14 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.foodBusy = false;
         if (!res.ok) {
+          forget('foodError');
           foodsState.foodError = formatApiError(res.err, 'Não foi possível salvar o alimento.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
         foodsState.foodFormOpen = false;
         foodsState.foodDraft = freshFoodDraft();
+        forget('foodNotice');
         foodsState.foodNotice = 'Alimento salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1789,10 +1815,12 @@
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFoodId = null;
         if (!res.ok) {
+          forget('foodError');
           foodsState.foodError = formatApiError(res.err, 'Não foi possível remover o alimento.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
+        forget('foodNotice');
         foodsState.foodNotice = 'Alimento removido.';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1814,6 +1842,7 @@
         return obj;
       });
       if (!name || !items.length || items.some(function (it) { return !it.food || it.qty === null || it.qty <= 0; })) {
+        forget('favError');
         foodsState.favError = 'Informe o nome do combo e preencha alimento e quantidade (> 0) de cada ingrediente.';
         renderCustomFoods();
         return;
@@ -1828,12 +1857,14 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.favBusy = false;
         if (!res.ok) {
+          forget('favError');
           foodsState.favError = formatApiError(res.err, 'Não foi possível salvar o combo favorito.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
         foodsState.favFormOpen = false;
         foodsState.favDraft = freshFavDraft();
+        forget('favNotice');
         foodsState.favNotice = 'Combo favorito salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1852,10 +1883,12 @@
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFavId = null;
         if (!res.ok) {
+          forget('favError');
           foodsState.favError = formatApiError(res.err, 'Não foi possível remover o favorito.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
+        forget('favNotice');
         foodsState.favNotice = 'Favorito removido.';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1892,13 +1925,19 @@
           onclick: function () { ctx.showForm(); },
         }));
 
+      announce('foodsError', foodsState.status === 'error' ? foodsState.error : '');
+      announce('foodError', foodsState.foodError);
+      announce('foodNotice', foodsState.foodNotice);
+      announce('favError', foodsState.favError);
+      announce('favNotice', foodsState.favNotice);
+      announce('nutritionReload', foodsState.catalogReloadWarning);
       if (foodsState.status === 'loading') {
         els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state', role: 'status', 'aria-busy': 'true' },
           h('p', { class: 'p5-muted', text: 'Carregando alimentos próprios e favoritos…' })));
         return;
       }
       if (foodsState.status === 'error') {
-        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: foodsState.error }),
           h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadCustomFoods })));
         return;
@@ -1985,7 +2024,7 @@
           h('div', { class: 'p5-grid-2 mt-8' },
             h('label', { class: 'p5-mini-field', for: 'p5-food-alt-unit' }, h('span', { text: 'Medida caseira (opc.)' }), fAltU),
             h('label', { class: 'p5-mini-field', for: 'p5-food-alt-qty' }, h('span', { text: 'Qtd na medida' }), fAltQ)),
-          foodsState.foodError ? h('p', { class: 'p5-error mt-8', role: 'alert', text: foodsState.foodError }) : null,
+          foodsState.foodError ? h('p', { class: 'p5-error mt-8', text: foodsState.foodError }) : null,
           h('div', { class: 'p5-row-actions mt-12' },
             h('button', {
               type: 'button', id: 'p5-submit-food', class: 'btn-primary p5-btn-compact',
@@ -2005,8 +2044,8 @@
             type: 'button', id: 'p5-open-food-form', class: 'btn-soft p5-btn-compact', text: '+ Novo alimento próprio',
             onclick: function () { foodsState.foodFormOpen = true; foodsState.foodError = ''; foodsState.foodNotice = ''; renderCustomFoods(); },
           }) : null),
-        foodsState.foodNotice ? h('p', { class: 'p5-notice', role: 'status', text: foodsState.foodNotice }) : null,
-        !foodsState.foodFormOpen && foodsState.foodError ? h('p', { class: 'p5-error', role: 'alert', text: foodsState.foodError }) : null,
+        foodsState.foodNotice ? h('p', { class: 'p5-notice', text: foodsState.foodNotice }) : null,
+        !foodsState.foodFormOpen && foodsState.foodError ? h('p', { class: 'p5-error', text: foodsState.foodError }) : null,
         foodsList,
         foodForm);
 
@@ -2102,7 +2141,7 @@
             text: '+ Adicionar ingrediente',
             onclick: function () { favD.items.push({ food: '', qty: '100', unit: 'g' }); renderCustomFoods(); },
           }),
-          foodsState.favError ? h('p', { class: 'p5-error mt-8', role: 'alert', text: foodsState.favError }) : null,
+          foodsState.favError ? h('p', { class: 'p5-error mt-8', text: foodsState.favError }) : null,
           h('div', { class: 'p5-row-actions mt-12' },
             h('button', {
               type: 'button', id: 'p5-submit-fav', class: 'btn-primary p5-btn-compact',
@@ -2122,13 +2161,13 @@
             type: 'button', id: 'p5-open-fav-form', class: 'btn-soft p5-btn-compact', text: '+ Novo favorito',
             onclick: function () { foodsState.favFormOpen = true; foodsState.favError = ''; foodsState.favNotice = ''; renderCustomFoods(); },
           }) : null),
-        foodsState.favNotice ? h('p', { class: 'p5-notice', role: 'status', text: foodsState.favNotice }) : null,
-        !foodsState.favFormOpen && foodsState.favError ? h('p', { class: 'p5-error', role: 'alert', text: foodsState.favError }) : null,
+        foodsState.favNotice ? h('p', { class: 'p5-notice', text: foodsState.favNotice }) : null,
+        !foodsState.favFormOpen && foodsState.favError ? h('p', { class: 'p5-error', text: foodsState.favError }) : null,
         favsList,
         favForm);
 
       var catalogReloadBanner = foodsState.catalogReloadWarning
-        ? h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        ? h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: foodsState.catalogReloadWarning }),
           h('button', {
             type: 'button', id: 'p5-retry-nutrition-reload', class: 'btn-soft mt-8',

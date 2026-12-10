@@ -248,6 +248,8 @@ test('errors are explained and nothing is sent for a file over 5 MB', async () =
   await limited.openImport();
   await limited.pickFile();
   assert.match(limited.text(), /5 prévias hoje/);
+  assert.equal(limited.doc.querySelector('.import-screen .errors').getAttribute('role'), null);
+  assert.match(limited.doc.getElementById('sr-announcer').textContent, /5 prévias hoje/);
 
   const expired = await bootImport({ commitReply: () => jsonRes(404, { code: 'import_not_found' }) });
   await expired.openImport();
@@ -300,4 +302,13 @@ test('future-dated sets and too many names are explained', async () => {
   await many.openImport();
   await many.pickFile();
   assert.match(many.text(), /mais de 500 nomes de exercício/);
+});
+
+test('session errors follow the app-wide rule: 401/403 and 409 account lock, a 403 forbidden does not', async () => {
+  for (const [status, code, locks] of [[401, 'unauthenticated', true], [403, 'origin', true], [409, 'account', true], [403, 'forbidden', false]]) {
+    const t = await bootImport({ previewReply: () => jsonRes(status, { code }) });
+    await t.openImport();
+    await t.pickFile();
+    assert.equal(!!t.$('standalone-code'), locks, `${status} ${code}`);
+  }
 });

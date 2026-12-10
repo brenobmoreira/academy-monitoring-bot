@@ -2221,7 +2221,33 @@
     return ranked.slice(0, limit || 6).map(function (entry) { return entry.res; });
   }
 
+  /* API error text shared by every PWA screen -------------------------------------------------- */
+
+  var RATE_LIMITED_TEXT = 'Muitas tentativas seguidas. Aguarde um pouco e tente de novo.';
+  var API_ERROR_TEXT = {
+    rate_limited: RATE_LIMITED_TEXT,
+    attempt_limit: RATE_LIMITED_TEXT,
+    limit_reached: 'Você chegou ao limite de itens. Apague alguns antes de criar novos.',
+    invalid_text: 'Há caracteres inválidos no texto. Revise e tente de novo.',
+    json: 'Não consegui ler o envio. Atualize a página e tente de novo.',
+  };
+
+  /**
+   * Text for the API error codes every screen can get (429 `rate_limited` / `attempt_limit`,
+   * 409 `limit_reached`, 422 `invalid_text`, 400 `json`, a timeout); '' for anything else, so the
+   * caller keeps its own message. Screen-specific codes are checked by the caller first.
+   */
+  function apiErrorText(err) {
+    if (!err) return '';
+    var code = typeof err.code === 'string' ? err.code : '';
+    if (code && Object.prototype.hasOwnProperty.call(API_ERROR_TEXT, code)) return API_ERROR_TEXT[code];
+    if (err.status === 429) return RATE_LIMITED_TEXT;
+    if (err.message === 'timeout') return 'O servidor demorou para responder. Tente novamente.';
+    return '';
+  }
+
   var api = {
+    apiErrorText: apiErrorText,
     LIMITS: LIMITS,
     MEASURES: MEASURES,
     DEFAULT_MEALS: DEFAULT_MEALS,

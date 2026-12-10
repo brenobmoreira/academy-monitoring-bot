@@ -51,10 +51,28 @@
     var aiConnectState = makeEmptyAiConnectState();
     var passwordState = makeEmptyPasswordState();
 
+    /**
+     * A visible message without a live role: the view is redrawn on every change, so the text is
+     * spoken once through the app's fixed live region (announce, one slot per key, src/app.js).
+     */
+    function announce(key, text) {
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'p6:' + key);
+    }
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('p6:' + key);
+    }
+    function messageEl(key, className, text) {
+      announce(key, text);
+      return text ? h('p', { class: className, text: text }) : null;
+    }
+
     // Feed tab, fire reaction and member removal (src/league-social.js).
     var social = root.ShapeLeagueSocial
       ? root.ShapeLeagueSocial.create({
         h: h,
+        announce: ctx.announce,
+        forgetAnnouncement: ctx.forgetAnnouncement,
         hasFeature: ctx.hasFeature,
         todayIso: todayIso,
         request: function (path, method, body) {
@@ -211,20 +229,9 @@
 
     function handleAuthOrAccountError(err, owner, gen) {
       if (!isCurrentSession(gen, owner)) return true;
-      if (err && err.status === 403 && err.code === 'forbidden') {
-        return false;
-      }
-      if (ctx.standAuthFailure(err)) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      // One rule for every PWA screen (app.js handleSessionError): 401/403 lock, except a 403
+      // `forbidden` (only the league owner may do that), which stays with the screen.
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function apiRequest(path, method, body, owner, gen) {
@@ -244,11 +251,15 @@
       });
     }
 
+    // "Apague alguns itens" means nothing for an invite code: these limits are on how often it changes.
+    var ROTATE_ERRORS = {
+      limit_reached: 'Você já trocou o código muitas vezes. Use o código atual ou tente de novo mais tarde.',
+      rate_limited: 'Muitas trocas de código seguidas. Aguarde um pouco e tente de novo.',
+      attempt_limit: 'Muitas trocas de código seguidas. Aguarde um pouco e tente de novo.',
+    };
+
     function formatApiError(err, fallback) {
       if (!err) return fallback;
-      if (err.status === 429) {
-        return 'Muitas tentativas. Aguarde alguns minutos e tente novamente.';
-      }
       if (err.status === 409 && err.code === 'league_full') {
         return 'Esta liga já atingiu o limite de membros.';
       }
@@ -258,6 +269,9 @@
       if (err.status === 403 && err.code === 'forbidden') {
         return 'Apenas o criador da liga pode fazer esta ação.';
       }
+      // 429, 409 limit_reached, 422 invalid_text, 400 json and timeouts: same text as phase 5.
+      var shared = apiErrorText(err);
+      if (shared) return shared;
       if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
         var parts = err.errors.slice(0, 3).map(function (item) {
           var p = item && item.path ? String(item.path) : '';
@@ -266,10 +280,12 @@
         }).filter(Boolean);
         if (parts.length) return 'Dados inválidos: ' + parts.join(' · ');
       }
-      if (err.message === 'timeout') {
-        return 'O servidor demorou para responder. Tente novamente.';
-      }
       return fallback;
+    }
+
+    function apiErrorText(err) {
+      var core = ctx.C || root.ShapeCore;
+      return core && typeof core.apiErrorText === 'function' ? core.apiErrorText(err) : '';
     }
 
     // -------------------------------------------------------------------------
@@ -538,6 +554,7 @@
           },
         }));
 
+      announce('tplError', templatesState.status === 'error' ? templatesState.error : '');
       if (templatesState.status === 'loading') {
         return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel', role: 'status', 'aria-busy': 'true' },
           head,
@@ -545,7 +562,7 @@
       }
 
       if (templatesState.status === 'error') {
-        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel', role: 'alert' },
+        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel' },
           head,
           h('p', { class: 'p6-error', text: templatesState.error }),
           h('button', {
@@ -589,7 +606,7 @@
         if (expanded) {
           var sessNames = sessions.map(function (s) { return String(s && s.name || 'Sessão'); }).join(' · ');
           var actionRow = confirming
-            ? h('div', { class: 'p6-inline-confirm', role: 'alert' },
+            ? h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Substituir ficha em edição?' },
               h('span', { class: 'p6-confirm-label', text: 'Substituir ficha em edição?' }),
               h('div', { class: 'p6-confirm-btns' },
                 h('button', {
@@ -669,6 +686,7 @@
       leaguesState.actionError = '';
       leaguesState.copyFeedback = '';
       leaguesState.mode = 'list';
+      forget('listNotice');
       leaguesState.listNotice = notice ? String(notice) : '';
       if (S.screen === 'leagues') loadLeaguesList();
     }
@@ -681,6 +699,7 @@
       leaguesState.formMode = '';
       leaguesState.createError = '';
       leaguesState.joinError = '';
+      forget('listNotice');
       leaguesState.listNotice = notice ? String(notice) : '';
       leaguesState.optionsOpen = false;
       leaguesState.confirmAction = '';
@@ -722,6 +741,7 @@
       leaguesState.detailId = String(leagueId);
       leaguesState.detail = null;
       leaguesState.detailMonth = monthOverride ? String(monthOverride) : '';
+      forget('detailNotice');
       leaguesState.detailNotice = notice ? String(notice) : '';
       leaguesState.expandedMemberSlug = '';
       leaguesState.copyFeedback = '';
@@ -776,6 +796,7 @@
       var gen = currentGen();
       var name = String(leaguesState.createName || '').trim();
       if (name.length < 2 || name.length > 50) {
+        forget('createError');
         leaguesState.createError = 'Informe um nome entre 2 e 50 caracteres.';
         renderLeagues();
         return;
@@ -787,6 +808,7 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         leaguesState.createBusy = false;
         if (!res.ok) {
+          forget('createError');
           leaguesState.createError = formatApiError(res.err, 'Não foi possível criar a liga.');
           if (S.screen === 'leagues') renderLeagues();
           return;
@@ -810,6 +832,7 @@
       var gen = currentGen();
       var code = normalizeInviteCode(leaguesState.joinCode);
       if (code.length !== 8) {
+        forget('joinError');
         leaguesState.joinError = 'Informe os 8 caracteres do código de convite.';
         renderLeagues();
         return;
@@ -822,8 +845,10 @@
         leaguesState.joinBusy = false;
         if (!res.ok) {
           if (res.err && res.err.status === 404) {
+            forget('joinError');
             leaguesState.joinError = 'Código de convite inválido ou não encontrado.';
           } else {
+            forget('joinError');
             leaguesState.joinError = formatApiError(res.err, 'Não foi possível entrar na liga.');
           }
           if (S.screen === 'leagues') renderLeagues();
@@ -852,6 +877,7 @@
       if (clip && typeof clip.writeText === 'function') {
         Promise.resolve(clip.writeText(clean)).then(function () {
           if (!isSameDetailView(gen, owner, lid, viewSeq) || S.screen !== 'leagues') return;
+          forget('copyFeedback');
           leaguesState.copyFeedback = '✓ Código copiado';
           renderLeagues();
           var copyBtn = els.view && typeof els.view.querySelector === 'function'
@@ -862,10 +888,12 @@
           speakMascot('happy', 'Código copiado! Chama a turma pra temporada.', 'leagues');
         }, function () {
           if (!isSameDetailView(gen, owner, lid, viewSeq) || S.screen !== 'leagues') return;
+          forget('copyFeedback');
           leaguesState.copyFeedback = 'Código: ' + clean;
           renderLeagues();
         });
       } else {
+        forget('copyFeedback');
         leaguesState.copyFeedback = 'Código: ' + clean;
         renderLeagues();
       }
@@ -897,6 +925,7 @@
             return;
           }
           if (sameView) {
+            forget('league-action-error');
             leaguesState.actionError = formatApiError(res.err, 'Não foi possível sair da liga.');
             if (S.screen === 'leagues') renderLeagues();
           } else if (viewingSameLeague && S.screen === 'leagues') {
@@ -940,7 +969,9 @@
             return;
           }
           if (sameView) {
-            leaguesState.actionError = formatApiError(res.err, 'Não foi possível gerar um novo código.');
+            forget('league-action-error');
+            leaguesState.actionError = ROTATE_ERRORS[res.err && res.err.code] ||
+              formatApiError(res.err, 'Não foi possível gerar um novo código.');
             if (S.screen === 'leagues') renderLeagues();
           } else if (viewingSameLeague && S.screen === 'leagues') {
             renderLeagues();
@@ -960,6 +991,7 @@
           leaguesState.confirmAction = '';
           leaguesState.optionsOpen = false;
           leaguesState.copyFeedback = '';
+          forget('detailNotice');
           leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
           if (S.screen === 'leagues') renderLeagues();
         } else if (viewingSameLeague) {
@@ -969,6 +1001,7 @@
           leaguesState.confirmAction = '';
           leaguesState.optionsOpen = false;
           leaguesState.copyFeedback = '';
+          forget('detailNotice');
           leaguesState.detailNotice = newCode ? ('Novo código gerado: ' + newCode) : 'Novo código gerado.';
           openLeagueDetail(lid, leaguesState.detailNotice, leaguesState.detailMonth || '');
         }
@@ -1002,6 +1035,7 @@
             return;
           }
           if (sameView) {
+            forget('league-action-error');
             leaguesState.actionError = formatApiError(res.err, 'Não foi possível excluir a liga.');
             if (S.screen === 'leagues') renderLeagues();
           } else if (viewingSameLeague && S.screen === 'leagues') {
@@ -1036,7 +1070,7 @@
         },
         h('label', { class: 'field-label', for: 'p6-create-name', text: 'Nome da nova liga' }),
         nameInput,
-        leaguesState.createError ? h('p', { class: 'p6-error mt-8', role: 'alert', text: leaguesState.createError }) : null,
+        messageEl('createError', 'p6-error mt-8', leaguesState.createError),
         h('div', { class: 'p6-form-actions mt-12' },
           h('button', {
             type: 'submit',
@@ -1072,7 +1106,7 @@
         },
         h('label', { class: 'field-label', for: 'p6-join-code', text: 'Código de convite (8 caracteres)' }),
         codeInput,
-        leaguesState.joinError ? h('p', { class: 'p6-error mt-8', role: 'alert', text: leaguesState.joinError }) : null,
+        messageEl('joinError', 'p6-error mt-8', leaguesState.joinError),
         h('div', { class: 'p6-form-actions mt-12' },
           h('button', {
             type: 'submit',
@@ -1139,9 +1173,8 @@
           h('h1', { class: 'view-title', text: 'Ligas' })),
         topActions);
 
-      var noticeEl = leaguesState.listNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: leaguesState.listNotice })
-        : null;
+      var noticeEl = messageEl('listNotice', 'p6-notice', leaguesState.listNotice);
+      announce('listError', leaguesState.listStatus === 'error' ? leaguesState.listError : '');
 
       var inlineForm = renderInlineForm();
 
@@ -1158,7 +1191,7 @@
       if (leaguesState.listStatus === 'error') {
         els.view.replaceChildren.apply(els.view, [
           header,
-          h('div', { class: 'p6-state is-error', role: 'alert' },
+          h('div', { class: 'p6-state is-error' },
             h('p', { class: 'p6-error', text: leaguesState.listError }),
             h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadLeaguesList })),
         ].filter(Boolean));
@@ -1300,6 +1333,8 @@
           },
         })), 'league-month');
 
+      announce('detailError', leaguesState.detailStatus === 'error' || !league
+        ? (leaguesState.detailError || 'Liga indisponível.') : '');
       if (leaguesState.detailStatus === 'loading') {
         els.view.replaceChildren(header, monthSwitcher,
           h('div', { class: 'p6-state', role: 'status', 'aria-busy': 'true' },
@@ -1309,7 +1344,7 @@
 
       if (leaguesState.detailStatus === 'error' || !league) {
         els.view.replaceChildren(header,
-          h('div', { class: 'p6-state is-error', role: 'alert' },
+          h('div', { class: 'p6-state is-error' },
             h('p', { class: 'p6-error', text: leaguesState.detailError || 'Liga indisponível.' }),
             h('button', {
               type: 'button',
@@ -1320,9 +1355,7 @@
         return;
       }
 
-      var noticeEl = leaguesState.detailNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: leaguesState.detailNotice })
-        : null;
+      var noticeEl = messageEl('detailNotice', 'p6-notice', leaguesState.detailNotice);
 
       var me = leaderboard.find(function (m) { return !!m.isMe; }) || null;
       var tabs = social ? social.renderTabs() : null;
@@ -1594,13 +1627,9 @@
           }) : null)
         : null;
 
-      var copyStatusEl = leaguesState.copyFeedback
-        ? h('p', { class: 'p6-copy-feedback', role: 'status', text: leaguesState.copyFeedback })
-        : null;
+      var copyStatusEl = messageEl('copyFeedback', 'p6-copy-feedback', leaguesState.copyFeedback);
 
-      var actionErrEl = leaguesState.actionError
-        ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
-        : null;
+      var actionErrEl = messageEl('league-action-error', 'p6-error', leaguesState.actionError);
 
       var challengesEl = (league && ctx.challengesUI && typeof ctx.challengesUI.renderBlock === 'function')
         ? ctx.challengesUI.renderBlock(String(league.id))
@@ -1789,6 +1818,7 @@
       if (aiConnectState.createBusy || !ctx.hasFeature('aiConnect')) return;
       var trimmed = String(aiConnectState.formName || '').trim();
       if (!trimmed || trimmed.length > 48) {
+        forget('aiCreateError');
         aiConnectState.createError = 'Informe um nome de 1 a 48 caracteres (ex.: Claude).';
         rerenderProfile();
         return;
@@ -1816,13 +1846,17 @@
             return;
           }
           if (res.err && res.err.status === 409 && res.err.code === 'limit_reached') {
+            forget('aiCreateError');
             aiConnectState.createError = 'Limite de ' + aiConnectState.maxActive +
               ' chaves ativas atingido. Revogue uma chave antiga para gerar outra.';
           } else if (res.err && res.err.status === 429) {
+            forget('aiCreateError');
             aiConnectState.createError = 'Muitas solicitações seguidas. Aguarde um minuto e tente novamente.';
           } else if (res.err && (res.err.status === 400 || res.err.status === 422)) {
+            forget('aiCreateError');
             aiConnectState.createError = 'Nome ou permissão inválidos. Use de 1 a 48 caracteres.';
           } else {
+            forget('aiCreateError');
             aiConnectState.createError = 'Não foi possível gerar a chave agora. Tente novamente.';
           }
           rerenderProfile();
@@ -1846,6 +1880,7 @@
         if (leftScreen) {
           aiConnectState.oneTimeSecret = '';
           aiConnectState.oneTimeTokenInfo = null;
+          forget('aiNotice');
           aiConnectState.notice = 'Uma chave foi criada após você sair da tela. Como o segredo só aparece na hora, revogue e gere outra se precisar copiá-la.';
           if (S.screen === 'profile') rerenderProfile();
           return;
@@ -1885,11 +1920,13 @@
             if (aiConnectState.oneTimeTokenInfo && aiConnectState.oneTimeTokenInfo.id === tokenId) {
               clearAiConnectSecret();
             }
+            forget('aiNotice');
             aiConnectState.notice = 'Esta chave já havia sido revogada.';
             aiConnectState.pendingFocusId = 'p6-ai-new-btn';
             rerenderProfile();
             return;
           }
+          forget('aiActionError');
           aiConnectState.actionError = (res.err && res.err.status === 429)
             ? 'Muitas solicitações seguidas. Aguarde um minuto e tente novamente.'
             : 'Não foi possível revogar a chave agora. Tente novamente.';
@@ -1901,6 +1938,7 @@
         if (aiConnectState.oneTimeTokenInfo && aiConnectState.oneTimeTokenInfo.id === tokenId) {
           clearAiConnectSecret();
         }
+        forget('aiNotice');
         aiConnectState.notice = 'Chave revogada.';
         aiConnectState.pendingFocusId = 'p6-ai-new-btn';
         rerenderProfile();
@@ -1984,13 +2022,9 @@
         text: aiConnectState.copyFeedback || '',
       });
 
-      var noticeEl = aiConnectState.notice
-        ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: aiConnectState.notice })
-        : null;
+      var noticeEl = messageEl('aiNotice', 'standalone-nutrition-status', aiConnectState.notice);
 
-      var actionErrEl = aiConnectState.actionError
-        ? h('p', { class: 'p6-error', role: 'alert', text: aiConnectState.actionError })
-        : null;
+      var actionErrEl = messageEl('aiActionError', 'p6-error', aiConnectState.actionError);
 
       var formOrTrigger = null;
       if (aiConnectState.formOpen) {
@@ -2053,9 +2087,7 @@
           nameInput,
           h('span', { class: 'p6-ai-field-label', text: 'Permissão' }),
           scopeGroup,
-          aiConnectState.createError
-            ? h('p', { class: 'p6-error', role: 'alert', text: aiConnectState.createError })
-            : null,
+          messageEl('aiCreateError', 'p6-error', aiConnectState.createError),
           h('div', { class: 'p6-ai-form-actions' },
             h('button', {
               type: 'submit',
@@ -2100,10 +2132,11 @@
       }
 
       var listBody = null;
+      announce('aiListError', aiConnectState.status === 'error' && aiConnectState.tokens.length === 0 ? aiConnectState.error : '');
       if (aiConnectState.status === 'loading' && aiConnectState.tokens.length === 0) {
         listBody = h('p', { class: 'hint', role: 'status', 'aria-busy': 'true', text: 'Carregando chaves…' });
       } else if (aiConnectState.status === 'error' && aiConnectState.tokens.length === 0) {
-        listBody = h('div', { class: 'p6-ai-error-state', role: 'alert' },
+        listBody = h('div', { class: 'p6-ai-error-state' },
           h('p', { class: 'p6-error', text: aiConnectState.error }),
           h('button', {
             type: 'button',
@@ -2215,24 +2248,28 @@
       var next = String(passwordState.newPassword || '');
       var conf = String(passwordState.confirmPassword || '');
       if (!cur) {
+        forget('passwordError');
         passwordState.error = 'Informe sua senha atual.';
         passwordState.pendingFocusId = 'p6-pw-current';
         rerenderProfile();
         return;
       }
       if (next.length < 8 || next.length > 128 || !next.trim()) {
+        forget('passwordError');
         passwordState.error = 'A nova senha deve ter entre 8 e 128 caracteres.';
         passwordState.pendingFocusId = 'p6-pw-new';
         rerenderProfile();
         return;
       }
       if (next !== next.trim()) {
+        forget('passwordError');
         passwordState.error = PASSWORD_WHITESPACE_MSG;
         passwordState.pendingFocusId = 'p6-pw-new';
         rerenderProfile();
         return;
       }
       if (next !== conf) {
+        forget('passwordError');
         passwordState.error = 'As novas senhas não conferem.';
         passwordState.pendingFocusId = 'p6-pw-confirm';
         rerenderProfile();
@@ -2279,6 +2316,7 @@
         if (err && err.status === 401 && err.code === 'invalid_credentials') {
           passwordState.currentPassword = '';
           settle(function () {
+            forget('passwordError');
             passwordState.error = 'Senha atual incorreta.';
             passwordState.pendingFocusId = 'p6-pw-current';
           });
@@ -2387,9 +2425,7 @@
           newInput,
           h('label', { class: 'p6-ai-field-label', for: 'p6-pw-confirm', text: 'Confirmar nova senha' }),
           confInput,
-          passwordState.error
-            ? h('p', { class: 'p6-error', role: 'alert', text: passwordState.error })
-            : null,
+          messageEl('passwordError', 'p6-error', passwordState.error),
           h('div', { class: 'p6-ai-form-actions' },
             h('button', {
               type: 'submit',
@@ -2454,6 +2490,12 @@
       renderTemplatesPanel: renderTemplatesPanel,
       openLeaguesScreen: openLeaguesScreen,
       renderLeagues: renderLeagues,
+      // online/offline: only the league detail has buttons that follow the connection (challenges,
+      // feed, member removal). The list holds the create/join forms: a redraw there would drop the
+      // focus and close the phone keyboard, so it is left alone.
+      refreshLeaguesForNetwork: function () {
+        if (S.screen === 'leagues' && leaguesState.mode === 'detail') renderLeagues();
+      },
       onEnterProfile: onEnterProfile,
       clearAiConnectSecret: clearAiConnectSecret,
       loadAiTokens: loadAiTokens,

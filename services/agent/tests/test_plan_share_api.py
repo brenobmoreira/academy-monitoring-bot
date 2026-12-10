@@ -690,5 +690,5 @@ def test_migration_adds_plan_shares_to_an_older_database(env, from_version: int)
         "revoked_at",
         "import_count",
     ]
-    assert _rows(path, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(11,)]
+    assert _rows(path, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(12,)]
     assert _rows(path, "SELECT name FROM sqlite_master WHERE name = 'idx_plan_shares_user'")

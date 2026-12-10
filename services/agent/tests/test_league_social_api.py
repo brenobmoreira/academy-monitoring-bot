@@ -488,7 +488,7 @@ def test_migration_v10_to_v11_keeps_members_and_is_idempotent(env, keep_objects:
             db.execute("DROP TABLE league_reactions")
             db.execute("ALTER TABLE league_members DROP COLUMN feed_since")
     store = SqliteShapeStore(path, PEPPER)
-    assert _rows(path, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(11,)]
+    assert _rows(path, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(12,)]
     columns = [r[1] for r in _rows(path, "PRAGMA table_info(league_members)")]
     assert columns[-1] == "feed_since" and columns.count("feed_since") == 1
     reactions = [r[1] for r in _rows(path, "PRAGMA table_info(league_reactions)")]

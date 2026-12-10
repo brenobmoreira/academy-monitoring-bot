@@ -53,6 +53,7 @@ jobs:
             apps/miniapp/src/core.js \
             apps/miniapp/src/guides.js \
             apps/miniapp/src/import.js \
+            apps/miniapp/src/league-challenges.js \
             apps/miniapp/src/motion.js \
             apps/miniapp/src/muscle-motion.js \
             apps/miniapp/src/phase5-ui.js \

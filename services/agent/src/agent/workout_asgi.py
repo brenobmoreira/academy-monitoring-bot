@@ -1031,6 +1031,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "progressPhotos": is_sqlite and _photo_storage(request) is not None,
                 "planShare": is_sqlite,
                 "leagueFeed": is_sqlite,
+                "leagueChallenges": is_sqlite,
             },
         }
     )
@@ -2755,6 +2756,8 @@ async def delete_league(request: Request) -> JSONResponse:
 
 LEAGUE_REACTION_WINDOW = 60
 LEAGUE_REACTION_LIMIT = 60  # fires given or taken back per minute, per person
+LEAGUE_CHALLENGE_CREATE_WINDOW = 3600
+LEAGUE_CHALLENGE_CREATE_LIMIT = 10  # challenges created per hour, per person (cancelled rows are kept)
 
 
 async def _league_social_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str, str]:
@@ -2785,6 +2788,63 @@ async def put_league_feed_sharing(request: Request) -> JSONResponse:
     if _body_keys(data, {"enabled"}) is not None or not isinstance(enabled, bool):
         return _reject(422, "invalid_request")
     result = await run_in_threadpool(store.set_feed_sharing, user_id, league_id, enabled)
+    if result is None:
+        return _reject(404, "not_found")
+    return _json(result)
+
+
+_CHALLENGE_ID_RE = re.compile(r"[0-9a-f]{32}")
+_CHALLENGE_KINDS = ("workout_days", "water_days")
+_CHALLENGE_DURATIONS = (7, 14, 30)
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+async def _challenge_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str]:
+    """PAT (403) -> Origin (403) -> session (401) -> account (409). Callers answer 501 first."""
+    if _has_pat_authorization(request):
+        raise RequestError(403, "pat_forbidden")
+    if mutation:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return store, user.user_id
+
+
+def _challenge_path_ids(request: Request, *, with_challenge: bool) -> tuple[str, str] | None:
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        return None
+    if not with_challenge:
+        return league_id, ""
+    cid = request.path_params.get("challenge_id", "")
+    if not _CHALLENGE_ID_RE.fullmatch(cid):
+        return None
+    return league_id, cid
+
+
+def _challenge_error(status: str) -> JSONResponse | None:
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "forbidden":
+        return _reject(403, "forbidden")
+    if status == "water_goal_required":
+        return _reject(422, "water_goal_required")
+    if status == "challenge_limit":
+        return _reject(409, "challenge_limit")
+    if status == "challenge_closed":
+        return _reject(409, "challenge_closed")
+    if status in {"invalid_kind", "invalid_duration", "invalid_target", "invalid_start"}:
+        return _reject(422, "invalid_challenge")
+    return None
+
+
+async def list_league_challenges(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=False)
+    ids = _challenge_path_ids(request, with_challenge=False)
+    if ids is None:
+        return _reject(404, "not_found")
+    result = await run_in_threadpool(store.list_league_challenges, user_id, ids[0])
     if result is None:
         return _reject(404, "not_found")
     return _json(result)
@@ -2848,6 +2908,116 @@ async def remove_league_member(request: Request) -> JSONResponse:
     if status == "self":
         return _reject(400, "cannot_remove_self")
     return _json({"ok": True, "removed": slug})
+
+
+def _int_field(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+async def create_league_challenge(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=True)
+    ids = _challenge_path_ids(request, with_challenge=False)
+    if ids is None:
+        return _reject(404, "not_found")
+    data = await _body(request)
+    errors: list[dict[str, str]] = []
+    for key in data:
+        if key not in {"kind", "durationDays", "target", "startOffset", "startDate"}:
+            errors.append({"path": key, "message": "unknown field"})
+    kind = data.get("kind")
+    if kind not in _CHALLENGE_KINDS:
+        errors.append({"path": "kind", "message": "expected workout_days or water_days"})
+    duration = _int_field(data.get("durationDays"))
+    if duration not in _CHALLENGE_DURATIONS:
+        errors.append({"path": "durationDays", "message": "expected 7, 14 or 30"})
+    target = _int_field(data.get("target"))
+    if target is None or target < 1 or (duration in _CHALLENGE_DURATIONS and target > (duration or 0)):
+        errors.append({"path": "target", "message": "expected 1 up to durationDays"})
+    offset = data.get("startOffset", "today")
+    start_date: date | None = None
+    if "startDate" in data:
+        raw_start = data["startDate"]
+        if "startOffset" in data or not isinstance(raw_start, str) or not _ISO_DATE_RE.fullmatch(raw_start):
+            errors.append({"path": "startDate", "message": "expected one of startOffset or YYYY-MM-DD"})
+        else:
+            try:
+                start_date = date.fromisoformat(raw_start)
+            except ValueError:
+                errors.append({"path": "startDate", "message": "invalid date"})
+    elif not isinstance(offset, str) or offset not in {"today", "tomorrow"}:
+        errors.append({"path": "startOffset", "message": "expected today or tomorrow"})
+    if errors or target is None or duration is None:
+        return _json({"status": "rejected", "code": "invalid_challenge", "errors": errors}, 422)
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"league_challenge_create:{user_id}",
+        window=LEAGUE_CHALLENGE_CREATE_WINDOW,
+        limit=LEAGUE_CHALLENGE_CREATE_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(LEAGUE_CHALLENGE_CREATE_WINDOW)
+        return response
+    status, challenge = await run_in_threadpool(
+        store.create_league_challenge,
+        user_id,
+        ids[0],
+        kind=str(kind),
+        duration_days=duration,
+        target=target,
+        start_date=start_date,
+        start_offset=str(offset),
+        now=int(time.time()),
+    )
+    if (failure := _challenge_error(status)) is not None:
+        return failure
+    return _json({"challenge": challenge}, 201)
+
+
+async def _challenge_participation(request: Request, *, join: bool) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=True)
+    ids = _challenge_path_ids(request, with_challenge=True)
+    if ids is None:
+        return _reject(404, "not_found")
+    status, challenge = await run_in_threadpool(
+        store.set_league_challenge_participation,
+        user_id,
+        ids[0],
+        ids[1],
+        join=join,
+        now=int(time.time()),
+    )
+    if (failure := _challenge_error(status)) is not None:
+        return failure
+    return _json({"challenge": challenge})
+
+
+async def join_league_challenge(request: Request) -> JSONResponse:
+    return await _challenge_participation(request, join=True)
+
+
+async def leave_league_challenge(request: Request) -> JSONResponse:
+    return await _challenge_participation(request, join=False)
+
+
+async def cancel_league_challenge(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=True)
+    ids = _challenge_path_ids(request, with_challenge=True)
+    if ids is None:
+        return _reject(404, "not_found")
+    status = await run_in_threadpool(
+        store.cancel_league_challenge, user_id, ids[0], ids[1], now=int(time.time())
+    )
+    if (failure := _challenge_error(status)) is not None:
+        return failure
+    return _json({"ok": True, "cancelled": True})
 
 
 _API_TOKEN_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -4134,6 +4304,23 @@ def _routes() -> list[Route]:
         Route("/api/leagues/{league_id}", get_league_detail, methods=["GET"]),
         Route("/api/leagues/{league_id}", delete_league, methods=["DELETE"]),
         Route("/api/leagues/{league_id}/leave", leave_league, methods=["POST"]),
+        Route("/api/leagues/{league_id}/challenges", list_league_challenges, methods=["GET"]),
+        Route("/api/leagues/{league_id}/challenges", create_league_challenge, methods=["POST"]),
+        Route(
+            "/api/leagues/{league_id}/challenges/{challenge_id}/participation",
+            join_league_challenge,
+            methods=["PUT"],
+        ),
+        Route(
+            "/api/leagues/{league_id}/challenges/{challenge_id}/participation",
+            leave_league_challenge,
+            methods=["DELETE"],
+        ),
+        Route(
+            "/api/leagues/{league_id}/challenges/{challenge_id}",
+            cancel_league_challenge,
+            methods=["DELETE"],
+        ),
         Route("/api/leagues/{league_id}/rotate-code", rotate_league_code, methods=["POST"]),
         Route("/api/leagues/{league_id}/feed", get_league_feed, methods=["GET"]),
         Route("/api/leagues/{league_id}/feed/sharing", put_league_feed_sharing, methods=["PUT"]),

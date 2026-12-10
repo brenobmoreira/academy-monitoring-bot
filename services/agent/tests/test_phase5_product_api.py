@@ -86,6 +86,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "progressPhotos": False,
                 "planShare": True,
                 "leagueFeed": True,
+                "leagueChallenges": True,
             },
         }
 
@@ -123,6 +124,7 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "progressPhotos": False,
                 "planShare": False,
                 "leagueFeed": False,
+                "leagueChallenges": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

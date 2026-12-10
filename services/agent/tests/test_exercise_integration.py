@@ -82,7 +82,7 @@ def test_v6_to_v7_keeps_legacy_rows_and_history_and_is_idempotent(tmp_path: Path
     first = _rows(store, everything)
     reopened = SqliteShapeStore(path, PEPPER)
     assert _rows(reopened, everything) == first
-    assert _rows(reopened, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(11,)]
+    assert _rows(reopened, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(12,)]
     assert _rows(reopened, legacy) == before
     assert reopened.exercise_history(user_id, "supino reto barra", 5) == history
 

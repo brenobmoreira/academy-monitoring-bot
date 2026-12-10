@@ -37,6 +37,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(await exists(join(dest, 'src/plan-share.js')), true, 'src/plan-share.js must be staged');
     assert.equal(await exists(join(dest, 'src/league-social.js')), true, 'src/league-social.js must be staged');
     assert.ok(html.indexOf('src/phase6-ui.js') > html.indexOf('src/league-social.js'));
+    assert.equal(await exists(join(dest, 'src/league-challenges.js')), true, 'src/league-challenges.js must be staged');
     assert.ok(html.indexOf('src/app.js') > html.indexOf('src/plan-share.js'));
     assert.ok(html.indexOf('src/app.js') > html.indexOf('src/import.js'));
 
@@ -68,6 +69,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.match(sw, /src\/guides\.js/);
     assert.match(sw, /src\/plan-share\.js/);
     assert.match(sw, /src\/league-social\.js/);
+    assert.match(sw, /src\/league-challenges\.js/);
     assert.match(sw, /src\/stroll\.js/);
     assert.match(sw, /src\/voice\.js/);
     assert.match(sw, /assets\/plus-jakarta-sans-latin\.woff2/);

@@ -98,6 +98,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "progressPhotos": False,
                 "planShare": True,
                 "leagueFeed": True,
+                "leagueChallenges": True,
             },
         }
 
@@ -135,6 +136,7 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "progressPhotos": False,
                 "planShare": False,
                 "leagueFeed": False,
+                "leagueChallenges": False,
             },
         }
         expected_501 = {"status": "unsupported", "code": "sqlite_only"}

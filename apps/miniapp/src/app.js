@@ -3657,7 +3657,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (importUI && importUI.isBusy()) || (planShareUI && planShareUI.isBusy()) || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (importUI && importUI.isBusy()) || (planShareUI && planShareUI.isBusy()) || (leagueChallengesUI && leagueChallengesUI.isBusy()) || (lastSaved && lastSaved.status === 'undoing'));
   }
   function isPhase6Busy() {
     return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
@@ -5420,6 +5420,7 @@
       photoMeal: false,
       progressPhotos: false,
       leagueFeed: false,
+      leagueChallenges: false,
     },
   };
   var pendingInviteCode = '';
@@ -7982,6 +7983,7 @@
   var phase6 = null;
   var importUI = null;
   var planShareUI = null;
+  var leagueChallengesUI = null;
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
     ? window.ShapePhase5UI.create({
       h: h,
@@ -8010,6 +8012,21 @@
     })
     : null;
 
+  leagueChallengesUI = (standalone && window.ShapeLeagueChallenges && typeof window.ShapeLeagueChallenges.create === 'function')
+    ? window.ShapeLeagueChallenges.create({
+      h: h,
+      env: window,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      onBusyChange: notifyUpdateGuard,
+      rerender: function () { if (phase6 && S.screen === 'leagues') phase6.renderLeagues(); },
+    })
+    : null;
+
   phase6 = (standalone && window.ShapePhase6UI && typeof window.ShapePhase6UI.create === 'function')
     ? window.ShapePhase6UI.create({
       h: h,
@@ -8018,6 +8035,7 @@
       S: S,
       hasFeature: hasFeature,
       getAccount: function () { return account; },
+      challengesUI: leagueChallengesUI,
       getDisplayName: getDisplayName,
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
@@ -8618,6 +8636,7 @@
     clearStandaloneProfile();
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
+    if (leagueChallengesUI) leagueChallengesUI.resetState();
     if (importUI) importUI.resetState();
     if (planShareUI) planShareUI.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
@@ -9416,6 +9435,7 @@
       clearStandaloneProfile();
       if (phase5) phase5.resetState();
       if (phase6) phase6.resetState();
+      if (leagueChallengesUI) leagueChallengesUI.resetState();
       if (importUI) importUI.resetState();
       if (planShareUI) planShareUI.resetState();
       if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();

@@ -712,6 +712,9 @@
       leaguesState.confirmAction = '';
       leaguesState.actionError = '';
       if (social) social.reset(leaguesState.detailId);
+      if (ctx.challengesUI && typeof ctx.challengesUI.refresh === 'function') {
+        ctx.challengesUI.refresh(leaguesState.detailId);
+      }
       loadLeagueDetail(leaguesState.detailId, leaguesState.detailMonth);
     }
 
@@ -1573,6 +1576,10 @@
         ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
         : null;
 
+      var challengesEl = (league && ctx.challengesUI && typeof ctx.challengesUI.renderBlock === 'function')
+        ? ctx.challengesUI.renderBlock(String(league.id))
+        : null;
+
       var boardParts = [
         monthSwitcher,
         noticeEl,
@@ -1581,6 +1588,7 @@
         zeroStateEl,
         meStripEl,
         lbList,
+        challengesEl,
         privacyNote,
         copyStatusEl,
         actionErrEl,

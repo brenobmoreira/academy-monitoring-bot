@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE } = require('./app_harness');
+const { boot, storageWith, SAMPLE, slide } = require('./app_harness');
 const Photos = require('../src/progress-photos.js');
 
 const SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'progress-photos.js'), 'utf8');
@@ -379,7 +379,8 @@ test('detail sheet: save, confirmed delete, and no share action anywhere', async
   assert.doesNotMatch(SRC, /navigator\.share|\.share\(|canShare/);
   sheet.querySelector('.pp-delete').click();
   assert.equal(t.calls.filter((c) => c.method === 'DELETE').length, 0, 'asks first');
-  sheet.querySelector('.pp-delete-yes').click();
+  assert.equal(sheet.querySelector('.pp-delete-yes').classList.contains('slide-confirm'), true);
+  slide(sheet.querySelector('.pp-delete-yes'));
   await flush();
   const del = t.calls.find((c) => c.method === 'DELETE');
   assert.equal(del.url, `/api/progress/photos/${pid(3)}`);

@@ -335,7 +335,15 @@
         bar(done, target, name));
     }
 
-    function actionButton(label, className, onclick, disabled) {
+    /** Cancelling cannot be undone: it ends on the shared slide-to-confirm (src/slide-confirm.js). */
+    function slideConfirm(opts) {
+      var SC = env.ShapeSlideConfirm || root.ShapeSlideConfirm;
+      if (SC && typeof SC.render === 'function') return SC.render(h, opts);
+      return actionButton('Cancelar desafio', 'btn-text ' + opts.className, opts.onConfirm,
+        !!(opts.busy || opts.disabled || opts.offline));
+    }
+
+        function actionButton(label, className, onclick, disabled) {
       return h('button', { type: 'button', class: className, text: label, onclick: onclick, disabled: disabled });
     }
 
@@ -363,7 +371,18 @@
         ? h('div', { class: 'lc-confirm', role: 'group', 'aria-label': 'Confirmar cancelamento' },
           h('p', { class: 'lc-confirm-text', text: 'Cancelar para todo mundo?' }),
           h('div', { class: 'lc-actions' },
-            actionButton('Cancelar desafio', 'btn-text lc-cancel-yes', function () { cancelChallenge(c); }, anyBusy),
+            slideConfirm({
+              id: 'lc-cancel-yes-' + c.id,
+              className: 'lc-cancel-yes',
+              label: 'Deslize para cancelar',
+              ariaLabel: 'Cancelar desafio para todo mundo',
+              busyLabel: 'Cancelando…',
+              doneLabel: 'Cancelando…',
+              busy: busy,
+              disabled: !!state.busyId && !busy,
+              offline: offline(),
+              onConfirm: function () { cancelChallenge(c); },
+            }),
             actionButton('Voltar', 'btn-text lc-cancel-no', function () {
               state.confirmId = '';
               repaint();

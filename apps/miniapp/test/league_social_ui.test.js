@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE } = require('./app_harness');
+const { boot, storageWith, SAMPLE, slide } = require('./app_harness');
 
 const LID = 'a'.repeat(32);
 const EVIL = '<img src=x onerror=alert(1)>';
@@ -190,7 +190,10 @@ test('owner removes a member after confirming, then is offered a new code', asyn
   find(p.view(), 'Remover da liga').click();
   assert.match(p.text(), /Remover Breno da liga\?/);
   assert.equal(p.sent('DELETE', '/members/breno').length, 0, 'nothing before the confirmation');
+  assert.equal(p.$('lsoc-confirm-remove').getAttribute('role'), 'slider', 'removal ends on slide-to-confirm');
   p.$('lsoc-confirm-remove').click();
+  assert.equal(p.sent('DELETE', '/members/breno').length, 0, 'a tap on the thumb is not a confirmation');
+  slide(p.$('lsoc-confirm-remove'));
   await flush();
   assert.equal(p.sent('DELETE', '/members/breno').length, 1);
   assert.equal(rows().length, 1);
@@ -233,4 +236,57 @@ test('Telegram Mini App shows no league entry, so no feed either', async () => {
 test('the module never writes HTML', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'league-social.js'), 'utf8');
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+});
+
+/* interaction polish: sliding indicator on the tabs, slide-to-confirm on removal -------------- */
+
+test('Placar | Marcos: one sliding indicator, ARIA and keyboard preserved', async () => {
+  const p = await bootLeague();
+  const tabs = () => p.view().querySelector('.lsoc-tabs');
+  assert.ok(tabs().classList.contains('has-seg-pill'));
+  assert.equal(tabs().getAttribute('role'), 'tablist');
+  assert.equal(tabs().querySelectorAll('.seg-pill').length, 1);
+  assert.equal(tabs().querySelector('.seg-pill').getAttribute('aria-hidden'), 'true');
+  assert.equal(tabs().querySelectorAll('[role="tab"]').length, 2);
+  assert.ok(!tabs().classList.contains('seg-ready'), 'no indicator before the first measure');
+  p.app.timers.run(0);
+  assert.ok(tabs().classList.contains('seg-ready'));
+  assert.ok(!tabs().classList.contains('seg-anim'), 'no animation on first paint');
+
+  p.$('lsoc-tab-board').dispatchEvent({ type: 'keydown', key: 'ArrowRight', target: p.$('lsoc-tab-board'), preventDefault() {} });
+  await flush();
+  assert.equal(p.$('lsoc-tab-feed').getAttribute('aria-selected'), 'true');
+  assert.equal(p.$('lsoc-tab-feed').getAttribute('tabindex'), '0');
+  assert.equal(p.$('lsoc-tab-board').getAttribute('aria-selected'), 'false');
+  assert.equal(p.$('lsoc-tab-feed').getAttribute('aria-controls'), 'lsoc-panel');
+  assert.equal(p.doc.activeElement, p.$('lsoc-tab-feed'));
+  assert.equal(tabs().getAttribute('data-seg'), 'lsoc-tabs', 'the rebuilt tablist keeps the travel key');
+  p.app.timers.run(0);
+  assert.ok(tabs().classList.contains('seg-ready'));
+});
+
+test('removal: a 403 keeps the slider, shows the error and returns focus to it', async () => {
+  const p = await bootLeague({
+    replies: { [`DELETE /api/leagues/${LID}/members/breno`]: () => jsonRes(403, { error: 'forbidden' }) },
+  });
+  p.view().querySelectorAll('.p6-lb-row')[1].click();
+  find(p.view(), 'Remover da liga').click();
+  assert.equal(p.doc.activeElement, p.$('lsoc-confirm-remove'), 'focus moves to the slider');
+  slide(p.$('lsoc-confirm-remove'));
+  await flush();
+  assert.equal(p.sent('DELETE', '/members/breno').length, 1);
+  assert.match(p.text(), /Só quem é dono da liga pode remover alguém\./);
+  assert.equal(p.$('lsoc-confirm-remove').getAttribute('aria-valuenow'), '0', 'a fresh slider to retry');
+  assert.equal(p.doc.activeElement, p.$('lsoc-confirm-remove'));
+  find(p.view(), 'Cancelar').click();
+  assert.equal(p.$('lsoc-confirm-remove'), null);
+});
+
+test('the date bar gets the sliding indicator without shifting its options', async () => {
+  const p = await bootLeague();
+  const dates = p.doc.getElementById('dates');
+  assert.ok(dates.classList.contains('has-seg-pill'));
+  assert.equal(dates.getAttribute('data-seg'), 'dates');
+  assert.equal(dates.children.at(-1).getAttribute('class'), 'seg-pill');
+  assert.equal(dates.children[0].getAttribute('role'), 'radio');
 });

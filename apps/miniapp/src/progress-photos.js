@@ -59,6 +59,16 @@
   function doc() { return env().document; }
   function h() { return ctx.h.apply(null, arguments); }
   function isOffline() { return !!(env().navigator && env().navigator.onLine === false); }
+  /** The shared slide-to-confirm (src/slide-confirm.js); a plain button if it failed to load. */
+  function slideConfirm(opts) {
+    var SC = env().ShapeSlideConfirm || root.ShapeSlideConfirm;
+    if (SC && typeof SC.render === 'function') return SC.render(h, opts);
+    return h('button', {
+      type: 'button', class: 'btn-text danger ' + opts.className,
+      disabled: !!(opts.busy || opts.offline), text: opts.busy ? opts.busyLabel : 'Confirmar exclusão',
+      onclick: opts.onConfirm,
+    });
+  }
 
   function readStored(key) {
     try { return env().localStorage.getItem(key); } catch (e) { return null; }
@@ -765,28 +775,42 @@
     var actions = h('div', { class: 'pp-actions' });
     var deleteLabel = 'Apagar';
 
-    function showActions() {
-      actions.replaceChildren(
-        saveBtn,
-        h('button', { type: 'button', class: 'btn-text danger pp-delete', text: deleteLabel, onclick: showConfirm }));
+    function showActions(focusDelete) {
+      var del = h('button', { type: 'button', class: 'btn-text danger pp-delete', text: deleteLabel, onclick: function () { showConfirm(); } });
+      actions.replaceChildren(saveBtn, del);
+      if (focusDelete === true && typeof del.focus === 'function') del.focus();
     }
-    function showConfirm() {
-      var yes = h('button', {
-        type: 'button', class: 'btn-text danger pp-delete-yes', text: 'Confirmar exclusão',
-        onclick: function () {
-          yes.disabled = true;
+    function showConfirm(busy) {
+      // Deleting a photo cannot be undone: it ends on the shared slide-to-confirm.
+      var yes = slideConfirm({
+        id: 'pp-delete-yes',
+        className: 'pp-delete-yes',
+        label: 'Deslize para apagar',
+        ariaLabel: deleteLabel === 'Apagar' ? 'Apagar esta foto' : 'Apagar este registro',
+        busyLabel: 'Apagando…',
+        doneLabel: 'Apagando…',
+        busy: !!busy,
+        offline: isOffline(),
+        onConfirm: function () {
           problem.hidden = true;
+          showConfirm(true);
           deletePhoto(photo, function (message) {
-            yes.disabled = false;
             problem.textContent = message;
             problem.hidden = false;
+            showConfirm(false);
+            var thumb = actions.querySelector('.slide-confirm-thumb');
+            if (thumb && typeof thumb.focus === 'function') thumb.focus();
           });
         },
       });
       actions.replaceChildren(
         h('p', { class: 'p5-muted', text: 'Apagar esta foto? Não dá para desfazer.' }),
         yes,
-        h('button', { type: 'button', class: 'pp-btn', text: 'Cancelar', onclick: showActions }));
+        h('button', { type: 'button', class: 'pp-btn', text: 'Cancelar', disabled: !!busy, onclick: function () { showActions(true); } }));
+      if (busy === undefined) {
+        var t = actions.querySelector('.slide-confirm-thumb');
+        if (t && typeof t.focus === 'function') t.focus();
+      }
     }
     showActions();
 

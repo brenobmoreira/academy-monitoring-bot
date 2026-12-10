@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE } = require('./app_harness');
+const { boot, storageWith, SAMPLE, slide } = require('./app_harness');
 const L = require('../src/league-challenges.js');
 
 const EVIL = '<img src=x onerror=alert(1)>';
@@ -191,7 +191,9 @@ test('join, leave and cancel (with confirmation)', async () => {
   assert.equal(t.buttons('Entrar').length, 1);
   await t.click('Cancelar');
   assert.equal(t.writes().length, 2, 'cancelling needs a second tap');
-  await t.click('Cancelar desafio');
+  assert.equal(t.doc.querySelector('.lc-cancel-yes').classList.contains('slide-confirm'), true);
+  slide(t.doc.querySelector('.lc-cancel-yes'));
+  await flush();
   assert.deepEqual([t.writes()[2].method, t.writes()[2].url], ['DELETE', '/api/leagues/lg-1/challenges/c1']);
   assert.match(t.block().textContent, /Desafio cancelado/);
   assert.equal(t.doc.querySelectorAll('.lc-card').length, 0);
@@ -314,4 +316,22 @@ test('goal choices stay within 1..duration', () => {
   }
   assert.equal(L.perWeekText(3, 7), '≈ 3 por semana');
   assert.equal(L.perWeekText(15, 30), '≈ 3,5 por semana');
+});
+
+test('cancelling ends on slide-to-confirm: a tap is not enough, Voltar backs out', async () => {
+  const t = await bootChallenges();
+  await t.openLeague();
+  await t.click('Cancelar');
+  const thumb = () => t.doc.querySelector('.lc-cancel-yes .slide-confirm-thumb');
+  assert.equal(thumb().getAttribute('aria-label'), 'Cancelar desafio para todo mundo');
+  thumb().click();
+  await flush();
+  assert.equal(t.writes().length, 0, 'a tap on the thumb confirms nothing');
+  await t.click('Voltar');
+  assert.equal(thumb(), null);
+  assert.equal(t.writes().length, 0);
+  await t.click('Cancelar');
+  slide(thumb());
+  await flush();
+  assert.deepEqual([t.writes()[0].method, t.writes()[0].url], ['DELETE', '/api/leagues/lg-1/challenges/c1']);
 });

@@ -30,6 +30,28 @@
 
   function create(ctx) {
     var h = ctx.h;
+
+    function isOffline() {
+      return !!(root.navigator && root.navigator.onLine === false);
+    }
+
+    function focusById(id) {
+      var d = root.document;
+      var el = d && d.getElementById ? d.getElementById(id) : null;
+      if (el && typeof el.focus === 'function') el.focus();
+    }
+
+    /** Deleting cannot be undone: it ends on the shared slide-to-confirm (src/slide-confirm.js). */
+    function slideConfirm(opts) {
+      var SC = root.ShapeSlideConfirm;
+      if (SC && typeof SC.render === 'function') return SC.render(h, opts);
+      return h('button', {
+        type: 'button', id: opts.id, class: 'btn-danger p5-btn-compact',
+        disabled: !!(opts.busy || opts.disabled || opts.offline),
+        text: opts.busy ? opts.busyLabel : 'Confirmar',
+        onclick: opts.onConfirm,
+      });
+    }
     var C = ctx.C;
     var els = ctx.els;
     var S = ctx.S;
@@ -1896,19 +1918,33 @@
             (Number(food.fiber) > 0 ? (' · F ' + fmtNum(Number(food.fiber)) + 'g') : '') +
             (food.altUnit && food.altUnitQty ? (' · 1 ' + food.altUnit + ' = ' + fmtNum(Number(food.altUnitQty)) + ' ' + food.baseUnit) : '');
           var actions = confirming
-            ? h('div', { class: 'p5-confirm-row' },
-              h('button', {
-                type: 'button', class: 'btn-danger p5-btn-compact', disabled: busy,
-                text: busy ? 'Excluindo…' : 'Confirmar',
-                onclick: function () { deleteCustomFood(food.id); },
+            ? h('div', { class: 'p5-confirm-row has-slide' },
+              slideConfirm({
+                id: 'p5-del-yes-food-' + food.id,
+                label: 'Deslize para excluir',
+                ariaLabel: 'Excluir ' + String(food.name || 'o alimento'),
+                busyLabel: 'Excluindo…',
+                doneLabel: 'Excluindo…',
+                busy: busy,
+                disabled: !!foodsState.deletingKey && !busy,
+                offline: isOffline(),
+                onConfirm: function () { deleteCustomFood(food.id); },
               }),
               h('button', {
                 type: 'button', class: 'btn-text', disabled: busy, text: 'Cancelar',
-                onclick: function () { foodsState.confirmDeleteFoodId = null; renderCustomFoods(); },
+                onclick: function () {
+                  foodsState.confirmDeleteFoodId = null;
+                  renderCustomFoods();
+                  focusById('p5-del-food-' + food.id);
+                },
               }))
             : h('button', {
-              type: 'button', class: 'btn-text p5-del-btn', text: 'Excluir',
-              onclick: function () { foodsState.confirmDeleteFoodId = food.id; renderCustomFoods(); },
+              type: 'button', id: 'p5-del-food-' + food.id, class: 'btn-text p5-del-btn', text: 'Excluir',
+              onclick: function () {
+                foodsState.confirmDeleteFoodId = food.id;
+                renderCustomFoods();
+                focusById('p5-del-yes-food-' + food.id);
+              },
             });
           return h('li', { class: 'p5-list-item' },
             h('div', { class: 'p5-list-main' },
@@ -1989,19 +2025,33 @@
             return it.food + ' (' + fmtNum(Number(it.qty)) + (it.unit ? ' ' + it.unit : '') + ')';
           }).join(' + ') : '';
           var actions = confirming
-            ? h('div', { class: 'p5-confirm-row' },
-              h('button', {
-                type: 'button', class: 'btn-danger p5-btn-compact', disabled: busy,
-                text: busy ? 'Excluindo…' : 'Confirmar',
-                onclick: function () { deleteFavorite(fav.id); },
+            ? h('div', { class: 'p5-confirm-row has-slide' },
+              slideConfirm({
+                id: 'p5-del-yes-fav-' + fav.id,
+                label: 'Deslize para excluir',
+                ariaLabel: 'Excluir ' + String(fav.name || 'o favorito'),
+                busyLabel: 'Excluindo…',
+                doneLabel: 'Excluindo…',
+                busy: busy,
+                disabled: !!foodsState.deletingKey && !busy,
+                offline: isOffline(),
+                onConfirm: function () { deleteFavorite(fav.id); },
               }),
               h('button', {
                 type: 'button', class: 'btn-text', disabled: busy, text: 'Cancelar',
-                onclick: function () { foodsState.confirmDeleteFavId = null; renderCustomFoods(); },
+                onclick: function () {
+                  foodsState.confirmDeleteFavId = null;
+                  renderCustomFoods();
+                  focusById('p5-del-fav-' + fav.id);
+                },
               }))
             : h('button', {
-              type: 'button', class: 'btn-text p5-del-btn', text: 'Excluir',
-              onclick: function () { foodsState.confirmDeleteFavId = fav.id; renderCustomFoods(); },
+              type: 'button', id: 'p5-del-fav-' + fav.id, class: 'btn-text p5-del-btn', text: 'Excluir',
+              onclick: function () {
+                foodsState.confirmDeleteFavId = fav.id;
+                renderCustomFoods();
+                focusById('p5-del-yes-fav-' + fav.id);
+              },
             });
           return h('li', { class: 'p5-list-item' },
             h('div', { class: 'p5-list-main' },

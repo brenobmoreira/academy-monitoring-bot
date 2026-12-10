@@ -8,6 +8,18 @@
 
   var EMPTY_FEED = 'Os marcos aparecem aqui quando alguém compartilhar.';
 
+  /** The shared slide-to-confirm (src/slide-confirm.js); a plain button if it failed to load. */
+  function slideConfirm(h, opts) {
+    var SC = root.ShapeSlideConfirm;
+    if (SC && typeof SC.render === 'function') return SC.render(h, opts);
+    return h('button', {
+      type: 'button', id: opts.id, class: 'btn-primary p6-btn-compact',
+      disabled: !!(opts.busy || opts.disabled || opts.offline),
+      text: opts.busy ? opts.busyLabel : 'Confirmar',
+      onclick: opts.onConfirm,
+    });
+  }
+
   /**
    * deps: h, request(path, method, body) -> Promise<{ok, stale, handledAuth, data, err}>,
    * hasFeature, todayIso, isViewing(leagueId), render(), focus(id), reloadDetail(),
@@ -277,8 +289,11 @@
           },
         });
       };
-      return h('div', { class: 'lsoc-tabs', role: 'tablist', 'aria-label': 'Conteúdo da liga' },
+      var list = h('div', { class: 'lsoc-tabs seg-line', role: 'tablist', 'aria-label': 'Conteúdo da liga' },
         tab('board', 'Placar'), tab('feed', 'Marcos'));
+      // The underline travels between Placar and Marcos (src/seg-pill.js).
+      if (root.ShapeSegPill) root.ShapeSegPill.attach(list, 'lsoc-tabs');
+      return list;
     }
 
     // ---- removing a member (owner only) --------------------------------------------------------
@@ -329,13 +344,15 @@
         h('span', { class: 'p6-confirm-label', text: 'Remover ' + String(member.displayName || slug) + ' da liga?' }),
         state.removeError ? h('p', { class: 'p6-error', text: state.removeError }) : null,
         h('div', { class: 'p6-confirm-btns' },
-          h('button', {
-            type: 'button',
+          slideConfirm(h, {
             id: 'lsoc-confirm-remove',
-            class: 'btn-primary p6-btn-compact',
-            disabled: state.removeBusy,
-            text: state.removeBusy ? 'Removendo…' : 'Confirmar',
-            onclick: function () { removeMember(member); },
+            label: 'Deslize para remover',
+            ariaLabel: 'Remover ' + String(member.displayName || slug) + ' da liga',
+            busyLabel: 'Removendo…',
+            doneLabel: 'Removendo…',
+            busy: state.removeBusy,
+            offline: !online(),
+            onConfirm: function () { removeMember(member); },
           }),
           h('button', {
             type: 'button',

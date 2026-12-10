@@ -27,7 +27,7 @@ def catalog_path(client):
     return ROOT / filename
 
 
-def launch_entry(client, database):
+def launch_entry(client, database, catalog=None):
     if client not in IDENTITIES:
         raise ValueError("Cliente fora do piloto local")
     database = database.resolve(strict=True)
@@ -50,7 +50,7 @@ def launch_entry(client, database):
             str(HERE / "context_rag.py"),
             "mcp",
             "--catalogo",
-            str(catalog_path(client)),
+            str(catalog.resolve(strict=True) if catalog else catalog_path(client)),
             "--banco",
             str(database),
             "--cliente",
@@ -59,12 +59,12 @@ def launch_entry(client, database):
     }
 
 
-def emit(client, database, project=None):
+def emit(client, database, project=None, catalog=None):
     if client == "t3" and not (project and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project)):
         raise ValueError("Informe o ID do projeto de teste no T3")
     if project is not None and client != "t3":
         raise ValueError("Informe o ID de projeto apenas para o T3")
-    entry = launch_entry(client, database)
+    entry = launch_entry(client, database, catalog)
     if client == "antigravity":
         entry.update(
             {
@@ -92,9 +92,10 @@ def main():
     parser.add_argument("cliente", choices=IDENTITIES)
     parser.add_argument("--banco", required=True, type=Path)
     parser.add_argument("--projeto-t3")
+    parser.add_argument("--catalogo", type=Path, help="catálogo real gerado por gerar_catalogo.py")
     args = parser.parse_args()
     try:
-        print(emit(args.cliente, args.banco, args.projeto_t3))
+        print(emit(args.cliente, args.banco, args.projeto_t3, args.catalogo))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

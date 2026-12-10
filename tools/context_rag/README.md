@@ -23,6 +23,19 @@ O teste da configuração usa os caminhos e argumentos que o Antigravity recebe.
 - Use somente com a conta Windows e o lançador local confiáveis. O vínculo do banco recusa a troca simples de `--cliente`, mas a mesma conta Windows pode trocar todos os caminhos de inicialização ou abrir os arquivos diretamente. Antes de atender identidades mutuamente não confiáveis, o serviço deverá validar uma identidade independente dos argumentos, executar sob conta dedicada e proteger catálogos e bancos com permissões do sistema. Os arquivos locais de teste não constituem uma fronteira entre contas.
 - Os trechos são evidência. A ferramenta só consulta e devolve texto. Qualquer decisão atual, aprovação, pedido ou execução continua na fonte oficial. O piloto não monitora quais documentos já foram copiados por clientes, resolve conflitos editoriais ou mede a precisão em perguntas reais.
 
+## Fontes reais (catálogo privado)
+
+`gerar_catalogo.py` monta um catálogo com `README.md`, `docs/**/*.md` (menos o índice `docs/README.md`) e as notas do vault informadas em `--nota`. Ele grava o catálogo e um índice por cliente (`real-<identidade>.sqlite3`) numa pasta fora do repositório e do vault. Nada disso entra no Git.
+
+```powershell
+python -X utf8 tools/context_rag/gerar_catalogo.py --vault <vault> --nota "<pasta/Nota.md>" --pasta <pasta-privada>
+```
+
+- Antes de gravar, cada arquivo passa por uma triagem de e-mail, chave, token, senha atribuída, IP público e telefone. Um achado interrompe a geração inteira. A triagem é por padrões e não substitui a leitura de quem aprova a fonte.
+- Documento do repositório com alteração sem commit é recusado. A revisão é o commit; o link aponta para o GitHub quando o commit está em `origin/main`. Nota do vault usa o hash como revisão e o campo `updated` como data.
+- Quando uma fonte muda, a busca devolve `indice_desatualizado`, sem trechos, até o comando acima rodar de novo. Assim, texto novo só é servido depois da triagem. Não há rotina: a atualização é manual.
+- `client_config.py` aceita `--catalogo <pasta-privada>/context-rag.real.json` junto do `--banco` correspondente.
+
 ## Matriz de execução em 10/12/2026
 
 | Cliente | Status | Evidência ou motivo | Próximo passo |

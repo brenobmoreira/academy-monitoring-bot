@@ -30,9 +30,14 @@ class Catalog:
         data = json.loads(path.read_text(encoding="utf-8"))
         self.environment = data["ambiente"]
         self.clients = data["clientes"]
+        self.roots = {}
         self.sources = {}
         if self.environment != "pc-teste":
             raise ValueError("Ambiente fora do piloto local")
+        for name, folder in data.get("raizes", {}).items():
+            if not identifier(name) or not Path(folder).is_absolute():
+                raise ValueError("Raiz inválida")
+            self.roots[name] = Path(folder).resolve()
         for source in data["fontes"]:
             source_id = source["id"]
             if source_id in self.sources or not all(
@@ -44,7 +49,12 @@ class Catalog:
                 raise ValueError("Hash inválido")
             link = source["link"]
             local_fixture = source["tipo"] == "fixture" and link == source["arquivo"]
-            if not source["revisao"] or not (link.startswith("https://") or local_fixture):
+            if "raiz" in source and source["raiz"] not in self.roots:
+                raise ValueError("Raiz desconhecida")
+            local_note = "raiz" in source and link.startswith(("obsidian://", "file://"))
+            if not source["revisao"] or not (
+                link.startswith("https://") or local_note or local_fixture
+            ):
                 raise ValueError("Referência incompleta")
             self.sources[source_id] = source
         for client, grants in self.clients.items():
@@ -56,9 +66,10 @@ class Catalog:
                 raise ValueError("Permissão inválida")
 
     def read(self, source):
+        root = self.roots[source["raiz"]] if "raiz" in source else self.root
         relative = Path(source["arquivo"])
-        path = (self.root / relative).resolve()
-        if relative.anchor or not path.is_relative_to(self.root) or path.suffix.lower() != ".md":
+        path = (root / relative).resolve()
+        if relative.anchor or not path.is_relative_to(root) or path.suffix.lower() != ".md":
             raise ValueError("Arquivo fora do catálogo")
         with path.open("rb") as stream:
             contents = stream.read(MAX_SOURCE + 1)

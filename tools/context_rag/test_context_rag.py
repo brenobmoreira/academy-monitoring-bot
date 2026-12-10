@@ -54,6 +54,49 @@ class ContextTest(unittest.TestCase):
     def query(self, *, client="editor", project="shape", query="Instalacao offline", types=None):
         return search(self.catalog, self.database, client, query, project, types)
 
+    def use_named_root(self, link="obsidian://open?vault=teste&file=doc.md"):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        outside = Path(temporary.name)
+        (outside / "doc.md").write_bytes(self.document.read_bytes())
+        self.policy["raizes"] = {"notas": str(outside)}
+        self.source.update(raiz="notas", link=link)
+        self.save_policy()
+        index(self.catalog, self.database, "editor", "shape")
+        return outside
+
+    def test_source_under_named_root(self):
+        self.use_named_root()
+        result = self.query()
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["resultados"][0]["link"].startswith("obsidian://"))
+
+    def test_named_root_keeps_containment(self):
+        outside = self.use_named_root()
+        nested = outside / "dentro"
+        nested.mkdir()
+        self.policy["raizes"] = {"notas": str(nested)}
+        self.source["arquivo"] = "../doc.md"
+        self.save_policy()
+        summary = index(self.catalog, self.database, "editor", "shape")
+        self.assertEqual(summary["indisponiveis"], ["shape-doc"])
+        self.assertEqual(self.query()["resultados"], [])
+
+    def test_rejects_unknown_or_relative_root_and_loose_local_link(self):
+        self.use_named_root()
+        for change in (
+            lambda: self.source.update(raiz="ausente"),
+            lambda: self.policy.update(raizes={"notas": "relativa"}),
+            lambda: self.source.pop("raiz"),
+        ):
+            saved = dict(self.source), dict(self.policy["raizes"])
+            change()
+            self.save_policy()
+            self.assertEqual(self.query()["status"], "fonte_indisponivel")
+            self.source.clear()
+            self.source.update(saved[0])
+            self.policy["raizes"] = saved[1]
+
     def test_evidence_and_reference(self):
         result = self.query()
         self.assertEqual(result["status"], "ok")

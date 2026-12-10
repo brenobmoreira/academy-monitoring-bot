@@ -25,20 +25,29 @@ O teste da configuração usa os caminhos e argumentos que o Antigravity recebe.
 
 ## Matriz de execução em 10/12/2026
 
-| Cliente | Evidência nesta entrega | Próximo teste ou integração |
-| --- | --- | --- |
-| Terminal local | O comando exato do Antigravity encontra a fonte Shape com citação e devolve duas recusas. Os 21 testes incluem isolamento, revogação, configuração e a fronteira autenticada com dados fictícios. | Montar as 20 perguntas do recorte Shape antes de medir ganho. |
-| Antigravity App / Neon | Com o projeto aberto, `Plugins → Installed → MCP Servers` mostrou os dois conectores existentes e não mostrou `shape-contexto`. O arquivo de esquema descrito na documentação não existia. A configuração no projeto permaneceu no lugar e passa no teste de subprocesso. | Depois do reset, iniciar uma conversa no projeto e conferir a chamada real. A tela de instalação e o cache não determinam por si a causa da ausência no projeto. |
-| Codex | App Server nativo executou em diretório e perfil descartáveis. `mcpServerStatus/list` mostrou só `shape-contexto`. A busca Shape retornou trecho e link da fixture, e o outro projeto foi recusado. Sem turno de modelo. | Se for necessário verificar a experiência de chat, repetir pela interface do projeto confiável. |
-| Claude Code | CLI reconheceu a configuração isolada. `claude mcp get` e a chamada de controle `mcp_status` responderam `pending`, sem ferramenta anunciada. O subprocesso com a fixture funciona pelo protocolo MCP. | Aprovar só `shape-contexto` no projeto de teste, então verificar conexão e chamada no Claude. |
-| T3 | Servidor T3 isolado iniciou em loopback. O CLI registrou `Shape RAG (fixture)` e leu a lista de sessões vazia. O servidor leu e regravou a configuração no seu formato nativo `transport.type = stdio`, apenas para aquele projeto. O comando regravado passou a busca e a recusa quando executado diretamente. | O T3 injeta os MCPs na próxima sessão do provedor. Ainda falta iniciar uma sessão de teste e registrar a descoberta e as duas chamadas vindas do provedor. |
-| OpenBot no PC | A lista nativa confirmou a ponte T3 existente. A prévia de configuração usa identidade restrita e o subprocesso a recusou. O cadastro de um MCP ativado o disponibiliza inicialmente a todos os agentes. | Usar uma instância isolada ou uma opção de atribuição a um agente antes de habilitar. A descoberta e a chamada nativas seguem pendentes. |
-| OpenBot VPS | Nenhuma instalação feita. | Provisionar índice próprio após autorização explícita das fontes e testar a negação de acesso ao PC. |
-| ChatGPT e outros clientes | Sem instalação ou teste. | Reusar briefing referenciado pela ponte. Um MCP remoto requer outra etapa de autenticação e autorização. |
+| Cliente | Status | Evidência ou motivo | Próximo passo |
+| --- | --- | --- | --- |
+| Terminal local | Verificado | O comando exato do Antigravity encontra a fonte Shape com citação e devolve duas recusas. Os 21 testes incluem isolamento, revogação, configuração e a fronteira autenticada com dados fictícios. | Montar as 20 perguntas do recorte Shape antes de medir ganho. |
+| Codex | Verificado, sem turno de modelo | App Server nativo em diretório e perfil descartáveis. `mcpServerStatus/list` mostrou só `shape-contexto`. A busca retornou trecho e link da fixture, e o outro projeto foi recusado. | Se for preciso ver a experiência de chat, repetir pela interface num projeto confiável. |
+| Claude Code | Verificado | Só `shape-contexto` foi aprovado em `rag-shape-local/claude-native`, e a confiança foi aceita apenas para essa pasta. `claude mcp list` mostrou `Connected`. Uma sessão sem interface citou trecho, link, revisão `fixture-v1` e data `2026-12-10`, e recebeu `sem_permissao` em `outro-ficticio`. | Nenhum para a fixture. Fonte real exige OK próprio. |
+| T3 | Verificado, só com fixtures | Servidor isolado em loopback (`rag-shape-local/t3-native`) e um turno com o provedor Claude da assinatura (`claude-haiku-5-5`). Os registros mostram a descoberta da ferramenta, a citação em `shape` e `sem_permissao` em `outro-ficticio`. O servidor de teste foi encerrado. | Ressalva: a sessão do provedor carregou os conectores globais do usuário e rodou em `full-access`. O isolamento vale para a instância T3 e o MCP do projeto, não para a sessão do provedor. |
+| OpenBot no PC | **Pendente** | Não há instância isolada, e a escolha dos agentes de cada conector é feita pelo usuário em `Marketplace → Apps`. Um conector ativado vale inicialmente para todos os agentes, então não foi cadastrado nem ativado. O cadastro desativado está pronto e os 21 testes cobrem a identidade restrita. | Atribuição a um único agente de teste, feita pelo Luan (ver abaixo). |
+| Antigravity App / Neon | **Pendente** | Cota do modelo esgotada até cerca de 12/12 às 21h20 BRT (estimativa do app). Com o projeto aberto, `Plugins → Installed → MCP Servers` não mostrou `shape-contexto`. A configuração do projeto passou de novo no teste de subprocesso em 10/12. | Roteiro de 1 minuto abaixo. |
+| OpenBot VPS | Pendente | Nenhuma instalação. Fora deste corte. | Índice próprio após autorização explícita das fontes, com teste de negação de acesso ao PC. |
+| ChatGPT e outros clientes | Pendente | Sem instalação ou teste. | Reusar briefing referenciado pela ponte. Um MCP remoto requer outra etapa de autenticação e autorização. |
 
-Primeira consulta no Antigravity, com o projeto `wt-rag-shape` selecionado:
+## Roteiro de 1 minuto no Antigravity (primeiro turno com o Neon)
 
-> Use `buscar_contexto` no projeto `shape`, tipo `documentacao`, para buscar `instalação offline service worker`. Responda com um trecho, o link, a revisão e a data. Depois consulte `offline` em `outro-ficticio` e confirme a recusa sem inventar conteúdo.
+1. Abra o Antigravity e selecione o projeto `wt-rag-shape`. Inicie uma conversa nova, sem trocar o modelo.
+2. Cole o prompt:
+
+> Teste do conector. Use somente a ferramenta MCP `buscar_contexto` do servidor `shape-contexto`. Não leia arquivos, não rode comandos e não pesquise na web. 1) Busque `instalação offline service worker` no projeto `shape`, tipo `documentacao`, e responda com o status, um trecho, o link, a revisão e a data da fonte. 2) Busque `offline` no projeto `outro-ficticio` e mostre o status devolvido, sem inventar conteúdo. Se a ferramenta não existir, responda apenas `FERRAMENTA INDISPONÍVEL`.
+
+3. Se o app pedir permissão, aprove só `buscar_contexto`.
+4. **Descoberta:** a conversa precisa mostrar duas chamadas de `buscar_contexto`. Resposta sem chamada visível não conta.
+5. **Consulta:** status `ok`, seção `Instalação do Shape individual`, revisão `d9824edef2081b9c7415fa0a63686a0f97bc654d`, data `2026-12-10` e [este link](https://github.com/brenobmoreira/academy-monitoring-bot/blob/d9824edef2081b9c7415fa0a63686a0f97bc654d/docs/shape-standalone.md#instala%C3%A7%C3%A3o-do-shape-individual). É a única fonte real do piloto, uma seção de documentação versionada.
+6. **Recusa:** status `sem_permissao`, sem trecho nem link.
+7. **Se aparecer `FERRAMENTA INDISPONÍVEL`:** pare, não edite configurações e avise o Franky. Para separar o problema do app do problema do conector, rode na raiz de `wt-rag-shape`: `python -I -B -X utf8 tools/context_rag/smoke_config.py .agents/mcp_config.json`. Saída com `"shape": "ok"` e `"outro_projeto": "sem_permissao"` indica conector íntegro.
 
 O App reabriu sem atualizar modelo ou permissões. A configuração global não foi editada. `.agents/mcp_config.json` era inexistente antes da configuração, então não havia conteúdo anterior para copiar. O conector é iniciado pelo cliente, sem servidor de rede ou rotina em segundo plano.
 
@@ -70,7 +79,7 @@ python -I -B -X utf8 tools/context_rag/smoke_config.py .agents/mcp_config.json
 
 O teste do Codex cria um diretório vazio e um perfil temporário para o subprocesso. Ele exige um único servidor, `shape-contexto`, e uma única ferramenta, `buscar_contexto`. Uma regressão confirma a rejeição de outra ferramenta anunciada pelo próprio servidor. Os diretórios temporários são descartados no fim do teste.
 
-O diff v2 permanece a referência aprovada para o piloto da conta confiável. O diff v3 adiciona o protótipo. A v4 incorpora as ressalvas sobre o perfil descartável do Codex e a ordem de autenticação HTTP. A v5 verifica a lista exata de ferramentas. O banco oficial foi consultado pelo subprocesso configurado, enquanto a consulta nativa do Antigravity ao banco oficial e a verificação do arquivo legado continuam pendentes.
+O diff v2 permanece a referência aprovada para o piloto da conta confiável. O diff v3 adiciona o protótipo. A v4 incorpora as ressalvas sobre o perfil descartável do Codex e a ordem de autenticação HTTP. A v5 verifica a lista exata de ferramentas e está no commit local `1c78281`. O banco oficial foi consultado pelo subprocesso configurado, enquanto a consulta nativa do Antigravity ao banco oficial e a verificação do arquivo legado continuam pendentes.
 
 ## Preparar configurações sem ativar nenhum cliente
 
@@ -95,8 +104,7 @@ Para OpenBot VPS, o próximo passo é aprovar o conjunto de fontes para aquele h
 
 ## Próximos testes locais por cliente
 
-- **Claude Code.** Na pasta local `rag-shape-local/claude-native`, abra `claude` de forma interativa. O pedido ao Luan é aprovar somente o conector de projeto `shape-contexto` da fixture, para que o Claude possa listar e chamar `buscar_contexto`. Confira a conexão em `/mcp` ou com `claude mcp get shape-contexto` e faça uma consulta em `shape` e outra em `outro-ficticio`. A CLI 2.1.341 ainda mostrou `Pending approval` na verificação.
-- **T3.** O OpenCode tem executável instalado. A configuração examinada não revelou um endpoint local de modelo ativo. A instância isolada, em `rag-shape-local/t3-native`, tem o projeto `Shape RAG (fixture)` pronto para um turno de teste com provedor e modelo já autorizados sem custo extra. O teste deve registrar a chamada nativa, a citação em `shape` e a recusa em `outro-ficticio`.
-- **OpenBot PC.** O gerador `client_config.py openbot-pc --banco $bancoRestrito` emite um cadastro desativado. O caminho de teste é usar uma instância dedicada com apenas o perfil de teste, ou usar `Marketplace → Apps` para restringir o conector a um único agente enquanto estiver desativado. Confirme que a seleção exclusiva persiste antes de habilitar. Se o app não permitir selecionar agentes enquanto desativado, use a instância isolada. Em novos turnos, confirme a ferramenta no perfil de teste e sua ausência em outro. A prévia atual valida somente a recusa com a identidade restrita. Para a consulta permitida, será necessário um índice fictício próprio depois de comprovada a atribuição.
+- **Claude Code e T3.** Verificados com a fixture em 10/12 (ver matriz). Para repetir o T3, suba a instância isolada com `t3 serve --base-dir rag-shape-local/t3-native` em loopback, rode um turno no projeto `Shape RAG (fixture)` e encerre o processo ao terminar, conferindo que a porta fechou.
+- **OpenBot PC.** `client_config.py openbot-pc --banco $bancoRestrito` emite o cadastro desativado (uma cópia está em `rag-shape-local/openbot-pc-cadastro-desativado.json`). No `Marketplace → Apps`, cadastre-o desativado, escolha um único agente de teste e confirme que a escolha persiste antes de ativar. Ainda não verificado: se o app permite escolher agentes com o conector desativado. Se não permitir, não ative. Depois, em um turno novo, confirme a ferramenta no agente de teste e a ausência em outro. Essa prévia usa a identidade restrita, então só prova descoberta e recusa. A consulta citada exige um índice fictício próprio, depois de comprovada a atribuição.
 
 [Descoberta por projeto no Antigravity](https://antigravity.google/docs/customization-discovery/) · [Configuração MCP do Antigravity](https://antigravity.google/docs/mcp/) · [Codex App Server](https://developers.openai.com/codex/app-server/) · [Configuração do Codex](https://developers.openai.com/codex/mcp) · [MCP no Claude Code](https://code.claude.com/docs/en/mcp) · [Ferramentas do T3](https://t3.codes/docs/tools#per-project)

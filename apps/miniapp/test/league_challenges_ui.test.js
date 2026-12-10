@@ -335,3 +335,21 @@ test('cancelling ends on slide-to-confirm: a tap is not enough, Voltar backs out
   await flush();
   assert.deepEqual([t.writes()[0].method, t.writes()[0].url], ['DELETE', '/api/leagues/lg-1/challenges/c1']);
 });
+
+test('cancel with the slider open after the connection drops: no request, the slider comes back', async () => {
+  const t = await bootChallenges();
+  await t.openLeague();
+  await t.click('Cancelar');
+  const track = () => t.doc.querySelector('.lc-cancel-yes');
+  t.navigator.onLine = false; // dropped without an 'offline' event reaching the page yet
+  slide(track());
+  await flush();
+  assert.equal(t.writes().length, 0, 'act() refused: nothing sent');
+  assert.ok(!track().classList.contains('is-done'));
+  assert.equal(track().querySelector('.slide-confirm-thumb').getAttribute('aria-valuenow'), '0');
+  assert.doesNotMatch(track().textContent, /Cancelando…/, 'not stuck');
+  t.navigator.onLine = true;
+  slide(track());
+  await flush();
+  assert.deepEqual([t.writes()[0].method, t.writes()[0].url], ['DELETE', '/api/leagues/lg-1/challenges/c1']);
+});

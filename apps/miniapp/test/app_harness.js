@@ -445,13 +445,14 @@ function foodDraft(date, extra) {
 }
 
 /**
- * Confirms a slide-to-confirm control the way a keyboard user does (End on the thumb).
+ * Confirms a slide-to-confirm control the way a keyboard user does (End, then Enter at 100%).
  * `el`: the thumb (role="slider"), or any element containing one.
  */
 function slide(el) {
   const thumb = el && el.getAttribute && el.getAttribute('role') === 'slider' ? el : el && el.querySelector('.slide-confirm-thumb');
   if (!thumb) throw new Error('slide: no slide-to-confirm thumb');
   thumb.dispatchEvent({ type: 'keydown', key: 'End', target: thumb, preventDefault() {} });
+  thumb.dispatchEvent({ type: 'keydown', key: 'Enter', target: thumb, preventDefault() {} });
 }
 
 module.exports = { slide, boot, storageWith, doneWorkoutDraft, foodDraft, today, SAMPLE, C, FakeDocument, FakeElement, fakeTimers };

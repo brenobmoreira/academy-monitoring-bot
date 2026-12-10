@@ -6,7 +6,7 @@
   <title>Shape · slide e abas (prévia local)</title>
   <link rel="stylesheet" href="../styles.css">
   <style>
-    body { padding: 16px; }
+    body { padding: 16px; max-width: 390px; box-sizing: border-box; } /* phone width, also in headless capture */
     .demo-block { margin: 0 0 22px; }
     .demo-cap { margin: 0 0 8px; font-size: 12px; color: var(--hint); }
   </style>
@@ -82,6 +82,20 @@
       confirmRow('Slide · parado', { id: 'sc-idle', onConfirm: function () {} });
       confirmRow('Slide · ocupado', { id: 'sc-busy', busy: true, busyLabel: 'Removendo…' });
       confirmRow('Slide · sem conexão', { id: 'sc-off', offline: true });
+      // Progress photo sheet: the actions are a flex column (.pp-actions).
+      block('Foto · apagar (coluna)', h('div', { class: 'pp-actions' },
+        h('p', { class: 'p5-muted', text: 'Apagar esta foto? Não dá para desfazer.' }),
+        window.ShapeSlideConfirm.render(h, { id: 'sc-photo', className: 'pp-delete-yes', label: 'Deslize para apagar', ariaLabel: 'Apagar esta foto', onConfirm: function () {} }),
+        h('button', { type: 'button', class: 'pp-btn', text: 'Cancelar' })));
+      if (q.get('done') === '1') {
+        var t = document.getElementById('sc-idle');
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      }
+      if (q.get('drag') === '1') {
+        var tr = document.getElementById('sc-idle').parentNode;
+        tr.style.setProperty('--sc-x', '120px'); tr.style.setProperty('--sc-p', '0.55'); tr.classList.add('is-dragging');
+      }
     })();
   </script>
 </body>

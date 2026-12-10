@@ -5,6 +5,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var CUSTOM_FOOD_UNITS = ['g', 'ml', 'kg', 'l', 'un'];
@@ -43,14 +45,7 @@
 
     /** Deleting cannot be undone: it ends on the shared slide-to-confirm (src/slide-confirm.js). */
     function slideConfirm(opts) {
-      var SC = root.ShapeSlideConfirm;
-      if (SC && typeof SC.render === 'function') return SC.render(h, opts);
-      return h('button', {
-        type: 'button', id: opts.id, class: 'btn-danger p5-btn-compact',
-        disabled: !!(opts.busy || opts.disabled || opts.offline),
-        text: opts.busy ? opts.busyLabel : 'Confirmar',
-        onclick: opts.onConfirm,
-      });
+      return SlideConfirm.render(h, opts);
     }
     var C = ctx.C;
     var els = ctx.els;
@@ -1784,7 +1779,7 @@
 
     function deleteCustomFood(foodId) {
       var owner = ctx.getAccount();
-      if (!owner || foodsState.deletingKey) return;
+      if (!owner || foodsState.deletingKey) return false;
       var gen = currentGen();
       foodsState.deletingKey = 'food:' + foodId;
       foodsState.foodError = '';
@@ -1802,6 +1797,7 @@
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
+      return true;
     }
 
     function submitFavorite() {
@@ -1846,7 +1842,7 @@
 
     function deleteFavorite(favId) {
       var owner = ctx.getAccount();
-      if (!owner || foodsState.deletingKey) return;
+      if (!owner || foodsState.deletingKey) return false;
       var gen = currentGen();
       foodsState.deletingKey = 'fav:' + favId;
       foodsState.favError = '';
@@ -1864,6 +1860,7 @@
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
+      return true;
     }
 
     function allKnownFoodNames() {
@@ -1928,7 +1925,7 @@
                 busy: busy,
                 disabled: !!foodsState.deletingKey && !busy,
                 offline: isOffline(),
-                onConfirm: function () { deleteCustomFood(food.id); },
+                onConfirm: function () { return deleteCustomFood(food.id); },
               }),
               h('button', {
                 type: 'button', class: 'btn-text', disabled: busy, text: 'Cancelar',
@@ -2035,7 +2032,7 @@
                 busy: busy,
                 disabled: !!foodsState.deletingKey && !busy,
                 offline: isOffline(),
-                onConfirm: function () { deleteFavorite(fav.id); },
+                onConfirm: function () { return deleteFavorite(fav.id); },
               }),
               h('button', {
                 type: 'button', class: 'btn-text', disabled: busy, text: 'Cancelar',

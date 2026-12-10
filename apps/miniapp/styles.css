@@ -5644,9 +5644,11 @@ body.is-auth-v4 #view {
    The thumb moves with transform from --sc-x; the fill follows. Only the thumb blocks panning. */
 .slide-confirm-wrap {
   position: relative;
-  flex: 1 1 240px;
+  /* basis auto: grows along a row, keeps its own 52px height inside a column (photo sheet). */
+  flex: 1 1 auto;
   min-width: min(100%, 220px);
 }
+.pp-actions > .slide-confirm-wrap { flex: 0 0 auto; }
 .slide-confirm {
   --sc-thumb: 44px;
   position: relative;
@@ -5713,18 +5715,19 @@ body.is-auth-v4 #view {
 .slide-confirm.is-done .slide-confirm-fill { width: 100%; }
 .slide-confirm.is-done .slide-confirm-label {
   padding: 0 calc(var(--sc-thumb) + 16px) 0 16px;
-  color: var(--accent-text);
+  color: var(--text); /* >= 4.5:1 on the accent-soft fill in both schemes */
   opacity: 1;
 }
-.slide-confirm.is-disabled,
-.slide-confirm.is-offline { opacity: 0.55; }
+/* Inert states dim the thumb only: the text keeps full contrast (no opacity on the track). */
 .slide-confirm.is-disabled .slide-confirm-thumb,
 .slide-confirm.is-offline .slide-confirm-thumb {
   background: var(--fill-strong);
   color: var(--hint);
   cursor: not-allowed;
 }
-.slide-confirm.is-offline .slide-confirm-label { opacity: 1; }
+.slide-confirm.is-disabled .slide-confirm-label,
+.slide-confirm.is-offline .slide-confirm-label { color: var(--text); opacity: 1; }
+.slide-confirm.is-failed .slide-confirm-label { color: var(--text); }
 /* Screen-reader path (mobile readers cannot drag): hidden until focused. */
 .slide-confirm-sr {
   position: absolute;

@@ -26,7 +26,10 @@ function load({ reduced = false } = {}) {
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(SRC, ctx, { filename: 'seg-pill.js' });
-  return { SP: ctx.ShapeSegPill, doc, timers, fire: (type) => (listeners[type] || []).forEach((fn) => fn()) };
+  const clock = { now: null };
+  ctx.__clock = () => (clock.now === null ? 0 : clock.now);
+  vm.runInContext('(function (real) { Date.now = function () { return __clock() || real(); }; })(Date.now)', ctx);
+  return { SP: ctx.ShapeSegPill, doc, timers, clock, fire: (type) => (listeners[type] || []).forEach((fn) => fn()) };
 }
 
 /** A control with three options; `boxes[i]` is the laid-out box of option i. */
@@ -132,4 +135,33 @@ test('no selected option (or not laid out): the options keep their own look', ()
   t.SP.attach(hidden.el, 'hidden');
   t.timers.run(0);
   assert.ok(!hidden.el.classList.contains('seg-ready'));
+});
+
+test('a control hidden at attach gets its pill (seg-ready) once refreshAll sees it laid out', () => {
+  const t = load();
+  const c = control(t.doc, 1);
+  c.buttons[1].offsetWidth = 0; // display:none
+  t.SP.attach(c.el, 'later');
+  t.timers.run(0);
+  assert.ok(!c.el.classList.contains('seg-ready'));
+  c.buttons[1].offsetWidth = 96; // shown again
+  t.fire('resize');
+  assert.ok(c.el.classList.contains('seg-ready'));
+  assert.ok(!c.el.classList.contains('seg-anim'), 'appearing is not a travel');
+  assert.equal(c.vars()['--seg-x'], '104px');
+});
+
+test('a remembered box from an earlier visit is not animated on first paint', () => {
+  const t = load();
+  t.clock.now = 1000;
+  const a = control(t.doc, 0);
+  t.SP.attach(a.el, 'visit');
+  t.timers.run(0);
+  a.el.parentNode.removeChild(a.el);
+  t.clock.now += 60000; // came back to the screen a minute later
+  const b = control(t.doc, 2);
+  t.SP.attach(b.el, 'visit');
+  t.timers.run(0);
+  assert.ok(!b.el.classList.contains('seg-anim'));
+  assert.deepEqual(b.log.map((e) => e[1]), ['204px', '4px', '96px', '44px'], 'placed directly');
 });

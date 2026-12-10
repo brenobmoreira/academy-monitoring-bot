@@ -8,6 +8,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var CONSENT_TEXT = 'Suas fotos ficam no servidor do Shape, visíveis só na sua conta. Quem administra o servidor tem acesso técnico aos arquivos. Ao apagar, a cópia some do backup em até 7 dias.';
   var DECODE_MSG = 'Não consegui abrir essa imagem. Tente salvar como JPEG.';
@@ -59,15 +61,9 @@
   function doc() { return env().document; }
   function h() { return ctx.h.apply(null, arguments); }
   function isOffline() { return !!(env().navigator && env().navigator.onLine === false); }
-  /** The shared slide-to-confirm (src/slide-confirm.js); a plain button if it failed to load. */
+  /** Deleting a photo ends on the shared slide-to-confirm (src/slide-confirm.js). */
   function slideConfirm(opts) {
-    var SC = env().ShapeSlideConfirm || root.ShapeSlideConfirm;
-    if (SC && typeof SC.render === 'function') return SC.render(h, opts);
-    return h('button', {
-      type: 'button', class: 'btn-text danger ' + opts.className,
-      disabled: !!(opts.busy || opts.offline), text: opts.busy ? opts.busyLabel : 'Confirmar exclusão',
-      onclick: opts.onConfirm,
-    });
+    return SlideConfirm.render(h, opts);
   }
 
   function readStored(key) {

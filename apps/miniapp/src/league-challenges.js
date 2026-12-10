@@ -10,6 +10,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var FEATURE = 'leagueChallenges';
   var DURATIONS = [7, 14, 30];
@@ -257,8 +259,9 @@
 
     /* join / leave / cancel ---------------------------------------------------------------------- */
 
+    /** Returns false when nothing was sent (busy or offline), true once the request is out. */
     function act(id, method, path, onDone) {
-      if (state.busyId || offline()) return;
+      if (state.busyId || offline()) return false;
       var current = guard();
       state.busyId = id;
       state.writes++;
@@ -284,6 +287,7 @@
         if (err && err.status === 404) load({ keepError: true });
         repaint();
       });
+      return true;
     }
 
     function joinChallenge(c) {
@@ -304,7 +308,7 @@
     }
 
     function cancelChallenge(c) {
-      act(c.id, 'DELETE', '/' + encodeURIComponent(c.id), function () {
+      return act(c.id, 'DELETE', '/' + encodeURIComponent(c.id), function () {
         state.challenges = state.challenges.filter(function (x) { return x.id !== c.id; });
         state.notice = 'Desafio cancelado.';
       });
@@ -337,13 +341,10 @@
 
     /** Cancelling cannot be undone: it ends on the shared slide-to-confirm (src/slide-confirm.js). */
     function slideConfirm(opts) {
-      var SC = env.ShapeSlideConfirm || root.ShapeSlideConfirm;
-      if (SC && typeof SC.render === 'function') return SC.render(h, opts);
-      return actionButton('Cancelar desafio', 'btn-text ' + opts.className, opts.onConfirm,
-        !!(opts.busy || opts.disabled || opts.offline));
+      return SlideConfirm.render(h, opts);
     }
 
-        function actionButton(label, className, onclick, disabled) {
+    function actionButton(label, className, onclick, disabled) {
       return h('button', { type: 'button', class: className, text: label, onclick: onclick, disabled: disabled });
     }
 
@@ -381,7 +382,7 @@
               busy: busy,
               disabled: !!state.busyId && !busy,
               offline: offline(),
-              onConfirm: function () { cancelChallenge(c); },
+              onConfirm: function () { return cancelChallenge(c); },
             }),
             actionButton('Voltar', 'btn-text lc-cancel-no', function () {
               state.confirmId = '';

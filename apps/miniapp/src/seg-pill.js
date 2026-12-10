@@ -18,7 +18,8 @@
 (function (root) {
   'use strict';
 
-  var memory = {};
+  var memory = {}; // key -> { box, at }
+  var TRAVEL_MS = 1500; // a remembered box older than this is a new visit: no travel, just place it
   var live = [];
   var listening = false;
   var observer = null;
@@ -105,8 +106,14 @@
     s.setProperty('--seg-h', box.h + 'px');
   }
 
-  /** Measures now and moves the pill; animates only from a known previous box. */
-  function measure(container) {
+  function now() { return Date.now(); }
+
+  /**
+   * Measures now and moves the pill. `instant`: never animate (resize, fonts, reappearing).
+   * Animates only from a known previous box: this control's own, or the same key's box saved
+   * moments ago by the control this one replaced (a re-render after a selection).
+   */
+  function measure(container, instant) {
     if (!container || !connected(container)) return null;
     var pill = ensurePill(container);
     var sel = selectedOf(container);
@@ -117,8 +124,9 @@
     var box = boxOf(sel);
     if (!box.w) return null; // not laid out (hidden): keep the child's own selected style
     var key = container.getAttribute('data-seg') || '';
-    var prev = container._segBox || (key ? memory[key] : null);
-    var animate = !!prev && !same(prev, box) && !reducedMotion();
+    var remembered = key && memory[key] && now() - memory[key].at <= TRAVEL_MS ? memory[key].box : null;
+    var prev = container._segBox || remembered;
+    var animate = !instant && !!prev && !same(prev, box) && !reducedMotion();
     if (!animate) {
       container.classList.remove('seg-anim');
       write(container, box);
@@ -135,7 +143,7 @@
     }
     container.classList.add('seg-ready');
     container._segBox = box;
-    if (key) memory[key] = box;
+    if (key) memory[key] = { box: box, at: now() };
     return box;
   }
 
@@ -147,13 +155,21 @@
     if (listening) return;
     listening = true;
     if (typeof root.addEventListener === 'function') root.addEventListener('resize', refreshAll);
+    var d = doc();
+    if (d && d.fonts && d.fonts.ready && typeof d.fonts.ready.then === 'function') {
+      d.fonts.ready.then(function () { refreshAll(); }, function () { /* no fonts API */ });
+    }
     if (typeof root.ResizeObserver === 'function') {
       observer = new root.ResizeObserver(function () { refreshAll(); });
       try { observer.observe(container); } catch (e) { observer = null; }
     }
   }
 
-  /** Resize: re-measure every attached control that is still on the page, without animation. */
+  /**
+   * Resize, web fonts, a hidden control shown again: re-measure every attached control that is
+   * still on the page, without animation. measure() also marks it ready, so a control that was
+   * hidden at attach time gets its pill when it appears.
+   */
   function refreshAll() {
     live = live.filter(function (c) {
       if (!connected(c)) {
@@ -164,16 +180,11 @@
     });
     live.forEach(function (c) {
       var sel = selectedOf(c);
-      if (!sel) return;
-      var box = boxOf(sel);
-      if (!box.w || same(c._segBox, box)) return;
-      c.classList.remove('seg-anim');
-      write(c, box);
-      c._segBox = box;
-      var key = c.getAttribute('data-seg');
-      if (key) memory[key] = box;
+      if (sel && c._segBox && c.classList.contains('seg-ready') && same(c._segBox, boxOf(sel))) return;
+      measure(c, true);
     });
   }
+
 
   /**
    * Marks `container` as a sliding-indicator control and measures it on the next frame (the

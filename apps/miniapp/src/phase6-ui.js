@@ -5,6 +5,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var MONTH_NAMES = [
     'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
@@ -27,14 +29,7 @@
 
     /** Irreversible actions end on the shared slide-to-confirm (src/slide-confirm.js). */
     function slideConfirm(opts) {
-      var SC = root.ShapeSlideConfirm;
-      if (SC && typeof SC.render === 'function') return SC.render(h, opts);
-      return h('button', {
-        type: 'button', id: opts.id, class: 'btn-primary p6-btn-compact',
-        disabled: !!(opts.busy || opts.disabled || opts.offline),
-        text: opts.busy ? opts.busyLabel : 'Confirmar',
-        onclick: opts.onConfirm,
-      });
+      return SlideConfirm.render(h, opts);
     }
     var els = ctx.els;
     var S = ctx.S;
@@ -878,9 +873,9 @@
 
     function runLeaveLeague() {
       var lid = leaguesState.detailId;
-      if (!lid || isLeagueActionBusy(lid)) return;
+      if (!lid || isLeagueActionBusy(lid)) return false;
       var owner = ctx.getAccount();
-      if (!owner) return;
+      if (!owner) return false;
       var gen = currentGen();
       var viewSeq = detailViewSeq;
       setLeagueActionBusy(lid, 1);
@@ -916,13 +911,14 @@
           loadLeaguesList(true);
         }
       });
+      return true;
     }
 
     function runRotateCode() {
       var lid = leaguesState.detailId;
-      if (!lid || isLeagueActionBusy(lid)) return;
+      if (!lid || isLeagueActionBusy(lid)) return false;
       var owner = ctx.getAccount();
-      if (!owner) return;
+      if (!owner) return false;
       var gen = currentGen();
       var viewSeq = detailViewSeq;
       setLeagueActionBusy(lid, 1);
@@ -977,13 +973,14 @@
           openLeagueDetail(lid, leaguesState.detailNotice, leaguesState.detailMonth || '');
         }
       });
+      return true;
     }
 
     function runDeleteLeague() {
       var lid = leaguesState.detailId;
-      if (!lid || isLeagueActionBusy(lid)) return;
+      if (!lid || isLeagueActionBusy(lid)) return false;
       var owner = ctx.getAccount();
-      if (!owner) return;
+      if (!owner) return false;
       var gen = currentGen();
       var viewSeq = detailViewSeq;
       setLeagueActionBusy(lid, 1);
@@ -1019,6 +1016,7 @@
           loadLeaguesList(true);
         }
       });
+      return true;
     }
 
     function renderInlineForm() {
@@ -1426,7 +1424,7 @@
 
       var confirmBox = null;
       if (leaguesState.confirmAction === 'leave') {
-        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Sair desta liga?' },
           h('span', { class: 'p6-confirm-label', text: 'Sair desta liga?' }),
           h('div', { class: 'p6-confirm-btns' },
             slideConfirm({
@@ -1447,7 +1445,7 @@
               onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
             })));
       } else if (leaguesState.confirmAction === 'rotate') {
-        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Gerar novo código? O anterior deixará de funcionar.' },
           h('span', { class: 'p6-confirm-label', text: 'Gerar novo código? O anterior deixará de funcionar.' }),
           h('div', { class: 'p6-confirm-btns' },
             slideConfirm({
@@ -1468,7 +1466,7 @@
               onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
             })));
       } else if (leaguesState.confirmAction === 'delete') {
-        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Excluir esta liga para todos os membros?' },
           h('span', { class: 'p6-confirm-label', text: 'Excluir esta liga para todos os membros?' }),
           h('div', { class: 'p6-confirm-btns' },
             slideConfirm({
@@ -1866,10 +1864,10 @@
     }
 
     function confirmRevokeToken(tokenId) {
-      if (!tokenId || aiConnectState.busyRevokeIds[tokenId] || !ctx.hasFeature('aiConnect')) return;
+      if (!tokenId || aiConnectState.busyRevokeIds[tokenId] || !ctx.hasFeature('aiConnect')) return false;
       var owner = ctx.getAccount();
       var gen = currentGen();
-      if (!owner) return;
+      if (!owner) return false;
 
       aiConnectState.busyRevokeIds[tokenId] = true;
       aiConnectState.actionError = '';
@@ -1909,6 +1907,7 @@
         showToast('Chave revogada.');
         speakMascot('acknowledge', 'Chave revogada. O acesso dessa IA foi encerrado.', 'profile');
       });
+      return true;
     }
 
     function renderAiConnectSection() {
@@ -2135,7 +2134,7 @@
                   doneLabel: 'Revogando…',
                   busy: isBusy,
                   offline: isOffline(),
-                  onConfirm: function () { confirmRevokeToken(id); },
+                  onConfirm: function () { return confirmRevokeToken(id); },
                 }),
                 h('button', {
                   type: 'button',

@@ -5,19 +5,14 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var EMPTY_FEED = 'Os marcos aparecem aqui quando alguém compartilhar.';
 
-  /** The shared slide-to-confirm (src/slide-confirm.js); a plain button if it failed to load. */
+  /** Removal ends on the shared slide-to-confirm. */
   function slideConfirm(h, opts) {
-    var SC = root.ShapeSlideConfirm;
-    if (SC && typeof SC.render === 'function') return SC.render(h, opts);
-    return h('button', {
-      type: 'button', id: opts.id, class: 'btn-primary p6-btn-compact',
-      disabled: !!(opts.busy || opts.disabled || opts.offline),
-      text: opts.busy ? opts.busyLabel : 'Confirmar',
-      onclick: opts.onConfirm,
-    });
+    return SlideConfirm.render(h, opts);
   }
 
   /**
@@ -298,8 +293,9 @@
 
     // ---- removing a member (owner only) --------------------------------------------------------
 
+    /** Returns false when nothing was sent (the slider then comes back). */
     function removeMember(member) {
-      if (state.removeBusy) return;
+      if (state.removeBusy || !online()) return false;
       var slug = String(member.slug || '');
       var name = String(member.displayName || slug);
       state.removeBusy = true;
@@ -321,6 +317,7 @@
         state.events = [];
         if (deps.isViewing(state.leagueId)) deps.reloadDetail();
       });
+      return true;
     }
 
     /** The owner's control inside an open scoreboard row; null for anyone else. */
@@ -340,9 +337,11 @@
             },
           }));
       }
-      return h('div', { class: 'p6-inline-confirm lsoc-member-actions', role: 'alert' },
-        h('span', { class: 'p6-confirm-label', text: 'Remover ' + String(member.displayName || slug) + ' da liga?' }),
-        state.removeError ? h('p', { class: 'p6-error', text: state.removeError }) : null,
+      var question = 'Remover ' + String(member.displayName || slug) + ' da liga?';
+      // A group, not an alert: redraws (a fire tap elsewhere) must not announce it again.
+      return h('div', { class: 'p6-inline-confirm lsoc-member-actions', role: 'group', 'aria-label': question },
+        h('span', { class: 'p6-confirm-label', text: question }),
+        state.removeError ? h('p', { class: 'p6-error', role: 'status', text: state.removeError }) : null,
         h('div', { class: 'p6-confirm-btns' },
           slideConfirm(h, {
             id: 'lsoc-confirm-remove',
@@ -352,7 +351,7 @@
             doneLabel: 'Removendo…',
             busy: state.removeBusy,
             offline: !online(),
-            onConfirm: function () { removeMember(member); },
+            onConfirm: function () { return removeMember(member); },
           }),
           h('button', {
             type: 'button',

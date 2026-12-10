@@ -126,6 +126,16 @@ test('releasing before the threshold springs back and confirms nothing', () => {
   assert.equal(s.thumb.getAttribute('aria-valuenow'), '0');
 });
 
+test('keyboard to 100% then a tap on the thumb confirms nothing (a tap is not a drag)', () => {
+  const s = mount();
+  s.key('End');
+  assert.equal(s.thumb.getAttribute('aria-valuenow'), '100');
+  s.ev('pointerdown', { clientX: 10 + 248, pointerId: 1, button: 0 });
+  s.ev('pointerup', { clientX: 10 + 248, pointerId: 1 });
+  assert.equal(s.fired(), 0);
+  assert.match(s.doc.getElementById(s.thumb.getAttribute('aria-describedby')).textContent, /segure Enter/);
+});
+
 test('keyboard: arrows and End only move the thumb (up to 100%), Enter at 100% confirms', () => {
   const s = mount();
   assert.match(s.thumb.getAttribute('aria-describedby'), /-hint$/);

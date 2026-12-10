@@ -28,7 +28,7 @@
   var STEP = 0.25;
   var HOLD_MS = 700;
   var SPRING_MS = 320;
-  var HINT = 'Arraste até o fim. No teclado, leve até 100% com as setas e pressione Enter.';
+  var HINT = 'Arraste até o fim. No teclado, leve até 100% com as setas e pressione Enter, ou segure Enter.';
 
   var uid = 0;
   var live = []; // { node, setOffline, seen, misses }
@@ -110,6 +110,7 @@
     var progress = busy ? 1 : 0; // 0..1
     var maxPx = 0;
     var dragging = false;
+    var moved = false; // a tap is not a drag: only real movement can confirm
     var pointer = null;
     var startX = 0;
     var holdTimer = null;
@@ -267,6 +268,7 @@
       if (e.button !== undefined && e.button !== 0) return;
       measure();
       dragging = true;
+      moved = false;
       pointer = e.pointerId === undefined ? null : e.pointerId;
       startX = (Number(e.clientX) || 0) - progress * maxPx;
       track.classList.remove('is-returning');
@@ -279,11 +281,12 @@
     thumb.addEventListener('pointermove', function (e) {
       if (!dragging || !samePointer(e)) return;
       var x = (Number(e.clientX) || 0) - startX;
+      moved = true;
       paint(maxPx > 0 ? x / maxPx : 0);
     });
     thumb.addEventListener('pointerup', function (e) {
       if (!dragging || !samePointer(e)) return;
-      var reached = maxPx > 0 && progress >= THRESHOLD;
+      var reached = moved && maxPx > 0 && progress >= THRESHOLD;
       endDrag();
       if (reached) complete();
       else springBack();

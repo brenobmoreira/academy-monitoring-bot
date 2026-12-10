@@ -1195,6 +1195,8 @@ test('creation limits and rate limits read in plain Portuguese: custom food, fav
   p.doc.getElementById('p5-open-food-form').click();
   await submitFood();
   assert.match(p.view.textContent, LIMIT);
+  assert.equal(p.view.querySelector('.p5-error').getAttribute('role'), null, 'no live role on a redrawn paragraph');
+  assert.match(p.doc.getElementById('sr-announcer').textContent, LIMIT, 'spoken through the fixed live region');
   reply = { status: 429, code: 'rate_limited' };
   await submitFood();
   assert.match(p.view.textContent, RATE);
@@ -1230,4 +1232,17 @@ test('creation limits and rate limits read in plain Portuguese: custom food, fav
   findBtn(p.view, 'Criar e adicionar').click();
   await flush();
   assert.match(p.view.textContent, RATE);
+});
+
+test('screen messages carry no live role: redrawn alerts were re-announced, the app has one fixed live region', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8');
+  for (const file of ['phase5-ui.js', 'phase6-ui.js', 'plan-share.js', 'league-challenges.js', 'league-social.js']) {
+    assert.doesNotMatch(read(file), /role: 'alert'/, file);
+  }
+  // import.js keeps one alert: the "create exercise" error, inserted empty and filled in place.
+  assert.equal((read('import.js').match(/role: 'alert'/g) || []).length, 1);
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.match(html, /<div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"><\/div>/);
 });

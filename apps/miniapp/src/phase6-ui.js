@@ -52,23 +52,22 @@
     var passwordState = makeEmptyPasswordState();
 
     /**
-     * A message node kept across redraws while its text is the same, so the live region is not
-     * inserted again (and re-announced by a screen reader) when nothing changed.
+     * A visible message without a live role: the view is redrawn on every change, so the text is
+     * spoken once through the app's fixed live region (announce, one slot per key, src/app.js).
      */
-    var keptNotes = {};
-    function keptNote(key, className, text) {
-      if (!text) { delete keptNotes[key]; return null; }
-      var kept = keptNotes[key];
-      if (kept && kept.text === text) return kept.el;
-      var el = h('p', { class: className, role: 'status', text: text });
-      keptNotes[key] = { text: text, el: el };
-      return el;
+    function announce(key, text) {
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'p6:' + key);
+    }
+    function messageEl(key, className, text) {
+      announce(key, text);
+      return text ? h('p', { class: className, text: text }) : null;
     }
 
     // Feed tab, fire reaction and member removal (src/league-social.js).
     var social = root.ShapeLeagueSocial
       ? root.ShapeLeagueSocial.create({
         h: h,
+        announce: ctx.announce,
         hasFeature: ctx.hasFeature,
         todayIso: todayIso,
         request: function (path, method, body) {
@@ -246,6 +245,13 @@
         return { ok: false, stale: false, handledAuth: false, err: err };
       });
     }
+
+    // "Apague alguns itens" means nothing for an invite code: these limits are on how often it changes.
+    var ROTATE_ERRORS = {
+      limit_reached: 'Você já trocou o código muitas vezes. Use o código atual ou tente de novo mais tarde.',
+      rate_limited: 'Muitas trocas de código seguidas. Aguarde um pouco e tente de novo.',
+      attempt_limit: 'Muitas trocas de código seguidas. Aguarde um pouco e tente de novo.',
+    };
 
     function formatApiError(err, fallback) {
       if (!err) return fallback;
@@ -543,6 +549,7 @@
           },
         }));
 
+      announce('tplError', templatesState.status === 'error' ? templatesState.error : '');
       if (templatesState.status === 'loading') {
         return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel', role: 'status', 'aria-busy': 'true' },
           head,
@@ -550,7 +557,7 @@
       }
 
       if (templatesState.status === 'error') {
-        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel', role: 'alert' },
+        return h('section', { class: 'p6-tpl-panel', id: 'p6-templates-panel' },
           head,
           h('p', { class: 'p6-error', text: templatesState.error }),
           h('button', {
@@ -945,7 +952,8 @@
             return;
           }
           if (sameView) {
-            leaguesState.actionError = formatApiError(res.err, 'Não foi possível gerar um novo código.');
+            leaguesState.actionError = ROTATE_ERRORS[res.err && res.err.code] ||
+              formatApiError(res.err, 'Não foi possível gerar um novo código.');
             if (S.screen === 'leagues') renderLeagues();
           } else if (viewingSameLeague && S.screen === 'leagues') {
             renderLeagues();
@@ -1041,7 +1049,7 @@
         },
         h('label', { class: 'field-label', for: 'p6-create-name', text: 'Nome da nova liga' }),
         nameInput,
-        leaguesState.createError ? h('p', { class: 'p6-error mt-8', role: 'alert', text: leaguesState.createError }) : null,
+        messageEl('createError', 'p6-error mt-8', leaguesState.createError),
         h('div', { class: 'p6-form-actions mt-12' },
           h('button', {
             type: 'submit',
@@ -1077,7 +1085,7 @@
         },
         h('label', { class: 'field-label', for: 'p6-join-code', text: 'Código de convite (8 caracteres)' }),
         codeInput,
-        leaguesState.joinError ? h('p', { class: 'p6-error mt-8', role: 'alert', text: leaguesState.joinError }) : null,
+        messageEl('joinError', 'p6-error mt-8', leaguesState.joinError),
         h('div', { class: 'p6-form-actions mt-12' },
           h('button', {
             type: 'submit',
@@ -1144,9 +1152,8 @@
           h('h1', { class: 'view-title', text: 'Ligas' })),
         topActions);
 
-      var noticeEl = leaguesState.listNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: leaguesState.listNotice })
-        : null;
+      var noticeEl = messageEl('listNotice', 'p6-notice', leaguesState.listNotice);
+      announce('listError', leaguesState.listStatus === 'error' ? leaguesState.listError : '');
 
       var inlineForm = renderInlineForm();
 
@@ -1163,7 +1170,7 @@
       if (leaguesState.listStatus === 'error') {
         els.view.replaceChildren.apply(els.view, [
           header,
-          h('div', { class: 'p6-state is-error', role: 'alert' },
+          h('div', { class: 'p6-state is-error' },
             h('p', { class: 'p6-error', text: leaguesState.listError }),
             h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadLeaguesList })),
         ].filter(Boolean));
@@ -1305,6 +1312,8 @@
           },
         })), 'league-month');
 
+      announce('detailError', leaguesState.detailStatus === 'error' || !league
+        ? (leaguesState.detailError || 'Liga indisponível.') : '');
       if (leaguesState.detailStatus === 'loading') {
         els.view.replaceChildren(header, monthSwitcher,
           h('div', { class: 'p6-state', role: 'status', 'aria-busy': 'true' },
@@ -1314,7 +1323,7 @@
 
       if (leaguesState.detailStatus === 'error' || !league) {
         els.view.replaceChildren(header,
-          h('div', { class: 'p6-state is-error', role: 'alert' },
+          h('div', { class: 'p6-state is-error' },
             h('p', { class: 'p6-error', text: leaguesState.detailError || 'Liga indisponível.' }),
             h('button', {
               type: 'button',
@@ -1325,9 +1334,7 @@
         return;
       }
 
-      var noticeEl = leaguesState.detailNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: leaguesState.detailNotice })
-        : null;
+      var noticeEl = messageEl('detailNotice', 'p6-notice', leaguesState.detailNotice);
 
       var me = leaderboard.find(function (m) { return !!m.isMe; }) || null;
       var tabs = social ? social.renderTabs() : null;
@@ -1599,11 +1606,9 @@
           }) : null)
         : null;
 
-      var copyStatusEl = leaguesState.copyFeedback
-        ? h('p', { class: 'p6-copy-feedback', role: 'status', text: leaguesState.copyFeedback })
-        : null;
+      var copyStatusEl = messageEl('copyFeedback', 'p6-copy-feedback', leaguesState.copyFeedback);
 
-      var actionErrEl = keptNote('league-action-error', 'p6-error', leaguesState.actionError);
+      var actionErrEl = messageEl('league-action-error', 'p6-error', leaguesState.actionError);
 
       var challengesEl = (league && ctx.challengesUI && typeof ctx.challengesUI.renderBlock === 'function')
         ? ctx.challengesUI.renderBlock(String(league.id))
@@ -1987,13 +1992,9 @@
         text: aiConnectState.copyFeedback || '',
       });
 
-      var noticeEl = aiConnectState.notice
-        ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: aiConnectState.notice })
-        : null;
+      var noticeEl = messageEl('aiNotice', 'standalone-nutrition-status', aiConnectState.notice);
 
-      var actionErrEl = aiConnectState.actionError
-        ? h('p', { class: 'p6-error', role: 'alert', text: aiConnectState.actionError })
-        : null;
+      var actionErrEl = messageEl('aiActionError', 'p6-error', aiConnectState.actionError);
 
       var formOrTrigger = null;
       if (aiConnectState.formOpen) {
@@ -2056,9 +2057,7 @@
           nameInput,
           h('span', { class: 'p6-ai-field-label', text: 'Permissão' }),
           scopeGroup,
-          aiConnectState.createError
-            ? h('p', { class: 'p6-error', role: 'alert', text: aiConnectState.createError })
-            : null,
+          messageEl('aiCreateError', 'p6-error', aiConnectState.createError),
           h('div', { class: 'p6-ai-form-actions' },
             h('button', {
               type: 'submit',
@@ -2103,10 +2102,11 @@
       }
 
       var listBody = null;
+      announce('aiListError', aiConnectState.status === 'error' && aiConnectState.tokens.length === 0 ? aiConnectState.error : '');
       if (aiConnectState.status === 'loading' && aiConnectState.tokens.length === 0) {
         listBody = h('p', { class: 'hint', role: 'status', 'aria-busy': 'true', text: 'Carregando chaves…' });
       } else if (aiConnectState.status === 'error' && aiConnectState.tokens.length === 0) {
-        listBody = h('div', { class: 'p6-ai-error-state', role: 'alert' },
+        listBody = h('div', { class: 'p6-ai-error-state' },
           h('p', { class: 'p6-error', text: aiConnectState.error }),
           h('button', {
             type: 'button',
@@ -2390,9 +2390,7 @@
           newInput,
           h('label', { class: 'p6-ai-field-label', for: 'p6-pw-confirm', text: 'Confirmar nova senha' }),
           confInput,
-          passwordState.error
-            ? h('p', { class: 'p6-error', role: 'alert', text: passwordState.error })
-            : null,
+          messageEl('passwordError', 'p6-error', passwordState.error),
           h('div', { class: 'p6-ai-form-actions' },
             h('button', {
               type: 'submit',
@@ -2457,6 +2455,12 @@
       renderTemplatesPanel: renderTemplatesPanel,
       openLeaguesScreen: openLeaguesScreen,
       renderLeagues: renderLeagues,
+      // online/offline: only the league detail has buttons that follow the connection (challenges,
+      // feed, member removal). The list holds the create/join forms: a redraw there would drop the
+      // focus and close the phone keyboard, so it is left alone.
+      refreshLeaguesForNetwork: function () {
+        if (S.screen === 'leagues' && leaguesState.mode === 'detail') renderLeagues();
+      },
       onEnterProfile: onEnterProfile,
       clearAiConnectSecret: clearAiConnectSecret,
       loadAiTokens: loadAiTokens,

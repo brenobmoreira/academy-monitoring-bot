@@ -72,20 +72,15 @@
 
     var state;
     var epoch = 0;
-    var notes = {};
     resetState();
 
     /**
-     * A message paragraph kept across redraws while its text is the same: the screen redraws the
-     * whole league view, and a fresh live region with the same text would be announced again.
+     * A visible message without a live role: the whole league view is redrawn on every change, so
+     * the text is spoken once through the app's fixed live region (ctx.announce, one slot per key).
      */
     function note(key, className, text) {
-      if (!text) { delete notes[key]; return null; }
-      var kept = notes[key];
-      if (kept && kept.text === text) return kept.el;
-      var el = h('p', { class: className, role: 'status', text: text });
-      notes[key] = { text: text, el: el };
-      return el;
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'lc:' + key);
+      return text ? h('p', { class: className, text: text }) : null;
     }
 
     function freshCreator() {

@@ -308,6 +308,7 @@ async function bootPhase6(opts = {}) {
   };
 
   let confirmCalled = false;
+  const windowListeners = {};
   const navigatorObj = { onLine: opts.online !== false };
   if (opts.clipboard !== false) {
     navigatorObj.clipboard = {
@@ -340,7 +341,7 @@ async function bootPhase6(opts = {}) {
     console,
     ShapeCore: C,
     __shapeNow: () => now,
-    addEventListener() {},
+    addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
   };
   doc.defaultView = ctx;
   ctx.window = ctx;
@@ -360,6 +361,12 @@ async function bootPhase6(opts = {}) {
     view: doc.getElementById('view'),
     say: () => doc.getElementById('say').textContent,
     confirmCalled: () => confirmCalled,
+    announcer: () => doc.getElementById('sr-announcer'),
+    setOnline: async (value) => {
+      navigatorObj.onLine = value;
+      (windowListeners[value ? 'online' : 'offline'] || []).forEach((fn) => fn({}));
+      await flush();
+    },
   };
 }
 
@@ -1740,7 +1747,7 @@ test('13. AI Connect (MCP): late failed POST after leaving and returning to Prof
   assert.equal(p.view.textContent.includes('Não foi possível gerar a chave agora'), false, 'stale visit error stays hidden');
 });
 
-test('league creation and new invite code read limit_reached / rate_limited; the action error is a status kept across redraws', async () => {
+test('league creation reads limit_reached / rate_limited; a new invite code has its own texts; errors are announced once', async () => {
   const detail = {
     league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
     season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
@@ -1774,10 +1781,13 @@ test('league creation and new invite code read limit_reached / rate_limited; the
   p.view.querySelector('.p6-inline-form').submit();
   await flush();
   assert.match(p.view.textContent, LIMIT);
+  assert.equal(p.view.querySelector('.p6-error').getAttribute('role'), null);
+  assert.match(p.announcer().textContent, LIMIT);
   reply = { status: 429, code: 'rate_limited' };
   p.view.querySelector('.p6-inline-form').submit();
   await flush();
   assert.match(p.view.textContent, RATE);
+  assert.match(p.announcer().textContent, RATE);
 
   leagues = [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }];
   reply = { status: 409, code: 'limit_reached' };
@@ -1790,17 +1800,61 @@ test('league creation and new invite code read limit_reached / rate_limited; the
   p.doc.getElementById('p6-rotate-code').click();
   slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
-  assert.match(p.view.textContent, LIMIT);
-  const err = p.view.querySelector('.p6-error');
-  assert.equal(err.getAttribute('role'), 'status');
+  assert.match(p.view.textContent, /Você já trocou o código muitas vezes/);
+  assert.doesNotMatch(p.view.textContent, /Apague alguns/, 'no "delete items" advice for an invite code');
+  assert.equal(p.view.querySelector('.p6-error').getAttribute('role'), null);
+  p.announcer().textContent = '';
   p.doc.getElementById('p6-copy-code').click(); // a redraw that leaves the message as it is
   await flush();
   assert.match(p.view.textContent, /Código copiado/);
-  assert.equal(p.view.querySelector('.p6-error'), err, 'same node: not inserted (and announced) again');
+  assert.match(p.view.textContent, /Você já trocou o código muitas vezes/);
+  assert.doesNotMatch(p.announcer().textContent, /trocou o código/, 'the error is not spoken again');
 
-  reply = { status: 429, code: 'attempt_limit' };
+  reply = { status: 429, code: 'rate_limited' };
   p.doc.getElementById('p6-rotate-code').click();
   slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
-  assert.match(p.view.textContent, RATE);
+  assert.match(p.view.textContent, /Muitas trocas de código seguidas/);
+});
+
+test('online/offline leave the league list (and its create form) alone; the detail follows the connection', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && method === 'GET') {
+        return jsonRes(200, { leagues: [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }] });
+      }
+      if (url === '/api/leagues/lg-1' && method === 'GET') return jsonRes(200, detail);
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.doc.getElementById('p6-open-create').click();
+  const input = p.doc.getElementById('p6-create-name');
+  assert.ok(input);
+  input.input('Turma');
+  input.focus();
+  await p.setOnline(false);
+  assert.equal(p.doc.getElementById('p6-create-name'), input, 'the form was not recreated');
+  assert.equal(p.doc.activeElement, input, 'focus (and the phone keyboard) stays');
+  await p.setOnline(true);
+  assert.equal(p.doc.getElementById('p6-create-name'), input);
+
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  const before = p.doc.getElementById('p6-copy-code');
+  assert.ok(before);
+  await p.setOnline(false);
+  assert.notEqual(p.doc.getElementById('p6-copy-code'), before, 'the detail is redrawn for the connection');
 });

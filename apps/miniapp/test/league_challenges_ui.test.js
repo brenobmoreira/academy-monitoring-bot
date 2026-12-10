@@ -119,7 +119,8 @@ async function bootChallenges({ feature = true, onLine = true, inTelegram = fals
     (windowListeners[value ? 'online' : 'offline'] || []).forEach((fn) => fn({}));
     await flush();
   };
-  return { app, calls, doc, $, buttons, click, openLeague, block, writes, navigator, setOnline };
+  const announcer = () => doc.getElementById('sr-announcer');
+  return { app, calls, doc, $, buttons, click, openLeague, block, writes, navigator, setOnline, announcer };
 }
 
 test('the block lists progress with a neutral bar and the accent class only on whoever finished', async () => {
@@ -414,7 +415,7 @@ test('the league screen follows the offline / online events: buttons disable and
   assert.ok(!t.block().textContent.includes(L.OFFLINE_HINT));
 });
 
-test('errors are a polite status kept across redraws, not an alert inserted again', async () => {
+test('errors have no live role: they are spoken once through the fixed live region, not on each redraw', async () => {
   const t = await bootChallenges({
     list: [challenge({ kind: 'water_days' })],
     replies: { 'PUT /api/leagues/lg-1/challenges/c1/participation': () => jsonRes(422, { status: 'rejected', code: 'water_goal_required' }) },
@@ -422,13 +423,31 @@ test('errors are a polite status kept across redraws, not an alert inserted agai
   await t.openLeague();
   await t.click('Entrar');
   const err = t.block().querySelector('.lc-error');
-  assert.equal(err.getAttribute('role'), 'status');
-  assert.equal(t.block().querySelectorAll('[role="alert"]').length, 0);
-  await t.click('Cancelar'); // a redraw that does not touch the message
-  assert.equal(t.block().querySelector('.lc-error'), err, 'same node: nothing is re-announced');
+  assert.equal(err.getAttribute('role'), null);
+  assert.equal(t.block().querySelectorAll('[role="alert"], [role="status"]').length, 0);
+  assert.match(t.announcer().textContent, /Defina a sua meta de água/);
+  assert.equal(t.announcer().getAttribute('aria-live'), 'polite');
+  t.announcer().textContent = ''; // what a screen reader already read
+  await t.click('Cancelar'); // a redraw that leaves the message as it is
+  assert.match(t.block().textContent, /Defina a sua meta de água/);
+  assert.equal(t.announcer().textContent, '', 'a redraw does not speak it again');
 });
 
-test('a creator error is a status too', async () => {
+test('the same failure twice is spoken twice (cleared, then written on the next tick)', async () => {
+  const t = await bootChallenges({
+    list: [challenge({ kind: 'water_days' })],
+    replies: { 'PUT /api/leagues/lg-1/challenges/c1/participation': () => jsonRes(422, { status: 'rejected', code: 'water_goal_required' }) },
+  });
+  await t.openLeague();
+  await t.click('Entrar');
+  assert.match(t.announcer().textContent, /Defina a sua meta de água/);
+  await t.click('Entrar');
+  assert.equal(t.announcer().textContent, '', 'cleared first');
+  t.app.timers.run(100);
+  assert.match(t.announcer().textContent, /Defina a sua meta de água/);
+});
+
+test('a creator error is announced too and has no role of its own', async () => {
   const t = await bootChallenges({
     list: [],
     replies: { 'POST /api/leagues/lg-1/challenges': () => jsonRes(429, { code: 'rate_limited' }) },
@@ -440,8 +459,9 @@ test('a creator error is a status too', async () => {
   t.doc.querySelectorAll('.lc-target')[0].click();
   await flush();
   const err = t.block().querySelector('.lc-creator .lc-error');
-  assert.equal(err.getAttribute('role'), 'status');
+  assert.equal(err.getAttribute('role'), null);
   assert.match(err.textContent, /Muitas tentativas seguidas/);
+  assert.match(t.announcer().textContent, /Muitas tentativas seguidas/);
 });
 
 test('session: 403 forbidden stays on the screen, any other 401/403 locks the app', async () => {

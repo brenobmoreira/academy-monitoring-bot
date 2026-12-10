@@ -7743,6 +7743,47 @@
     });
   }
 
+  /* screen reader announcements ------------------------------------------------------------- */
+
+  var announcerKeys = Object.create(null);
+  var announcerTimer = null;
+
+  /** The fixed live region of index.html (created empty if an older page lacks it). */
+  function announcerEl() {
+    var el = document.getElementById('sr-announcer');
+    if (!el && document.body && typeof document.body.appendChild === 'function') {
+      el = h('div', { id: 'sr-announcer', class: 'sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  /**
+   * Speaks `text` through the one live region. The screens redraw their messages on every render,
+   * so the visible paragraphs carry no role and call this instead.
+   * - Without `key`: written only when it differs from what the region holds.
+   * - With `key` (one per message slot, e.g. 'p6:createError'): called on every render with the
+   *   slot's current text (or ''); only a change of that slot is spoken, and a slot that comes back
+   *   with the same text as the region (a second identical failure) is cleared and written again on
+   *   the next tick, so it is read again.
+   */
+  function announce(text, key) {
+    var msg = text ? String(text) : '';
+    if (key) {
+      var slot = String(key);
+      if ((announcerKeys[slot] || '') === msg) return;
+      announcerKeys[slot] = msg;
+    }
+    if (!msg) return;
+    var el = announcerEl();
+    if (!el) return;
+    if (announcerTimer) { clearTimeout(announcerTimer); announcerTimer = null; }
+    if (el.textContent !== msg) { el.textContent = msg; return; }
+    if (!key) return;
+    el.textContent = '';
+    announcerTimer = setTimeout(function () { announcerTimer = null; el.textContent = msg; }, 60);
+  }
+
   function standAuthFailure(error) { return error && (error.status === 401 || error.status === 403); }
 
   /**
@@ -8027,6 +8068,7 @@
       getPhase6: function () { return phase6; },
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
+      announce: announce,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8052,6 +8094,7 @@
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
+      announce: announce,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       onBusyChange: notifyUpdateGuard,
@@ -8072,6 +8115,7 @@
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
+      announce: announce,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8118,6 +8162,7 @@
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
+      announce: announce,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8144,6 +8189,7 @@
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
       handleSessionError: handleSessionError,
+      announce: announce,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8173,7 +8219,7 @@
 
   /** The league screen (challenges, feed, member actions) enables or disables its buttons. */
   function refreshLeagueScreens() {
-    if (phase6 && S.screen === 'leagues') phase6.renderLeagues();
+    if (phase6 && typeof phase6.refreshLeaguesForNetwork === 'function') phase6.refreshLeaguesForNetwork();
   }
 
   function refreshPlanShareScreens() {

@@ -32,6 +32,7 @@
     plan_not_shareable: 'Sua ficha tem algo que não dá para enviar ainda. Abra "Editar ficha" e confira nomes e números.',
     plan_changed: 'A ficha mudou desde a prévia. Confira de novo antes de criar o link.',
     share_limit: 'Você já tem 5 links ativos. Revogue um para criar outro.',
+    limit_reached: 'Você chegou ao limite de links ativos. Revogue um para criar outro.',
     rate_limited: 'Muitas tentativas seguidas. Espere um minuto e tente de novo.',
   };
 
@@ -171,7 +172,12 @@
     resetState();
 
     function freshShare() {
-      return { stage: 'loading', draft: null, shares: [], error: '', created: null, notice: '', busyId: '', confirmId: '' };
+      return {
+        stage: 'loading', draft: null, shares: [], error: '', created: null, notice: '',
+        // Revoking has its own messages, shown with the links in every stage, so it never hides
+        // (or wipes) the reason of an 'error' stage.
+        busyId: '', confirmId: '', revokeError: '', revokeNotice: '',
+      };
     }
 
     function freshImport() {
@@ -240,6 +246,7 @@
     function renderEntry(opts) {
       if (!enabled()) return null;
       var off = offline();
+      announce('offline', off ? OFFLINE_HINT : '');
       var hasPlan = !!(opts && opts.hasPlan);
       var buttons = [];
       if (hasPlan) {
@@ -254,14 +261,18 @@
       }));
       return h('section', { class: 'plan-share-entry', 'aria-label': 'Compartilhar e importar ficha' },
         h('div', { class: 'plan-share-actions' }, buttons),
-        off ? h('p', { class: 'hint', role: 'status', text: OFFLINE_HINT }) : null);
+        off ? h('p', { class: 'hint', text: OFFLINE_HINT }) : null);
+    }
+
+    function undoText() {
+      return state.undo.error ||
+        ('Ficha “' + state.undo.planName + '” importada.' + (state.undo.previousPlanId ? ' A anterior ficou guardada.' : ''));
     }
 
     function undoBanner() {
       if (!state.undo) return null;
-      return h('div', { class: 'plan-share-undo', role: 'status' },
-        h('p', { class: 'plan-share-undo-text', text: state.undo.error ||
-          ('Ficha “' + state.undo.planName + '” importada.' + (state.undo.previousPlanId ? ' A anterior ficou guardada.' : '')) }),
+      return h('div', { class: 'plan-share-undo' },
+        h('p', { class: 'plan-share-undo-text', text: undoText() }),
         h('div', { class: 'plan-share-actions' },
           state.undo.previousPlanId ? h('button', {
             type: 'button', class: 'btn-soft', id: 'btn-undo-import', disabled: offline() || state.undo.busy,
@@ -370,8 +381,8 @@
       if (offline()) { render(); return false; }
       var current = guard();
       state.share.busyId = id;
-      state.share.error = '';
-      state.share.notice = '';
+      state.share.revokeError = '';
+      state.share.revokeNotice = '';
       render();
       notifyBusy();
       return ctx.standaloneRequest('plan-shares/' + id, 'DELETE', undefined, ctx.getAccount()).then(function () {
@@ -379,37 +390,49 @@
         state.share.busyId = '';
         state.share.confirmId = '';
         state.share.shares = state.share.shares.filter(function (s) { return s.id !== id; });
-        state.share.notice = 'Link cancelado. Quem tiver o código não consegue mais abrir.';
+        state.share.revokeNotice = 'Link cancelado. Quem tiver o código não consegue mais abrir.';
         notifyBusy();
         render();
         return true;
       }).catch(function (err) {
         if (!current() || authFailed(err)) return false;
         state.share.busyId = '';
-        state.share.error = err && err.status === 404 ? 'Este link já não existe.' : 'Não consegui cancelar o link. Tente de novo.';
+        state.share.revokeError = err && err.status === 404 ? 'Este link já não existe.' : 'Não consegui cancelar o link. Tente de novo.';
         notifyBusy();
         if (err && err.status === 404) {
           state.share.confirmId = '';
           refreshList(current);
         }
         render();
+        if (state.share.confirmId === id) focusById(revokeThumbId(id));
         return false;
       });
+    }
+
+    function revokeThumbId(id) { return 'plan-share-revoke-' + id; }
+    function revokeButtonId(id) { return 'plan-share-revoke-btn-' + id; }
+
+    /** After a redraw the focused node is gone: put focus back where the person was working. */
+    function focusById(id) {
+      var doc = env.document || root.document;
+      var el = doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+      if (el && typeof el.focus === 'function') el.focus();
     }
 
     function revokeRow(s) {
       var share = state.share;
       if (share.confirmId !== s.id) {
         return h('button', {
-          type: 'button', class: 'btn-text plan-share-revoke', 'aria-label': 'Revogar link de ' + s.name,
+          type: 'button', class: 'btn-text plan-share-revoke', id: revokeButtonId(s.id), 'aria-label': 'Revogar link de ' + s.name,
           disabled: !!share.busyId || offline(),
           text: 'Revogar',
           onclick: function () {
             if (share.busyId) return;
             share.confirmId = s.id;
-            share.error = '';
-            share.notice = '';
+            share.revokeError = '';
+            share.revokeNotice = '';
             render();
+            focusById(revokeThumbId(s.id));
           },
         });
       }
@@ -417,7 +440,7 @@
       return h('div', { class: 'plan-share-revoke-confirm', role: 'group', 'aria-label': 'Revogar o link de ' + s.name + '?' },
         h('p', { class: 'hint', text: 'Quem tiver o código não vai mais conseguir abrir.' }),
         SlideConfirm.render(h, {
-          id: 'plan-share-revoke-' + s.id,
+          id: revokeThumbId(s.id),
           className: 'plan-share-revoke-yes',
           label: 'Deslize para revogar',
           ariaLabel: 'Revogar link de ' + s.name,
@@ -432,7 +455,9 @@
           type: 'button', class: 'btn-text', text: 'Voltar', disabled: busy,
           onclick: function () {
             share.confirmId = '';
+            share.revokeError = '';
             render();
+            focusById(revokeButtonId(s.id));
           },
         }));
     }
@@ -483,14 +508,14 @@
 
     function warningList(warnings) {
       if (!warnings || !warnings.length) return null;
-      return h('ul', { class: 'plan-share-warnings', role: 'status' }, warnings.map(function (w) {
+      return h('ul', { class: 'plan-share-warnings' }, warnings.map(function (w) {
         return h('li', { text: String(w.message || '') });
       }));
     }
 
     function privacyBlock(items) {
       if (!items || !items.length) return null;
-      return h('section', { class: 'plan-share-privacy', role: 'alert' },
+      return h('section', { class: 'plan-share-privacy' },
         h('p', { class: 'plan-share-privacy-title',
           text: 'Estes nomes parecem ter carga ou medida e iriam no link:' }),
         h('ul', {}, items.map(function (item) {
@@ -506,6 +531,8 @@
       var shares = state.share.shares;
       return h('section', { class: 'plan-share-links', 'aria-label': 'Links ativos' },
         h('h2', { class: 'plan-share-subtitle', text: 'Links ativos' }),
+        state.share.revokeError ? h('p', { class: 'errors plan-share-revoke-error', text: state.share.revokeError }) : null,
+        state.share.revokeNotice ? h('p', { class: 'hint plan-share-revoke-notice', text: state.share.revokeNotice }) : null,
         shares.length
           ? h('ul', { class: 'plan-share-list' }, shares.map(function (s) {
             return h('li', { class: 'plan-share-link-row' },
@@ -526,7 +553,7 @@
       }
       if (share.stage === 'error') {
         return h('div', {},
-          h('p', { class: 'errors', role: 'alert', text: share.error }),
+          h('p', { class: 'errors', text: share.error }),
           h('button', { type: 'button', class: 'btn-soft', text: 'Tentar de novo', disabled: offline(), onclick: loadShare }),
           activeLinks());
       }
@@ -540,7 +567,7 @@
             h('div', { class: 'plan-share-actions' },
               h('button', { type: 'button', class: 'btn-primary', id: 'btn-send-link', text: 'Enviar link', onclick: function () { shareLink(link); } }),
               h('button', { type: 'button', class: 'btn-soft', id: 'btn-copy-link', text: 'Copiar link', onclick: function () { copyLink(link); } })),
-            share.notice ? h('p', { class: 'hint', role: 'status', text: share.notice }) : null,
+            share.notice ? h('p', { class: 'hint', text: share.notice }) : null,
             h('p', { class: 'hint', text: 'O código aparece só agora e vale até ' + dayText(share.created.expiresAt) +
               '. Quem abrir precisa ter conta no Shape.' })),
           activeLinks());
@@ -557,8 +584,8 @@
           warningList(draft.warnings),
           privacyBlock(draft.privacyWarnings),
           h('p', { class: 'hint', text: NOT_SENT })),
-        share.error ? h('p', { class: 'errors', role: 'alert', text: share.error }) : null,
-        share.notice ? h('p', { class: 'hint', role: 'status', text: share.notice }) : null,
+        share.error ? h('p', { class: 'errors', text: share.error }) : null,
+        share.notice ? h('p', { class: 'hint', text: share.notice }) : null,
         h('div', { class: 'plan-share-actions' },
           h('button', {
             type: 'button', class: 'btn-primary', id: 'btn-create-link', disabled: offline() || share.stage === 'creating',
@@ -728,7 +755,7 @@
             sessionList(imp.preview.snapshot, null),
             warningList(imp.preview.warnings),
             h('p', { class: 'plan-share-kept', text: KEPT_NOTE })),
-          imp.error ? h('p', { class: 'errors', role: 'alert', text: imp.error }) : null,
+          imp.error ? h('p', { class: 'errors', text: imp.error }) : null,
           h('div', { class: 'plan-share-actions' },
             h('button', {
               type: 'button', class: 'btn-primary', id: 'btn-confirm-import', disabled: busy || offline(),
@@ -756,7 +783,7 @@
       return h('div', {},
         h('label', { class: 'field-label', for: 'plan-share-code', text: 'Cole o código ou o link que recebeu' }),
         input,
-        imp.error ? h('p', { class: 'errors', role: 'alert', text: imp.error }) : null,
+        imp.error ? h('p', { class: 'errors', text: imp.error }) : null,
         h('div', { class: 'plan-share-actions' },
           h('button', {
             type: 'button', class: 'btn-primary', id: 'btn-preview-code', disabled: loading || offline(),
@@ -774,21 +801,54 @@
       ctx.showForm();
     }
 
+    /**
+     * The screen redraws every message on each change, so none carries a live role: the text is
+     * spoken once through the app's fixed live region (ctx.announce, one slot per key; src/app.js).
+     */
+    function announce(key, text) {
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'ps:' + key);
+    }
+
+    function privacyText(items) {
+      if (!items || !items.length) return '';
+      return 'Estes nomes parecem ter carga ou medida e iriam no link: ' +
+        items.map(function (item) { return String(item.text); }).join(', ') + '.';
+    }
+
+    function announceScreen(off) {
+      var share = state.mode === 'import' ? null : state.share;
+      var imp = state.mode === 'import' ? state.imp : null;
+      announce('offline', off ? OFFLINE_HINT : '');
+      announce('shareError', share ? share.error : '');
+      announce('shareNotice', share ? share.notice : '');
+      announce('revokeError', share ? share.revokeError : '');
+      announce('revokeNotice', share ? share.revokeNotice : '');
+      announce('privacy', share && share.draft && share.stage !== 'error' && share.stage !== 'created'
+        ? privacyText(share.draft.privacyWarnings) : '');
+      announce('importError', imp ? imp.error : '');
+      announce('undo', imp && imp.stage === 'done' && state.undo ? undoText() : '');
+    }
+
     function render() {
       if (S.screen !== SCREEN) return;
       var off = offline();
+      announceScreen(off);
       var title = state.mode === 'import' ? 'Importar ficha' : 'Compartilhar ficha';
       els.view.replaceChildren(h('section', { class: 'standalone-panel plan-share-screen', 'aria-label': title },
         h('div', { class: 'profile-head' },
           h('h1', { class: 'view-title', text: title }),
           h('button', { type: 'button', class: 'btn-soft profile-back-btn', disabled: isBusy(), text: 'Voltar', onclick: back })),
-        off ? h('p', { class: 'hint warn', role: 'status', text: OFFLINE_HINT }) : null,
+        off ? h('p', { class: 'hint warn', text: OFFLINE_HINT }) : null,
         state.mode === 'import' ? importPanel() : sharePanel()));
     }
 
     return {
       renderEntry: renderEntry,
-      renderUndo: function () { return enabled() ? undoBanner() : null; },
+      renderUndo: function () {
+        if (!enabled()) return null;
+        announce('undo', state.undo ? undoText() : '');
+        return undoBanner();
+      },
       render: render,
       openShare: openShare,
       openImport: openImport,

@@ -382,7 +382,7 @@ test('revoke: Voltar backs out, offline sends nothing, a failed request brings t
 });
 
 test('creating a link reads limit_reached (409) and rate_limited (429) in plain Portuguese', async () => {
-  for (const [status, code, re] of [[409, 'limit_reached', /Apague alguns antes de criar novos/], [429, 'rate_limited', /Muitas tentativas seguidas/]]) {
+  for (const [status, code, re] of [[409, 'limit_reached', /limite de links ativos\. Revogue um para criar outro/], [429, 'rate_limited', /Muitas tentativas seguidas/]]) {
     const t = await bootPlanShare({ replies: { 'POST /api/plan-shares': () => jsonRes(status, { code }) } });
     t.button('Compartilhar ficha').click();
     await flush();
@@ -485,4 +485,70 @@ test('session errors follow the app-wide rule: 401/403 and 409 account lock, a 4
     await flush();
     assert.equal(!!t.$('standalone-code'), locks, `${status} ${code}`);
   }
+});
+
+test('a failed revoke right after creating the link says so (created stage) and is announced', async () => {
+  const t = await bootPlanShare({
+    replies: { 'DELETE /api/plan-shares/share-1': () => jsonRes(500, { code: 'internal' }) },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Criar link').click();
+  await flush();
+  assert.match(t.text(), /O código aparece só agora/, 'created stage');
+  t.button('Revogar').click();
+  await flush();
+  slide(t.doc.querySelector('.plan-share-revoke-yes'));
+  await flush();
+  assert.match(t.text(), /Não consegui cancelar o link/);
+  const shown = t.doc.querySelector('.plan-share-revoke-error');
+  assert.ok(shown, 'shown with the links');
+  assert.equal(shown.getAttribute('role'), null);
+  assert.match(t.doc.getElementById('sr-announcer').textContent, /Não consegui cancelar o link/);
+  assert.equal(t.doc.querySelector('.plan-share-revoke-yes .slide-confirm-thumb').getAttribute('aria-valuenow'), '0');
+});
+
+test('Revogar / Voltar keep the reason of the error stage on screen', async () => {
+  const t = await bootPlanShare({
+    shares: [LISTED],
+    replies: { 'POST /api/plan-shares/draft': () => jsonRes(422, { code: 'empty_plan' }) },
+  });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  const REASON = /Sua ficha ainda não tem exercícios/;
+  assert.match(t.text(), REASON);
+  t.button('Revogar').click();
+  await flush();
+  assert.match(t.text(), REASON);
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.match(t.text(), REASON);
+});
+
+test('focus: the slider thumb when the confirmation opens, Revogar again after Voltar', async () => {
+  const t = await bootPlanShare({ shares: [LISTED] });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  t.button('Revogar').click();
+  await flush();
+  assert.equal(t.doc.activeElement, t.doc.querySelector('.plan-share-revoke-yes .slide-confirm-thumb'));
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.equal(t.doc.activeElement, t.button('Revogar'));
+});
+
+test('the privacy warning has no live role and is announced once, not on every Revogar / Voltar', async () => {
+  const flagged = Object.assign({}, DRAFT, { privacyWarnings: [{ field: 'exercise', text: 'Supino 80kg' }] });
+  const t = await bootPlanShare({ shares: [LISTED], replies: { 'POST /api/plan-shares/draft': () => jsonRes(200, flagged) } });
+  t.button('Compartilhar ficha').click();
+  await flush();
+  assert.equal(t.doc.querySelector('.plan-share-privacy').getAttribute('role'), null);
+  const announcer = t.doc.getElementById('sr-announcer');
+  assert.match(announcer.textContent, /Supino 80kg/);
+  announcer.textContent = '';
+  t.button('Revogar').click();
+  await flush();
+  t.doc.querySelector('.plan-share-revoke-confirm').querySelectorAll('button').find((b) => b.textContent === 'Voltar').click();
+  await flush();
+  assert.equal(announcer.textContent, '', 'not spoken again');
 });

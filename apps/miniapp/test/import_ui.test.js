@@ -248,6 +248,8 @@ test('errors are explained and nothing is sent for a file over 5 MB', async () =
   await limited.openImport();
   await limited.pickFile();
   assert.match(limited.text(), /5 prévias hoje/);
+  assert.equal(limited.doc.querySelector('.import-screen .errors').getAttribute('role'), null);
+  assert.match(limited.doc.getElementById('sr-announcer').textContent, /5 prévias hoje/);
 
   const expired = await bootImport({ commitReply: () => jsonRes(404, { code: 'import_not_found' }) });
   await expired.openImport();

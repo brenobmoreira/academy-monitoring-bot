@@ -24,17 +24,15 @@
     var h = deps.h;
 
     /**
-     * A message node kept across redraws while its text is the same, so the live region is not
-     * inserted again (and re-announced by a screen reader) when nothing changed.
+     * A visible message without a live role: the view is redrawn on every change, so the text is
+     * spoken once through the app's fixed live region (announce, one slot per key, src/app.js).
      */
-    var keptNotes = {};
-    function keptNote(key, className, text) {
-      if (!text) { delete keptNotes[key]; return null; }
-      var kept = keptNotes[key];
-      if (kept && kept.text === text) return kept.el;
-      var el = h('p', { class: className, role: 'status', text: text });
-      keptNotes[key] = { text: text, el: el };
-      return el;
+    function announce(key, text) {
+      if (typeof deps.announce === 'function') deps.announce(text, 'lsoc:' + key);
+    }
+    function messageEl(key, className, text) {
+      announce(key, text);
+      return text ? h('p', { class: className, text: text }) : null;
     }
     var seq = 0;
     var state = makeState('');
@@ -234,12 +232,12 @@
     /** Nodes of the "Marcos" tab. `mySlug` is the viewer's own slug in this league. */
     function renderFeed(mySlug) {
       var panel = { class: 'lsoc-panel', id: 'lsoc-panel', role: 'tabpanel', 'aria-labelledby': 'lsoc-tab-feed' };
-      var notice = keptNote('feed-notice', 'p6-error', state.notice);
+      var notice = messageEl('feed-notice', 'p6-error', state.notice);
 
       if (state.status === 'error') {
         return h('div', panel,
           h('div', { class: 'p6-state is-error' },
-            keptNote('feed-error', 'p6-error', state.error),
+            messageEl('feed-error', 'p6-error', state.error),
             h('button', {
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
               onclick: function () { loadFeed(); },
@@ -355,7 +353,7 @@
       // A group, not an alert: redraws (a fire tap elsewhere) must not announce it again.
       return h('div', { class: 'p6-inline-confirm lsoc-member-actions', role: 'group', 'aria-label': question },
         h('span', { class: 'p6-confirm-label', text: question }),
-        state.removeError ? h('p', { class: 'p6-error', role: 'status', text: state.removeError }) : null,
+        messageEl('removeError', 'p6-error', state.removeError),
         h('div', { class: 'p6-confirm-btns' },
           slideConfirm(h, {
             id: 'lsoc-confirm-remove',
@@ -382,12 +380,12 @@
 
     /** After a removal: the old code would let the person back in, so offer a new one. */
     function renderRemovedNotice() {
-      if (!state.removedName) return null;
-      return h('div', { class: 'p6-notice lsoc-removed', role: 'status' },
-        h('span', {
-          text: state.removedName + ' não faz mais parte da liga. Troque o código do convite para que '
-            + 'o antigo não permita voltar.',
-        }),
+      var text = state.removedName ? state.removedName + ' não faz mais parte da liga. Troque o código do convite para que '
+        + 'o antigo não permita voltar.' : '';
+      announce('removed', text);
+      if (!text) return null;
+      return h('div', { class: 'p6-notice lsoc-removed' },
+        h('span', { text: text }),
         h('button', {
           type: 'button',
           id: 'lsoc-rotate',

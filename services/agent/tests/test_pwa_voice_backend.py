@@ -613,6 +613,28 @@ def test_parse_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_
     assert completion.calls == []
 
 
+def test_parse_refuses_a_lone_surrogate_as_bad_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_client: Any
+) -> None:
+    _sqlite_env(monkeypatch, tmp_path)
+    completion = FakeCompletion(content={})
+    client = make_client(completion=completion)
+    _login(client)
+    for raw in (
+        '{"text": "supino 80 por 8", "view": "workout", "\\ud800": 1}',
+        '{"text": "supino \\ud800 por 8", "view": "workout"}',
+        '{"text": "oi", "view": "food", "extra": {"a": ["\\udfff"]}}',
+    ):
+        resp = client.post(
+            "/api/voice/parse", content=raw, headers={"Origin": ORIGIN, "Content-Type": "application/json"}
+        )
+        assert resp.status_code == 400 and _code(resp) == "bad_request", raw
+    assert completion.calls == []  # refused before the model is ever called
+    resp = _parse(client, {"text": "Pão de queijo 💪 豆腐", "view": "food"})
+    assert resp.status_code == 200, resp.text
+    assert len(completion.calls) == 1  # valid non-ASCII text does reach the model
+
+
 def test_parse_auth_origin_pat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_client: Any) -> None:
     _sqlite_env(monkeypatch, tmp_path)
     completion = FakeCompletion(content={})

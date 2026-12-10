@@ -972,9 +972,9 @@ def test_a_credential_with_a_lone_surrogate_is_refused_and_does_not_crash(world)
     escaped = b"\\" + b"ud800"  # the JSON escape of a lone surrogate
     for kind in (b"tg_link", b"tg_init_data"):
         raw = b'{"v":1,"kind":"' + kind + b'","credential":"user=' + escaped + b'&auth_date=1&hash=0"}'
-        with pytest.raises(auth.AuthError) as err:
+        # Refused at the body, like malformed JSON: a lone surrogate is not text.
+        with pytest.raises(auth.BadRequest):
             world.sign_in.handle(raw, NOW)
-        assert err.value.code == "unauthenticated"
     lone = "user=" + chr(0xD800) + "&auth_date=1&hash=" + "0" * 64
     assert init_error(world, lone) == "unauthenticated"
 

@@ -301,3 +301,12 @@ test('future-dated sets and too many names are explained', async () => {
   await many.pickFile();
   assert.match(many.text(), /mais de 500 nomes de exercício/);
 });
+
+test('session errors follow the app-wide rule: 401/403 and 409 account lock, a 403 forbidden does not', async () => {
+  for (const [status, code, locks] of [[401, 'unauthenticated', true], [403, 'origin', true], [409, 'account', true], [403, 'forbidden', false]]) {
+    const t = await bootImport({ previewReply: () => jsonRes(status, { code }) });
+    await t.openImport();
+    await t.pickFile();
+    assert.equal(!!t.$('standalone-code'), locks, `${status} ${code}`);
+  }
+});

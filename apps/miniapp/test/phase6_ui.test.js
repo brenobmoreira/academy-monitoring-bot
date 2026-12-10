@@ -452,6 +452,9 @@ test('2. 1-Tap Plan Templates: empty-state direct apply, non-empty 2-step confir
   toggles2[1].click();
   findBtn(p.view, 'Usar esta ficha').click();
   assert.match(p.view.textContent, /Substituir ficha em edição\?/);
+  const replaceBox = p.view.querySelector('.p6-inline-confirm');
+  assert.equal(replaceBox.getAttribute('role'), 'group', 'a prompt is a group, not an alert re-announced on redraw');
+  assert.equal(replaceBox.getAttribute('aria-label'), 'Substituir ficha em edição?');
   assert.equal(p.confirmCalled(), false, 'inline confirm instead of window.confirm');
   findBtn(p.view, 'Confirmar').click();
 
@@ -1735,4 +1738,69 @@ test('13. AI Connect (MCP): late failed POST after leaving and returning to Prof
   assert.equal(p.doc.getElementById('p6-ai-name').disabled, false, 'input re-enabled after late failed POST');
   assert.equal(p.doc.getElementById('p6-ai-submit-btn').disabled, false, 'submit re-enabled after late failed POST');
   assert.equal(p.view.textContent.includes('Não foi possível gerar a chave agora'), false, 'stale visit error stays hidden');
+});
+
+test('league creation and new invite code read limit_reached / rate_limited; the action error is a status kept across redraws', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+  let reply = { status: 409, code: 'limit_reached' };
+  let leagues = [];
+  const bootIt = () => bootPhase6({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && method === 'GET') return jsonRes(200, { leagues });
+      if (url === '/api/leagues' && method === 'POST') return jsonRes(reply.status, { code: reply.code });
+      if (url === '/api/leagues/lg-1' && method === 'GET') return jsonRes(200, detail);
+      if (url === '/api/leagues/lg-1/rotate-code' && method === 'POST') return jsonRes(reply.status, { code: reply.code });
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  let p = await bootIt();
+  const LIMIT = /Você chegou ao limite de itens\. Apague alguns antes de criar novos\./;
+  const RATE = /Muitas tentativas seguidas\. Aguarde um pouco e tente de novo\./;
+
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.doc.getElementById('p6-open-create').click();
+  p.doc.getElementById('p6-create-name').input('Turma Shape');
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  assert.match(p.view.textContent, LIMIT);
+  reply = { status: 429, code: 'rate_limited' };
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  assert.match(p.view.textContent, RATE);
+
+  leagues = [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }];
+  reply = { status: 409, code: 'limit_reached' };
+  p = await bootIt();
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  p.doc.getElementById('p6-league-options').click();
+  p.doc.getElementById('p6-rotate-code').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
+  await flush();
+  assert.match(p.view.textContent, LIMIT);
+  const err = p.view.querySelector('.p6-error');
+  assert.equal(err.getAttribute('role'), 'status');
+  p.doc.getElementById('p6-copy-code').click(); // a redraw that leaves the message as it is
+  await flush();
+  assert.match(p.view.textContent, /Código copiado/);
+  assert.equal(p.view.querySelector('.p6-error'), err, 'same node: not inserted (and announced) again');
+
+  reply = { status: 429, code: 'attempt_limit' };
+  p.doc.getElementById('p6-rotate-code').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
+  await flush();
+  assert.match(p.view.textContent, RATE);
 });

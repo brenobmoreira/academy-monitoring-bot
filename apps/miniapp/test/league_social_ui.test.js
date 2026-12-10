@@ -179,6 +179,25 @@ test('fire that fails is rolled back with a message', async () => {
   assert.equal(fire.getAttribute('aria-pressed'), 'false');
   assert.equal(fire.querySelector('.lsoc-fire-count'), null);
   assert.match(p.text(), /Aguarde um minuto/);
+  const notice = p.view().querySelector('#lsoc-panel .p6-error');
+  assert.equal(notice.getAttribute('role'), 'status', 'a status, not an alert re-announced on every redraw');
+  assert.equal(p.view().querySelectorAll('#lsoc-panel [role="alert"]').length, 0);
+  p.$('lsoc-tab-feed').click(); // a redraw that leaves the message as it is
+  await flush();
+  assert.match(p.text(), /Aguarde um minuto/);
+  assert.equal(p.view().querySelector('#lsoc-panel .p6-error'), notice, 'same node: not inserted again');
+});
+
+test('a feed that fails to load shows a status with a retry, no alert', async () => {
+  const p = await bootLeague({
+    sharing: true,
+    replies: { [`GET /api/leagues/${LID}/feed`]: () => jsonRes(500, { code: 'internal' }) },
+  });
+  await p.openFeed();
+  const panel = p.view().querySelector('#lsoc-panel');
+  assert.equal(panel.querySelectorAll('[role="alert"]').length, 0);
+  assert.equal(panel.querySelector('.p6-error').getAttribute('role'), 'status');
+  assert.ok(find(p.view(), 'Tentar novamente'));
 });
 
 test('owner removes a member after confirming, then is offered a new code', async () => {

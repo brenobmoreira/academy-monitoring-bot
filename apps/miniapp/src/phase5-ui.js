@@ -199,6 +199,8 @@
       if (err.status === 409 && err.code === 'exercise_conflict') {
         return 'Já existe um exercício com este nome no catálogo.';
       }
+      var shared = C && typeof C.apiErrorText === 'function' ? C.apiErrorText(err) : '';
+      if (shared) return shared;
       if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
         var parts = err.errors.slice(0, 3).map(function (item) {
           var p = item && item.path ? String(item.path) : '';
@@ -206,9 +208,6 @@
           return p && m ? (p + ': ' + m) : (m || p);
         }).filter(Boolean);
         if (parts.length) return 'Dados inválidos: ' + parts.join(' · ');
-      }
-      if (err.message === 'timeout') {
-        return 'O servidor demorou para responder. Tente novamente.';
       }
       return fallback;
     }
@@ -225,17 +224,8 @@
       // Always validate session generation and account BEFORE interpreting 401/409
       // or triggering any side effect (saveDraft / lockStandalone).
       if (!isCurrentSession(gen, owner)) return true;
-      if (ctx.standAuthFailure(err)) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      // One rule for every PWA screen (app.js handleSessionError): 401/403 lock, except 403 forbidden.
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function apiRequest(path, method, body, owner, gen) {

@@ -114,7 +114,12 @@ async function bootChallenges({ feature = true, onLine = true, inTelegram = fals
   };
   const block = () => $('league-challenges');
   const writes = () => calls.filter((c) => c.url.includes('/challenges') && c.method !== 'GET');
-  return { app, calls, doc, $, buttons, click, openLeague, block, writes, navigator };
+  const setOnline = async (value) => {
+    navigator.onLine = value;
+    (windowListeners[value ? 'online' : 'offline'] || []).forEach((fn) => fn({}));
+    await flush();
+  };
+  return { app, calls, doc, $, buttons, click, openLeague, block, writes, navigator, setOnline };
 }
 
 test('the block lists progress with a neutral bar and the accent class only on whoever finished', async () => {
@@ -348,8 +353,112 @@ test('cancel with the slider open after the connection drops: no request, the sl
   assert.ok(!track().classList.contains('is-done'));
   assert.equal(track().querySelector('.slide-confirm-thumb').getAttribute('aria-valuenow'), '0');
   assert.doesNotMatch(track().textContent, /Cancelando…/, 'not stuck');
-  t.navigator.onLine = true;
+  assert.equal(t.block().textContent.includes(L.OFFLINE_HINT), true, 'the refused slide says why');
+  await t.setOnline(true);
+  assert.equal(t.block().textContent.includes(L.OFFLINE_HINT), false);
   slide(track());
   await flush();
   assert.deepEqual([t.writes()[0].method, t.writes()[0].url], ['DELETE', '/api/leagues/lg-1/challenges/c1']);
+});
+
+test('join or leave tapped after the connection dropped: nothing sent, the offline hint shows', async () => {
+  const t = await bootChallenges();
+  await t.openLeague();
+  const join = t.buttons('Entrar')[0];
+  t.navigator.onLine = false; // no 'offline' event yet: the button is still enabled on screen
+  join.click();
+  await flush();
+  assert.equal(t.writes().length, 0);
+  assert.ok(t.block(), 'the list stays on screen');
+  assert.ok(t.block().textContent.includes(L.OFFLINE_HINT));
+  assert.equal(t.buttons('Entrar')[0].hasAttribute('disabled'), true);
+  await t.setOnline(true);
+  await t.click('Entrar');
+  assert.equal(t.writes().length, 1);
+  const leave = t.buttons('Sair')[0];
+  t.navigator.onLine = false;
+  leave.click();
+  await flush();
+  assert.equal(t.writes().length, 1);
+  assert.ok(t.block().textContent.includes(L.OFFLINE_HINT));
+});
+
+test('picking the goal after the connection dropped: nothing sent, the offline hint shows', async () => {
+  const t = await bootChallenges({ list: [] });
+  await t.openLeague();
+  await t.click('Novo desafio');
+  await t.click('Dias de treino');
+  await t.click('7 dias');
+  const goal = t.doc.querySelectorAll('.lc-target')[0];
+  t.navigator.onLine = false;
+  goal.click();
+  await flush();
+  assert.equal(t.writes().length, 0);
+  assert.ok(t.block().textContent.includes(L.OFFLINE_HINT));
+  assert.ok(t.doc.querySelectorAll('.lc-target').every((b) => b.hasAttribute('disabled')), 'the choices are disabled');
+  await t.setOnline(true);
+  t.doc.querySelectorAll('.lc-target')[0].click();
+  await flush();
+  assert.equal(t.writes().length, 1);
+});
+
+test('the league screen follows the offline / online events: buttons disable and come back', async () => {
+  const t = await bootChallenges();
+  await t.openLeague();
+  assert.equal(t.buttons('Entrar')[0].hasAttribute('disabled'), false);
+  await t.setOnline(false);
+  assert.equal(t.buttons('Entrar')[0].hasAttribute('disabled'), true);
+  assert.ok(t.block().textContent.includes(L.OFFLINE_HINT));
+  await t.setOnline(true);
+  assert.equal(t.buttons('Entrar')[0].hasAttribute('disabled'), false);
+  assert.ok(!t.block().textContent.includes(L.OFFLINE_HINT));
+});
+
+test('errors are a polite status kept across redraws, not an alert inserted again', async () => {
+  const t = await bootChallenges({
+    list: [challenge({ kind: 'water_days' })],
+    replies: { 'PUT /api/leagues/lg-1/challenges/c1/participation': () => jsonRes(422, { status: 'rejected', code: 'water_goal_required' }) },
+  });
+  await t.openLeague();
+  await t.click('Entrar');
+  const err = t.block().querySelector('.lc-error');
+  assert.equal(err.getAttribute('role'), 'status');
+  assert.equal(t.block().querySelectorAll('[role="alert"]').length, 0);
+  await t.click('Cancelar'); // a redraw that does not touch the message
+  assert.equal(t.block().querySelector('.lc-error'), err, 'same node: nothing is re-announced');
+});
+
+test('a creator error is a status too', async () => {
+  const t = await bootChallenges({
+    list: [],
+    replies: { 'POST /api/leagues/lg-1/challenges': () => jsonRes(429, { code: 'rate_limited' }) },
+  });
+  await t.openLeague();
+  await t.click('Novo desafio');
+  await t.click('Dias de treino');
+  await t.click('7 dias');
+  t.doc.querySelectorAll('.lc-target')[0].click();
+  await flush();
+  const err = t.block().querySelector('.lc-creator .lc-error');
+  assert.equal(err.getAttribute('role'), 'status');
+  assert.match(err.textContent, /Muitas tentativas seguidas/);
+});
+
+test('session: 403 forbidden stays on the screen, any other 401/403 locks the app', async () => {
+  const forbidden = await bootChallenges({
+    replies: { 'DELETE /api/leagues/lg-1/challenges/c1': () => jsonRes(403, { code: 'forbidden' }) },
+  });
+  await forbidden.openLeague();
+  await forbidden.click('Cancelar');
+  slide(forbidden.doc.querySelector('.lc-cancel-yes'));
+  await flush();
+  assert.match(forbidden.block().textContent, /Só quem criou o desafio/);
+  assert.equal(forbidden.$('standalone-code'), null, 'not locked');
+
+  const expired = await bootChallenges({
+    replies: { 'PUT /api/leagues/lg-1/challenges/c1/participation': () => jsonRes(403, { code: 'origin' }) },
+  });
+  await expired.openLeague();
+  await expired.click('Entrar');
+  assert.ok(expired.$('standalone-code'), 'locked: sign in again');
 });

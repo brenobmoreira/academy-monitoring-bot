@@ -25,7 +25,7 @@
     water_days: 'Conta o dia em que você bateu a sua própria meta de água.',
   };
   var STATUS_LABELS = { upcoming: 'Começa amanhã', active: 'Em andamento', ended: 'Encerrado' };
-  var OFFLINE_HINT = 'Você está sem internet. Os desafios voltam quando a conexão voltar.';
+  var OFFLINE_HINT = 'Você está sem internet. Entrar, sair e criar desafios voltam quando a conexão voltar.';
   var ERRORS = {
     water_goal_required: 'Defina a sua meta de água no perfil para entrar neste desafio.',
     challenge_limit: 'Esta liga já tem ' + MAX_ACTIVE + ' desafios ativos. Se algum acabou ontem, tente de novo em algumas horas, ou cancele um.',
@@ -72,7 +72,21 @@
 
     var state;
     var epoch = 0;
+    var notes = {};
     resetState();
+
+    /**
+     * A message paragraph kept across redraws while its text is the same: the screen redraws the
+     * whole league view, and a fresh live region with the same text would be announced again.
+     */
+    function note(key, className, text) {
+      if (!text) { delete notes[key]; return null; }
+      var kept = notes[key];
+      if (kept && kept.text === text) return kept.el;
+      var el = h('p', { class: className, role: 'status', text: text });
+      notes[key] = { text: text, el: el };
+      return el;
+    }
 
     function freshCreator() {
       return { open: false, kind: '', duration: 0, tomorrow: false, busy: false, error: '' };
@@ -109,18 +123,9 @@
       };
     }
 
+    /** Session errors follow the app-wide rule (app.js handleSessionError): 401/403, 409 account. */
     function authFailed(err) {
-      if (err && err.status === 401) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para continuar.', false);
-        return true;
-      }
-      return false;
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function request(path, method, body) {
@@ -192,7 +197,8 @@
     }
 
     function failure(err) {
-      return ERRORS[err && err.code] || 'Não consegui concluir agora. Tente de novo.';
+      var shared = ctx.C && typeof ctx.C.apiErrorText === 'function' ? ctx.C.apiErrorText(err) : '';
+      return ERRORS[err && err.code] || shared || 'Não consegui concluir agora. Tente de novo.';
     }
 
     /* creation: type -> duration -> goal (three taps) -------------------------------------------- */
@@ -227,7 +233,9 @@
 
     function createWith(target) {
       var creator = state.creator;
-      if (creator.busy || offline() || !creator.kind || !creator.duration) return;
+      if (creator.busy || !creator.kind || !creator.duration) return;
+      // Offline before the 'offline' event reached the page: nothing is sent, the redraw says why.
+      if (offline()) { repaint(); return; }
       var current = guard();
       creator.busy = true;
       creator.error = '';
@@ -290,28 +298,34 @@
       return true;
     }
 
+    /** A tap that sent nothing because the connection is gone redraws with the offline hint. */
+    function refused(sent) {
+      if (!sent && offline()) repaint();
+      return sent;
+    }
+
     function joinChallenge(c) {
-      act(c.id, 'PUT', '/' + encodeURIComponent(c.id) + '/participation', function (res) {
+      return refused(act(c.id, 'PUT', '/' + encodeURIComponent(c.id) + '/participation', function (res) {
         applyChallenge(res && res.challenge);
-      });
+      }));
     }
 
     function leaveChallenge(c) {
       // standaloneRequest drops the body of a DELETE, so the change is applied here.
-      act(c.id, 'DELETE', '/' + encodeURIComponent(c.id) + '/participation', function () {
+      return refused(act(c.id, 'DELETE', '/' + encodeURIComponent(c.id) + '/participation', function () {
         var left = {};
         Object.keys(c).forEach(function (k) { left[k] = c[k]; });
         left.joined = false;
         left.participants = c.participants.filter(function (p) { return !p.isMe; });
         applyChallenge(left);
-      });
+      }));
     }
 
     function cancelChallenge(c) {
-      return act(c.id, 'DELETE', '/' + encodeURIComponent(c.id), function () {
+      return refused(act(c.id, 'DELETE', '/' + encodeURIComponent(c.id), function () {
         state.challenges = state.challenges.filter(function (x) { return x.id !== c.id; });
         state.notice = 'Desafio cancelado.';
-      });
+      }));
     }
 
     /* rendering ---------------------------------------------------------------------------------- */
@@ -439,25 +453,35 @@
           repaint();
         }, 'lc-start'));
       }
-      if (creator.error) kids.push(h('p', { class: 'lc-error', role: 'alert', text: creator.error }));
+      var creatorError = note('creator-error', 'lc-error', creator.error);
+      if (creatorError) kids.push(creatorError);
       kids.push(actionButton('Fechar', 'btn-text lc-close', closeCreator, creator.busy));
       return h('div', { class: 'lc-creator' }, kids);
     }
 
     /**
      * The block for a league detail. Starts the first load for that league by itself and repaints
-     * through `ctx.rerender` once it is in. Hidden offline, without the capability and in Telegram.
+     * through `ctx.rerender` once it is in. Hidden without the capability and in Telegram, and
+     * offline until a list is in; a list already on screen stays offline with its buttons disabled
+     * and the offline hint, so a tap that could not be sent is never silent.
      */
     function renderBlock(leagueId) {
-      if (!enabled() || offline() || !leagueId) return null;
+      if (!enabled() || !leagueId) return null;
+      var off = offline();
       if (state.leagueId !== String(leagueId)) {
+        if (off) return null;
         resetState();
         state.leagueId = String(leagueId);
         load();
       }
+      if (off && state.status !== 'ready') return null;
       var kids = [h('h2', { class: 'lc-title p6-section-title', text: 'Desafios' })];
-      if (state.notice) kids.push(h('p', { class: 'lc-notice', role: 'status', text: state.notice }));
-      if (state.error) kids.push(h('p', { class: 'lc-error', role: 'alert', text: state.error }));
+      var offlineNote = note('offline', 'lc-hint lc-offline', off ? OFFLINE_HINT : '');
+      if (offlineNote) kids.push(offlineNote);
+      var noticeNote = note('notice', 'lc-notice', state.notice);
+      if (noticeNote) kids.push(noticeNote);
+      var errorNote = note('error', 'lc-error', state.error);
+      if (errorNote) kids.push(errorNote);
       if (state.status === 'loading' || state.status === 'idle') {
         kids.push(h('p', { class: 'lc-empty', role: 'status', text: 'Carregando desafios...' }));
       } else if (state.status === 'error') {

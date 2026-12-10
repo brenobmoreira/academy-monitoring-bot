@@ -10,6 +10,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var PENDING_KEY = 'shape-plan-share:pending';
   var INVALID = 'INVALID';
@@ -169,7 +171,7 @@
     resetState();
 
     function freshShare() {
-      return { stage: 'loading', draft: null, shares: [], error: '', created: null, notice: '', busyId: '' };
+      return { stage: 'loading', draft: null, shares: [], error: '', created: null, notice: '', busyId: '', confirmId: '' };
     }
 
     function freshImport() {
@@ -215,18 +217,14 @@
       };
     }
 
+    /** 429, 409 limit_reached, 422 invalid_text, 400 json: the text every screen uses (core.js). */
+    function sharedError(err) {
+      return C && typeof C.apiErrorText === 'function' ? C.apiErrorText(err) : '';
+    }
+
+    /** Session errors follow the app-wide rule (app.js handleSessionError): 401/403, 409 account. */
     function authFailed(err) {
-      if (err && err.status === 401) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function say(mood, text) {
@@ -307,7 +305,7 @@
         if (pair[0].e) {
           if (authFailed(pair[0].e)) return;
           state.share.stage = 'error';
-          state.share.error = SHARE_ERRORS[pair[0].e.code] || 'Não consegui preparar a prévia agora. Tente de novo.';
+          state.share.error = SHARE_ERRORS[pair[0].e.code] || sharedError(pair[0].e) || 'Não consegui preparar a prévia agora. Tente de novo.';
         } else if (!pair[0].d || !validSnapshot(pair[0].d.snapshot)) {
           state.share.stage = 'error';
           state.share.error = 'Não consegui preparar a prévia agora. Tente de novo.';
@@ -340,7 +338,7 @@
       }).catch(function (err) {
         if (!current() || authFailed(err)) return;
         share.stage = err && err.code === 'plan_changed' ? 'error' : 'ready';
-        share.error = SHARE_ERRORS[err && err.code] || 'Não consegui criar o link. Tente de novo.';
+        share.error = SHARE_ERRORS[err && err.code] || sharedError(err) || 'Não consegui criar o link. Tente de novo.';
         notifyBusy();
         if (err && err.code === 'plan_changed') {
           // The preview is reloaded; the reason stays visible so the new preview is not a silent swap.
@@ -362,27 +360,81 @@
       }).catch(function () { /* the list is a convenience */ });
     }
 
+    /**
+     * Revoking cannot be undone, so it ends on the slide-to-confirm. Returns false when nothing was
+     * sent (busy or offline), else a Promise of true once revoked / false when it failed, so the
+     * slider springs back to the start.
+     */
     function revoke(id) {
-      if (state.share.busyId || offline()) return;
+      if (state.share.busyId) return false;
+      if (offline()) { render(); return false; }
       var current = guard();
       state.share.busyId = id;
+      state.share.error = '';
+      state.share.notice = '';
       render();
       notifyBusy();
-      ctx.standaloneRequest('plan-shares/' + id, 'DELETE', undefined, ctx.getAccount()).then(function () {
-        if (!current()) return;
+      return ctx.standaloneRequest('plan-shares/' + id, 'DELETE', undefined, ctx.getAccount()).then(function () {
+        if (!current()) return false;
         state.share.busyId = '';
+        state.share.confirmId = '';
         state.share.shares = state.share.shares.filter(function (s) { return s.id !== id; });
         state.share.notice = 'Link cancelado. Quem tiver o código não consegue mais abrir.';
         notifyBusy();
         render();
+        return true;
       }).catch(function (err) {
-        if (!current() || authFailed(err)) return;
+        if (!current() || authFailed(err)) return false;
         state.share.busyId = '';
         state.share.error = err && err.status === 404 ? 'Este link já não existe.' : 'Não consegui cancelar o link. Tente de novo.';
         notifyBusy();
-        if (err && err.status === 404) refreshList(current);
+        if (err && err.status === 404) {
+          state.share.confirmId = '';
+          refreshList(current);
+        }
         render();
+        return false;
       });
+    }
+
+    function revokeRow(s) {
+      var share = state.share;
+      if (share.confirmId !== s.id) {
+        return h('button', {
+          type: 'button', class: 'btn-text plan-share-revoke', 'aria-label': 'Revogar link de ' + s.name,
+          disabled: !!share.busyId || offline(),
+          text: 'Revogar',
+          onclick: function () {
+            if (share.busyId) return;
+            share.confirmId = s.id;
+            share.error = '';
+            share.notice = '';
+            render();
+          },
+        });
+      }
+      var busy = share.busyId === s.id;
+      return h('div', { class: 'plan-share-revoke-confirm', role: 'group', 'aria-label': 'Revogar o link de ' + s.name + '?' },
+        h('p', { class: 'hint', text: 'Quem tiver o código não vai mais conseguir abrir.' }),
+        SlideConfirm.render(h, {
+          id: 'plan-share-revoke-' + s.id,
+          className: 'plan-share-revoke-yes',
+          label: 'Deslize para revogar',
+          ariaLabel: 'Revogar link de ' + s.name,
+          busyLabel: 'Revogando…',
+          doneLabel: 'Revogando…',
+          busy: busy,
+          disabled: !!share.busyId && !busy,
+          offline: offline(),
+          onConfirm: function () { return revoke(s.id); },
+        }),
+        h('button', {
+          type: 'button', class: 'btn-text', text: 'Voltar', disabled: busy,
+          onclick: function () {
+            share.confirmId = '';
+            render();
+          },
+        }));
     }
 
     function linkFor(code) {
@@ -461,12 +513,7 @@
                 h('b', { text: s.name }),
                 h('span', { class: 'hint', text: 'vale até ' + dayText(s.expiresAt) + ' · ' +
                   count(s.importCount, 'importação', 'importações') })),
-              h('button', {
-                type: 'button', class: 'btn-text', 'aria-label': 'Revogar link de ' + s.name,
-                disabled: !!state.share.busyId || offline(),
-                text: state.share.busyId === s.id ? 'Revogando…' : 'Revogar',
-                onclick: function () { revoke(s.id); },
-              }));
+              revokeRow(s));
           }))
           : h('p', { class: 'hint', text: 'Nenhum link ativo.' }),
         h('p', { class: 'hint', text: 'Cada link vale 30 dias; até 5 ao mesmo tempo.' }));

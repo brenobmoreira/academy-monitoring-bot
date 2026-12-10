@@ -5520,6 +5520,10 @@ body.is-auth-v4 #view {
   border-top: 1px solid var(--line);
 }
 .plan-share-link-info { min-width: 0; font-size: 13px; color: var(--hint); overflow-wrap: anywhere; }
+/* Revoking a link ends on the slide-to-confirm: it takes the full row under the link's name. */
+.plan-share-revoke-confirm { flex-basis: 100%; display: flex; flex-direction: column; gap: 8px; }
+.plan-share-revoke-confirm .hint { margin: 0; }
+.plan-share-revoke-confirm .btn-text { align-self: flex-start; }
 .plan-share-created { display: flex; flex-direction: column; gap: 8px; }
 .plan-share-code { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: 0.08em; overflow-wrap: anywhere; }
 .plan-share-url {

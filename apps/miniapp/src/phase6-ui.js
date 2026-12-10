@@ -51,6 +51,20 @@
     var aiConnectState = makeEmptyAiConnectState();
     var passwordState = makeEmptyPasswordState();
 
+    /**
+     * A message node kept across redraws while its text is the same, so the live region is not
+     * inserted again (and re-announced by a screen reader) when nothing changed.
+     */
+    var keptNotes = {};
+    function keptNote(key, className, text) {
+      if (!text) { delete keptNotes[key]; return null; }
+      var kept = keptNotes[key];
+      if (kept && kept.text === text) return kept.el;
+      var el = h('p', { class: className, role: 'status', text: text });
+      keptNotes[key] = { text: text, el: el };
+      return el;
+    }
+
     // Feed tab, fire reaction and member removal (src/league-social.js).
     var social = root.ShapeLeagueSocial
       ? root.ShapeLeagueSocial.create({
@@ -211,20 +225,9 @@
 
     function handleAuthOrAccountError(err, owner, gen) {
       if (!isCurrentSession(gen, owner)) return true;
-      if (err && err.status === 403 && err.code === 'forbidden') {
-        return false;
-      }
-      if (ctx.standAuthFailure(err)) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      // One rule for every PWA screen (app.js handleSessionError): 401/403 lock, except a 403
+      // `forbidden` (only the league owner may do that), which stays with the screen.
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function apiRequest(path, method, body, owner, gen) {
@@ -246,9 +249,6 @@
 
     function formatApiError(err, fallback) {
       if (!err) return fallback;
-      if (err.status === 429) {
-        return 'Muitas tentativas. Aguarde alguns minutos e tente novamente.';
-      }
       if (err.status === 409 && err.code === 'league_full') {
         return 'Esta liga já atingiu o limite de membros.';
       }
@@ -258,6 +258,9 @@
       if (err.status === 403 && err.code === 'forbidden') {
         return 'Apenas o criador da liga pode fazer esta ação.';
       }
+      // 429, 409 limit_reached, 422 invalid_text, 400 json and timeouts: same text as phase 5.
+      var shared = apiErrorText(err);
+      if (shared) return shared;
       if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
         var parts = err.errors.slice(0, 3).map(function (item) {
           var p = item && item.path ? String(item.path) : '';
@@ -266,10 +269,12 @@
         }).filter(Boolean);
         if (parts.length) return 'Dados inválidos: ' + parts.join(' · ');
       }
-      if (err.message === 'timeout') {
-        return 'O servidor demorou para responder. Tente novamente.';
-      }
       return fallback;
+    }
+
+    function apiErrorText(err) {
+      var core = ctx.C || root.ShapeCore;
+      return core && typeof core.apiErrorText === 'function' ? core.apiErrorText(err) : '';
     }
 
     // -------------------------------------------------------------------------
@@ -589,7 +594,7 @@
         if (expanded) {
           var sessNames = sessions.map(function (s) { return String(s && s.name || 'Sessão'); }).join(' · ');
           var actionRow = confirming
-            ? h('div', { class: 'p6-inline-confirm', role: 'alert' },
+            ? h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Substituir ficha em edição?' },
               h('span', { class: 'p6-confirm-label', text: 'Substituir ficha em edição?' }),
               h('div', { class: 'p6-confirm-btns' },
                 h('button', {
@@ -1598,9 +1603,7 @@
         ? h('p', { class: 'p6-copy-feedback', role: 'status', text: leaguesState.copyFeedback })
         : null;
 
-      var actionErrEl = leaguesState.actionError
-        ? h('p', { class: 'p6-error', role: 'alert', text: leaguesState.actionError })
-        : null;
+      var actionErrEl = keptNote('league-action-error', 'p6-error', leaguesState.actionError);
 
       var challengesEl = (league && ctx.challengesUI && typeof ctx.challengesUI.renderBlock === 'function')
         ? ctx.challengesUI.renderBlock(String(league.id))

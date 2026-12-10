@@ -7744,6 +7744,28 @@
   }
 
   function standAuthFailure(error) { return error && (error.status === 401 || error.status === 403); }
+
+  /**
+   * The one session check of the PWA screens (phase 5/6, import, plan share, league challenges):
+   * 401/403 (standAuthFailure) lock the app as an expired session, except a 403 `forbidden`, which
+   * is a refused action on someone else's resource and stays with the screen; 409 `account` means
+   * another account signed in on this device. Returns true when the session was handled here.
+   */
+  function handleSessionError(error) {
+    if (!error) return false;
+    if (error.status === 403 && error.code === 'forbidden') return false;
+    if (standAuthFailure(error)) {
+      saveDraft();
+      lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
+      return true;
+    }
+    if (error.status === 409 && error.code === 'account') {
+      saveDraft();
+      lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+      return true;
+    }
+    return false;
+  }
   function standRejectStatus(status) { return status === 400 || status === 413 || status === 415 || status === 422; }
 
   var authV4Timers = [];
@@ -8004,7 +8026,7 @@
       getSessionGen: function () { return sessionGen; },
       getPhase6: function () { return phase6; },
       standaloneRequest: standaloneRequest,
-      standAuthFailure: standAuthFailure,
+      handleSessionError: handleSessionError,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8023,11 +8045,13 @@
   leagueChallengesUI = (standalone && window.ShapeLeagueChallenges && typeof window.ShapeLeagueChallenges.create === 'function')
     ? window.ShapeLeagueChallenges.create({
       h: h,
+      C: C,
       env: window,
       hasFeature: hasFeature,
       getAccount: function () { return account; },
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
+      handleSessionError: handleSessionError,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       onBusyChange: notifyUpdateGuard,
@@ -8047,7 +8071,7 @@
       getDisplayName: getDisplayName,
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
-      standAuthFailure: standAuthFailure,
+      handleSessionError: handleSessionError,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8093,6 +8117,7 @@
       getAccount: function () { return account; },
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
+      handleSessionError: handleSessionError,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8118,6 +8143,7 @@
       getAccount: function () { return account; },
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
+      handleSessionError: handleSessionError,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -8143,6 +8169,11 @@
     if (pending || sending || standaloneBusy || S.sheetOpen || nutritionSubmitting || profileSubmitting) return;
     if (rest.active || rest.alertActive || isStrollActive() || isVoiceActive()) return;
     planShareUI.openPending();
+  }
+
+  /** The league screen (challenges, feed, member actions) enables or disables its buttons. */
+  function refreshLeagueScreens() {
+    if (phase6 && S.screen === 'leagues') phase6.renderLeagues();
   }
 
   function refreshPlanShareScreens() {
@@ -9543,8 +9574,8 @@
     }
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
-      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); maybeOpenPlanShare(); });
-      window.addEventListener('offline', function () { refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); });
+      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); refreshLeagueScreens(); maybeOpenPlanShare(); });
+      window.addEventListener('offline', function () { refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); refreshLeagueScreens(); });
       window.addEventListener('hashchange', function () {
         consumePlanShareFromUrl();
         maybeOpenPlanShare();

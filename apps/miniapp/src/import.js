@@ -130,18 +130,9 @@
       };
     }
 
+    /** Session errors follow the app-wide rule (app.js handleSessionError): 401/403, 409 account. */
     function authFailed(err) {
-      if (err && err.status === 401) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function say(mood, text) {

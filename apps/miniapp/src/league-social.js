@@ -22,6 +22,20 @@
    */
   function create(deps) {
     var h = deps.h;
+
+    /**
+     * A message node kept across redraws while its text is the same, so the live region is not
+     * inserted again (and re-announced by a screen reader) when nothing changed.
+     */
+    var keptNotes = {};
+    function keptNote(key, className, text) {
+      if (!text) { delete keptNotes[key]; return null; }
+      var kept = keptNotes[key];
+      if (kept && kept.text === text) return kept.el;
+      var el = h('p', { class: className, role: 'status', text: text });
+      keptNotes[key] = { text: text, el: el };
+      return el;
+    }
     var seq = 0;
     var state = makeState('');
 
@@ -220,12 +234,12 @@
     /** Nodes of the "Marcos" tab. `mySlug` is the viewer's own slug in this league. */
     function renderFeed(mySlug) {
       var panel = { class: 'lsoc-panel', id: 'lsoc-panel', role: 'tabpanel', 'aria-labelledby': 'lsoc-tab-feed' };
-      var notice = state.notice ? h('p', { class: 'p6-error', role: 'alert', text: state.notice }) : null;
+      var notice = keptNote('feed-notice', 'p6-error', state.notice);
 
       if (state.status === 'error') {
         return h('div', panel,
-          h('div', { class: 'p6-state is-error', role: 'alert' },
-            h('p', { class: 'p6-error', text: state.error }),
+          h('div', { class: 'p6-state is-error' },
+            keptNote('feed-error', 'p6-error', state.error),
             h('button', {
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
               onclick: function () { loadFeed(); },

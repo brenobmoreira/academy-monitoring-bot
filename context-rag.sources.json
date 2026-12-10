@@ -1,0 +1,20 @@
+{
+  "ambiente": "pc-teste",
+  "clientes": {
+    "antigravity-shape": ["shape-instalacao"],
+    "restrito": []
+  },
+  "fontes": [
+    {
+      "id": "shape-instalacao",
+      "projeto": "shape",
+      "tipo": "documentacao",
+      "arquivo": "docs/shape-standalone.md",
+      "secao": "Instalação do Shape individual",
+      "revisao": "d9824edef2081b9c7415fa0a63686a0f97bc654d",
+      "data_fonte": "2026-12-10",
+      "link": "https://github.com/brenobmoreira/academy-monitoring-bot/blob/d9824edef2081b9c7415fa0a63686a0f97bc654d/docs/shape-standalone.md#instala%C3%A7%C3%A3o-do-shape-individual",
+      "sha256": "b045c1b603cab85637c5462a9bc3db6e63d0af2b57fa550aa79cc1687908147b"
+    }
+  ]
+}

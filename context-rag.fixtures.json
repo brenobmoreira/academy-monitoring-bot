@@ -1,0 +1,32 @@
+{
+  "ambiente": "pc-teste",
+  "clientes": {
+    "claude-shape": ["shape-fixture"],
+    "codex-shape": ["shape-fixture"],
+    "t3-shape": ["shape-fixture"],
+    "restrito": [],
+    "controle-outro": ["outro-fixture"]
+  },
+  "fontes": [
+    {
+      "id": "shape-fixture",
+      "projeto": "shape",
+      "tipo": "fixture",
+      "arquivo": "tools/context_rag/fixtures/offline.md",
+      "revisao": "fixture-v1",
+      "data_fonte": "2026-12-10",
+      "link": "tools/context_rag/fixtures/offline.md",
+      "sha256": "0cab10b7285afabe4e6fe1800097f81685690bfdd63f210a7e34cc4d4c4ca4af"
+    },
+    {
+      "id": "outro-fixture",
+      "projeto": "outro-ficticio",
+      "tipo": "fixture",
+      "arquivo": "tools/context_rag/fixtures/outro-projeto.md",
+      "revisao": "fixture-v1",
+      "data_fonte": "2026-12-10",
+      "link": "tools/context_rag/fixtures/outro-projeto.md",
+      "sha256": "d2c8596fb3cd832b8253037773654f00fda5d93f82fb675c9bf0dbde41ef8e47"
+    }
+  ]
+}

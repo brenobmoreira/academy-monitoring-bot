@@ -856,6 +856,22 @@ def test_http_water_goal_required_and_the_active_limit(env) -> None:
         assert (res.status_code, res.json()["code"]) == (409, "challenge_limit")
 
 
+def test_http_create_and_cancel_loops_are_rate_limited(env) -> None:
+    """Cancelled rows are kept, so creating is capped per person even when nothing stays active."""
+    with _client() as client:
+        luan = _sign_in(client, env, "luan")
+        for _ in range(workout_asgi.LEAGUE_CHALLENGE_CREATE_LIMIT):
+            made = _make_via_api(client, env, luan)
+            assert client.delete(_url(env, f"/{made['id']}"), headers=luan).status_code == 200
+        res = client.post(
+            _url(env),
+            json={"kind": "workout_days", "durationDays": 7, "target": 3, "startOffset": "today"},
+            headers=luan,
+        )
+        assert (res.status_code, res.json()["code"]) == (429, "rate_limited")
+        assert res.headers["Retry-After"] == str(workout_asgi.LEAGUE_CHALLENGE_CREATE_WINDOW)
+
+
 def test_http_removal_and_rejoin_never_show_the_frozen_goal(env) -> None:
     """Owner removal over HTTP, re-invite with a lower goal: no goal in any JSON on the way."""
     store, ids, league = env["store"], env["ids"], env["league"]

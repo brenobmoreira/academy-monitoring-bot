@@ -205,6 +205,12 @@ test('someone who cannot cancel sees no cancel button; an ended challenge cannot
   assert.match(t.block().textContent, /Encerrado/);
 });
 
+test('an ended challenge you joined has no leave button (leaving would drop the result)', async () => {
+  const t = await bootChallenges({ list: [challenge({ joined: true, status: 'ended' })] });
+  await t.openLeague();
+  assert.equal(t.buttons('Sair').length, 0);
+});
+
 test('server refusals are explained', async () => {
   const t = await bootChallenges({
     list: [challenge({ kind: 'water_days' })],

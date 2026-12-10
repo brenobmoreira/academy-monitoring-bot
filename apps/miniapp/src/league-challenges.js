@@ -26,7 +26,8 @@
   var OFFLINE_HINT = 'Você está sem internet. Os desafios voltam quando a conexão voltar.';
   var ERRORS = {
     water_goal_required: 'Defina a sua meta de água no perfil para entrar neste desafio.',
-    challenge_limit: 'Esta liga já tem ' + MAX_ACTIVE + ' desafios ativos. Espere um acabar ou cancele um.',
+    challenge_limit: 'Esta liga já tem ' + MAX_ACTIVE + ' desafios ativos. Se algum acabou ontem, tente de novo em algumas horas, ou cancele um.',
+    rate_limited: 'Muitas tentativas seguidas. Aguarde um pouco e tente de novo.',
     challenge_closed: 'Este desafio já terminou.',
     forbidden: 'Só quem criou o desafio ou o dono da liga pode cancelar.',
     not_found: 'Este desafio não existe mais.',
@@ -346,7 +347,8 @@
         ? h('ul', { class: 'lc-people' }, c.participants.map(function (p) { return participantRow(p, c.target); }))
         : h('p', { class: 'lc-empty', text: 'Ninguém entrou ainda.' });
       var buttons = [];
-      if (c.joined) {
+      // Leaving an ended challenge would drop the result for good (re-entry is closed), so hide it.
+      if (c.joined && !ended) {
         buttons.push(actionButton('Sair', 'btn-text lc-leave', function () { leaveChallenge(c); }, anyBusy));
       } else if (!ended) {
         buttons.push(actionButton('Entrar', 'btn-soft lc-join', function () { joinChallenge(c); }, anyBusy));

@@ -2756,6 +2756,8 @@ async def delete_league(request: Request) -> JSONResponse:
 
 LEAGUE_REACTION_WINDOW = 60
 LEAGUE_REACTION_LIMIT = 60  # fires given or taken back per minute, per person
+LEAGUE_CHALLENGE_CREATE_WINDOW = 3600
+LEAGUE_CHALLENGE_CREATE_LIMIT = 10  # challenges created per hour, per person (cancelled rows are kept)
 
 
 async def _league_social_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str, str]:
@@ -2948,6 +2950,17 @@ async def create_league_challenge(request: Request) -> JSONResponse:
         errors.append({"path": "startOffset", "message": "expected today or tomorrow"})
     if errors or target is None or duration is None:
         return _json({"status": "rejected", "code": "invalid_challenge", "errors": errors}, 422)
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"league_challenge_create:{user_id}",
+        window=LEAGUE_CHALLENGE_CREATE_WINDOW,
+        limit=LEAGUE_CHALLENGE_CREATE_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(LEAGUE_CHALLENGE_CREATE_WINDOW)
+        return response
     status, challenge = await run_in_threadpool(
         store.create_league_challenge,
         user_id,

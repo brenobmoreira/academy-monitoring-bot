@@ -5,6 +5,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var MONTH_NAMES = [
     'JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO',
@@ -14,6 +16,21 @@
 
   function create(ctx) {
     var h = ctx.h;
+
+    function isOffline() {
+      return !!(root.navigator && root.navigator.onLine === false);
+    }
+
+    /** Shared sliding indicator for segmented controls (src/seg-pill.js); a no-op without it. */
+    function segPill(el, key) {
+      if (root.ShapeSegPill && typeof root.ShapeSegPill.attach === 'function') root.ShapeSegPill.attach(el, key);
+      return el;
+    }
+
+    /** Irreversible actions end on the shared slide-to-confirm (src/slide-confirm.js). */
+    function slideConfirm(opts) {
+      return SlideConfirm.render(h, opts);
+    }
     var els = ctx.els;
     var S = ctx.S;
 
@@ -856,9 +873,9 @@
 
     function runLeaveLeague() {
       var lid = leaguesState.detailId;
-      if (!lid || isLeagueActionBusy(lid)) return;
+      if (!lid || isLeagueActionBusy(lid)) return false;
       var owner = ctx.getAccount();
-      if (!owner) return;
+      if (!owner) return false;
       var gen = currentGen();
       var viewSeq = detailViewSeq;
       setLeagueActionBusy(lid, 1);
@@ -894,13 +911,14 @@
           loadLeaguesList(true);
         }
       });
+      return true;
     }
 
     function runRotateCode() {
       var lid = leaguesState.detailId;
-      if (!lid || isLeagueActionBusy(lid)) return;
+      if (!lid || isLeagueActionBusy(lid)) return false;
       var owner = ctx.getAccount();
-      if (!owner) return;
+      if (!owner) return false;
       var gen = currentGen();
       var viewSeq = detailViewSeq;
       setLeagueActionBusy(lid, 1);
@@ -955,13 +973,14 @@
           openLeagueDetail(lid, leaguesState.detailNotice, leaguesState.detailMonth || '');
         }
       });
+      return true;
     }
 
     function runDeleteLeague() {
       var lid = leaguesState.detailId;
-      if (!lid || isLeagueActionBusy(lid)) return;
+      if (!lid || isLeagueActionBusy(lid)) return false;
       var owner = ctx.getAccount();
-      if (!owner) return;
+      if (!owner) return false;
       var gen = currentGen();
       var viewSeq = detailViewSeq;
       setLeagueActionBusy(lid, 1);
@@ -997,6 +1016,7 @@
           loadLeaguesList(true);
         }
       });
+      return true;
     }
 
     function renderInlineForm() {
@@ -1250,7 +1270,7 @@
           },
         }));
 
-      var monthSwitcher = h('div', { class: 'p6-month-switch', role: 'group', 'aria-label': 'Mês da temporada' },
+      var monthSwitcher = segPill(h('div', { class: 'p6-month-switch', role: 'group', 'aria-label': 'Mês da temporada' },
         h('button', {
           type: 'button',
           id: 'p6-month-current',
@@ -1278,7 +1298,7 @@
             leaguesState.expandedMemberSlug = '';
             loadLeagueDetail(leaguesState.detailId, prevMonth);
           },
-        }));
+        })), 'league-month');
 
       if (leaguesState.detailStatus === 'loading') {
         els.view.replaceChildren(header, monthSwitcher,
@@ -1404,16 +1424,18 @@
 
       var confirmBox = null;
       if (leaguesState.confirmAction === 'leave') {
-        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Sair desta liga?' },
           h('span', { class: 'p6-confirm-label', text: 'Sair desta liga?' }),
           h('div', { class: 'p6-confirm-btns' },
-            h('button', {
-              type: 'button',
+            slideConfirm({
               id: 'p6-confirm-leave',
-              class: 'btn-primary p6-btn-compact',
-              disabled: actionBusy,
-              text: actionBusy ? 'Saindo…' : 'Confirmar',
-              onclick: runLeaveLeague,
+              label: 'Deslize para sair',
+              ariaLabel: 'Sair desta liga',
+              busyLabel: 'Saindo…',
+              doneLabel: 'Saindo…',
+              busy: actionBusy,
+              offline: isOffline(),
+              onConfirm: runLeaveLeague,
             }),
             h('button', {
               type: 'button',
@@ -1423,16 +1445,18 @@
               onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
             })));
       } else if (leaguesState.confirmAction === 'rotate') {
-        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Gerar novo código? O anterior deixará de funcionar.' },
           h('span', { class: 'p6-confirm-label', text: 'Gerar novo código? O anterior deixará de funcionar.' }),
           h('div', { class: 'p6-confirm-btns' },
-            h('button', {
-              type: 'button',
+            slideConfirm({
               id: 'p6-confirm-rotate',
-              class: 'btn-primary p6-btn-compact',
-              disabled: actionBusy,
-              text: actionBusy ? 'Gerando…' : 'Confirmar',
-              onclick: runRotateCode,
+              label: 'Deslize para gerar',
+              ariaLabel: 'Gerar novo código de convite',
+              busyLabel: 'Gerando…',
+              doneLabel: 'Gerando…',
+              busy: actionBusy,
+              offline: isOffline(),
+              onConfirm: runRotateCode,
             }),
             h('button', {
               type: 'button',
@@ -1442,16 +1466,18 @@
               onclick: function () { leaguesState.confirmAction = ''; leaguesState.actionError = ''; renderLeagues(); },
             })));
       } else if (leaguesState.confirmAction === 'delete') {
-        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'alert' },
+        confirmBox = h('div', { class: 'p6-inline-confirm', role: 'group', 'aria-label': 'Excluir esta liga para todos os membros?' },
           h('span', { class: 'p6-confirm-label', text: 'Excluir esta liga para todos os membros?' }),
           h('div', { class: 'p6-confirm-btns' },
-            h('button', {
-              type: 'button',
+            slideConfirm({
               id: 'p6-confirm-delete',
-              class: 'btn-primary p6-btn-compact',
-              disabled: actionBusy,
-              text: actionBusy ? 'Excluindo…' : 'Confirmar',
-              onclick: runDeleteLeague,
+              label: 'Deslize para excluir',
+              ariaLabel: 'Excluir esta liga para todos os membros',
+              busyLabel: 'Excluindo…',
+              doneLabel: 'Excluindo…',
+              busy: actionBusy,
+              offline: isOffline(),
+              onConfirm: runDeleteLeague,
             }),
             h('button', {
               type: 'button',
@@ -1838,10 +1864,10 @@
     }
 
     function confirmRevokeToken(tokenId) {
-      if (!tokenId || aiConnectState.busyRevokeIds[tokenId] || !ctx.hasFeature('aiConnect')) return;
+      if (!tokenId || aiConnectState.busyRevokeIds[tokenId] || !ctx.hasFeature('aiConnect')) return false;
       var owner = ctx.getAccount();
       var gen = currentGen();
-      if (!owner) return;
+      if (!owner) return false;
 
       aiConnectState.busyRevokeIds[tokenId] = true;
       aiConnectState.actionError = '';
@@ -1881,6 +1907,7 @@
         showToast('Chave revogada.');
         speakMascot('acknowledge', 'Chave revogada. O acesso dessa IA foi encerrado.', 'profile');
       });
+      return true;
     }
 
     function renderAiConnectSection() {
@@ -2099,14 +2126,15 @@
 
             var actionNode = isConfirming
               ? h('div', { class: 'p6-ai-confirm-row' },
-                h('button', {
-                  type: 'button',
+                slideConfirm({
                   id: 'p6-ai-revoke-confirm-' + id,
-                  class: 'btn-soft p6-danger-btn p6-ai-btn',
-                  disabled: isBusy,
-                  'aria-busy': isBusy ? 'true' : null,
-                  text: isBusy ? 'Revogando…' : 'Confirmar',
-                  onclick: function () { confirmRevokeToken(id); },
+                  label: 'Deslize para revogar',
+                  ariaLabel: 'Revogar a chave ' + String(tok.name || ''),
+                  busyLabel: 'Revogando…',
+                  doneLabel: 'Revogando…',
+                  busy: isBusy,
+                  offline: isOffline(),
+                  onConfirm: function () { return confirmRevokeToken(id); },
                 }),
                 h('button', {
                   type: 'button',

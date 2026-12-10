@@ -5,10 +5,12 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE, C } = require('./app_harness');
+const { boot, storageWith, SAMPLE, C, slide } = require('./app_harness');
 
 const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const PHASE5 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase5-ui.js'), 'utf8');
+const SLIDE = fs.readFileSync(path.join(__dirname, '..', 'src', 'slide-confirm.js'), 'utf8');
+const SEGPILL = fs.readFileSync(path.join(__dirname, '..', 'src', 'seg-pill.js'), 'utf8');
 
 const SQLITE_CAPS = {
   authMode: 'multi',
@@ -274,6 +276,8 @@ async function bootPhase5(opts = {}) {
   doc.defaultView = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
+  vm.runInContext(SLIDE, ctx, { filename: 'slide-confirm.js' });
+  vm.runInContext(SEGPILL, ctx, { filename: 'seg-pill.js' });
   vm.runInContext(PHASE5, ctx, { filename: 'phase5-ui.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   await flush(16);
@@ -594,7 +598,7 @@ test('4. Custom Foods & Favorites: create, 2-step delete, 422 error display and 
   // 2-step delete custom food (no window.confirm)
   findBtn(p.view, 'Excluir').click();
   assert.equal(p.confirmCalled(), false, 'never uses window.confirm');
-  findBtn(p.view, 'Confirmar').click();
+  slide(p.view.querySelector('.slide-confirm'));
   await flush();
   assert.doesNotMatch(p.view.textContent, /Whey isolado/);
 
@@ -613,7 +617,7 @@ test('4. Custom Foods & Favorites: create, 2-step delete, 422 error display and 
 
   // Delete favorite in 2 steps
   findBtn(p.view, 'Excluir').click();
-  findBtn(p.view, 'Confirmar').click();
+  slide(p.view.querySelector('.slide-confirm'));
   await flush();
   assert.doesNotMatch(p.view.textContent, /Shake pós/);
 });

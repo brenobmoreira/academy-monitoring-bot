@@ -5,8 +5,15 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var EMPTY_FEED = 'Os marcos aparecem aqui quando alguém compartilhar.';
+
+  /** Removal ends on the shared slide-to-confirm. */
+  function slideConfirm(h, opts) {
+    return SlideConfirm.render(h, opts);
+  }
 
   /**
    * deps: h, request(path, method, body) -> Promise<{ok, stale, handledAuth, data, err}>,
@@ -277,14 +284,18 @@
           },
         });
       };
-      return h('div', { class: 'lsoc-tabs', role: 'tablist', 'aria-label': 'Conteúdo da liga' },
+      var list = h('div', { class: 'lsoc-tabs seg-line', role: 'tablist', 'aria-label': 'Conteúdo da liga' },
         tab('board', 'Placar'), tab('feed', 'Marcos'));
+      // The underline travels between Placar and Marcos (src/seg-pill.js).
+      if (root.ShapeSegPill) root.ShapeSegPill.attach(list, 'lsoc-tabs');
+      return list;
     }
 
     // ---- removing a member (owner only) --------------------------------------------------------
 
+    /** Returns false when nothing was sent (the slider then comes back). */
     function removeMember(member) {
-      if (state.removeBusy) return;
+      if (state.removeBusy || !online()) return false;
       var slug = String(member.slug || '');
       var name = String(member.displayName || slug);
       state.removeBusy = true;
@@ -306,6 +317,7 @@
         state.events = [];
         if (deps.isViewing(state.leagueId)) deps.reloadDetail();
       });
+      return true;
     }
 
     /** The owner's control inside an open scoreboard row; null for anyone else. */
@@ -325,17 +337,21 @@
             },
           }));
       }
-      return h('div', { class: 'p6-inline-confirm lsoc-member-actions', role: 'alert' },
-        h('span', { class: 'p6-confirm-label', text: 'Remover ' + String(member.displayName || slug) + ' da liga?' }),
-        state.removeError ? h('p', { class: 'p6-error', text: state.removeError }) : null,
+      var question = 'Remover ' + String(member.displayName || slug) + ' da liga?';
+      // A group, not an alert: redraws (a fire tap elsewhere) must not announce it again.
+      return h('div', { class: 'p6-inline-confirm lsoc-member-actions', role: 'group', 'aria-label': question },
+        h('span', { class: 'p6-confirm-label', text: question }),
+        state.removeError ? h('p', { class: 'p6-error', role: 'status', text: state.removeError }) : null,
         h('div', { class: 'p6-confirm-btns' },
-          h('button', {
-            type: 'button',
+          slideConfirm(h, {
             id: 'lsoc-confirm-remove',
-            class: 'btn-primary p6-btn-compact',
-            disabled: state.removeBusy,
-            text: state.removeBusy ? 'Removendo…' : 'Confirmar',
-            onclick: function () { removeMember(member); },
+            label: 'Deslize para remover',
+            ariaLabel: 'Remover ' + String(member.displayName || slug) + ' da liga',
+            busyLabel: 'Removendo…',
+            doneLabel: 'Removendo…',
+            busy: state.removeBusy,
+            offline: !online(),
+            onConfirm: function () { return removeMember(member); },
           }),
           h('button', {
             type: 'button',

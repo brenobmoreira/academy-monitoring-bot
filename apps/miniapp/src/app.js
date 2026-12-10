@@ -100,6 +100,11 @@
     for (var i = 2; i < arguments.length; i++) append(el, arguments[i]);
     return el;
   }
+  /** Shared sliding indicator for segmented controls (src/seg-pill.js); a no-op without it. */
+  function segPill(el, key) {
+    if (window.ShapeSegPill && typeof window.ShapeSegPill.attach === 'function') window.ShapeSegPill.attach(el, key);
+    return el;
+  }
   function append(el, child) {
     if (child === null || child === undefined || child === false) return;
     if (Array.isArray(child)) { child.forEach(function (c) { append(el, c); }); return; }
@@ -1268,6 +1273,7 @@
         },
       }, d.label + ' · ', h('small', { text: shortDt }));
     }));
+    segPill(els.dates, 'dates');
     if (isVoiceActive()) setFormLocked(true);
   }
 
@@ -2921,7 +2927,7 @@
     }));
 
     var modes = [['food', 'Alimento'], ['favorite', 'Favorita'], ['description', 'Sem cálculo']];
-    var seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Tipo de item' }, modes.map(function (m) {
+    var seg = segPill(h('div', { class: 'seg', role: 'group', 'aria-label': 'Tipo de item' }, modes.map(function (m) {
       return h('button', {
         type: 'button', 'aria-pressed': String(f.mode === m[0]), text: m[1],
         onclick: function () {
@@ -2931,7 +2937,7 @@
           renderFood();
         },
       });
-    }));
+    })), 'food-mode');
     var panel = h('div', { class: 'panel' }, seg, h('div', { class: 'panel-body' }, composer()));
 
     var plateTitle = h('h2', { class: 'section-title' }, 'No prato', h('span', { class: 'count', text: f.items.length + '/' + C.LIMITS.MAX_FOOD_ITEMS }));
@@ -3095,12 +3101,12 @@
     parts.push(h('p', { class: 'sub-label', text: 'Quantidade' }), qty,
       h('div', { class: 'mt-8' }, unitChips(c.unit, function (u) { c.unit = u; qty._refresh(); renderUnitsOnly(); })),
       h('p', { class: 'sub-label', text: 'Medição' }),
-      h('div', { class: 'seg small', role: 'group', 'aria-label': 'Medição' }, C.MEASURES.map(function (m) {
+      segPill(h('div', { class: 'seg small', role: 'group', 'aria-label': 'Medição' }, C.MEASURES.map(function (m) {
         return h('button', {
           type: 'button', 'aria-pressed': String(c.measure === m), text: m,
           onclick: function () { c.measure = c.measure === m ? '' : m; haptic('select'); renderFood(); },
         });
-      })),
+      })), 'food-measure'),
       h('button', {
         type: 'button', class: 'btn-primary',
         onclick: function () {
@@ -3262,6 +3268,7 @@
             criterion = key;
             haptic('select');
             criteriaButtons.forEach(function (pair) { pair[1].setAttribute('aria-pressed', String(pair[0] === criterion)); });
+            if (window.ShapeSegPill) window.ShapeSegPill.refresh(criteriaRow);
             renderResults();
             renderPreview();
           },
@@ -3269,6 +3276,7 @@
         criteriaButtons.push([key, btn]);
         return btn;
       }));
+    segPill(criteriaRow, 'swap-criteria');
 
     var searchInput = h('input', {
       class: 'text-input', type: 'search', placeholder: 'Buscar substituto (ex.: batata, frango)',

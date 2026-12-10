@@ -5,10 +5,12 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE, C } = require('./app_harness');
+const { boot, storageWith, SAMPLE, C, slide } = require('./app_harness');
 
 const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const PHASE5 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase5-ui.js'), 'utf8');
+const SLIDE = fs.readFileSync(path.join(__dirname, '..', 'src', 'slide-confirm.js'), 'utf8');
+const SEGPILL = fs.readFileSync(path.join(__dirname, '..', 'src', 'seg-pill.js'), 'utf8');
 const PHASE6 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase6-ui.js'), 'utf8');
 
 const SQLITE_CAPS = {
@@ -343,6 +345,8 @@ async function bootPhase6(opts = {}) {
   doc.defaultView = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
+  vm.runInContext(SLIDE, ctx, { filename: 'slide-confirm.js' });
+  vm.runInContext(SEGPILL, ctx, { filename: 'seg-pill.js' });
   vm.runInContext(PHASE5, ctx, { filename: 'phase5-ui.js' });
   vm.runInContext(PHASE6, ctx, { filename: 'phase6-ui.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
@@ -603,7 +607,7 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   assert.equal(p.doc.getElementById('p6-league-options').getAttribute('aria-expanded'), 'true');
   p.doc.getElementById('p6-rotate-code').click();
   assert.equal(p.confirmCalled(), false);
-  p.doc.getElementById('p6-confirm-rotate').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
   assert.match(p.doc.getElementById('p6-copy-code').textContent, /WXYZ9876/);
 
@@ -611,7 +615,7 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-leave-league').click();
   assert.equal(p.confirmCalled(), false);
-  p.doc.getElementById('p6-confirm-leave').click();
+  slide(p.doc.getElementById('p6-confirm-leave'));
   await flush();
   assert.match(p.view.textContent, /Você saiu da liga\./);
 
@@ -629,7 +633,7 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
   assert.equal(p.confirmCalled(), false);
-  p.doc.getElementById('p6-confirm-delete').click();
+  slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.match(p.view.textContent, /Liga excluída\./);
   assert.equal(joinAttempt, 4);
@@ -744,7 +748,7 @@ test('5. 403 forbidden on rotate-code and DELETE shows permission error without 
   // 403 forbidden on rotate-code -> shows error in league detail, keeps session active
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-rotate-code').click();
-  p.doc.getElementById('p6-confirm-rotate').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
   assert.equal(p.view.querySelector('.standalone-login'), null, '403 forbidden on rotate-code must not lock session');
   assert.match(p.view.textContent, /Apenas o criador da liga pode fazer esta ação\./);
@@ -752,7 +756,7 @@ test('5. 403 forbidden on rotate-code and DELETE shows permission error without 
 
   // 403 forbidden on DELETE -> shows error in league detail, keeps session active
   p.doc.getElementById('p6-delete-league').click();
-  p.doc.getElementById('p6-confirm-delete').click();
+  slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.equal(p.view.querySelector('.standalone-login'), null, '403 forbidden on DELETE must not lock session');
   assert.match(p.view.textContent, /Apenas o criador da liga pode fazer esta ação\./);
@@ -812,7 +816,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-rotate-code').click();
-  p.doc.getElementById('p6-confirm-rotate').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
   assert.ok(resolveRotateA, 'rotate-code on Liga A in flight');
 
@@ -838,7 +842,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-leave-league').click();
-  p.doc.getElementById('p6-confirm-leave').click();
+  slide(p.doc.getElementById('p6-confirm-leave'));
   await flush();
   assert.ok(resolveLeaveA, 'leave on Liga A in flight');
 
@@ -861,7 +865,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
-  p.doc.getElementById('p6-confirm-delete').click();
+  slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.ok(resolveDeleteA, 'DELETE on Liga A in flight');
 
@@ -1035,7 +1039,7 @@ test('9. 404 on leave, rotate-code, and DELETE clears stale detail, reloads list
 
     p.doc.getElementById('p6-league-options').click();
     p.doc.getElementById(scenario.triggerId).click();
-    p.doc.getElementById(scenario.confirmId).click();
+    slide(p.doc.getElementById(scenario.confirmId));
     await flush();
 
     assert.equal(listLoads, 2, `${scenario.name}: reloads GET /api/leagues after 404`);
@@ -1087,7 +1091,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   pRot.doc.getElementById('p6-league-options').click();
   pRot.doc.getElementById('p6-rotate-code').click();
-  pRot.doc.getElementById('p6-confirm-rotate').click();
+  slide(pRot.doc.getElementById('p6-confirm-rotate'));
   await flush();
   // Navigate back to list and reopen league A before rotate-code resolves
   findBtn(pRot.view, 'Voltar').click();
@@ -1141,7 +1145,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   pGone.doc.getElementById('p6-league-options').click();
   pGone.doc.getElementById('p6-rotate-code').click();
-  pGone.doc.getElementById('p6-confirm-rotate').click();
+  slide(pGone.doc.getElementById('p6-confirm-rotate'));
   await flush();
   findBtn(pGone.view, 'Voltar').click();
   await flush();
@@ -1461,7 +1465,7 @@ test('9. AI Connect (MCP): create, one-time secret, copy, dismiss, 2-step revoke
   assert.equal(p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1'), null);
 
   p.doc.getElementById('p6-ai-revoke-btn-tok-existing-1').click();
-  p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1').click();
+  slide(p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1'));
   await flush();
   assert.equal(p.view.textContent.includes('ChatGPT Desktop'), false);
   assert.equal(p.say(), 'Chave revogada. O acesso dessa IA foi encerrado.');

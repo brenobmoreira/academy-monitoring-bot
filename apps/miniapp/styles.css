@@ -5639,3 +5639,167 @@ body.is-auth-v4 #view {
   min-height: 44px;
   margin-left: 6px;
 }
+
+/* Slide to confirm (src/slide-confirm.js): the last step of an action that cannot be undone.
+   The thumb moves with transform from --sc-x; the fill follows. Only the thumb blocks panning. */
+.slide-confirm-wrap {
+  position: relative;
+  /* basis auto: grows along a row, keeps its own 52px height inside a column (photo sheet). */
+  flex: 1 1 auto;
+  min-width: min(100%, 220px);
+}
+.pp-actions > .slide-confirm-wrap { flex: 0 0 auto; }
+.slide-confirm {
+  --sc-thumb: 44px;
+  position: relative;
+  height: 52px;
+  border-radius: 999px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1px var(--line);
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.slide-confirm-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: calc(var(--sc-x, 0px) + var(--sc-thumb) + 8px);
+  border-radius: inherit;
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.slide-confirm-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px 0 calc(var(--sc-thumb) + 16px);
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--hint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: calc(1 - var(--sc-p, 0) * 1.6);
+  pointer-events: none;
+}
+.slide-confirm-thumb {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sc-thumb);
+  height: var(--sc-thumb);
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: grab;
+  touch-action: none;
+  transform: translateX(var(--sc-x, 0px));
+}
+.slide-confirm-thumb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.slide-confirm.is-dragging .slide-confirm-thumb { cursor: grabbing; }
+.slide-confirm.is-returning .slide-confirm-thumb { transition: transform 320ms cubic-bezier(0.3, 1.3, 0.5, 1); }
+.slide-confirm.is-returning .slide-confirm-fill { transition: width 320ms cubic-bezier(0.3, 1.3, 0.5, 1); }
+.slide-confirm.is-holding .slide-confirm-fill { width: 100%; transition: width 700ms linear; }
+.slide-confirm.is-done .slide-confirm-thumb { left: auto; right: 4px; transform: none; cursor: default; }
+.slide-confirm.is-done .slide-confirm-fill { width: 100%; }
+.slide-confirm.is-done .slide-confirm-label {
+  padding: 0 calc(var(--sc-thumb) + 16px) 0 16px;
+  color: var(--text); /* >= 4.5:1 on the accent-soft fill in both schemes */
+  opacity: 1;
+}
+/* Inert states dim the thumb only: the text keeps full contrast (no opacity on the track). */
+.slide-confirm.is-disabled .slide-confirm-thumb,
+.slide-confirm.is-offline .slide-confirm-thumb {
+  background: var(--fill-strong);
+  color: var(--hint);
+  cursor: not-allowed;
+}
+.slide-confirm.is-disabled .slide-confirm-label,
+.slide-confirm.is-offline .slide-confirm-label { color: var(--text); opacity: 1; }
+.slide-confirm.is-failed .slide-confirm-label { color: var(--text); }
+/* Screen-reader path (mobile readers cannot drag): hidden until focused. */
+.slide-confirm-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.slide-confirm-sr:focus,
+.slide-confirm-sr:focus-visible {
+  position: static;
+  width: auto;
+  height: auto;
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 0 4px;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+  color: var(--accent-text);
+  font-size: 13.5px;
+  font-weight: 650;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.p6-confirm-btns:has(> .slide-confirm-wrap),
+.p6-ai-confirm-row:has(> .slide-confirm-wrap) { flex: 1 1 100%; }
+.p5-confirm-row.has-slide { flex: 1 1 100%; }
+
+/* Sliding indicator for tabs and segmented controls (src/seg-pill.js). The selected option's
+   box arrives as --seg-x/y/w/h; the pill only moves (transform + width), nothing reflows. Before
+   the first measurement (`seg-ready`) the options keep their own selected look. */
+.has-seg-pill { position: relative; }
+.has-seg-pill > :not(.seg-pill) { position: relative; z-index: 1; }
+.seg-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  width: var(--seg-w, 0px);
+  height: var(--seg-h, 0px);
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  transform: translate(var(--seg-x, 0px), var(--seg-y, 0px));
+  opacity: 0;
+  pointer-events: none;
+}
+.seg-ready > .seg-pill { opacity: 1; }
+.seg-anim > .seg-pill {
+  transition: transform 300ms cubic-bezier(0.3, 1.2, 0.5, 1), width 300ms cubic-bezier(0.3, 1.2, 0.5, 1),
+    height 300ms cubic-bezier(0.3, 1.2, 0.5, 1);
+}
+.seg.seg-ready > button[aria-pressed="true"] { background: transparent; box-shadow: none; }
+
+.dates.has-seg-pill > .seg-pill { border-radius: 999px; background: var(--accent-soft); box-shadow: none; }
+.dates.seg-ready > .date-chip[aria-checked="true"] { background: transparent; }
+
+.p6-month-switch.has-seg-pill > .seg-pill {
+  border-radius: 999px;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.p6-month-switch.seg-ready > .p6-month-btn[aria-pressed="true"] { background: transparent; border-color: transparent; }
+
+/* Underline variant (Placar | Marcos): the same box, drawn as the 2px line under the tab. */
+.seg-line > .seg-pill {
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: none;
+  transform: translate(var(--seg-x, 0px), calc(var(--seg-y, 0px) + var(--seg-h, 0px) - 2px));
+}
+.lsoc-tabs.seg-ready > .lsoc-tab[aria-selected="true"] { border-bottom-color: transparent; }

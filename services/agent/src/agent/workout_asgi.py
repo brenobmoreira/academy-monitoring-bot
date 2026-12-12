@@ -14,7 +14,7 @@ import secrets
 import sqlite3
 import time
 import unicodedata
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -33,13 +33,39 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from agent import progress_photos, progression
 from agent.budget import MemoryBudget
+from agent.json_text import has_lone_surrogate, is_lone_surrogate_error
+from agent.league_feed import EVENT_KEY_RE
 from agent.logs import describe, install, register_secrets
 from agent.mcp_server import handle_mcp_get, handle_mcp_post
 from agent.miniapp import MAX_PAYLOAD_BYTES, FoodPayload, WaterPayload, WorkoutPayload, catalog_v1
+from agent.photo_meal import (
+    PHOTO_BODY_READ_TIMEOUT_S,
+    PHOTO_DAY_LIMIT,
+    PHOTO_ERRORS,
+    PHOTO_MAX_BYTES,
+    PHOTO_MIMES,
+    PHOTO_MIN_BYTES,
+    PHOTO_MIN_LIMIT,
+    Completion,
+    PhotoConfig,
+    PhotoError,
+    PhotoServices,
+    build_draft,
+    build_photo_services,
+    clean_hint,
+    photo_candidates,
+    sniff_image,
+)
+from agent.photo_meal import build_messages as build_photo_messages
+from agent.plan_share import plan_payload as share_plan_payload
+from agent.plan_share import range_warnings
+from agent.progress_photos import PhotoStorage, ProgressPhotoError
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
-from agent.storage.auth import hash_ip
+from agent.storage.auth import hash_ip, validate_slug
+from agent.storage.exercise_match import EQUIPMENT, MAX_SECONDARY_MUSCLES
 from agent.storage.plan_templates import list_plan_templates
 from agent.storage.sqlite_store import (
     API_TOKEN_MAX_ACTIVE,
@@ -57,6 +83,7 @@ from agent.storage.sqlite_store import (
     ApiTokenValidationError,
     BetaInviteError,
     FoodValidationError,
+    ImportMappingError,
     InvalidCredentialsError,
     PasswordValidationError,
     PasswordWhitespaceError,
@@ -98,6 +125,8 @@ from agent.voice_parser import (
     sanitize_food,
     sanitize_workout,
 )
+from agent.workout_csv_import import MAX_BYTES as CSV_MAX_BYTES
+from agent.workout_csv_import import WorkoutCsvError, parse_workout_csv
 
 log = logging.getLogger(__name__)
 COOKIE_NAME = "__Secure-shape_pilot_session"
@@ -288,6 +317,7 @@ class PilotConfig:
     default_user: str | None = None
     trust_proxy_headers: bool = False
     voice: VoiceConfig = field(default_factory=VoiceConfig)
+    photo: PhotoConfig = field(default_factory=PhotoConfig)
 
     @classmethod
     def from_env(cls) -> PilotConfig:
@@ -339,6 +369,7 @@ class PilotConfig:
                 default_user=default_user,
                 trust_proxy_headers=trust_proxy_headers,
                 voice=VoiceConfig.from_env("sqlite"),
+                photo=PhotoConfig.from_env(),
             )
 
         raw_code = os.getenv("SHAPE_PILOT_ACCESS_CODE", "")
@@ -624,7 +655,18 @@ class RequestError(Exception):
 
 
 def _json(data: dict, status: int = 200) -> JSONResponse:
-    return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+    try:
+        return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+    except UnicodeEncodeError as exc:
+        if not is_lone_surrogate_error(exc):
+            raise
+        # Text that is not valid Unicode (a lone surrogate) reached a response: answer a generic
+        # client error and never echo the offending text.
+        return JSONResponse(
+            {"status": "rejected", "code": "invalid_text"},
+            status_code=422,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def _reject(http_status: int, code: str) -> JSONResponse:
@@ -649,7 +691,9 @@ async def _body(request: Request, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> dict
         data = json.loads(body.decode("utf-8"))
     except (ValueError, RecursionError, ClientDisconnect):
         raise RequestError(400, "json") from None
-    if not isinstance(data, dict):
+    # A lone surrogate ("\\ud800") parses but is not text: refused like malformed JSON, before
+    # any handler can echo it, store it or fail to encode it.
+    if not isinstance(data, dict) or has_lone_surrogate(data):
         raise RequestError(400, "json")
     return data
 
@@ -995,9 +1039,37 @@ async def capabilities(request: Request) -> JSONResponse:
                 "changePassword": is_sqlite,
                 "voice": is_sqlite and _voice_services(request).available,
                 "foodPortions": is_sqlite,
+                "photoMeal": is_sqlite and _photo_services(request).analyzer is not None,
+                "progression": is_sqlite,
+                "workoutImport": is_sqlite,
+                "progressPhotos": is_sqlite and _photo_storage(request) is not None,
+                "planShare": is_sqlite,
+                "leagueFeed": is_sqlite,
+                "leagueChallenges": is_sqlite,
             },
         }
     )
+
+
+def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, Any]) -> None:
+    """Add `plan[].lastWork = {date, next}` where a load suggestion exists (standalone only)."""
+    rows = data.get("plan")
+    if not rows:
+        return
+    inputs = store.progression_inputs(user_id, history_days=progression.HISTORY_DAYS)
+    for row in rows:
+        key = _exercise_key(row["e"])
+        history = inputs["history"].get(key)
+        if not history:
+            continue
+        suggestion = progression.suggest(
+            history,
+            inputs["prescriptions"].get((row.get("s"), key)),
+            inputs["equipment"].get(key),
+            today=inputs["today"],
+        )
+        if suggestion is not None:
+            row["lastWork"] = {"date": history[0]["date"], "next": suggestion}
 
 
 async def catalog(request: Request) -> JSONResponse:
@@ -1005,6 +1077,7 @@ async def catalog(request: Request) -> JSONResponse:
     if _is_sqlite(request):
         store, user = await _authorize_sqlite(request, check_account_if_present=True)
         data = await run_in_threadpool(store.get_catalog, user.user_id, include_nutrition=nutrition)
+        await run_in_threadpool(_attach_progression, store, user.user_id, data)
         return _json({"catalog": data, "account": user.user_id})
 
     journal = await _authorize(request, check_account_if_present=True)
@@ -2100,10 +2173,12 @@ def _validate_plan_put(
     return {"name": plan_name, "sessions": sessions_out}, submission_id, []
 
 
-def _validate_exercise_create(data: dict[str, Any]) -> tuple[tuple[str, str] | None, list[dict[str, str]]]:
+def _validate_exercise_create(
+    data: dict[str, Any],
+) -> tuple[tuple[str, str, str | None, list[str] | None] | None, list[dict[str, str]]]:
     errors: list[dict[str, str]] = []
     for key in data:
-        if key not in {"name", "muscleGroup"}:
+        if key not in {"name", "muscleGroup", "equipment", "secondary"}:
             errors.append({"path": key, "message": "unknown field"})
     name = _parse_text_strict(data.get("name"), 80)
     if name is None:
@@ -2111,9 +2186,24 @@ def _validate_exercise_create(data: dict[str, Any]) -> tuple[tuple[str, str] | N
     mgroup = normalize_muscle_group(data.get("muscleGroup"))
     if mgroup is None:
         errors.append({"path": "muscleGroup", "message": "invalid muscleGroup"})
+    equipment = data.get("equipment")
+    if equipment is not None and (not isinstance(equipment, str) or equipment not in EQUIPMENT):
+        errors.append({"path": "equipment", "message": "invalid equipment"})
+    secondary: list[str] | None = None
+    raw_secondary = data.get("secondary")
+    if raw_secondary is not None:
+        groups = (
+            [normalize_muscle_group(m) for m in raw_secondary] if isinstance(raw_secondary, list) else None
+        )
+        if groups is None or len(groups) > MAX_SECONDARY_MUSCLES or None in groups:
+            errors.append({"path": "secondary", "message": "expected up to 3 muscle groups"})
+        else:
+            secondary = [g for g in groups if g is not None]
+            if mgroup in secondary or len(set(secondary)) != len(secondary):
+                errors.append({"path": "secondary", "message": "repeated muscle group"})
     if errors or name is None or mgroup is None:
         return None, errors
-    return (name, mgroup), []
+    return (name, mgroup, equipment, secondary), []
 
 
 def _validate_checkin_post(
@@ -2347,12 +2437,34 @@ async def create_exercise(request: Request) -> JSONResponse:
     parsed, errors = _validate_exercise_create(data)
     if parsed is None:
         return _json({"status": "rejected", "code": "invalid_exercise", "errors": errors}, 422)
-    name, mgroup = parsed
-    outcome, ex_obj = await run_in_threadpool(store.create_custom_exercise, user.user_id, name, mgroup)
+    name, mgroup, equipment, secondary = parsed
+    outcome, ex_obj = await run_in_threadpool(
+        store.create_custom_exercise,
+        user.user_id,
+        name,
+        mgroup,
+        equipment=equipment,
+        secondary=secondary,
+    )
     if outcome == "conflict":
         return _reject(409, "exercise_conflict")
     status = 201 if outcome == "created" else 200
     return _json({"exercise": ex_obj, "created": outcome == "created"}, status)
+
+
+async def exercise_catalog(request: Request) -> Response:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    exercises = await run_in_threadpool(store.exercise_library, user.user_id)
+    response = JSONResponse({"exercises": exercises})
+    etag = f'"{hashlib.sha256(bytes(response.body)).hexdigest()[:32]}"'
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=86400", "Vary": "Cookie"}
+    seen = request.headers.get("if-none-match", "")
+    if etag in (tag.strip().removeprefix("W/") for tag in seen.split(",")):
+        return Response(status_code=304, headers=headers)
+    response.headers.update(headers)
+    return response
 
 
 async def get_progress(request: Request) -> JSONResponse:
@@ -2654,6 +2766,272 @@ async def delete_league(request: Request) -> JSONResponse:
     if status == "forbidden":
         return _reject(403, "forbidden")
     return _json({"ok": True, "deleted": True})
+
+
+LEAGUE_REACTION_WINDOW = 60
+LEAGUE_REACTION_LIMIT = 60  # fires given or taken back per minute, per person
+LEAGUE_CHALLENGE_CREATE_WINDOW = 3600
+LEAGUE_CHALLENGE_CREATE_LIMIT = 10  # challenges created per hour, per person (cancelled rows are kept)
+
+
+async def _league_social_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str, str]:
+    """Web session only: PAT (403) -> Origin (403) -> session (401) -> account (409) -> league id (404)."""
+    store, user_id = await _plan_share_preflight(request, mutation=mutation)
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        raise RequestError(404, "not_found")
+    return store, user_id, league_id
+
+
+async def get_league_feed(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=False)
+    feed = await run_in_threadpool(store.get_league_feed, user_id, league_id)
+    if feed is None:
+        return _reject(404, "not_found")
+    return _json(feed)
+
+
+async def put_league_feed_sharing(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=True)
+    data = await _body(request)
+    enabled = data.get("enabled")
+    if _body_keys(data, {"enabled"}) is not None or not isinstance(enabled, bool):
+        return _reject(422, "invalid_request")
+    result = await run_in_threadpool(store.set_feed_sharing, user_id, league_id, enabled)
+    if result is None:
+        return _reject(404, "not_found")
+    return _json(result)
+
+
+_CHALLENGE_ID_RE = re.compile(r"[0-9a-f]{32}")
+_CHALLENGE_KINDS = ("workout_days", "water_days")
+_CHALLENGE_DURATIONS = (7, 14, 30)
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+async def _challenge_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str]:
+    """PAT (403) -> Origin (403) -> session (401) -> account (409). Callers answer 501 first."""
+    if _has_pat_authorization(request):
+        raise RequestError(403, "pat_forbidden")
+    if mutation:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return store, user.user_id
+
+
+def _challenge_path_ids(request: Request, *, with_challenge: bool) -> tuple[str, str] | None:
+    league_id = _parse_league_id(request.path_params.get("league_id", ""))
+    if league_id is None:
+        return None
+    if not with_challenge:
+        return league_id, ""
+    cid = request.path_params.get("challenge_id", "")
+    if not _CHALLENGE_ID_RE.fullmatch(cid):
+        return None
+    return league_id, cid
+
+
+def _challenge_error(status: str) -> JSONResponse | None:
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "forbidden":
+        return _reject(403, "forbidden")
+    if status == "water_goal_required":
+        return _reject(422, "water_goal_required")
+    if status == "challenge_limit":
+        return _reject(409, "challenge_limit")
+    if status == "challenge_closed":
+        return _reject(409, "challenge_closed")
+    if status in {"invalid_kind", "invalid_duration", "invalid_target", "invalid_start"}:
+        return _reject(422, "invalid_challenge")
+    return None
+
+
+async def list_league_challenges(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=False)
+    ids = _challenge_path_ids(request, with_challenge=False)
+    if ids is None:
+        return _reject(404, "not_found")
+    result = await run_in_threadpool(store.list_league_challenges, user_id, ids[0])
+    if result is None:
+        return _reject(404, "not_found")
+    return _json(result)
+
+
+async def _league_reaction(request: Request, *, on: bool) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=True)
+    data = await _body(request)
+    slug, key = data.get("slug"), data.get("key")
+    if (
+        _body_keys(data, {"slug", "key"}) is not None
+        or not isinstance(slug, str)
+        or not validate_slug(slug)
+        or not isinstance(key, str)
+        or EVENT_KEY_RE.fullmatch(key) is None
+    ):
+        return _reject(422, "invalid_request")
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"league_react:{user_id}",
+        window=LEAGUE_REACTION_WINDOW,
+        limit=LEAGUE_REACTION_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(LEAGUE_REACTION_WINDOW)
+        return response
+    status = await run_in_threadpool(
+        store.set_league_reaction, user_id, league_id, slug, key, on, now=int(time.time())
+    )
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "self":
+        return _reject(400, "cannot_react_to_self")
+    return _json({"ok": True, "key": key, "slug": slug, "mine": on})
+
+
+async def put_league_reaction(request: Request) -> JSONResponse:
+    return await _league_reaction(request, on=True)
+
+
+async def delete_league_reaction(request: Request) -> JSONResponse:
+    return await _league_reaction(request, on=False)
+
+
+async def remove_league_member(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id, league_id = await _league_social_preflight(request, mutation=True)
+    slug = request.path_params.get("slug", "")
+    if not validate_slug(slug):
+        return _reject(404, "not_found")
+    status = await run_in_threadpool(store.remove_league_member, user_id, league_id, slug)
+    if status == "not_found":
+        return _reject(404, "not_found")
+    if status == "forbidden":
+        return _reject(403, "forbidden")
+    if status == "self":
+        return _reject(400, "cannot_remove_self")
+    return _json({"ok": True, "removed": slug})
+
+
+def _int_field(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+async def create_league_challenge(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=True)
+    ids = _challenge_path_ids(request, with_challenge=False)
+    if ids is None:
+        return _reject(404, "not_found")
+    data = await _body(request)
+    errors: list[dict[str, str]] = []
+    for key in data:
+        if key not in {"kind", "durationDays", "target", "startOffset", "startDate"}:
+            errors.append({"path": key, "message": "unknown field"})
+    kind = data.get("kind")
+    if kind not in _CHALLENGE_KINDS:
+        errors.append({"path": "kind", "message": "expected workout_days or water_days"})
+    duration = _int_field(data.get("durationDays"))
+    if duration not in _CHALLENGE_DURATIONS:
+        errors.append({"path": "durationDays", "message": "expected 7, 14 or 30"})
+    target = _int_field(data.get("target"))
+    if target is None or target < 1 or (duration in _CHALLENGE_DURATIONS and target > (duration or 0)):
+        errors.append({"path": "target", "message": "expected 1 up to durationDays"})
+    offset = data.get("startOffset", "today")
+    start_date: date | None = None
+    if "startDate" in data:
+        raw_start = data["startDate"]
+        if "startOffset" in data or not isinstance(raw_start, str) or not _ISO_DATE_RE.fullmatch(raw_start):
+            errors.append({"path": "startDate", "message": "expected one of startOffset or YYYY-MM-DD"})
+        else:
+            try:
+                start_date = date.fromisoformat(raw_start)
+            except ValueError:
+                errors.append({"path": "startDate", "message": "invalid date"})
+    elif not isinstance(offset, str) or offset not in {"today", "tomorrow"}:
+        errors.append({"path": "startOffset", "message": "expected today or tomorrow"})
+    if errors or target is None or duration is None:
+        return _json({"status": "rejected", "code": "invalid_challenge", "errors": errors}, 422)
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"league_challenge_create:{user_id}",
+        window=LEAGUE_CHALLENGE_CREATE_WINDOW,
+        limit=LEAGUE_CHALLENGE_CREATE_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(LEAGUE_CHALLENGE_CREATE_WINDOW)
+        return response
+    status, challenge = await run_in_threadpool(
+        store.create_league_challenge,
+        user_id,
+        ids[0],
+        kind=str(kind),
+        duration_days=duration,
+        target=target,
+        start_date=start_date,
+        start_offset=str(offset),
+        now=int(time.time()),
+    )
+    if (failure := _challenge_error(status)) is not None:
+        return failure
+    return _json({"challenge": challenge}, 201)
+
+
+async def _challenge_participation(request: Request, *, join: bool) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=True)
+    ids = _challenge_path_ids(request, with_challenge=True)
+    if ids is None:
+        return _reject(404, "not_found")
+    status, challenge = await run_in_threadpool(
+        store.set_league_challenge_participation,
+        user_id,
+        ids[0],
+        ids[1],
+        join=join,
+        now=int(time.time()),
+    )
+    if (failure := _challenge_error(status)) is not None:
+        return failure
+    return _json({"challenge": challenge})
+
+
+async def join_league_challenge(request: Request) -> JSONResponse:
+    return await _challenge_participation(request, join=True)
+
+
+async def leave_league_challenge(request: Request) -> JSONResponse:
+    return await _challenge_participation(request, join=False)
+
+
+async def cancel_league_challenge(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _challenge_preflight(request, mutation=True)
+    ids = _challenge_path_ids(request, with_challenge=True)
+    if ids is None:
+        return _reject(404, "not_found")
+    status = await run_in_threadpool(
+        store.cancel_league_challenge, user_id, ids[0], ids[1], now=int(time.time())
+    )
+    if (failure := _challenge_error(status)) is not None:
+        return failure
+    return _json({"ok": True, "cancelled": True})
 
 
 _API_TOKEN_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -3183,6 +3561,675 @@ async def voice_parse(request: Request) -> JSONResponse:
     return response
 
 
+# ---------------------------------------------------------------------------------------------
+# Meal photo: /api/meals/photo-draft (sqlite backend, web session only). The logic lives in
+# agent.photo_meal; the photo is never written anywhere and never logged.
+# ---------------------------------------------------------------------------------------------
+
+
+def _photo_services(request: Request) -> PhotoServices:
+    services = getattr(request.app.state, "photo", None)
+    return services if isinstance(services, PhotoServices) else PhotoServices()
+
+
+def _photo_error(code: str, *, retry_after: int | None = None) -> JSONResponse:
+    if code not in PHOTO_ERRORS:
+        code = "internal"
+    status, retryable, message = PHOTO_ERRORS[code]
+    response = _json(
+        {
+            "status": "rejected",
+            "code": code,
+            "error": {"code": code, "message": message, "retryable": retryable},
+        },
+        status,
+    )
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(max(1, int(retry_after)))
+    return response
+
+
+async def meal_photo_draft(request: Request) -> JSONResponse:
+    started = time.perf_counter()
+    services = _photo_services(request)
+    size = 0
+    user_key: str | None = None
+    try:
+        if not _is_sqlite(request):
+            raise PhotoError("not_supported")
+        analyzer = services.analyzer
+        if analyzer is None:
+            raise PhotoError("disabled")
+        if _has_pat_authorization(request):
+            raise PhotoError("pat_forbidden")
+        if request.headers.getlist("origin") != [request.app.state.config.origin]:
+            raise PhotoError("origin_forbidden")
+        try:
+            store, user = await _authorize_sqlite(request, check_account_if_present=True)
+        except RequestError as exc:
+            raise PhotoError("account_mismatch" if exc.status_code == 409 else "unauthenticated") from None
+
+        # Headers before a single body byte.
+        mime = (_single_header(request, "content-type") or "").split(";", 1)[0].strip().lower()
+        if mime not in PHOTO_MIMES:
+            raise PhotoError("unsupported_format")
+        raw_length = _single_header(request, "content-length")
+        declared: int | None = None
+        if raw_length is not None:
+            if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+                raise PhotoError("bad_request")
+            declared = int(raw_length)
+            if declared > PHOTO_MAX_BYTES:
+                raise PhotoError("too_large")
+        hint = clean_hint(request.query_params.getlist("hint"))
+
+        await _voice_check_limit(store, user.user_id, "photo_min", VOICE_MINUTE, PHOTO_MIN_LIMIT)
+        if user.user_id in services.inflight_users:
+            raise PhotoError("rate_limited", retry_after=2)
+        services.inflight_users.add(user.user_id)
+        user_key = user.user_id
+        # The same global gate as voice: at most 4 media requests in flight in this process.
+        async with _voice_services(request).gate.slot():
+            image = await _read_audio(
+                request, max_bytes=PHOTO_MAX_BYTES, declared=declared, timeout_s=PHOTO_BODY_READ_TIMEOUT_S
+            )
+            size = len(image)
+            if size < PHOTO_MIN_BYTES or sniff_image(image) != mime:
+                raise PhotoError("unsupported_format")
+            await _voice_check_limit(store, user.user_id, "photo_day", VOICE_DAY, PHOTO_DAY_LIMIT)
+            candidates = await run_in_threadpool(photo_candidates, store, user.user_id, hint)
+            messages = build_photo_messages(image, mime, hint, candidates)
+            image = b""
+            draft = await analyzer.analyze(messages)
+            result = await run_in_threadpool(build_draft, store, user.user_id, draft)
+        _log_photo("ok", 200, started, size, len(result["items"]))
+        return _json(result)
+    except PhotoError as exc:
+        code, retry_after = exc.code, exc.retry_after
+    except _VoiceError as exc:
+        # Shared body reader and rate limiter: their timeout is the upload, not the model.
+        code, retry_after = ("upload_timeout" if exc.code == "timeout" else exc.code), exc.retry_after
+    except ConcurrencyLimitError as exc:
+        code, retry_after = "rate_limited", exc.retry_after
+    except Exception as exc:
+        log.warning("meal photo failed: cause=%s", describe(exc))
+        code, retry_after = "internal", None
+    finally:
+        if user_key is not None:
+            services.inflight_users.discard(user_key)
+    response = _photo_error(code, retry_after=retry_after)
+    _log_photo(code, response.status_code, started, size, 0)
+    return response
+
+
+def _log_photo(code: str, status: int, started: float, size: int, items: int) -> None:
+    latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+    log.info(
+        "meal photo: status=%d code=%s bytes=%d items=%d latency_ms=%d",
+        status,
+        code,
+        size,
+        items,
+        latency_ms,
+    )
+
+
+# Hevy / Strong import: /api/import/* (sqlite backend, web session only). The CSV stays in memory:
+# it is never written to disk or the database, and logs carry counts only.
+
+IMPORT_PREVIEW_DAY_LIMIT = 5
+IMPORT_PREVIEW_WINDOW = 24 * 60 * 60
+IMPORT_BODY_READ_TIMEOUT_S = 15.0
+IMPORT_COMMIT_MAX_BYTES = 32 * 1024
+_IMPORT_ID_RE = re.compile(r"[0-9a-f]{32}")
+_IMPORT_READ_ERRORS = {"too_large": 413, "timeout": 408, "bad_request": 400}
+
+
+async def _import_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str]:
+    """PAT (403) -> Origin (403) -> session (401) -> account (409). Callers answer 501 first."""
+    if _has_pat_authorization(request):
+        raise RequestError(403, "pat_forbidden")
+    if mutation:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return store, user.user_id
+
+
+async def import_preview(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=True)
+    query = request.query_params
+    fmt = query.get("format", "auto")
+    unit = query.get("unit", "kg")
+    if (
+        set(query) - {"format", "unit"}
+        or len(query.getlist("format")) > 1
+        or len(query.getlist("unit")) > 1
+        or fmt not in ("auto", "hevy", "strong")
+        or unit not in ("kg", "lb")
+    ):
+        return _reject(422, "invalid_query")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/csv":
+        return _reject(415, "content_type")
+    declared: int | None = None
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+            return _reject(400, "bad_request")
+        declared = int(raw_length)
+        if declared > CSV_MAX_BYTES:
+            return _reject(413, "too_large")
+    try:
+        data = await _read_audio(  # the shared bounded body reader
+            request, max_bytes=CSV_MAX_BYTES, declared=declared, timeout_s=IMPORT_BODY_READ_TIMEOUT_S
+        )
+    except _VoiceError as exc:
+        return _reject(_IMPORT_READ_ERRORS.get(exc.code, 400), exc.code)
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"import_preview:{user_id}",
+        window=IMPORT_PREVIEW_WINDOW,
+        limit=IMPORT_PREVIEW_DAY_LIMIT,
+        now=int(time.time()),
+    )
+    if not allowed:
+        response = _reject(429, "rate_limited")
+        response.headers["Retry-After"] = str(IMPORT_PREVIEW_WINDOW)
+        return response
+    try:
+        parsed = await run_in_threadpool(
+            parse_workout_csv,
+            data,
+            user_id,
+            fmt,
+            unit,
+        )
+    except WorkoutCsvError as exc:
+        log.info("import preview rejected: status=%d code=%s bytes=%d", exc.status, exc.code, len(data))
+        if exc.code == "too_many_exercises":  # this message is written for the person
+            return _json({"status": "rejected", "code": exc.code, "message": str(exc)}, exc.status)
+        return _reject(exc.status, exc.code)
+    result = await run_in_threadpool(store.create_import_job, user_id, parsed)
+    log.info(
+        "import preview: format=%s bytes=%d workouts=%d sets=%d names=%d",
+        result["format"],
+        len(data),
+        result["workouts"],
+        result["sets"],
+        len(result["exercises"]),
+    )
+    return _json(result)
+
+
+def _parse_import_mapping(raw: Any) -> dict[str, dict[str, Any]] | None:
+    """Shape of the commit's `mapping`; None when any entry is malformed."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for name, target in raw.items():
+        if not isinstance(target, dict) or len(target) != 1:
+            return None
+        if target.get("skip") is True:
+            out[name] = {"skip": True}
+        elif type(target.get("exerciseId")) is int and 0 < target["exerciseId"] < 2**63:
+            out[name] = {"exerciseId": target["exerciseId"]}
+        elif isinstance(new := target.get("create"), dict):
+            parsed, errors = _validate_exercise_create(
+                {
+                    "name": new.get("name"),
+                    "muscleGroup": new.get("group"),
+                    "equipment": new.get("equipment") or None,
+                }
+            )
+            if parsed is None or errors or set(new) - {"name", "group", "equipment"}:
+                return None
+            exercise_name, group, equipment, _ = parsed
+            out[name] = {"create": {"name": exercise_name, "group": group, "equipment": equipment or ""}}
+        else:
+            return None
+    return out
+
+
+async def import_commit(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=IMPORT_COMMIT_MAX_BYTES)
+    mapping = _parse_import_mapping(data.get("mapping", {}))
+    remember = data.get("remember", True)
+    skip_duplicates = data.get("skipDuplicates", True)
+    if (
+        set(data) - {"mapping", "remember", "skipDuplicates"}
+        or mapping is None
+        or not isinstance(remember, bool)
+        or not isinstance(skip_duplicates, bool)
+    ):
+        return _reject(422, "invalid_mapping")
+    import_id = request.path_params["import_id"]
+    if _IMPORT_ID_RE.fullmatch(import_id) is None:
+        return _reject(404, "import_not_found")
+    try:
+        result = await run_in_threadpool(
+            store.commit_import_job,
+            user_id,
+            import_id,
+            mapping,
+            remember=remember,
+            skip_duplicates=skip_duplicates,
+        )
+    except ImportMappingError as exc:
+        return _json({"status": "rejected", "code": exc.code, "exercises": exc.names}, 422)
+    if result is None:
+        return _reject(404, "import_not_found")
+    log.info(
+        "import commit: imported=%d duplicates=%d created=%d",
+        result["imported"],
+        result["skippedDuplicates"],
+        result["createdExercises"],
+    )
+    return _json(result)
+
+
+async def import_list(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=False)
+    imports = await run_in_threadpool(store.list_import_jobs, user_id)
+    return _json({"imports": imports})
+
+
+async def import_delete(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _import_preflight(request, mutation=True)
+    import_id = request.path_params["import_id"]
+    removed = (
+        await run_in_threadpool(store.undo_import, user_id, import_id)
+        if _IMPORT_ID_RE.fullmatch(import_id)
+        else None
+    )
+    if removed is None:
+        return _reject(404, "import_not_found")
+    log.info("import undo: workouts=%d", removed)
+    return _json({"importId": import_id, "removed": removed})
+
+
+# Progress photos: /api/progress/photos* (sqlite backend, web session only; no MCP tool). Logs carry
+# the operation, status, closed code, size and duration: never bytes, dates, angles or photo ids.
+
+PROGRESS_PHOTO_BODY_READ_TIMEOUT_S = 15.0
+_PROGRESS_PHOTO_DATE_YEARS = 5
+
+PhotoHandler = Callable[
+    [Request, SqliteShapeStore, SessionUser, PhotoStorage], Awaitable[tuple[Response, int]]
+]
+PhotoEndpoint = Callable[[Request], Awaitable[Response]]
+
+
+def _photo_storage(request: Request) -> PhotoStorage | None:
+    return getattr(request.app.state, "progress_photos", None)
+
+
+def _progress_photo_route(
+    operation: str, *, mutation: bool = False
+) -> Callable[[PhotoHandler], PhotoEndpoint]:
+    """Backend (501) -> configured (503) -> PAT (403) -> Origin (403) -> session (401) ->
+    account (409), then the handler, and one log line whatever happened."""
+
+    def decorate(handler: PhotoHandler) -> PhotoEndpoint:
+        async def endpoint(request: Request) -> Response:
+            started = time.perf_counter()
+            size = 0
+            code = "ok"
+            try:
+                if not _is_sqlite(request):
+                    code = "sqlite_only"
+                    response: Response = _unsupported_sqlite_only()
+                else:
+                    storage = _photo_storage(request)
+                    if storage is None:
+                        raise RequestError(503, "disabled")
+                    if _has_pat_authorization(request):
+                        raise RequestError(403, "pat_forbidden")
+                    if mutation:
+                        _mutation(request, request.app.state.config)
+                    store, user = await _authorize_sqlite(request, check_account=True)
+                    response, size = await handler(request, store, user, storage)
+            except (RequestError, ProgressPhotoError) as exc:
+                code = exc.code
+                response = _reject(exc.status_code, code)
+                if code == "rate_limited":
+                    response.headers["Retry-After"] = str(progress_photos.UPLOAD_WINDOW)
+            except OSError as exc:  # describe() never reads the message, which carries the path
+                log.warning("progress photo storage failed: cause=%s", describe(exc))
+                code = "storage_unavailable"
+                response = _reject(503, code)
+            log.info(
+                "progress photo %s: status=%d code=%s bytes=%d latency_ms=%d",
+                operation,
+                response.status_code,
+                code,
+                size,
+                max(0, round((time.perf_counter() - started) * 1000)),
+            )
+            return response
+
+        return endpoint
+
+    return decorate
+
+
+def _photo_upload_query(request: Request, user: SessionUser) -> tuple[str, str, str]:
+    query = request.query_params
+    if sorted(key for key, _ in query.multi_items()) != ["angle", "date", "id"]:
+        raise ProgressPhotoError(422, "invalid_query")
+    photo_id, angle, raw_date = query["id"], query["angle"], query["date"]
+    if progress_photos.ID_RE.fullmatch(photo_id) is None or angle not in progress_photos.ANGLES:
+        raise ProgressPhotoError(422, "invalid_query")
+    today = datetime.now(_user_timezone(user, request.app.state.config.timezone)).date()
+    try:
+        taken = date.fromisoformat(raw_date)
+    except ValueError:
+        raise ProgressPhotoError(422, "invalid_date") from None
+    year = today.year - _PROGRESS_PHOTO_DATE_YEARS
+    oldest = today.replace(year=year, day=28 if (today.month, today.day) == (2, 29) else today.day)
+    if taken.isoformat() != raw_date or not oldest <= taken <= today:
+        raise ProgressPhotoError(422, "invalid_date")
+    return photo_id, angle, raw_date
+
+
+def _photo_path_id(request: Request) -> str:
+    photo_id = request.path_params["photo_id"]
+    if progress_photos.ID_RE.fullmatch(photo_id) is None:
+        raise ProgressPhotoError(404, "not_found")
+    return photo_id
+
+
+@_progress_photo_route("upload", mutation=True)
+async def progress_photo_upload(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    # Query and headers before a single body byte.
+    photo_id, angle, taken_date = _photo_upload_query(request, user)
+    mime = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if mime not in progress_photos.EXTENSIONS:
+        raise ProgressPhotoError(415, "unsupported_format")
+    declared: int | None = None
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        if _VOICE_DIGITS_RE.fullmatch(raw_length) is None:
+            raise ProgressPhotoError(400, "bad_request")
+        declared = int(raw_length)
+        if declared > progress_photos.MAX_BYTES:
+            raise ProgressPhotoError(413, "too_large")
+    try:
+        data = await _read_audio(  # the shared bounded body reader
+            request,
+            max_bytes=progress_photos.MAX_BYTES,
+            declared=declared,
+            timeout_s=PROGRESS_PHOTO_BODY_READ_TIMEOUT_S,
+        )
+    except _VoiceError as exc:
+        raise ProgressPhotoError(_IMPORT_READ_ERRORS.get(exc.code, 400), exc.code) from None
+    photo = await run_in_threadpool(
+        progress_photos.save_photo,
+        store,
+        storage,
+        user.user_id,
+        photo_id=photo_id,
+        angle=angle,
+        taken_date=taken_date,
+        mime=mime,
+        data=data,
+    )
+    return _json({"status": "saved", "photo": photo}), len(data)
+
+
+@_progress_photo_route("list")
+async def progress_photo_list(
+    _request: Request, store: SqliteShapeStore, user: SessionUser, _storage: PhotoStorage
+) -> tuple[Response, int]:
+    return _json(await run_in_threadpool(progress_photos.list_photos, store, user.user_id)), 0
+
+
+@_progress_photo_route("get")
+async def progress_photo_get(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    data, mime = await run_in_threadpool(
+        progress_photos.read_photo, store, storage, user.user_id, _photo_path_id(request)
+    )
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline",
+    }
+    return Response(data, media_type=mime, headers=headers), len(data)
+
+
+@_progress_photo_route("delete", mutation=True)
+async def progress_photo_delete(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    photo_id = _photo_path_id(request)
+    await run_in_threadpool(progress_photos.delete_photo, store, storage, user.user_id, photo_id)
+    return _json({"deleted": True, "id": photo_id}), 0
+
+
+@_progress_photo_route("delete_all", mutation=True)
+async def progress_photo_delete_all(
+    request: Request, store: SqliteShapeStore, user: SessionUser, storage: PhotoStorage
+) -> tuple[Response, int]:
+    if await _body(request) != {"confirm": "APAGAR"}:
+        raise ProgressPhotoError(422, "confirm_required")
+    purge = await run_in_threadpool(progress_photos.delete_all_photos, store, storage, user.user_id)
+    if purge.failed:
+        raise ProgressPhotoError(503, "storage_unavailable")
+    return _json({"deleted": purge.photos}), 0
+
+
+# Plan links: /api/plan-shares/* and /api/plan/activate (sqlite backend, web session only).
+# The code travels in POST bodies only, so it never lands in a URL or a log.
+
+PLAN_SHARE_WINDOW = 60
+PLAN_SHARE_LIMIT = 10  # preview + import attempts per minute, per person
+PLAN_SHARE_MAX_BYTES = 4096
+_SHARE_ID_RE = re.compile(r"[0-9a-f]{32}")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _validated_share_payload(snapshot: Any) -> dict[str, Any] | None:
+    payload, _, _ = _validate_plan_put(share_plan_payload(snapshot))
+    return payload
+
+
+def _body_keys(data: dict, allowed: set[str]) -> JSONResponse | None:
+    if set(data) - allowed:
+        return _reject(422, "invalid_request")
+    return None
+
+
+async def _plan_share_preflight(request: Request, *, mutation: bool) -> tuple[SqliteShapeStore, str]:
+    """PAT (403) -> Origin (403) -> session (401) -> account (409). Callers answer 501 first."""
+    if _has_pat_authorization(request):
+        raise RequestError(403, "pat_forbidden")
+    if mutation:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return store, user.user_id
+
+
+async def _share_draft_or_error(
+    store: SqliteShapeStore, user_id: str
+) -> tuple[tuple[dict, list, list] | None, JSONResponse | None]:
+    snapshot, warnings, privacy = await run_in_threadpool(store.plan_share_draft, user_id)
+    if not any(session["exercises"] for session in snapshot["sessions"]):
+        return None, _reject(422, "empty_plan")
+    payload, _, errors = _validate_plan_put(share_plan_payload(snapshot))
+    if payload is None:
+        return None, _json({"status": "rejected", "code": "plan_not_shareable", "errors": errors[:10]}, 422)
+    return (snapshot, warnings, privacy), None
+
+
+async def plan_share_draft(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    if (bad := _body_keys(data, set())) is not None:
+        return bad
+    result, error = await _share_draft_or_error(store, user_id)
+    if error is not None or result is None:
+        assert error is not None
+        return error
+    snapshot, warnings, privacy = result
+    return _json(
+        {
+            "snapshot": snapshot,
+            "warnings": warnings,
+            "privacyWarnings": privacy,
+            "digest": _canonical_digest(snapshot),
+        }
+    )
+
+
+async def create_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    if (bad := _body_keys(data, {"digest"})) is not None:
+        return bad
+    digest = data.get("digest")
+    if digest is not None and (not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest)):
+        return _reject(422, "invalid_request")
+    result, error = await _share_draft_or_error(store, user_id)
+    if error is not None or result is None:
+        assert error is not None
+        return error
+    snapshot, warnings, privacy = result
+    if digest is not None and digest != _canonical_digest(snapshot):
+        return _reject(409, "plan_changed")  # what was previewed is no longer what would be sent
+    created = await run_in_threadpool(store.create_plan_share, user_id, snapshot, now=int(time.time()))
+    if created is None:
+        return _reject(409, "share_limit")
+    log.info("plan share created")
+    return _json({**created, "warnings": warnings, "privacyWarnings": privacy}, 201)
+
+
+async def list_plan_shares(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=False)
+    shares = await run_in_threadpool(store.list_plan_shares, user_id, now=int(time.time()))
+    return _json({"shares": shares})
+
+
+async def revoke_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    share_id = request.path_params["share_id"]
+    revoked = (
+        await run_in_threadpool(store.revoke_plan_share, user_id, share_id, now=int(time.time()))
+        if _SHARE_ID_RE.fullmatch(share_id)
+        else False
+    )
+    if not revoked:
+        return _reject(404, "share_not_found")
+    return _json({"ok": True, "id": share_id})
+
+
+async def _plan_share_rate_limited(store: SqliteShapeStore, user_id: str) -> JSONResponse | None:
+    allowed = await run_in_threadpool(
+        store.check_rate_limit,
+        f"plan_share:{user_id}",
+        window=PLAN_SHARE_WINDOW,
+        limit=PLAN_SHARE_LIMIT,
+        now=int(time.time()),
+    )
+    if allowed:
+        return None
+    response = _reject(429, "rate_limited")
+    response.headers["Retry-After"] = str(PLAN_SHARE_WINDOW)
+    return response
+
+
+def _share_not_found() -> JSONResponse:
+    # One answer for invalid, expired, revoked and a deactivated author: nothing to tell them apart.
+    return _reject(404, "share_not_found")
+
+
+async def preview_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    if _body_keys(data, {"code"}) is not None or not isinstance(data.get("code"), str):
+        return _reject(422, "invalid_request")
+    if (limited := await _plan_share_rate_limited(store, user_id)) is not None:
+        return limited
+    found = await run_in_threadpool(store.get_plan_share, data["code"], now=int(time.time()))
+    if found is None:
+        return _share_not_found()
+    snapshot = found["snapshot"]
+    return _json(
+        {"snapshot": snapshot, "warnings": range_warnings(snapshot), "expiresAt": found["expiresAt"]}
+    )
+
+
+async def import_plan_share(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    request_id = data.get("id")
+    if (
+        _body_keys(data, {"code", "id"}) is not None
+        or not isinstance(data.get("code"), str)
+        or not isinstance(request_id, str)
+        or not SUBMISSION_ID.fullmatch(request_id)
+    ):
+        return _reject(422, "invalid_request")
+    if (limited := await _plan_share_rate_limited(store, user_id)) is not None:
+        return limited
+    status, body = await run_in_threadpool(
+        store.import_plan_share,
+        user_id,
+        data["code"],
+        request_id,
+        _validated_share_payload,
+        now=int(time.time()),
+    )
+    if status == "conflict":
+        return _reject(409, "submission_conflict")
+    if status == "invalid":
+        return _reject(422, "invalid_share")
+    if body is None:
+        return _share_not_found()
+    log.info("plan share imported: replayed=%s", status == "replayed")
+    return _json(body)
+
+
+async def activate_plan(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user_id = await _plan_share_preflight(request, mutation=True)
+    data = await _body(request, max_bytes=PLAN_SHARE_MAX_BYTES)
+    plan_id = data.get("planId")
+    if (
+        _body_keys(data, {"planId"}) is not None
+        or not isinstance(plan_id, str)
+        or not 1 <= len(plan_id) <= 64
+    ):
+        return _reject(422, "invalid_request")
+    plan = await run_in_threadpool(store.activate_training_plan, user_id, plan_id)
+    if plan is None:  # someone else's plan looks exactly like one that does not exist
+        return _reject(404, "plan_not_found")
+    return _json({"plan": plan})
+
+
 async def request_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestError):
         raise exc
@@ -3193,12 +4240,32 @@ async def server_error(request: Request, call_next: RequestResponseEndpoint) -> 
     try:
         response = await call_next(request)
     except Exception as exc:
-        log.warning("Shape pilot request failed: %s", describe(exc))
-        response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
+        if isinstance(exc, UnicodeEncodeError) and is_lone_surrogate_error(exc):
+            # Untrusted text that is not valid Unicode (response encoding, SQLite binds): a client
+            # error, never an outage. Neither the offending text nor str(exc) is logged or echoed.
+            log.warning("Shape pilot request refused: text is not valid Unicode (%s)", request.url.path)
+            response = _reject(422, "invalid_text")
+        elif isinstance(exc, UnicodeEncodeError):
+            # Any other codec failure is a server bug: keep it an outage, log only the codec.
+            log.warning(
+                "Shape pilot request failed: UnicodeEncodeError (%s, %s)", exc.encoding, request.url.path
+            )
+            response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
+        else:
+            log.warning("Shape pilot request failed: %s", describe(exc))
+            response = _json({"status": "uncertain", "code": "service_unavailable"}, 503)
     if request.url.path.startswith("/api/") or request.url.path == "/mcp":
         for name, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-    if request.url.path.startswith("/api/voice/"):
+    no_store = (
+        "/api/voice/",
+        "/api/meals/photo-draft",
+        "/api/import/",
+        "/api/progress/photos",
+        "/api/plan-shares",
+        "/api/plan/activate",
+    )
+    if request.url.path.startswith(no_store):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -3217,8 +4284,13 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
         transcriber=overrides.get("transcriber"),
         voice_parser=overrides.get("voice_parser"),
     )
+    app.state.photo = build_photo_services(
+        config.photo, backend=config.backend, completion=overrides.get("photo_completion")
+    )
+    app.state.progress_photos = None
     if config.backend == "sqlite":
         app.state.store = await run_in_threadpool(SqliteShapeStore, config.db, config.session_pepper)
+        app.state.progress_photos = await run_in_threadpool(progress_photos.start, app.state.store)
         app.state.journal = None
         app.state.sheet = None
         yield
@@ -3245,15 +4317,50 @@ def _routes() -> list[Route]:
         Route("/api/plan", get_plan, methods=["GET"]),
         Route("/api/plan", put_plan, methods=["PUT"]),
         Route("/api/plan/templates", get_plan_templates, methods=["GET"]),
+        Route("/api/plan/activate", activate_plan, methods=["POST"]),
+        Route("/api/plan-shares", list_plan_shares, methods=["GET"]),
+        Route("/api/plan-shares", create_plan_share, methods=["POST"]),
+        Route("/api/plan-shares/draft", plan_share_draft, methods=["POST"]),
+        Route("/api/plan-shares/preview", preview_plan_share, methods=["POST"]),
+        Route("/api/plan-shares/import", import_plan_share, methods=["POST"]),
+        Route("/api/plan-shares/{share_id}", revoke_plan_share, methods=["DELETE"]),
         Route("/api/leagues", list_leagues, methods=["GET"]),
         Route("/api/leagues", create_league, methods=["POST"]),
         Route("/api/leagues/join", join_league, methods=["POST"]),
         Route("/api/leagues/{league_id}", get_league_detail, methods=["GET"]),
         Route("/api/leagues/{league_id}", delete_league, methods=["DELETE"]),
         Route("/api/leagues/{league_id}/leave", leave_league, methods=["POST"]),
+        Route("/api/leagues/{league_id}/challenges", list_league_challenges, methods=["GET"]),
+        Route("/api/leagues/{league_id}/challenges", create_league_challenge, methods=["POST"]),
+        Route(
+            "/api/leagues/{league_id}/challenges/{challenge_id}/participation",
+            join_league_challenge,
+            methods=["PUT"],
+        ),
+        Route(
+            "/api/leagues/{league_id}/challenges/{challenge_id}/participation",
+            leave_league_challenge,
+            methods=["DELETE"],
+        ),
+        Route(
+            "/api/leagues/{league_id}/challenges/{challenge_id}",
+            cancel_league_challenge,
+            methods=["DELETE"],
+        ),
         Route("/api/leagues/{league_id}/rotate-code", rotate_league_code, methods=["POST"]),
+        Route("/api/leagues/{league_id}/feed", get_league_feed, methods=["GET"]),
+        Route("/api/leagues/{league_id}/feed/sharing", put_league_feed_sharing, methods=["PUT"]),
+        Route("/api/leagues/{league_id}/feed/reactions", put_league_reaction, methods=["PUT"]),
+        Route("/api/leagues/{league_id}/feed/reactions", delete_league_reaction, methods=["DELETE"]),
+        Route("/api/leagues/{league_id}/members/{slug}", remove_league_member, methods=["DELETE"]),
         Route("/api/exercises", create_exercise, methods=["POST"]),
+        Route("/api/exercises/catalog", exercise_catalog, methods=["GET"]),
         Route("/api/progress", get_progress, methods=["GET"]),
+        Route("/api/progress/photos", progress_photo_list, methods=["GET"]),
+        Route("/api/progress/photos", progress_photo_upload, methods=["POST"]),
+        Route("/api/progress/photos", progress_photo_delete_all, methods=["DELETE"]),
+        Route("/api/progress/photos/{photo_id}", progress_photo_get, methods=["GET"]),
+        Route("/api/progress/photos/{photo_id}", progress_photo_delete, methods=["DELETE"]),
         Route("/api/checkins", post_checkin, methods=["POST"]),
         Route("/api/foods/custom", get_custom_foods, methods=["GET"]),
         Route("/api/foods/custom", post_custom_food, methods=["POST"]),
@@ -3266,9 +4373,14 @@ def _routes() -> list[Route]:
         Route("/api/exercises/history", exercise_history, methods=["GET"]),
         Route("/api/workouts", workouts, methods=["POST"]),
         Route("/api/meals", submit_nutrition, methods=["POST"]),
+        Route("/api/meals/photo-draft", meal_photo_draft, methods=["POST"]),
         Route("/api/water", submit_nutrition, methods=["POST"]),
         Route("/api/workouts/{submission}", workout_status, methods=["GET"]),
         Route("/api/workouts/{submission}/undo", undo_workout, methods=["POST"]),
+        Route("/api/import/workouts", import_list, methods=["GET"]),
+        Route("/api/import/workouts/preview", import_preview, methods=["POST"]),
+        Route("/api/import/workouts/{import_id}/commit", import_commit, methods=["POST"]),
+        Route("/api/import/{import_id}", import_delete, methods=["DELETE"]),
         Route("/api/tokens", list_api_tokens, methods=["GET"]),
         Route("/api/tokens", create_api_token, methods=["POST"]),
         Route("/api/tokens/{token_id}", delete_api_token, methods=["DELETE"]),
@@ -3283,16 +4395,22 @@ def create_pilot_app(
     *,
     transcriber: TranscriberLike | None = None,
     voice_parser: VoiceParser | None = None,
+    photo_completion: Completion | None = None,
 ) -> Starlette:
-    """The pilot app; `transcriber`/`voice_parser` replace the network-backed voice collaborators
-    (tests). They are used only when the backend is sqlite and voice is enabled by configuration."""
+    """The pilot app; `transcriber`/`voice_parser`/`photo_completion` replace the network-backed
+    collaborators (tests). They are used only when the backend is sqlite and the feature is
+    enabled by configuration."""
     pilot = Starlette(
         routes=_routes(),
         exception_handlers={RequestError: request_error},
         middleware=[Middleware(BaseHTTPMiddleware, dispatch=server_error)],
         lifespan=lifespan,
     )
-    pilot.state.voice_overrides = {"transcriber": transcriber, "voice_parser": voice_parser}
+    pilot.state.voice_overrides = {
+        "transcriber": transcriber,
+        "voice_parser": voice_parser,
+        "photo_completion": photo_completion,
+    }
     return pilot
 
 

@@ -32,6 +32,14 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(await exists(join(dest, 'dev/voice-stub.js')), false);
     assert.equal(await exists(join(dest, 'data/foods.taco.json')), false);
     assert.equal(await exists(join(dest, 'src/voice.js')), true, 'src/voice.js must be staged');
+    assert.equal(await exists(join(dest, 'src/photo-meal.js')), true, 'src/photo-meal.js must be staged');
+    assert.equal(await exists(join(dest, 'src/import.js')), true, 'src/import.js must be staged');
+    assert.equal(await exists(join(dest, 'src/plan-share.js')), true, 'src/plan-share.js must be staged');
+    assert.equal(await exists(join(dest, 'src/league-social.js')), true, 'src/league-social.js must be staged');
+    assert.ok(html.indexOf('src/phase6-ui.js') > html.indexOf('src/league-social.js'));
+    assert.equal(await exists(join(dest, 'src/league-challenges.js')), true, 'src/league-challenges.js must be staged');
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/plan-share.js'));
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/import.js'));
 
     for (const required of [
       'manifest.webmanifest',
@@ -50,7 +58,27 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.ok(html.indexOf('src/app.js') > html.indexOf('src/stroll.js'));
     assert.equal(await exists(join(dest, 'dev/exercise-transition-proto.html')), false, 'the prototype stays out of the release');
 
+    assert.equal(await exists(join(dest, 'src/guides.js')), true, 'src/guides.js must be staged');
+    assert.ok(html.indexOf('src/app.js') > html.indexOf('src/guides.js'));
+
+    assert.equal(await exists(join(dest, 'src/progress-photos.js')), true, 'src/progress-photos.js must be staged');
+    assert.ok(html.indexOf('src/phase5-ui.js') > html.indexOf('src/progress-photos.js'));
+
+    // Shared UI primitives (slide to confirm, sliding pill) load before every screen module.
+    for (const shared of ['src/slide-confirm.js', 'src/seg-pill.js']) {
+      assert.equal(await exists(join(dest, shared)), true, `${shared} must be staged`);
+      assert.ok(html.indexOf(shared) > html.indexOf('src/core.js'));
+      assert.ok(html.indexOf(shared) < html.indexOf('src/phase5-ui.js'));
+    }
+
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
+    assert.match(sw, /src\/slide-confirm\.js/);
+    assert.match(sw, /src\/seg-pill\.js/);
+    assert.match(sw, /src\/progress-photos\.js/);
+    assert.match(sw, /src\/guides\.js/);
+    assert.match(sw, /src\/plan-share\.js/);
+    assert.match(sw, /src\/league-social\.js/);
+    assert.match(sw, /src\/league-challenges\.js/);
     assert.match(sw, /src\/stroll\.js/);
     assert.match(sw, /src\/voice\.js/);
     assert.match(sw, /assets\/plus-jakarta-sans-latin\.woff2/);

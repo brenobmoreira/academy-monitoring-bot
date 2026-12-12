@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
+from agent.json_text import has_lone_surrogate
 from agent.storage.sqlite_store import SqliteShapeStore
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -645,6 +646,9 @@ async def handle_mcp_post(request: Request) -> Response:
             body.extend(chunk)
         payload = json.loads(body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError, ClientDisconnect):
+        return _jsonrpc_error(None, -32700, "Parse error", http_status=400)
+    if has_lone_surrogate(payload):
+        # "\\ud800" parses but is not text: a parse error, like any other invalid JSON text.
         return _jsonrpc_error(None, -32700, "Parse error", http_status=400)
 
     if isinstance(payload, list):

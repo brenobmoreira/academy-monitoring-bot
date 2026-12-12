@@ -946,3 +946,17 @@ test('parsePrefillFood and normalizeCatalog unpack compact df food drafts safely
   });
   assert.equal(C.normalizeCatalog({ v: 1 }).prefillFood, null);
 });
+
+test('apiErrorText: one Portuguese text per shared API error code, empty for anything else', () => {
+  const RATE = 'Muitas tentativas seguidas. Aguarde um pouco e tente de novo.';
+  assert.equal(C.apiErrorText({ status: 429, code: 'rate_limited' }), RATE);
+  assert.equal(C.apiErrorText({ status: 429, code: 'attempt_limit' }), RATE);
+  assert.equal(C.apiErrorText({ status: 429 }), RATE);
+  assert.match(C.apiErrorText({ status: 409, code: 'limit_reached' }), /limite de itens.*Apague alguns antes de criar novos/);
+  assert.equal(C.apiErrorText({ status: 422, code: 'invalid_text' }), 'Há caracteres inválidos no texto. Revise e tente de novo.');
+  assert.ok(C.apiErrorText({ status: 400, code: 'json' }));
+  assert.ok(C.apiErrorText(new Error('timeout')));
+  assert.equal(C.apiErrorText({ status: 409, code: 'league_full' }), '');
+  assert.equal(C.apiErrorText({ status: 422, code: 'toString' }), '', 'no prototype keys');
+  assert.equal(C.apiErrorText(null), '');
+});

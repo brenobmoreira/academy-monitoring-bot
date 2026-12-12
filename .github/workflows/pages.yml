@@ -1,11 +1,9 @@
 name: Deploy Mini App (Pages)
 
+# Manual only: GitHub Pages is not enabled for this repository (every push run failed in
+# configure-pages since 2026-11-18). The PWA is served from the OVH VPS (/shape/). To publish the
+# Mini App here, enable Settings -> Pages -> Source: GitHub Actions, then run this workflow.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'apps/miniapp/**'
-      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
@@ -51,10 +49,19 @@ jobs:
             apps/miniapp/src/avatar.js \
             apps/miniapp/src/body.js \
             apps/miniapp/src/core.js \
+            apps/miniapp/src/slide-confirm.js \
+            apps/miniapp/src/seg-pill.js \
+            apps/miniapp/src/guides.js \
+            apps/miniapp/src/import.js \
+            apps/miniapp/src/league-challenges.js \
             apps/miniapp/src/motion.js \
             apps/miniapp/src/muscle-motion.js \
             apps/miniapp/src/phase5-ui.js \
+            apps/miniapp/src/league-social.js \
             apps/miniapp/src/phase6-ui.js \
+            apps/miniapp/src/photo-meal.js \
+            apps/miniapp/src/progress-photos.js \
+            apps/miniapp/src/plan-share.js \
             apps/miniapp/src/share-card.js \
             apps/miniapp/src/stroll.js \
             apps/miniapp/src/voice.js \

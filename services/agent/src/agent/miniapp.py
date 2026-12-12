@@ -51,6 +51,7 @@ from pydantic import (
 from agent import buttons
 from agent.bot import WRITE_UNCERTAIN
 from agent.commands import Reply
+from agent.json_text import has_lone_surrogate
 from agent.logs import describe
 from agent.sheet_client import request_id_scope, write_outcome
 from agent.summary import confirmation
@@ -435,6 +436,8 @@ def parse_payload(raw: str, today: date) -> tuple[Payload | None, list[str]]:
     try:
         data = json.loads(raw)
     except ValueError:
+        return None, ["os dados do formulário não são um JSON válido"]
+    if has_lone_surrogate(data):
         return None, ["os dados do formulário não são um JSON válido"]
     if not isinstance(data, dict):
         return None, ["os dados do formulário devem ser um objeto"]
@@ -911,8 +914,8 @@ def _week(values: Any) -> list[list[Any]]:
     for row in values if isinstance(values, list) else []:
         if not isinstance(row, dict):
             continue
-        group, sets = row.get("group"), row.get("sets")
-        if isinstance(group, str) and group and type(sets) is int and sets > 0:
+        group, sets = row.get("group"), _finite_num(row.get("sets"), positive=True)
+        if isinstance(group, str) and group and sets is not None:
             out.append([group, sets])
     return out[:WEEK_GROUPS_MAX]
 

@@ -31,10 +31,19 @@ PRODUCTION_FILES = {
     "src/avatar.js",
     "src/body.js",
     "src/core.js",
+    "src/slide-confirm.js",
+    "src/seg-pill.js",
+    "src/guides.js",
+    "src/import.js",
+    "src/league-challenges.js",
     "src/motion.js",
     "src/muscle-motion.js",
     "src/phase5-ui.js",
+    "src/league-social.js",
     "src/phase6-ui.js",
+    "src/photo-meal.js",
+    "src/progress-photos.js",
+    "src/plan-share.js",
     "src/share-card.js",
     "src/stroll.js",
     "src/voice.js",
@@ -62,12 +71,9 @@ def test_pages_workflow_structure_and_permissions() -> None:
 
     triggers = _get_triggers(parsed)
     assert "workflow_dispatch" in triggers, "pages.yml must support workflow_dispatch"
-    push_cfg = triggers.get("push", {})
-    assert isinstance(push_cfg, dict)
-    assert push_cfg.get("branches") == ["main"]
-    paths = push_cfg.get("paths", [])
-    assert "apps/miniapp/**" in paths
-    assert ".github/workflows/pages.yml" in paths
+    # Manual only while GitHub Pages is not enabled for the repository (the PWA is served from
+    # the OVH VPS); every push run used to fail in configure-pages.
+    assert set(triggers) == {"workflow_dispatch"}, "pages.yml must not run on push"
 
     # Minimal top-level permissions
     assert parsed.get("permissions") == {"contents": "read"}

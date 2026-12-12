@@ -63,6 +63,19 @@ UMask=0077
 WantedBy=multi-user.target
 ```
 
+### Árvores de código na VPS OVH (o que cada deploy atualiza)
+
+O exemplo acima é genérico. Na VPS OVH há **duas árvores Python separadas**:
+
+| Serviço | Código | Ambiente |
+|---|---|---|
+| `shape-pilot` (API + PWA, `127.0.0.1:18082`) | `/opt/shape-pilot/src/agent/` | venv do pilot |
+| `shape-bot` e `shape-voice` (bot do Telegram e voz) | `/opt/shape-bot/src/` | `/opt/shape-bot/.venv` (`agent.pth` aponta para `/opt/shape-bot/src`) |
+
+- O deploy do pilot (sincronizar `services/agent/src/agent/` → `/opt/shape-pilot/src/agent/`, backup `agent.pre-<sha>`, `systemctl restart shape-pilot`) **não** atualiza o bot nem a voz. Mudanças em módulos compartilhados (`miniapp.py`, `voice_parser.py`, `auth.py`…) só chegam a eles num deploy à parte para `/opt/shape-bot/src/`.
+- O frontend é servido de `/srv/shape/current` → `/srv/shape/releases/<release>` (gerado por `scripts/stage-shape.mjs`).
+- Deploys feitos a partir de um checkout Windows (`core.autocrlf=true`) levam arquivos com CRLF; o Python e o systemd toleram, mas compare SHAs normalizando fim de linha, e lembre que o hash do release do frontend muda conforme a máquina que gerou o pacote.
+
 ### Código de acesso (`SHAPE_PILOT_ACCESS_CODE`)
 
 Gere um segredo com 32 a 256 caracteres (por exemplo, 48 caracteres URL-safe) e salve em `/etc/shape/pilot.env` com permissão `0600`:
@@ -404,3 +417,118 @@ aviso no log sem valores.
     é conferido no servidor: TACO, ou alimento próprio **do mesmo usuário** — alimento de outra conta
     vira `matched: false` com aviso. grams 1–3000, água 50–5000 ml, até 25 itens.
 - Falhas: `502 parse_failed` (JSON inválido ou erro do provedor), `504 timeout`, `429 budget_exhausted`.
+
+## Foto do prato — backend (`POST /api/meals/photo-draft`)
+
+Só no modo `SHAPE_BACKEND=sqlite`. Usa `LLM_MODEL` (Gemini Flash multimodal via LiteLLM) e
+`LLM_API_KEY`; `PHOTO_MODEL` troca só o modelo da foto (mesmo provedor de `LLM_MODEL`), e
+`LLM_FALLBACK_MODEL` é a reserva apenas quando é do mesmo provedor (a foto não vai para outro
+provedor). Sem `LLM_MODEL` ou chave, `features.photoMeal` fica `false`.
+
+- Só sessão web e `Origin` do app (PAT → `403 pat_forbidden`). Corpo `image/jpeg` ou `image/webp`,
+  até 600 KB (`413`), conferido pelos bytes mágicos (`415`); `?hint=` opcional de até 200 caracteres.
+- Limites por usuário: 5/min e 30/dia, dentro da concorrência global de 4 da voz. Modelo: 25 s → `504`;
+  saída inválida é tentada mais uma vez e depois `502`.
+- A resposta é um rascunho: o servidor confere cada `foodId` e calcula os macros pela tabela. Nada é
+  gravado até o usuário salvar a refeição (`source: "photo"`).
+- A foto fica só em memória: não vai para disco, backup nem log (o log registra tamanho, duração e
+  número de itens).
+
+## Fotos de progresso — armazenamento privado, API e backup (PR 3A-1)
+
+Só no modo `SHAPE_BACKEND=sqlite`. Foto do corpo é o dado mais sensível do Shape: os arquivos ficam em disco
+privado, os metadados no SQLite (schema v9, tabela `progress_photos`) e **nada é servido pelo Caddy**.
+
+### `SHAPE_PHOTOS_DIR` e permissões
+
+```dotenv
+# /etc/shape/pilot.env — sem esta variável a feature fica desligada (features.progressPhotos: false)
+SHAPE_PHOTOS_DIR=/var/lib/shape-pilot/progress-photos
+```
+
+```sh
+sudo install -d -o shape -g shape -m 0700 /var/lib/shape-pilot/progress-photos
+```
+
+- Caminho **absoluto**, fora de `/srv/shape/` (o Caddy serve `/srv/shape/current`) e fora da raiz do repositório.
+  Na subida o serviço resolve symlinks e **recusa ligar a feature** se o caminho estiver dentro ou ao redor desses
+  lugares, ou se não for gravável; o motivo aparece no log (`progress photos disabled: reason=...`) e
+  `features.progressPhotos` fica `false`. Confira com `curl -sf https://<hostname-da-api>/api/capabilities`.
+- Layout `<SHAPE_PHOTOS_DIR>/<user_id>/<photo_id>.jpg|webp`; diretórios `0700`, arquivos `0600`, dono `shape`.
+  Os arquivos são imutáveis. **Sem criptografia em repouso** (decisão D2): quem administra a VPS consegue abri-los.
+- Com `ProtectSystem=strict`, o diretório precisa estar em `ReadWritePaths=` da unidade do serviço
+  (`/var/lib/shape-pilot` já está).
+- Limites: 700 KB por foto, lado maior de 1600 px, 300 fotos ou 150 MB por pessoa, 30 uploads por dia por pessoa,
+  recusa global (`507`) com menos de 2 GB livres.
+- Os metadados (EXIF, GPS, XMP, comentários) são removidos no servidor, mesmo que o app já redesenhe a foto.
+- **Não ligue o log de acesso do Caddy para `/api/progress/photos*`:** a URL do upload leva id, ângulo e data.
+- Na subida o serviço apaga temporários e arquivos sem linha no banco com mais de 1 h (só nomes que ele mesmo
+  cria, só em pastas de contas que existem no banco) e registra apenas a contagem.
+- Desativar uma conta **não** apaga as fotos. Para apagar de verdade (arquivos e linhas, incluindo órfãos e
+  temporários da pessoa):
+
+```sh
+sudo -u shape /srv/shape/app/.venv/bin/python /srv/shape/app/scripts/shape_admin.py \
+  --db /var/lib/shape-pilot/shape.sqlite3 \
+  purge-photos --slug <slug> --photos-dir /var/lib/shape-pilot/progress-photos --confirm
+```
+
+  O comando recusa rodar sem `--confirm` e recusa um `--photos-dir` onde a pessoa tem linhas mas nenhuma pasta
+  (caminho errado). Cada arquivo que não puder ser removido mantém a sua linha, e o código de saída é `1`.
+  A cópia nos backups some quando o snapshot que a referencia sai da rotação (até 7 gerações).
+- Voltar para `SHAPE_BACKEND=sheet` apenas desliga a flag; os arquivos permanecem.
+
+### Backup com `--files` (pool incremental)
+
+```sh
+/usr/bin/python3 /usr/local/lib/shape/backup-shape-pilot.py \
+  /var/lib/shape-pilot/shape.sqlite3 /var/lib/shape-sqlite-backup \
+  --files /var/lib/shape-pilot/progress-photos
+```
+
+Na unidade systemd, acrescente `--files ...` ao `ExecStart=` do passo "Validar backup WAL do novo banco" (o diretório
+das fotos precisa estar legível: `ReadWritePaths=` ou `ReadOnlyPaths=`). **A feature só deve ir para produção com este
+backup ativado e uma restauração ensaiada.**
+
+- O snapshot do banco segue sendo o manifesto de cada geração (7 gerações). Os arquivos vão para
+  `<destino>/photos-pool/<user_id>/<photo_id>.<ext>` (`0700`/`0600`): como são imutáveis, cada um é copiado uma vez.
+- Cada cópia é conferida contra `bytes` e `sha256` da tabela, e o pool inteiro é reconferido a cada rodada: uma cópia
+  danificada no pool é refeita a partir da origem.
+- Depois de podar os snapshots, sai do pool tudo que **nenhum** dos 7 snapshots restantes referencia.
+- Se um snapshot referencia uma foto que não está íntegra nem na origem nem no pool, o script **grava o snapshot do
+  banco mesmo assim**, termina com erro (`1`, só contagens na mensagem) e repete o erro nas rodadas seguintes até esse
+  snapshot sair da rotação. Para limpar uma linha sem arquivo, apague a foto no app (apagar tolera arquivo ausente).
+  Uma foto apagada entre o snapshot e a cópia não é falha: a linha sai do snapshot.
+- **Uma foto apagada some do app e do disco na hora, mas fica nos backups por até 7 gerações.**
+- Tudo continua na mesma VPS: a cópia externa cifrada é uma tarefa à parte (D3).
+
+### Restauração (banco + pool)
+
+Ensaie em uma cópia antes de depender disto.
+
+```sh
+sudo systemctl stop shape-pilot.service
+SNAP=$(ls -1 /var/lib/shape-sqlite-backup/journal-*.sqlite3 | tail -n 1)
+sudo -u shape sqlite3 -readonly "$SNAP" 'PRAGMA integrity_check; PRAGMA user_version; SELECT COUNT(*) FROM progress_photos;'
+
+# banco: troque o arquivo e remova os auxiliares WAL antigos
+sudo -u shape mv /var/lib/shape-pilot/shape.sqlite3 /var/lib/shape-pilot/shape.sqlite3.broken
+sudo rm -f /var/lib/shape-pilot/shape.sqlite3-wal /var/lib/shape-pilot/shape.sqlite3-shm
+sudo -u shape install -m 0600 "$SNAP" /var/lib/shape-pilot/shape.sqlite3
+
+# fotos: traga o pool inteiro para o diretório de fotos
+sudo -u shape mv /var/lib/shape-pilot/progress-photos /var/lib/shape-pilot/progress-photos.broken 2>/dev/null || true
+sudo -u shape cp -a /var/lib/shape-sqlite-backup/photos-pool /var/lib/shape-pilot/progress-photos
+sudo chmod 0700 /var/lib/shape-pilot/progress-photos
+
+sudo systemctl start shape-pilot.service     # a subida roda a varredura de órfãos
+sudo journalctl -u shape-pilot.service -n 20 | grep 'orphan sweep'
+curl -sf https://<hostname-da-api>/api/capabilities
+```
+
+- O pool guarda o que qualquer um dos 7 snapshots referencia; o que o snapshot restaurado **não** referencia é órfão
+  e a varredura remove (se tiver mais de 1 h). Fotos enviadas depois do snapshot restaurado se perdem; fotos que a
+  pessoa apagou depois do snapshot **voltam** (e ela pode apagar de novo).
+- Confira que cada linha de `progress_photos` tem arquivo: uma linha sem arquivo responde `404` na galeria (a UI
+  oferece apagar). Depois de restaurar, rode o backup uma vez; ele aponta qualquer inconsistência.
+- Guarde `*.broken` até confirmar a operação normal e apague-os depois (eles contêm fotos).

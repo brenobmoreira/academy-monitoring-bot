@@ -49,18 +49,30 @@
     <div class="sheet-backdrop" id="sheet-backdrop" hidden></div>
     <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></div>
   </div>
+  <!-- The one live region of the screens: errors and notices are spoken from here (announce() in
+       the app script), never from the paragraphs that every redraw recreates. -->
+  <div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script src="src/core.js"></script>
+  <script src="src/slide-confirm.js"></script>
+  <script src="src/seg-pill.js"></script>
   <script src="src/avatar.js"></script>
   <script src="src/muscle-motion.js"></script>
   <script src="src/body.js"></script>
   <script src="src/motion.js"></script>
   <script src="src/stroll.js"></script>
   <script src="src/voice.js"></script>
+  <script src="src/photo-meal.js"></script>
+  <script src="src/import.js"></script>
   <script src="dev/voice-stub.js"></script>
+  <script src="src/guides.js"></script>
+  <script src="src/progress-photos.js"></script>
   <script src="src/phase5-ui.js"></script>
+  <script src="src/league-social.js"></script>
   <script src="src/phase6-ui.js"></script>
   <script src="src/share-card.js"></script>
+  <script src="src/plan-share.js"></script>
+  <script src="src/league-challenges.js"></script>
   <script src="src/app.js"></script>
   <script>
     // Runs right after app.js: if it never started (a WebView too old for it), say so plainly.

@@ -5,10 +5,12 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE, C } = require('./app_harness');
+const { boot, storageWith, SAMPLE, C, slide } = require('./app_harness');
 
 const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const PHASE5 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase5-ui.js'), 'utf8');
+const SLIDE = fs.readFileSync(path.join(__dirname, '..', 'src', 'slide-confirm.js'), 'utf8');
+const SEGPILL = fs.readFileSync(path.join(__dirname, '..', 'src', 'seg-pill.js'), 'utf8');
 const PHASE6 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase6-ui.js'), 'utf8');
 
 const SQLITE_CAPS = {
@@ -306,6 +308,7 @@ async function bootPhase6(opts = {}) {
   };
 
   let confirmCalled = false;
+  const windowListeners = {};
   const navigatorObj = { onLine: opts.online !== false };
   if (opts.clipboard !== false) {
     navigatorObj.clipboard = {
@@ -338,11 +341,13 @@ async function bootPhase6(opts = {}) {
     console,
     ShapeCore: C,
     __shapeNow: () => now,
-    addEventListener() {},
+    addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
   };
   doc.defaultView = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
+  vm.runInContext(SLIDE, ctx, { filename: 'slide-confirm.js' });
+  vm.runInContext(SEGPILL, ctx, { filename: 'seg-pill.js' });
   vm.runInContext(PHASE5, ctx, { filename: 'phase5-ui.js' });
   vm.runInContext(PHASE6, ctx, { filename: 'phase6-ui.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
@@ -356,6 +361,18 @@ async function bootPhase6(opts = {}) {
     view: doc.getElementById('view'),
     say: () => doc.getElementById('say').textContent,
     confirmCalled: () => confirmCalled,
+    announcer: () => doc.getElementById('sr-announcer'),
+    runTimers: (ms) => {
+      now += ms;
+      for (const [id, t] of [...timers.entries()].sort((a, b) => a[1].at - b[1].at)) {
+        if (t.at <= now) { timers.delete(id); t.fn(); }
+      }
+    },
+    setOnline: async (value) => {
+      navigatorObj.onLine = value;
+      (windowListeners[value ? 'online' : 'offline'] || []).forEach((fn) => fn({}));
+      await flush();
+    },
   };
 }
 
@@ -448,6 +465,9 @@ test('2. 1-Tap Plan Templates: empty-state direct apply, non-empty 2-step confir
   toggles2[1].click();
   findBtn(p.view, 'Usar esta ficha').click();
   assert.match(p.view.textContent, /Substituir ficha em edição\?/);
+  const replaceBox = p.view.querySelector('.p6-inline-confirm');
+  assert.equal(replaceBox.getAttribute('role'), 'group', 'a prompt is a group, not an alert re-announced on redraw');
+  assert.equal(replaceBox.getAttribute('aria-label'), 'Substituir ficha em edição?');
   assert.equal(p.confirmCalled(), false, 'inline confirm instead of window.confirm');
   findBtn(p.view, 'Confirmar').click();
 
@@ -603,7 +623,7 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   assert.equal(p.doc.getElementById('p6-league-options').getAttribute('aria-expanded'), 'true');
   p.doc.getElementById('p6-rotate-code').click();
   assert.equal(p.confirmCalled(), false);
-  p.doc.getElementById('p6-confirm-rotate').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
   assert.match(p.doc.getElementById('p6-copy-code').textContent, /WXYZ9876/);
 
@@ -611,7 +631,7 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-leave-league').click();
   assert.equal(p.confirmCalled(), false);
-  p.doc.getElementById('p6-confirm-leave').click();
+  slide(p.doc.getElementById('p6-confirm-leave'));
   await flush();
   assert.match(p.view.textContent, /Você saiu da liga\./);
 
@@ -629,7 +649,7 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
   assert.equal(p.confirmCalled(), false);
-  p.doc.getElementById('p6-confirm-delete').click();
+  slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.match(p.view.textContent, /Liga excluída\./);
   assert.equal(joinAttempt, 4);
@@ -744,7 +764,7 @@ test('5. 403 forbidden on rotate-code and DELETE shows permission error without 
   // 403 forbidden on rotate-code -> shows error in league detail, keeps session active
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-rotate-code').click();
-  p.doc.getElementById('p6-confirm-rotate').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
   assert.equal(p.view.querySelector('.standalone-login'), null, '403 forbidden on rotate-code must not lock session');
   assert.match(p.view.textContent, /Apenas o criador da liga pode fazer esta ação\./);
@@ -752,7 +772,7 @@ test('5. 403 forbidden on rotate-code and DELETE shows permission error without 
 
   // 403 forbidden on DELETE -> shows error in league detail, keeps session active
   p.doc.getElementById('p6-delete-league').click();
-  p.doc.getElementById('p6-confirm-delete').click();
+  slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.equal(p.view.querySelector('.standalone-login'), null, '403 forbidden on DELETE must not lock session');
   assert.match(p.view.textContent, /Apenas o criador da liga pode fazer esta ação\./);
@@ -812,7 +832,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-rotate-code').click();
-  p.doc.getElementById('p6-confirm-rotate').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
   await flush();
   assert.ok(resolveRotateA, 'rotate-code on Liga A in flight');
 
@@ -838,7 +858,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-leave-league').click();
-  p.doc.getElementById('p6-confirm-leave').click();
+  slide(p.doc.getElementById('p6-confirm-leave'));
   await flush();
   assert.ok(resolveLeaveA, 'leave on Liga A in flight');
 
@@ -861,7 +881,7 @@ test('6. Race between mutation on league A and navigation to league B does not c
   await flush();
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
-  p.doc.getElementById('p6-confirm-delete').click();
+  slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.ok(resolveDeleteA, 'DELETE on Liga A in flight');
 
@@ -1035,7 +1055,7 @@ test('9. 404 on leave, rotate-code, and DELETE clears stale detail, reloads list
 
     p.doc.getElementById('p6-league-options').click();
     p.doc.getElementById(scenario.triggerId).click();
-    p.doc.getElementById(scenario.confirmId).click();
+    slide(p.doc.getElementById(scenario.confirmId));
     await flush();
 
     assert.equal(listLoads, 2, `${scenario.name}: reloads GET /api/leagues after 404`);
@@ -1087,7 +1107,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   pRot.doc.getElementById('p6-league-options').click();
   pRot.doc.getElementById('p6-rotate-code').click();
-  pRot.doc.getElementById('p6-confirm-rotate').click();
+  slide(pRot.doc.getElementById('p6-confirm-rotate'));
   await flush();
   // Navigate back to list and reopen league A before rotate-code resolves
   findBtn(pRot.view, 'Voltar').click();
@@ -1141,7 +1161,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   await flush();
   pGone.doc.getElementById('p6-league-options').click();
   pGone.doc.getElementById('p6-rotate-code').click();
-  pGone.doc.getElementById('p6-confirm-rotate').click();
+  slide(pGone.doc.getElementById('p6-confirm-rotate'));
   await flush();
   findBtn(pGone.view, 'Voltar').click();
   await flush();
@@ -1461,7 +1481,7 @@ test('9. AI Connect (MCP): create, one-time secret, copy, dismiss, 2-step revoke
   assert.equal(p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1'), null);
 
   p.doc.getElementById('p6-ai-revoke-btn-tok-existing-1').click();
-  p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1').click();
+  slide(p.doc.getElementById('p6-ai-revoke-confirm-tok-existing-1'));
   await flush();
   assert.equal(p.view.textContent.includes('ChatGPT Desktop'), false);
   assert.equal(p.say(), 'Chave revogada. O acesso dessa IA foi encerrado.');
@@ -1731,4 +1751,164 @@ test('13. AI Connect (MCP): late failed POST after leaving and returning to Prof
   assert.equal(p.doc.getElementById('p6-ai-name').disabled, false, 'input re-enabled after late failed POST');
   assert.equal(p.doc.getElementById('p6-ai-submit-btn').disabled, false, 'submit re-enabled after late failed POST');
   assert.equal(p.view.textContent.includes('Não foi possível gerar a chave agora'), false, 'stale visit error stays hidden');
+});
+
+test('league creation reads limit_reached / rate_limited; a new invite code has its own texts; errors are announced once', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+  let reply = { status: 409, code: 'limit_reached' };
+  let leagues = [];
+  const bootIt = () => bootPhase6({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && method === 'GET') return jsonRes(200, { leagues });
+      if (url === '/api/leagues' && method === 'POST') return jsonRes(reply.status, { code: reply.code });
+      if (url === '/api/leagues/lg-1' && method === 'GET') return jsonRes(200, detail);
+      if (url === '/api/leagues/lg-1/rotate-code' && method === 'POST') return jsonRes(reply.status, { code: reply.code });
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  let p = await bootIt();
+  const LIMIT = /Você chegou ao limite de itens\. Apague alguns antes de criar novos\./;
+  const RATE = /Muitas tentativas seguidas\. Aguarde um pouco e tente de novo\./;
+
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.doc.getElementById('p6-open-create').click();
+  p.doc.getElementById('p6-create-name').input('Turma Shape');
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  assert.match(p.view.textContent, LIMIT);
+  assert.equal(p.view.querySelector('.p6-error').getAttribute('role'), null);
+  assert.match(p.announcer().textContent, LIMIT);
+  reply = { status: 429, code: 'rate_limited' };
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  assert.match(p.view.textContent, RATE);
+  assert.match(p.announcer().textContent, RATE);
+
+  leagues = [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }];
+  reply = { status: 409, code: 'limit_reached' };
+  p = await bootIt();
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  p.doc.getElementById('p6-league-options').click();
+  p.doc.getElementById('p6-rotate-code').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
+  await flush();
+  assert.match(p.view.textContent, /Você já trocou o código muitas vezes/);
+  assert.doesNotMatch(p.view.textContent, /Apague alguns/, 'no "delete items" advice for an invite code');
+  assert.equal(p.view.querySelector('.p6-error').getAttribute('role'), null);
+  p.announcer().textContent = '';
+  p.doc.getElementById('p6-copy-code').click(); // a redraw that leaves the message as it is
+  await flush();
+  assert.match(p.view.textContent, /Código copiado/);
+  assert.match(p.view.textContent, /Você já trocou o código muitas vezes/);
+  assert.doesNotMatch(p.announcer().textContent, /trocou o código/, 'the error is not spoken again');
+
+  reply = { status: 429, code: 'rate_limited' };
+  p.doc.getElementById('p6-rotate-code').click();
+  slide(p.doc.getElementById('p6-confirm-rotate'));
+  await flush();
+  assert.match(p.view.textContent, /Muitas trocas de código seguidas/);
+});
+
+test('online/offline leave the league list (and its create form) alone; the detail follows the connection', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && method === 'GET') {
+        return jsonRes(200, { leagues: [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }] });
+      }
+      if (url === '/api/leagues/lg-1' && method === 'GET') return jsonRes(200, detail);
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.doc.getElementById('p6-open-create').click();
+  const input = p.doc.getElementById('p6-create-name');
+  assert.ok(input);
+  input.input('Turma');
+  input.focus();
+  await p.setOnline(false);
+  assert.equal(p.doc.getElementById('p6-create-name'), input, 'the form was not recreated');
+  assert.equal(p.doc.activeElement, input, 'focus (and the phone keyboard) stays');
+  await p.setOnline(true);
+  assert.equal(p.doc.getElementById('p6-create-name'), input);
+
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  const before = p.doc.getElementById('p6-copy-code');
+  assert.ok(before);
+  await p.setOnline(false);
+  assert.notEqual(p.doc.getElementById('p6-copy-code'), before, 'the detail is redrawn for the connection');
+});
+
+test('R2 M1/B1: a second identical invalid name and a second "Código copiado" are announced again', async () => {
+  const detail = {
+    league: { id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, createdAt: 1700000000 },
+    season: { month: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', rules: {} },
+    leaderboard: [
+      { rank: 1, displayName: 'Luan', slug: 'luan', isMe: true, role: 'owner', totalPoints: 200, breakdown: { workouts: 200, nutrition: 0, water: 0, streaks: 0, prs: 0 }, workoutsCount: 4, activeDays: 4, prCount: 0 },
+    ],
+  };
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url === '/api/leagues' && method === 'GET') {
+        return jsonRes(200, { leagues: [{ id: 'lg-1', name: 'Liga Alpha', inviteCode: 'ALPH1234', role: 'owner', memberCount: 2, month: '2026-04', myRank: 1, myPoints: 200, leaderPoints: 200 }] });
+      }
+      if (url === '/api/leagues/lg-1' && method === 'GET') return jsonRes(200, detail);
+      throw new Error('unexpected ' + method + ' ' + url);
+    },
+  });
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  p.doc.getElementById('p6-open-create').click();
+  p.doc.getElementById('p6-create-name').input('x'); // too short: refused before any request
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  const NAME = /Informe um nome entre 2 e 50 caracteres/;
+  assert.match(p.announcer().textContent, NAME);
+  p.view.querySelector('.p6-inline-form').submit();
+  await flush();
+  assert.equal(p.announcer().textContent, '', 'cleared first');
+  p.runTimers(100);
+  assert.match(p.announcer().textContent, NAME, 'written again');
+
+  p.doc.getElementById('p6-create-name').input('');
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  p.doc.getElementById('p6-copy-code').click();
+  await flush();
+  assert.match(p.announcer().textContent, /Código copiado/);
+  p.doc.getElementById('p6-copy-code').click();
+  await flush();
+  assert.equal(p.announcer().textContent, '', 'cleared first');
+  p.runTimers(100);
+  assert.match(p.announcer().textContent, /Código copiado/);
 });

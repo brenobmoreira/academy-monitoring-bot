@@ -13,17 +13,25 @@ import sqlite3
 import time
 import unicodedata
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from agent.league_feed import EVENT_KEY_RE, member_events, sort_events
 from agent.miniapp import catalog_v1
+from agent.plan_share import (
+    NO_RANGE_PRESCRIPTION,
+    build_snapshot,
+    has_full_range,
+    normalize_code,
+    privacy_warnings,
+)
 from agent.storage.auth import (
     hash_ip,
     hash_secret,
@@ -32,14 +40,25 @@ from agent.storage.auth import (
     validate_slug,
     verify_secret,
 )
+from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
+from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 12
+PLAN_SHARE_CODE_LEN = 12
+PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
+PLAN_SHARE_MAX_ACTIVE = 5
+PLAN_SHARE_LIST_LIMIT = 20
+IMPORT_JOB_SECONDS = 24 * 60 * 60  # how long a preview waits for its commit
+IMPORT_BATCH_WORKOUTS = 200  # workouts per write transaction
+IMPORT_LIST_LIMIT = 20
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
 LOGIN_IP_LIMIT = 40
 RECENT_GROUP_DAYS = 7
+SECONDARY_SET_WEIGHT = 0.5  # a secondary muscle counts half a set on the weekly map
+CATALOG_EXERCISES_MAX = 80  # `ex` of the page's catalog travels inside the Telegram URL
 
 BETA_INVITE_PREFIX = "SHAPE-"
 BETA_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -77,6 +96,11 @@ LEAGUE_MAX_PER_USER = 10
 LEAGUE_MAX_MEMBERS = 30
 LEAGUE_JOIN_WINDOW = 60
 LEAGUE_JOIN_LIMIT = 10
+LEAGUE_CHALLENGE_KINDS = ("workout_days", "water_days")
+LEAGUE_CHALLENGE_DURATIONS = (7, 14, 30)
+LEAGUE_CHALLENGE_MAX_ACTIVE = 3
+LEAGUE_CHALLENGE_GRACE_SECONDS = 48 * 3600  # a record only counts if made within 48 h of its day
+LEAGUE_CHALLENGE_ENDED_VISIBLE_DAYS = 30
 LEAGUE_SEASON_RULES: dict[str, int] = {
     "workoutDay": 30,
     "nutritionDay": 15,
@@ -871,6 +895,230 @@ def _seed_shape_br(db: sqlite3.Connection) -> None:
     )
 
 
+@cache
+def _load_exercise_catalog() -> tuple[dict[str, Any], ...]:
+    raw = json.loads(files("agent").joinpath("data/exercises.shape-br.json").read_text("utf-8"))
+    return tuple(raw["exercises"])
+
+
+def _split_list(value: str | None) -> list[str]:
+    return [item for item in (value or "").split("|") if item]
+
+
+def _seed_exercise_catalog(db: sqlite3.Connection) -> None:
+    """Idempotent upsert of the Shape BR exercises, by slug.
+
+    A global row that already has the same name (sheet import) is only completed: it keeps its id,
+    name and muscle group, because history and PRs are grouped by the name."""
+    rows = db.execute(
+        "SELECT id, slug, name_norm, muscle_group, aliases, muscle_secondary, equipment "
+        "FROM exercises_catalog WHERE user_id IS NULL"
+    ).fetchall()
+    by_slug = {r["slug"]: r for r in rows if r["slug"]}
+    by_norm = {r["name_norm"]: r for r in rows}
+    for item in _load_exercise_catalog():
+        norm = exercise_norm(item["name"])
+        aliases = "|".join(dict.fromkeys(exercise_norm(a) for a in item["aliasesPt"] + item["aliasesEn"]))
+        row = by_slug.get(item["slug"]) or by_norm.get(norm)
+        if row is None:
+            db.execute(
+                """
+                INSERT INTO exercises_catalog
+                    (user_id, name, name_norm, muscle_group, slug, aliases, muscle_secondary,
+                     equipment, source)
+                VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, 'shape')
+                """,
+                (
+                    item["name"],
+                    norm,
+                    item["group"],
+                    item["slug"],
+                    aliases,
+                    "|".join(item["secondary"]),
+                    item["equipment"],
+                ),
+            )
+            continue
+        group = row["muscle_group"] or item["group"]
+        primary = normalize_muscle_group(group) or group
+        secondary = "|".join(m for m in item["secondary"] if m != primary)
+        values = (item["slug"], group, aliases, secondary, item["equipment"])
+        current = tuple(
+            row[col] for col in ("slug", "muscle_group", "aliases", "muscle_secondary", "equipment")
+        )
+        if values != current:
+            db.execute(
+                "UPDATE exercises_catalog SET slug = ?, muscle_group = ?, aliases = ?, "
+                "muscle_secondary = ?, equipment = ? WHERE id = ?",
+                (*values, row["id"]),
+            )
+
+
+def _exercise_library(db: sqlite3.Connection, user_id: str) -> dict[str, dict[str, Any]]:
+    """Globals plus the user's own exercises by name_norm. A custom row wins over the global one of
+    the same name and inherits what it leaves empty (slug, secondary muscles, equipment, aliases)."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in db.execute(
+        """
+        SELECT id, user_id, slug, name, name_norm, muscle_group, aliases, muscle_secondary, equipment
+        FROM exercises_catalog
+        WHERE user_id IS NULL OR user_id = ?
+        ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
+        """,
+        (user_id,),
+    ).fetchall():
+        base = out.get(r["name_norm"])
+        group = r["muscle_group"] or (base["group"] if base else "")
+        secondary = _split_list(r["muscle_secondary"]) or (base["secondary"] if base else [])
+        primary = normalize_muscle_group(group) or group
+        out[r["name_norm"]] = {
+            "id": int(r["id"]),
+            "ids": (int(r["id"]), *(base["ids"] if base else ())),
+            "slug": r["slug"] or (base["slug"] if base else None),
+            "name": r["name"],
+            "group": group,
+            "secondary": [m for m in secondary if m != primary],
+            "equipment": r["equipment"] or (base["equipment"] if base else ""),
+            "aliases": _split_list(r["aliases"]) or (base["aliases"] if base else []),
+        }
+    return out
+
+
+def _build_exercise_matcher(db: sqlite3.Connection, user_id: str) -> Callable[[str], ExerciseMatch]:
+    """Load the user's names once and return a matcher for them (section 2.4 of the spec)."""
+    library = _exercise_library(db, user_id)
+    entries = [
+        ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
+        for norm, item in library.items()
+    ]
+    # Names the user already trains with count as canonical, so history is never split.
+    known = set(library)
+    for r in db.execute(
+        """
+        SELECT pe.exercise_name AS name
+        FROM plan_exercises pe
+        JOIN training_plans tp ON tp.id = pe.plan_id
+        WHERE tp.user_id = ? AND tp.is_active = 1
+        UNION ALL
+        SELECT we.exercise_name AS name
+        FROM workout_exercises we
+        JOIN workout_logs wl ON wl.id = we.workout_log_id
+        WHERE wl.user_id = ? AND wl.undone_at IS NULL
+        """,
+        (user_id, user_id),
+    ).fetchall():
+        norm = exercise_norm(r["name"])
+        if norm not in known:
+            known.add(norm)
+            entries.append(ExerciseEntry(r["name"], norm))
+    user_aliases = {
+        r["alias_norm"]: int(r["exercise_id"])
+        for r in db.execute(
+            "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+    }
+    return lambda raw: match_name(exercise_norm(raw), entries, user_aliases)
+
+
+def _muscle_group_by_norm(db: sqlite3.Connection, user_id: str) -> dict[str, str]:
+    """Muscle group of each known name: the catalog (own rows win), then the active plan."""
+    out: dict[str, str] = {}
+    for r in db.execute(
+        """
+        SELECT name_norm, muscle_group FROM exercises_catalog
+        WHERE user_id IS NULL OR user_id = ?
+        ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC
+        """,
+        (user_id,),
+    ).fetchall():
+        if r["muscle_group"]:
+            out[r["name_norm"]] = r["muscle_group"]
+    for r in db.execute(
+        """
+        SELECT pe.exercise_name, pe.muscle_group
+        FROM plan_exercises pe
+        JOIN training_plans tp ON tp.id = pe.plan_id
+        WHERE tp.user_id = ? AND tp.is_active = 1
+        """,
+        (user_id,),
+    ).fetchall():
+        if r["muscle_group"]:
+            out.setdefault(exercise_norm(r["exercise_name"]), r["muscle_group"])
+    return out
+
+
+def _app_exercises_by_date(
+    db: sqlite3.Connection, user_id: str, canonical: Callable[[str], str]
+) -> dict[str, set[str]]:
+    """Exercises logged in the app (never imported ones) per date, to spot repeated workouts."""
+    out: dict[str, set[str]] = {}
+    for r in db.execute(
+        """
+        SELECT wl.workout_date, we.exercise_norm
+        FROM workout_exercises we
+        JOIN workout_logs wl ON wl.id = we.workout_log_id
+        WHERE wl.user_id = ? AND wl.undone_at IS NULL AND wl.source NOT LIKE 'import%'
+        """,
+        (user_id,),
+    ).fetchall():
+        out.setdefault(r["workout_date"], set()).add(canonical(r["exercise_norm"]))
+    return out
+
+
+def _looks_repeated(imported: set[str], app: set[str] | None) -> bool:
+    """At least half of the imported workout's exercises were already logged in the app that day."""
+    return bool(imported and app) and len(imported & (app or set())) * 2 >= len(imported)
+
+
+def _prune_import_jobs(db: sqlite3.Connection, ts: int) -> None:
+    """Drop expired previews. One that was committed only in part is closed instead, so what it
+    did write can still be undone."""
+    db.execute(
+        """
+        UPDATE import_jobs SET status = 'committed', payload_json = NULL
+        WHERE status = 'preview' AND expires_at <= ? AND EXISTS (
+            SELECT 1 FROM workout_logs wl
+            WHERE wl.user_id = import_jobs.user_id AND wl.import_id = import_jobs.id
+        )
+        """,
+        (ts,),
+    )
+    db.execute(
+        """
+        DELETE FROM user_exercise_aliases WHERE import_id IN (
+            SELECT id FROM import_jobs WHERE status = 'preview' AND expires_at <= ?
+        )
+        """,
+        (ts,),
+    )
+    db.execute("DELETE FROM import_jobs WHERE status = 'preview' AND expires_at <= ?", (ts,))
+
+
+def _committed_import(db: sqlite3.Connection, user_id: str, import_id: str) -> dict[str, Any] | None:
+    """The result of this user's finished commit, or None (not theirs, undone, never finished)."""
+    row = db.execute(
+        "SELECT summary_json FROM import_jobs WHERE id = ? AND user_id = ? AND status = 'committed'",
+        (import_id, user_id),
+    ).fetchone()
+    summary = json.loads(row["summary_json"]) if row is not None else {}
+    if "imported" not in summary:  # closed by expiry after a partial write
+        return None
+    return {
+        "importId": import_id,
+        **{key: summary[key] for key in ("imported", "skippedDuplicates", "createdExercises")},
+    }
+
+
+class ImportMappingError(ValueError):
+    """A commit whose mapping cannot be applied. `names` are exported exercise names."""
+
+    def __init__(self, code: str, names: list[str]) -> None:
+        super().__init__(code)
+        self.code = code
+        self.names = names
+
+
 def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     if override is not None:
         return override
@@ -879,6 +1127,20 @@ def _today_for_tz(tz_name: str, override: date | None = None) -> date:
     except ZoneInfoNotFoundError:
         tz = ZoneInfo("America/Sao_Paulo")
     return datetime.now(tz).date()
+
+
+def _zone_or_default(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("America/Sao_Paulo")
+
+
+def _challenge_cutoff_ts(day_str: str, tz: ZoneInfo) -> int:
+    """Last instant a record for *day_str* may be created and still count (end of the day + 48 h)."""
+    nxt = date.fromisoformat(day_str) + timedelta(days=1)
+    midnight = datetime(nxt.year, nxt.month, nxt.day, tzinfo=tz)
+    return int(midnight.timestamp()) + LEAGUE_CHALLENGE_GRACE_SECONDS
 
 
 def _missing_onboarding_fields(profile_data: dict[str, Any]) -> list[str]:
@@ -907,6 +1169,31 @@ def _onboarding_summary(
         "dismissedAt": dismissed_at,
         "missingFields": missing_fields,
     }
+
+
+def _migrate_league_feed(db: sqlite3.Connection) -> None:
+    """Schema v11 (PR 3C-2). Idempotent: v12 runs it again for a dev database that reached
+    user_version 11 through the pre-rebase 3C-3 branch, which numbered its challenges v11."""
+    # League feed: opt-in per league (NULL = not sharing) and one fire per person per event.
+    lm_cols = {row["name"] for row in db.execute("PRAGMA table_info(league_members)").fetchall()}
+    if "feed_since" not in lm_cols:
+        db.execute("ALTER TABLE league_members ADD COLUMN feed_since TEXT")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS league_reactions (
+            league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+            subject_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            event_key TEXT NOT NULL,
+            reactor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (league_id, subject_user_id, event_key, reactor_user_id)
+        )
+        """
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_league_reactions_reactor "
+        "ON league_reactions(reactor_user_id, league_id)"
+    )
 
 
 class SqliteShapeStore:
@@ -1078,8 +1365,176 @@ class SqliteShapeStore:
                 ):
                     if col not in ml_cols:
                         db.execute(f"ALTER TABLE meal_logs ADD COLUMN {ddl}")
+            if version < 7:
+                # Exercise catalog extras and the user's own name mappings.
+                ex_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(exercises_catalog)").fetchall()
+                }
+                for col, ddl in (
+                    ("slug", "slug TEXT"),
+                    ("aliases", "aliases TEXT NOT NULL DEFAULT ''"),
+                    ("muscle_secondary", "muscle_secondary TEXT NOT NULL DEFAULT ''"),
+                    ("equipment", "equipment TEXT NOT NULL DEFAULT ''"),
+                    ("source", "source TEXT NOT NULL DEFAULT 'legacy'"),
+                ):
+                    if col not in ex_cols:
+                        db.execute(f"ALTER TABLE exercises_catalog ADD COLUMN {ddl}")
+                db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_exercises_global_slug "
+                    "ON exercises_catalog(slug) WHERE user_id IS NULL AND slug IS NOT NULL"
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_exercise_aliases (
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        alias_norm TEXT NOT NULL,
+                        exercise_id INTEGER NOT NULL
+                            REFERENCES exercises_catalog(id) ON DELETE CASCADE,
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (user_id, alias_norm)
+                    )
+                    """
+                )
+            if version < 8:
+                # Hevy/Strong import: every imported set, where a workout came from, and the jobs.
+                we_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(workout_exercises)").fetchall()
+                }
+                if "sets_json" not in we_cols:
+                    db.execute(
+                        "ALTER TABLE workout_exercises ADD COLUMN sets_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                wl_cols = {row["name"] for row in db.execute("PRAGMA table_info(workout_logs)").fetchall()}
+                for col, ddl in (
+                    ("source", "source TEXT NOT NULL DEFAULT 'app'"),
+                    ("import_id", "import_id TEXT"),
+                ):
+                    if col not in wl_cols:
+                        db.execute(f"ALTER TABLE workout_logs ADD COLUMN {ddl}")
+                alias_cols = {
+                    row["name"] for row in db.execute("PRAGMA table_info(user_exercise_aliases)").fetchall()
+                }
+                if "import_id" not in alias_cols:  # set when an import's mapping taught the alias
+                    db.execute("ALTER TABLE user_exercise_aliases ADD COLUMN import_id TEXT")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_workout_logs_import "
+                    "ON workout_logs(user_id, import_id) WHERE import_id IS NOT NULL"
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS import_jobs (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        format TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload_json TEXT,
+                        summary_json TEXT NOT NULL DEFAULT '{}',
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_import_jobs_user ON import_jobs(user_id, created_at DESC)"
+                )
+            if version < 9:
+                # Progress photos: metadata only, the files live in SHAPE_PHOTOS_DIR. `bytes` and
+                # `sha256` describe the stored (sanitized) file.
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS progress_photos (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        angle TEXT NOT NULL CHECK (angle IN ('frente','lado','costas')),
+                        taken_date TEXT NOT NULL,
+                        mime TEXT NOT NULL CHECK (mime IN ('image/jpeg','image/webp')),
+                        bytes INTEGER NOT NULL,
+                        width INTEGER NOT NULL,
+                        height INTEGER NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_progress_photos_user_date "
+                    "ON progress_photos(user_id, taken_date DESC, created_at DESC)"
+                )
+            if version < 10:
+                # Plan links: an immutable snapshot, found by the HMAC of a 12-character code.
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS plan_shares (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        code_hash TEXT NOT NULL UNIQUE,
+                        snapshot_json TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        revoked_at INTEGER,
+                        import_count INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_plan_shares_user ON plan_shares(user_id, created_at DESC)"
+                )
+            if version < 11:
+                _migrate_league_feed(db)
+            if version < 12:
+                # Short league challenges (spec bloco 3, section 7). Progress is computed on read;
+                # nothing here ever feeds the season score (D10).
+                _migrate_league_feed(db)
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS league_challenges (
+                        id TEXT PRIMARY KEY,
+                        league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+                        created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        kind TEXT NOT NULL CHECK (kind IN ('workout_days', 'water_days')),
+                        target INTEGER NOT NULL,
+                        duration_days INTEGER NOT NULL CHECK (duration_days IN (7, 14, 30)),
+                        start_date TEXT NOT NULL,
+                        end_date TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        cancelled_at INTEGER
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_league_challenges_league "
+                    "ON league_challenges(league_id, end_date DESC)"
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS league_challenge_participants (
+                        challenge_id TEXT NOT NULL REFERENCES league_challenges(id) ON DELETE CASCADE,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        joined_at INTEGER NOT NULL,
+                        -- Private: the water goal frozen at entry. Never sent in any response.
+                        water_goal_l REAL,
+                        -- Soft leave, so that leaving and rejoining cannot lower the frozen goal.
+                        left_at INTEGER,
+                        PRIMARY KEY (challenge_id, user_id)
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_league_challenge_participants_user "
+                    "ON league_challenge_participants(user_id)"
+                )
+                # The same dev database may hold the participants table without the R1 columns.
+                lcp_cols = {
+                    row["name"]
+                    for row in db.execute("PRAGMA table_info(league_challenge_participants)").fetchall()
+                }
+                if "water_goal_l" not in lcp_cols:
+                    db.execute("ALTER TABLE league_challenge_participants ADD COLUMN water_goal_l REAL")
+                if "left_at" not in lcp_cols:
+                    db.execute("ALTER TABLE league_challenge_participants ADD COLUMN left_at INTEGER")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
             if taco_count == 0:
                 taco_rows = _load_taco_rows()
@@ -1092,6 +1547,7 @@ class SqliteShapeStore:
                     taco_rows,
                 )
             _seed_shape_br(db)
+            _seed_exercise_catalog(db)
         with suppress(OSError):
             os.chmod(self.path, 0o600)
 
@@ -1810,7 +2266,8 @@ class SqliteShapeStore:
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND wl.workout_date <= ?
-                ORDER BY wl.workout_date DESC, wl.id DESC, we.id DESC
+                  AND we.work_json != '[]'
+                ORDER BY wl.workout_date DESC, wl.source LIKE 'import%' ASC, wl.id DESC, we.id DESC
                 """,
                 (user_id, today_str),
             ).fetchall()
@@ -1857,7 +2314,7 @@ class SqliteShapeStore:
             ex_map: dict[str, tuple[str, str]] = {}
             cat_ex_rows = db.execute(
                 """
-                SELECT name, name_norm, muscle_group, user_id
+                SELECT name, name_norm, muscle_group, user_id, source
                 FROM exercises_catalog
                 WHERE user_id IS NULL OR user_id = ?
                 ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
@@ -1872,7 +2329,34 @@ class SqliteShapeStore:
                     ex_map[norm] = (r["exercise_name"], r["muscle_group"] or "")
                 elif not ex_map[norm][1] and r["muscle_group"]:
                     ex_map[norm] = (ex_map[norm][0], r["muscle_group"])
-            exercises_list = [{"name": name, "group": grp} for name, grp in ex_map.values()]
+            # The page's list travels inside a Telegram URL: the packaged catalog only enters it
+            # through the plan or the history (the full list has its own endpoint).
+            history_norms = [
+                r["exercise_norm"]
+                for r in db.execute(
+                    """
+                    SELECT we.exercise_norm
+                    FROM workout_exercises we
+                    JOIN workout_logs wl ON wl.id = we.workout_log_id
+                    WHERE wl.user_id = ? AND wl.undone_at IS NULL
+                    GROUP BY we.exercise_norm
+                    ORDER BY MAX(wl.workout_date) DESC, MAX(wl.id) DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+            wanted = dict.fromkeys(
+                [
+                    *(exercise_norm(r["exercise_name"]) for r in plan_rows_raw),
+                    *(r["name_norm"] for r in cat_ex_rows if r["user_id"] is not None),
+                    *history_norms,
+                    *(r["name_norm"] for r in cat_ex_rows if r["source"] != "shape"),
+                ]
+            )
+            listed = set([n for n in wanted if n in ex_map][:CATALOG_EXERCISES_MAX])
+            exercises_list = [
+                {"name": name, "group": grp} for key, (name, grp) in ex_map.items() if key in listed
+            ]
 
             # nextSession from latest concluded workout
             next_session: str | None = None
@@ -1882,6 +2366,7 @@ class SqliteShapeStore:
                     SELECT session_name
                     FROM workout_logs
                     WHERE user_id = ? AND complete = 1 AND undone_at IS NULL
+                      AND source NOT LIKE 'import%'
                     ORDER BY workout_date DESC, id DESC
                     LIMIT 1
                     """,
@@ -1929,7 +2414,8 @@ class SqliteShapeStore:
                 """,
                 (user_id, recent_start, today_str),
             ).fetchall()
-            group_sets: dict[str, int] = {}
+            library = _exercise_library(db, user_id)
+            group_sets: dict[str, float] = {}
             for r in recent_rows:
                 sets = int(r["work_sets_count"] or 0)
                 if sets <= 0:
@@ -1941,8 +2427,12 @@ class SqliteShapeStore:
                 )
                 if grp:
                     group_sets[grp] = group_sets.get(grp, 0) + sets
+                known = library.get(r["exercise_norm"])
+                for other in known["secondary"] if known else ():
+                    if other != (normalize_muscle_group(grp) or grp):
+                        group_sets[other] = group_sets.get(other, 0) + sets * SECONDARY_SET_WEIGHT
             recent_groups = [
-                {"group": grp, "sets": sets}
+                {"group": grp, "sets": int(sets) if sets == int(sets) else sets}
                 for grp, sets in sorted(group_sets.items(), key=lambda kv: (-kv[1], kv[0]))
             ]
 
@@ -2151,11 +2641,12 @@ class SqliteShapeStore:
 
             hist_rows = db.execute(
                 """
-                SELECT wl.workout_date, we.exercise_name, we.work_json
+                SELECT wl.workout_date, wl.source, we.exercise_name, we.work_json
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.exercise_norm = ?
-                ORDER BY wl.workout_date DESC, wl.id DESC
+                  AND we.work_json != '[]'
+                ORDER BY wl.workout_date DESC, wl.source LIKE 'import%' ASC, wl.id DESC
                 LIMIT ?
                 """,
                 (user_id, norm, limit),
@@ -2170,8 +2661,97 @@ class SqliteShapeStore:
             for r in hist_rows:
                 raw_work = json.loads(r["work_json"])
                 work = [{"kg": w.get("kg"), "reps": w.get("reps"), "rir": w.get("rir")} for w in raw_work]
-                sessions.append({"date": r["workout_date"], "work": work})
+                session: dict[str, Any] = {"date": r["workout_date"], "work": work}
+                if r["source"].startswith("import"):
+                    session["source"] = r["source"]
+                sessions.append(session)
             return {"name": canonical, "sessions": sessions}
+
+    def progression_inputs(
+        self, user_id: str, *, history_days: int, today: date | None = None
+    ) -> dict[str, Any]:
+        """Read-only inputs of `agent.progression.suggest` for the active plan.
+
+        `history[exercise_norm]` has one entry per date with a workout that was not undone, newest
+        first; two sends on the same date are one session, in the order they were logged.
+        `equipment[exercise_norm]` comes from the catalog, for plan names it recognizes (name or
+        alias); the others are absent.
+        """
+        with self.connect() as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            today_date = _today_for_tz(user["timezone"], today)
+
+            prescriptions: dict[tuple[str, str], dict[str, Any]] = {}
+            for r in db.execute(
+                """
+                SELECT pe.session_name, pe.exercise_name, pe.reps_min, pe.reps_max, pe.rir_max
+                FROM plan_exercises pe
+                WHERE pe.active = 1 AND pe.plan_id = (
+                    SELECT id FROM training_plans WHERE user_id = ? AND is_active = 1
+                    ORDER BY created_at DESC LIMIT 1
+                )
+                ORDER BY pe.position ASC, pe.id ASC
+                """,
+                (user_id,),
+            ):
+                prescriptions.setdefault(
+                    (r["session_name"], exercise_norm(r["exercise_name"])),
+                    {k: r[k] for k in ("reps_min", "reps_max", "rir_max")},
+                )
+
+            library = _exercise_library(db, user_id)
+            entries = [
+                ExerciseEntry(item["name"], norm, item["equipment"], frozenset(item["aliases"]), item["ids"])
+                for norm, item in library.items()
+            ]
+            user_aliases = {
+                r["alias_norm"]: int(r["exercise_id"])
+                for r in db.execute(
+                    "SELECT alias_norm, exercise_id FROM user_exercise_aliases WHERE user_id = ?",
+                    (user_id,),
+                )
+            }
+            equipment: dict[str, str] = {}
+            for _, norm in prescriptions:
+                match = match_name(norm, entries, user_aliases)
+                if match.name and (found := library[exercise_norm(match.name)]["equipment"]):
+                    equipment[norm] = found
+
+            by_date: dict[str, dict[str, dict[str, Any]]] = {}
+            for r in db.execute(
+                """
+                SELECT we.exercise_norm, we.work_json, we.pain, wl.workout_date, wl.source
+                FROM workout_exercises we
+                JOIN workout_logs wl ON wl.id = we.workout_log_id
+                WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.work_json != '[]'
+                  AND wl.workout_date >= ? AND wl.workout_date <= ?
+                ORDER BY wl.workout_date DESC, wl.source LIKE 'import%' ASC, wl.id ASC,
+                         we.position ASC, we.id ASC
+                """,
+                (
+                    user_id,
+                    (today_date - timedelta(days=history_days)).isoformat(),
+                    today_date.isoformat(),
+                ),
+            ):
+                entry = by_date.setdefault(r["exercise_norm"], {}).setdefault(
+                    r["workout_date"],
+                    {"date": r["workout_date"], "work": [], "pain": 0, "source": r["source"]},
+                )
+                # App rows come first: an imported copy of the same day adds nothing.
+                if r["source"].startswith("import") and not entry["source"].startswith("import"):
+                    continue
+                entry["work"].extend(json.loads(r["work_json"]))
+                entry["pain"] = max(entry["pain"], r["pain"] or 0)
+
+        return {
+            "today": today_date,
+            "prescriptions": prescriptions,
+            "equipment": equipment,
+            "history": {norm: list(days.values()) for norm, days in by_date.items()},
+        }
 
     # ---- Workouts ------------------------------------------------------------------------------
 
@@ -2215,29 +2795,7 @@ class SqliteShapeStore:
             )
             log_id = cur.lastrowid
 
-            # Preload exercise -> muscle_group mapping for this user
-            grp_by_norm: dict[str, str] = {}
-            for r in db.execute(
-                """
-                SELECT name_norm, muscle_group FROM exercises_catalog
-                WHERE user_id IS NULL OR user_id = ?
-                ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC
-                """,
-                (user_id,),
-            ).fetchall():
-                if r["muscle_group"]:
-                    grp_by_norm[r["name_norm"]] = r["muscle_group"]
-            for r in db.execute(
-                """
-                SELECT pe.exercise_name, pe.muscle_group
-                FROM plan_exercises pe
-                JOIN training_plans tp ON tp.id = pe.plan_id
-                WHERE tp.user_id = ? AND tp.is_active = 1
-                """,
-                (user_id,),
-            ).fetchall():
-                if r["muscle_group"]:
-                    grp_by_norm.setdefault(exercise_norm(r["exercise_name"]), r["muscle_group"])
+            grp_by_norm = _muscle_group_by_norm(db, user_id)
 
             for pos, ex in enumerate(payload.get("exercises") or []):
                 ex_name = ex["name"]
@@ -2313,7 +2871,7 @@ class SqliteShapeStore:
             latest = db.execute(
                 """
                 SELECT id FROM workout_logs
-                WHERE user_id = ? AND undone_at IS NULL
+                WHERE user_id = ? AND undone_at IS NULL AND source NOT LIKE 'import%'
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -2331,6 +2889,417 @@ class SqliteShapeStore:
                 (user_id, submission_id),
             )
             return "undone"
+
+    # ---- Hevy / Strong import --------------------------------------------------------------------
+
+    def create_import_job(
+        self, user_id: str, parsed: ParsedImport, *, now: int | None = None
+    ) -> dict[str, Any]:
+        """Match the exported names, flag repeated workouts and keep the normalized result for 24 h.
+        Nothing is written to the workout history."""
+        ts = int(time.time()) if now is None else now
+        match = self.exercise_matcher(user_id)
+
+        def canonical(norm: str) -> str:
+            found = match(norm).name
+            return exercise_norm(found) if found else norm
+
+        with self.connect() as db:
+            library = _exercise_library(db, user_id)
+            imported_ids = {
+                r["submission_id"]
+                for r in db.execute(
+                    "SELECT submission_id FROM workout_logs WHERE user_id = ? AND undone_at IS NULL",
+                    (user_id,),
+                )
+            }
+            app_days = _app_exercises_by_date(db, user_id, canonical)
+
+        def public(name: str) -> dict[str, Any]:
+            item: dict[str, Any] | None = library.get(exercise_norm(name))
+            return {"id": item["id"] if item else None, "name": name}
+
+        names: dict[str, dict[str, Any]] = {}  # every exported name, by norm
+        listed: dict[str, dict[str, Any]] = {}  # the ones in workouts that are new
+        stored: list[dict[str, Any]] = []
+        duplicates = already = 0
+        for workout in parsed["workouts"]:
+            is_new = workout["submission_id"] not in imported_ids
+            norms: list[str] = []
+            for exercise in workout["exercises"]:
+                norm = exercise_norm(exercise["name"])
+                norms.append(norm)
+                if norm not in names:
+                    found = match(exercise["name"])
+                    names[norm] = {
+                        "raw": exercise["name"],
+                        "name": found.name,
+                        "via": found.method,
+                        "suggestions": found.suggestions,
+                    }
+                if not is_new:
+                    continue
+                known = names[norm]
+                if norm not in listed:
+                    listed[norm] = {
+                        "raw": known["raw"],
+                        "count": 0,
+                        "match": {**public(known["name"]), "via": known["via"]} if known["name"] else None,
+                        # Only catalog entries can be picked by id.
+                        "suggestions": [s for s in map(public, known["suggestions"]) if s["id"] is not None],
+                    }
+                listed[norm]["count"] += 1
+            resolved = {exercise_norm(names[n]["name"] or n) for n in norms}
+            repeated = is_new and _looks_repeated(resolved, app_days.get(workout["date"]))
+            already += not is_new
+            duplicates += repeated
+            stored.append(
+                {
+                    "id": workout["submission_id"],
+                    "date": workout["date"],
+                    "session": workout["session_name"],
+                    "duplicate": repeated,
+                    "exercises": [
+                        {"norm": norm, "sets": exercise["sets"]}
+                        for norm, exercise in zip(norms, workout["exercises"], strict=True)
+                    ],
+                }
+            )
+
+        dates = [w["date"] for w in stored]
+        date_range = {"from": min(dates), "to": max(dates)} if dates else None
+        import_id = uuid.uuid4().hex
+        payload = {
+            "names": {n: {"raw": v["raw"], "name": v["name"]} for n, v in names.items()},
+            "workouts": stored,
+        }
+        with self.connect(write=True) as db:
+            _prune_import_jobs(db, ts)
+            db.execute(
+                """
+                INSERT INTO import_jobs
+                    (id, user_id, format, status, payload_json, summary_json, created_at, expires_at)
+                VALUES (?, ?, ?, 'preview', ?, ?, ?, ?)
+                """,
+                (
+                    import_id,
+                    user_id,
+                    parsed["format"],
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps({"dateRange": date_range}),
+                    ts,
+                    ts + IMPORT_JOB_SECONDS,
+                ),
+            )
+        return {
+            "importId": import_id,
+            "format": parsed["format"],
+            "workouts": len(stored),
+            "dateRange": date_range,
+            "sets": parsed["sets"],
+            "skipped": dict(parsed["skipped"]),
+            "duplicates": duplicates,
+            "alreadyImported": already,
+            "exercises": list(listed.values()),
+        }
+
+    def commit_import_job(
+        self,
+        user_id: str,
+        import_id: str,
+        mapping: dict[str, dict[str, Any]],
+        *,
+        remember: bool = True,
+        skip_duplicates: bool = True,
+        now: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Write a previewed import. `mapping` values are {"exerciseId"}, {"create": {...}} or
+        {"skip": True}, already shape-checked. None when the job is not this user's, expired or
+        undone. Safe to repeat: a committed job answers with its saved summary (the response may
+        have been lost), and submission ids are deterministic.
+
+        Raises ImportMappingError (nothing written) when a name has no destination.
+        """
+        ts = int(time.time()) if now is None else now
+        match = self.exercise_matcher(user_id)
+
+        def canonical(norm: str) -> str:
+            found = match(norm).name
+            return exercise_norm(found) if found else norm
+
+        job_sql = (
+            "SELECT format, payload_json FROM import_jobs "
+            "WHERE id = ? AND user_id = ? AND status = 'preview' AND expires_at > ?"
+        )
+        with self.connect(write=True) as db:
+            _prune_import_jobs(db, ts)
+            job = db.execute(job_sql, (import_id, user_id, ts)).fetchone()
+            if job is None:
+                return _committed_import(db, user_id, import_id)
+            payload = json.loads(job["payload_json"])
+            imported_ids = {
+                r["submission_id"]
+                for r in db.execute(
+                    "SELECT submission_id FROM workout_logs WHERE user_id = ? AND undone_at IS NULL",
+                    (user_id,),
+                )
+            }
+            resolved, created = self._resolve_import_names(
+                db, user_id, payload, mapping, imported_ids, import_id=import_id, remember=remember, ts=ts
+            )
+
+        source = f"import_{job['format']}"
+        skipped_duplicates = 0
+        workouts = payload["workouts"]
+        for start in range(0, len(workouts), IMPORT_BATCH_WORKOUTS):
+            with self.connect(write=True) as db:
+                # Undone (or finished) meanwhile: write nothing more.
+                if db.execute(job_sql, (import_id, user_id, ts)).fetchone() is None:
+                    return _committed_import(db, user_id, import_id)
+                grp_by_norm = _muscle_group_by_norm(db, user_id)
+                app_days = _app_exercises_by_date(db, user_id, canonical)
+                for workout in workouts[start : start + IMPORT_BATCH_WORKOUTS]:
+                    # Names that resolve to the same exercise become one, with all their sets.
+                    merged: dict[str, tuple[str, list[Any]]] = {}
+                    for exercise in workout["exercises"]:
+                        name = resolved.get(exercise["norm"])
+                        if name is not None:
+                            merged.setdefault(exercise_norm(name), (name, []))[1].extend(exercise["sets"])
+                    if not merged:
+                        continue
+                    row = db.execute(
+                        "SELECT id, undone_at, source FROM workout_logs "
+                        "WHERE user_id = ? AND submission_id = ?",
+                        (user_id, workout["id"]),
+                    ).fetchone()
+                    if row is not None and (
+                        row["undone_at"] is None or not row["source"].startswith("import")
+                    ):
+                        continue
+                    repeated = workout["duplicate"] or _looks_repeated(
+                        set(merged), app_days.get(workout["date"])
+                    )
+                    if repeated and skip_duplicates:
+                        skipped_duplicates += 1
+                        continue
+                    if row is not None:  # an undone import of the same workout is replaced
+                        db.execute("DELETE FROM workout_logs WHERE id = ?", (row["id"],))
+                    self._insert_imported_workout(
+                        db, user_id, import_id, source, workout, merged, grp_by_norm, ts
+                    )
+
+        with self.connect(write=True) as db:
+            imported = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM workout_logs "
+                    "WHERE user_id = ? AND import_id = ? AND undone_at IS NULL",
+                    (user_id, import_id),
+                ).fetchone()[0]
+            )
+            if not imported:  # nothing to list or undo, so nothing is remembered either
+                db.execute(
+                    "DELETE FROM user_exercise_aliases WHERE user_id = ? AND import_id = ?",
+                    (user_id, import_id),
+                )
+            summary = {
+                "imported": imported,
+                "skippedDuplicates": skipped_duplicates,
+                "createdExercises": created,
+            }
+            closed = db.execute(
+                """
+                UPDATE import_jobs
+                SET status = 'committed', payload_json = NULL,
+                    summary_json = json_patch(summary_json, ?)
+                WHERE id = ? AND user_id = ? AND status = 'preview'
+                """,
+                (json.dumps(summary), import_id, user_id),
+            ).rowcount
+            if not closed:  # finished or undone by another request meanwhile
+                return _committed_import(db, user_id, import_id)
+        return {"importId": import_id, **summary}
+
+    def _resolve_import_names(
+        self,
+        db: sqlite3.Connection,
+        user_id: str,
+        payload: dict[str, Any],
+        mapping: dict[str, dict[str, Any]],
+        imported_ids: set[str],
+        *,
+        import_id: str,
+        remember: bool,
+        ts: int,
+    ) -> tuple[dict[str, str | None], int]:
+        """Exported norm -> exercise name to store (None = skip), creating the requested exercises."""
+        names = payload["names"]
+        chosen: dict[str, dict[str, Any]] = {}
+        unknown = [raw for raw in mapping if exercise_norm(raw) not in names]
+        if unknown:
+            raise ImportMappingError("invalid_mapping", unknown)
+        for raw, target in mapping.items():
+            chosen[exercise_norm(raw)] = target
+        needed = {
+            exercise["norm"]
+            for workout in payload["workouts"]
+            if workout["id"] not in imported_ids
+            for exercise in workout["exercises"]
+        }
+        unresolved = [
+            names[n]["raw"] for n in names if n in needed and n not in chosen and not names[n]["name"]
+        ]
+        if unresolved:
+            raise ImportMappingError("unresolved_exercises", unresolved)
+
+        library = _exercise_library(db, user_id)
+        by_id = {row_id: item for item in library.values() for row_id in item["ids"]}
+        resolved: dict[str, str | None] = {}
+        item: dict[str, Any] | None
+        created = 0
+        for norm, known in names.items():
+            target = chosen.get(norm)
+            if target is None:
+                resolved[norm] = known["name"]
+                continue
+            if target.get("skip"):
+                resolved[norm] = None
+                continue
+            if "exerciseId" in target:
+                item = by_id.get(target["exerciseId"])
+                if item is None:
+                    raise ImportMappingError("unknown_exercise", [known["raw"]])
+                exercise_id = target["exerciseId"]
+            else:
+                new = target["create"]
+                new_norm = exercise_norm(new["name"])
+                item = library.get(new_norm)  # an existing name is reused, never shadowed
+                if item is None:
+                    cur = db.execute(
+                        """
+                        INSERT INTO exercises_catalog
+                            (user_id, name, name_norm, muscle_group, equipment, source)
+                        VALUES (?, ?, ?, ?, ?, 'user')
+                        """,
+                        (user_id, new["name"], new_norm, new["group"], new["equipment"]),
+                    )
+                    created += 1
+                    item = library[new_norm] = {"id": int(cur.lastrowid or 0), "name": new["name"]}
+                exercise_id = item["id"]
+            resolved[norm] = item["name"]
+            if remember:
+                db.execute(
+                    """
+                    INSERT INTO user_exercise_aliases
+                        (user_id, alias_norm, exercise_id, created_at, import_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, alias_norm)
+                    DO UPDATE SET exercise_id = excluded.exercise_id, import_id = excluded.import_id
+                    WHERE user_exercise_aliases.exercise_id != excluded.exercise_id
+                    """,
+                    (user_id, norm, exercise_id, ts, import_id),
+                )
+        return resolved, created
+
+    @staticmethod
+    def _insert_imported_workout(
+        db: sqlite3.Connection,
+        user_id: str,
+        import_id: str,
+        source: str,
+        workout: dict[str, Any],
+        exercises: dict[str, tuple[str, list[Any]]],
+        grp_by_norm: dict[str, str],
+        ts: int,
+    ) -> None:
+        log_id = db.execute(
+            """
+            INSERT INTO workout_logs
+                (user_id, submission_id, workout_date, session_name, complete, created_at, source, import_id)
+            VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (user_id, workout["id"], workout["date"], workout["session"], ts, source, import_id),
+        ).lastrowid
+        for position, (norm, (name, sets)) in enumerate(exercises.items()):
+            built = build_exercise(name, sets)
+            _, best_e1rm, _ = compute_work_metrics([dict(s) for s in built["work"]])
+            # A heavy single may not be among the 2 best by e1RM; warm-ups and drop sets never count.
+            best_kg = max((s["kg"] for s in sets if s["type"] in ("normal", "failure")), default=None)
+            db.execute(
+                """
+                INSERT INTO workout_exercises (
+                    workout_log_id, position, exercise_name, exercise_norm, muscle_group,
+                    warmup_json, work_json, best_kg, best_e1rm, work_sets_count, sets_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    log_id,
+                    position,
+                    name,
+                    norm,
+                    grp_by_norm.get(norm, ""),
+                    json.dumps(built["warmup"]) if built["warmup"] is not None else None,
+                    json.dumps(built["work"]),
+                    best_kg,
+                    best_e1rm,
+                    built["work_sets_count"],
+                    json.dumps(sets),
+                ),
+            )
+
+    def list_import_jobs(self, user_id: str, *, now: int | None = None) -> list[dict[str, Any]]:
+        """Recent imports that still have workouts to undo. Counts only."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            _prune_import_jobs(db, ts)
+            rows = db.execute(
+                """
+                SELECT j.id, j.format, j.created_at, j.summary_json,
+                       COUNT(wl.id) AS workouts, MIN(wl.workout_date) AS first, MAX(wl.workout_date) AS last
+                FROM import_jobs j
+                JOIN workout_logs wl
+                  ON wl.user_id = j.user_id AND wl.import_id = j.id AND wl.undone_at IS NULL
+                WHERE j.user_id = ? AND j.status != 'undone'
+                GROUP BY j.id
+                ORDER BY j.created_at DESC, j.rowid DESC
+                LIMIT ?
+                """,
+                (user_id, IMPORT_LIST_LIMIT),
+            ).fetchall()
+        return [
+            {
+                "importId": r["id"],
+                "format": r["format"],
+                "createdAt": r["created_at"],
+                "workouts": r["workouts"],
+                "dateRange": {"from": r["first"], "to": r["last"]},
+                "skippedDuplicates": json.loads(r["summary_json"]).get("skippedDuplicates", 0),
+            }
+            for r in rows
+        ]
+
+    def undo_import(self, user_id: str, import_id: str, *, now: int | None = None) -> int | None:
+        """Undo every workout of an import. Returns how many, or None when it is not this user's."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            job = db.execute(
+                "SELECT 1 FROM import_jobs WHERE id = ? AND user_id = ?", (import_id, user_id)
+            ).fetchone()
+            if job is None:
+                return None
+            removed = db.execute(
+                "UPDATE workout_logs SET undone_at = ? "
+                "WHERE user_id = ? AND import_id = ? AND undone_at IS NULL",
+                (ts, user_id, import_id),
+            ).rowcount
+            db.execute(
+                "UPDATE import_jobs SET status = 'undone', payload_json = NULL WHERE id = ?",
+                (import_id,),
+            )
+            db.execute(
+                "DELETE FROM user_exercise_aliases WHERE user_id = ? AND import_id = ?",
+                (user_id, import_id),
+            )
+        return removed
 
     # ---- Nutrition (Meals & Water) -------------------------------------------------------------
 
@@ -3157,11 +4126,12 @@ class SqliteShapeStore:
                 )
             plan_obj = {"id": pid, "name": plan_row["name"], "sessions": sessions_out}
 
+        # The packaged rows stay out: this list also feeds the voice prompt and the MCP tool.
         cat_rows = db.execute(
             """
             SELECT id, user_id, name, name_norm, muscle_group
             FROM exercises_catalog
-            WHERE user_id IS NULL OR user_id = ?
+            WHERE (user_id IS NULL AND source != 'shape') OR user_id = ?
             ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END ASC, id ASC
             """,
             (user_id,),
@@ -3311,8 +4281,9 @@ class SqliteShapeStore:
                     if ex_norm not in global_norms:
                         db.execute(
                             """
-                            INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group)
-                            VALUES (?, ?, ?, ?)
+                            INSERT INTO exercises_catalog
+                                (user_id, name, name_norm, muscle_group, source)
+                            VALUES (?, ?, ?, ?, 'user')
                             ON CONFLICT(user_id, name_norm) DO UPDATE SET
                                 muscle_group = CASE
                                     WHEN exercises_catalog.muscle_group = '' THEN excluded.muscle_group
@@ -3342,47 +4313,103 @@ class SqliteShapeStore:
             return ProfileWriteReceipt(status="saved", body=body, replayed=False)
 
     def create_custom_exercise(
-        self, user_id: str, name: str, muscle_group: str
+        self,
+        user_id: str,
+        name: str,
+        muscle_group: str,
+        *,
+        equipment: str | None = None,
+        secondary: list[str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         clean_name = name.strip()
         norm = exercise_norm(clean_name)
+
+        def public(row_id: int, row_name: str, group: str, equip: str, others: list[str]) -> dict[str, Any]:
+            obj: dict[str, Any] = {"id": row_id, "name": row_name, "muscleGroup": group, "custom": True}
+            if equip:
+                obj["equipment"] = equip
+            if others:
+                obj["secondary"] = others
+            return obj
+
         with self.connect(write=True) as db:
             existing = db.execute(
                 """
-                SELECT id, name, muscle_group FROM exercises_catalog
+                SELECT id, name, muscle_group, equipment, muscle_secondary FROM exercises_catalog
                 WHERE user_id = ? AND name_norm = ?
                 """,
                 (user_id, norm),
             ).fetchone()
             if existing is not None:
                 existing_grp = normalize_muscle_group(existing["muscle_group"]) or existing["muscle_group"]
-                if existing_grp == muscle_group:
+                others = _split_list(existing["muscle_secondary"])
+                if (
+                    existing_grp == muscle_group
+                    and (equipment is None or equipment == existing["equipment"])
+                    and (secondary is None or secondary == others)
+                ):
                     return (
                         "exists",
-                        {
-                            "id": int(existing["id"]),
-                            "name": existing["name"],
-                            "muscleGroup": existing["muscle_group"],
-                            "custom": True,
-                        },
+                        public(
+                            int(existing["id"]),
+                            existing["name"],
+                            existing["muscle_group"],
+                            existing["equipment"],
+                            others,
+                        ),
                     )
                 return ("conflict", {})
             cur = db.execute(
                 """
-                INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO exercises_catalog
+                    (user_id, name, name_norm, muscle_group, equipment, muscle_secondary, source)
+                VALUES (?, ?, ?, ?, ?, ?, 'user')
                 """,
-                (user_id, clean_name, norm, muscle_group),
+                (user_id, clean_name, norm, muscle_group, equipment or "", "|".join(secondary or [])),
             )
             return (
                 "created",
-                {
-                    "id": int(cur.lastrowid or 0),
-                    "name": clean_name,
-                    "muscleGroup": muscle_group,
-                    "custom": True,
-                },
+                public(int(cur.lastrowid or 0), clean_name, muscle_group, equipment or "", secondary or []),
             )
+
+    def exercise_library(self, user_id: str) -> list[dict[str, Any]]:
+        """Every exercise the user can pick: the global catalog plus their own."""
+        with self.connect() as db:
+            library = _exercise_library(db, user_id)
+        keys = ("id", "slug", "name", "group", "secondary", "equipment", "aliases")
+        return [{key: item[key] for key in keys} for item in library.values()]
+
+    def exercise_matcher(self, user_id: str) -> Callable[[str], ExerciseMatch]:
+        """Load the user's names once and return a matcher for them (section 2.4 of the spec)."""
+        with self.connect() as db:
+            return _build_exercise_matcher(db, user_id)
+
+    def match_exercise(self, user_id: str, raw: str) -> ExerciseMatch:
+        return self.exercise_matcher(user_id)(raw)
+
+    def set_user_exercise_alias(
+        self, user_id: str, raw: str, exercise_id: int, *, now: int | None = None
+    ) -> bool:
+        """Remember that `raw` means this exercise for this user. False when the name is empty or the
+        exercise is neither global nor theirs."""
+        alias = exercise_norm(raw)
+        with self.connect(write=True) as db:
+            visible = db.execute(
+                "SELECT 1 FROM exercises_catalog WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
+                (exercise_id, user_id),
+            ).fetchone()
+            if not alias or visible is None:
+                return False
+            db.execute(
+                """
+                INSERT INTO user_exercise_aliases (user_id, alias_norm, exercise_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, alias_norm)
+                DO UPDATE SET exercise_id = excluded.exercise_id, import_id = NULL
+                """,
+                (user_id, alias, exercise_id, int(time.time()) if now is None else now),
+            )
+        return True
 
     def get_progress(
         self,
@@ -3579,7 +4606,7 @@ class SqliteShapeStore:
             for r in db.execute(
                 """
                 SELECT we.exercise_norm, we.exercise_name, we.muscle_group,
-                       we.work_json, wl.workout_date
+                       we.work_json, wl.workout_date, wl.source
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL
@@ -3620,6 +4647,8 @@ class SqliteShapeStore:
                         "bestE1rm": _clean_num(best_set_e1rm),
                         "date": wdate,
                     }
+                    if r["source"].startswith("import"):
+                        pr_by_norm[norm]["source"] = r["source"]
 
             prs = sorted(
                 pr_by_norm.values(),
@@ -4011,6 +5040,7 @@ class SqliteShapeStore:
                 FROM workout_logs
                 WHERE user_id = ?
                   AND undone_at IS NULL
+                  AND source NOT LIKE 'import%'
                   AND workout_date >= ?
                   AND workout_date <= ?
                 """,
@@ -4090,23 +5120,31 @@ class SqliteShapeStore:
             streak_pts += (run_len // 7) * LEAGUE_SEASON_RULES["streak7Days"]
 
         # 6. Personal PRs: +25 per distinct exercise_norm (max 1x/exercise/month, active logs, e1rm > 0)
-        prior_max_by_norm: dict[str, float] = {
-            str(r["exercise_norm"]): float(r["prior_max"])
-            for r in db.execute(
-                """
-                SELECT we.exercise_norm, MAX(we.best_e1rm) AS prior_max
-                FROM workout_exercises we
-                JOIN workout_logs wl ON wl.id = we.workout_log_id
-                WHERE wl.user_id = ?
-                  AND wl.undone_at IS NULL
-                  AND wl.workout_date < ?
-                  AND we.best_e1rm IS NOT NULL
-                  AND we.best_e1rm > 0
-                GROUP BY we.exercise_norm
-                """,
-                (user_id, month_start),
-            ).fetchall()
-        }
+        # Imported history only raises the bar: it never stands in for the app's own history, so a
+        # made-up file with tiny loads cannot turn a first app workout into PRs.
+        prior_app_max: dict[str, float] = {}
+        prior_import_max: dict[str, float] = {}
+        for r in db.execute(
+            """
+            SELECT we.exercise_norm,
+                   MAX(CASE WHEN wl.source NOT LIKE 'import%' AND wl.workout_date < ?
+                            THEN we.best_e1rm END) AS app_max,
+                   MAX(CASE WHEN wl.source LIKE 'import%' THEN we.best_e1rm END) AS import_max
+            FROM workout_exercises we
+            JOIN workout_logs wl ON wl.id = we.workout_log_id
+            WHERE wl.user_id = ?
+              AND wl.undone_at IS NULL
+              AND wl.workout_date <= ?
+              AND we.best_e1rm IS NOT NULL
+              AND we.best_e1rm > 0
+            GROUP BY we.exercise_norm
+            """,
+            (month_start, user_id, month_end),
+        ).fetchall():
+            if r["app_max"] is not None:
+                prior_app_max[str(r["exercise_norm"])] = float(r["app_max"])
+            if r["import_max"] is not None:
+                prior_import_max[str(r["exercise_norm"])] = float(r["import_max"])
 
         month_days_by_norm: dict[str, list[tuple[str, float]]] = {}
         for r in db.execute(
@@ -4117,6 +5155,7 @@ class SqliteShapeStore:
             JOIN workout_logs wl ON wl.id = we.workout_log_id
             WHERE wl.user_id = ?
               AND wl.undone_at IS NULL
+              AND wl.source NOT LIKE 'import%'
               AND wl.workout_date >= ?
               AND wl.workout_date <= ?
               AND we.best_e1rm IS NOT NULL
@@ -4132,12 +5171,14 @@ class SqliteShapeStore:
 
         pr_count = 0
         for norm, day_entries in month_days_by_norm.items():
-            if norm in prior_max_by_norm:
-                if max(val for _d, val in day_entries) > prior_max_by_norm[norm]:
+            imported_max = prior_import_max.get(norm, 0.0)
+            if norm in prior_app_max:
+                if max(val for _d, val in day_entries) > max(prior_app_max[norm], imported_max):
                     pr_count += 1
             elif len(day_entries) >= 2:
                 first_date, first_e1rm = day_entries[0]
-                if any(d > first_date and val > first_e1rm for d, val in day_entries[1:]):
+                bar = max(first_e1rm, imported_max)
+                if any(d > first_date and val > bar for d, val in day_entries[1:]):
                     pr_count += 1
         pr_pts = pr_count * LEAGUE_SEASON_RULES["personalPr"]
 
@@ -4503,6 +5544,8 @@ class SqliteShapeStore:
             if membership is None:
                 return "not_found", None
 
+            self._purge_league_reactions(db, league_id, user_id)
+            self._leave_league_challenges(db, league_id, user_id, ts)
             db.execute(
                 "DELETE FROM league_members WHERE league_id = ? AND user_id = ?",
                 (league_id, user_id),
@@ -4533,6 +5576,235 @@ class SqliteShapeStore:
                     (next_owner_id, ts, league_id),
                 )
             return "left", {"ok": True, "leagueDeleted": False}
+
+    @staticmethod
+    def _leave_league_challenges(db: sqlite3.Connection, league_id: str, user_id: str, ts: int) -> None:
+        """Leaving the league or being removed is a soft leave of every challenge in it.
+
+        The row and its frozen (private) water goal stay, so coming back through a new invite and
+        re-entering a challenge keeps the higher of the old and the current goal, exactly like
+        leaving and re-entering the challenge itself (spec bloco 3, section 7).
+        """
+        db.execute(
+            """
+            UPDATE league_challenge_participants SET left_at = ?
+            WHERE user_id = ? AND left_at IS NULL
+              AND challenge_id IN (SELECT id FROM league_challenges WHERE league_id = ?)
+            """,
+            (ts, user_id, league_id),
+        )
+
+    # ---- League milestones feed (spec bloco 3, section 6) -------------------------------------
+
+    @staticmethod
+    def _purge_league_reactions(db: sqlite3.Connection, league_id: str, user_id: str) -> None:
+        """Fires given and received by this person in this league (leaving, removal).
+
+        Turning sharing off removes only the fires received, in its own query.
+        """
+        db.execute(
+            "DELETE FROM league_reactions "
+            "WHERE league_id = ? AND (subject_user_id = ? OR reactor_user_id = ?)",
+            (league_id, user_id, user_id),
+        )
+
+    @staticmethod
+    def _league_viewer(db: sqlite3.Connection, league_id: str, user_id: str) -> sqlite3.Row | None:
+        return db.execute(
+            """
+            SELECT lm.role, lm.feed_since, u.timezone
+            FROM league_members lm JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND lm.user_id = ?
+            """,
+            (league_id, user_id),
+        ).fetchone()
+
+    def _visible_feed_events(
+        self,
+        db: sqlite3.Connection,
+        league_id: str,
+        *,
+        only_slug: str | None = None,
+        today: date | None = None,
+    ) -> list[dict[str, Any]]:
+        """Events of everyone in the league who shares and is active, each tagged with its owner."""
+        members = db.execute(
+            """
+            SELECT lm.user_id, lm.feed_since, u.slug, u.display_name, u.timezone
+            FROM league_members lm JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND lm.feed_since IS NOT NULL AND u.is_active = 1
+              AND (? IS NULL OR u.slug = ?)
+            """,
+            (league_id, only_slug, only_slug),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for m in members:
+            local_today = _today_for_tz(m["timezone"], today)
+            for ev in member_events(
+                db,
+                str(m["user_id"]),
+                local_today,
+                str(m["feed_since"]),
+                normalize_group=normalize_muscle_group,
+            ):
+                ev.update(
+                    {
+                        "slug": str(m["slug"]),
+                        "displayName": str(m["display_name"]),
+                        "_subject": str(m["user_id"]),
+                    }
+                )
+                out.append(ev)
+        return out
+
+    def get_league_feed(
+        self, user_id: str, league_id: str, *, today: date | None = None
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            db.execute("BEGIN")
+            try:
+                viewer = self._league_viewer(db, league_id, user_id)
+                if viewer is None:
+                    return None
+                events = sort_events(self._visible_feed_events(db, league_id, today=today))
+                fires: dict[tuple[str, str], int] = {}
+                mine: set[tuple[str, str]] = set()
+                for r in db.execute(
+                    """
+                    SELECT r.subject_user_id, r.event_key, r.reactor_user_id
+                    FROM league_reactions r JOIN users u ON u.id = r.reactor_user_id
+                    WHERE r.league_id = ? AND u.is_active = 1
+                    """,
+                    (league_id,),
+                ):
+                    pair = (str(r["subject_user_id"]), str(r["event_key"]))
+                    fires[pair] = fires.get(pair, 0) + 1
+                    if str(r["reactor_user_id"]) == user_id:
+                        mine.add(pair)
+                shown = []
+                for ev in events:
+                    pair = (ev["_subject"], ev["key"])
+                    shown.append(
+                        {
+                            "key": ev["key"],
+                            "slug": ev["slug"],
+                            "displayName": ev["displayName"],
+                            "kind": ev["kind"],
+                            "date": ev["date"],
+                            "label": ev["label"],
+                            "fires": fires.get(pair, 0),
+                            "mine": pair in mine,
+                        }
+                    )
+                return {"sharing": viewer["feed_since"] is not None, "events": shown}
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    def set_feed_sharing(
+        self, user_id: str, league_id: str, enabled: bool, *, today: date | None = None
+    ) -> dict[str, Any] | None:
+        with self.connect(write=True) as db:
+            viewer = self._league_viewer(db, league_id, user_id)
+            if viewer is None:
+                return None
+            if enabled:
+                if viewer["feed_since"] is None:  # already on: keep the original day
+                    since = _today_for_tz(viewer["timezone"], today).isoformat()
+                    db.execute(
+                        "UPDATE league_members SET feed_since = ? WHERE league_id = ? AND user_id = ?",
+                        (since, league_id, user_id),
+                    )
+            else:
+                db.execute(
+                    "UPDATE league_members SET feed_since = NULL WHERE league_id = ? AND user_id = ?",
+                    (league_id, user_id),
+                )
+                db.execute(
+                    "DELETE FROM league_reactions WHERE league_id = ? AND subject_user_id = ?",
+                    (league_id, user_id),
+                )
+            return {"sharing": enabled}
+
+    def set_league_reaction(
+        self,
+        user_id: str,
+        league_id: str,
+        slug: str,
+        key: str,
+        on: bool,
+        *,
+        now: int | None = None,
+        today: date | None = None,
+    ) -> str:
+        """`ok`, `not_found` (not a member / no such visible event) or `self` (own event)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            if self._league_viewer(db, league_id, user_id) is None:
+                return "not_found"
+            if EVENT_KEY_RE.fullmatch(key) is None:
+                return "not_found"
+            subject = db.execute(
+                """
+                SELECT lm.user_id FROM league_members lm JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.slug = ?
+                """,
+                (league_id, slug),
+            ).fetchone()
+            if subject is None:
+                return "not_found"
+            subject_id = str(subject["user_id"])
+            if subject_id == user_id:
+                return "self"
+            visible = self._visible_feed_events(db, league_id, only_slug=slug, today=today)
+            if not any(ev["key"] == key for ev in visible):
+                return "not_found"
+            if on:
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO league_reactions
+                        (league_id, subject_user_id, event_key, reactor_user_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (league_id, subject_id, key, user_id, ts),
+                )
+            else:
+                db.execute(
+                    """
+                    DELETE FROM league_reactions
+                    WHERE league_id = ? AND subject_user_id = ? AND event_key = ? AND reactor_user_id = ?
+                    """,
+                    (league_id, subject_id, key, user_id),
+                )
+            return "ok"
+
+    def remove_league_member(self, user_id: str, league_id: str, slug: str, *, now: int | None = None) -> str:
+        """Owner-only removal. `removed`, `not_found`, `forbidden` or `self`."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            viewer = self._league_viewer(db, league_id, user_id)
+            if viewer is None:
+                return "not_found"
+            if str(viewer["role"]) != "owner":
+                return "forbidden"
+            target = db.execute(
+                """
+                SELECT lm.user_id FROM league_members lm JOIN users u ON u.id = lm.user_id
+                WHERE lm.league_id = ? AND u.slug = ?
+                """,
+                (league_id, slug),
+            ).fetchone()
+            if target is None:
+                return "not_found"
+            target_id = str(target["user_id"])
+            if target_id == user_id:
+                return "self"
+            self._purge_league_reactions(db, league_id, target_id)
+            self._leave_league_challenges(db, league_id, target_id, ts)
+            db.execute(
+                "DELETE FROM league_members WHERE league_id = ? AND user_id = ?", (league_id, target_id)
+            )
+            return "removed"
 
     def rotate_league_code(
         self,
@@ -4571,6 +5843,627 @@ class SqliteShapeStore:
             db.execute("DELETE FROM leagues WHERE id = ?", (league_id,))
             return "deleted"
 
+    # ---- Short league challenges (spec bloco 3, section 7) -------------------------------------
+    # Progress is computed on read, in each participant's own time zone. Nothing here touches the
+    # season score (D10) and no water amount or goal ever leaves: only "done/target" day counts.
+
+    @staticmethod
+    def _challenge_done(
+        db: sqlite3.Connection,
+        challenge: sqlite3.Row,
+        user_id: str,
+        tz: ZoneInfo,
+        today_str: str,
+        water_goal_l: float | None,
+    ) -> int:
+        start, end = str(challenge["start_date"]), str(challenge["end_date"])
+        last = min(end, today_str)
+        if last < start:
+            return 0
+        if challenge["kind"] == "workout_days":
+            days: set[str] = set()
+            for r in db.execute(
+                """
+                SELECT workout_date, created_at
+                FROM workout_logs
+                WHERE user_id = ? AND undone_at IS NULL AND source NOT LIKE 'import%'
+                  AND workout_date >= ? AND workout_date <= ?
+                """,
+                (user_id, start, last),
+            ).fetchall():
+                day = str(r["workout_date"])
+                if int(r["created_at"]) <= _challenge_cutoff_ts(day, tz):
+                    days.add(day)
+            return len(days)
+
+        # The goal frozen when the person joined: editing the profile later never rewrites a day.
+        if water_goal_l is None or water_goal_l <= 0:
+            return 0
+        totals: dict[str, float] = {}
+        for r in db.execute(
+            """
+            SELECT log_date, mode, amount_l, created_at
+            FROM water_logs
+            WHERE user_id = ? AND log_date >= ? AND log_date <= ?
+            ORDER BY log_date ASC, created_at ASC, rowid ASC
+            """,
+            (user_id, start, last),
+        ).fetchall():
+            day = str(r["log_date"])
+            if int(r["created_at"]) > _challenge_cutoff_ts(day, tz):
+                continue
+            if r["mode"] == "set":
+                totals[day] = float(r["amount_l"])
+            else:
+                totals[day] = totals.get(day, 0.0) + float(r["amount_l"])
+        return sum(1 for total in totals.values() if total + 1e-9 >= water_goal_l)
+
+    @staticmethod
+    def _current_water_goal(db: sqlite3.Connection, user_id: str, today_str: str) -> float | None:
+        """The water goal in force today, or None when there is no positive one."""
+        row = db.execute(
+            """
+            SELECT water_l FROM user_goals
+            WHERE user_id = ? AND start_date <= ?
+            ORDER BY start_date DESC, created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (user_id, today_str),
+        ).fetchone()
+        if row is None or row["water_l"] is None or float(row["water_l"]) <= 0:
+            return None
+        return float(row["water_l"])
+
+    def _challenge_view(
+        self,
+        db: sqlite3.Connection,
+        challenge: sqlite3.Row,
+        viewer_id: str,
+        viewer_role: str,
+        viewer_today: str,
+        today: date | None,
+    ) -> dict[str, Any]:
+        cid = str(challenge["id"])
+        target = int(challenge["target"])
+        participants: list[dict[str, Any]] = []
+        for p in db.execute(
+            """
+            SELECT p.user_id, p.water_goal_l, u.display_name, u.timezone
+            FROM league_challenge_participants p
+            JOIN users u ON u.id = p.user_id
+            JOIN league_members lm ON lm.league_id = ? AND lm.user_id = p.user_id
+            WHERE p.challenge_id = ? AND p.left_at IS NULL AND u.is_active = 1
+            ORDER BY p.joined_at ASC, p.rowid ASC
+            """,
+            (str(challenge["league_id"]), cid),
+        ).fetchall():
+            tz = _zone_or_default(str(p["timezone"]))
+            # Each participant's own civil day decides what is still in the future for them.
+            member_today = _today_for_tz(str(p["timezone"]), today).isoformat()
+            done = self._challenge_done(db, challenge, str(p["user_id"]), tz, member_today, p["water_goal_l"])
+            done = min(done, target)
+            participants.append(
+                {
+                    "displayName": str(p["display_name"]),
+                    "isMe": str(p["user_id"]) == viewer_id,
+                    "done": done,
+                    "completed": done >= target,
+                }
+            )
+        # No name for a creator who left the league or whose account was deactivated.
+        creator = db.execute(
+            """
+            SELECT u.display_name
+            FROM league_members lm
+            JOIN users u ON u.id = lm.user_id
+            WHERE lm.league_id = ? AND lm.user_id = ? AND u.is_active = 1
+            """,
+            (str(challenge["league_id"]), str(challenge["created_by"])),
+        ).fetchone()
+        start, end = str(challenge["start_date"]), str(challenge["end_date"])
+        status = "upcoming" if start > viewer_today else ("ended" if end < viewer_today else "active")
+        mine = str(challenge["created_by"]) == viewer_id
+        return {
+            "id": cid,
+            "kind": str(challenge["kind"]),
+            "target": target,
+            "durationDays": int(challenge["duration_days"]),
+            "startDate": start,
+            "endDate": end,
+            "status": status,
+            "createdByName": str(creator["display_name"]) if creator is not None else None,
+            "createdByMe": mine,
+            "canCancel": mine or viewer_role == "owner",
+            "joined": any(x["isMe"] for x in participants),
+            "participants": participants,
+        }
+
+    def list_league_challenges(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        today: date | None = None,
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            db.execute("BEGIN")
+            try:
+                user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+                if user is None:
+                    raise KeyError(f"unknown user_id: {user_id}")
+                member = db.execute(
+                    "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                    (league_id, user_id),
+                ).fetchone()
+                if member is None:
+                    return None
+                viewer_today_date = _today_for_tz(str(user["timezone"]), today)
+                viewer_today = viewer_today_date.isoformat()
+                oldest = (viewer_today_date - timedelta(days=LEAGUE_CHALLENGE_ENDED_VISIBLE_DAYS)).isoformat()
+                rows = db.execute(
+                    """
+                    SELECT * FROM league_challenges
+                    WHERE league_id = ? AND cancelled_at IS NULL AND end_date >= ?
+                    ORDER BY start_date ASC, created_at ASC, rowid ASC
+                    """,
+                    (league_id, oldest),
+                ).fetchall()
+                challenges = [
+                    self._challenge_view(db, r, user_id, str(member["role"]), viewer_today, today)
+                    for r in rows
+                ]
+                return {"challenges": challenges, "maxActive": LEAGUE_CHALLENGE_MAX_ACTIVE}
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    def create_league_challenge(
+        self,
+        user_id: str,
+        league_id: str,
+        *,
+        kind: str,
+        duration_days: int,
+        target: int,
+        start_date: date | None = None,
+        start_offset: str = "today",
+        now: int | None = None,
+        today: date | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """The creator joins automatically (creating one is consenting to show the progress)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            member = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            if member is None:
+                return "not_found", None
+            if kind not in LEAGUE_CHALLENGE_KINDS:
+                return "invalid_kind", None
+            if duration_days not in LEAGUE_CHALLENGE_DURATIONS:
+                return "invalid_duration", None
+            if not 1 <= target <= duration_days:
+                return "invalid_target", None
+            # `today` pins the civil day (tests); otherwise everything derives from `now`.
+            now_utc = datetime.fromtimestamp(ts, UTC)
+            today_date = today or now_utc.astimezone(_zone_or_default(str(user["timezone"]))).date()
+            if start_date is None:
+                start_date = today_date + timedelta(days=1 if start_offset == "tomorrow" else 0)
+            if start_date not in (today_date, today_date + timedelta(days=1)):
+                return "invalid_start", None
+            water_goal_l = None
+            if kind == "water_days":
+                water_goal_l = self._current_water_goal(db, user_id, today_date.isoformat())
+                if water_goal_l is None:
+                    return "water_goal_required", None
+            # A challenge stays "active" for the limit until its end date is over everywhere (UTC-12),
+            # so the answer does not depend on the creator's time zone.
+            limit_day = today or (now_utc - timedelta(hours=12)).date()
+            active = db.execute(
+                """
+                SELECT COUNT(*) FROM league_challenges
+                WHERE league_id = ? AND cancelled_at IS NULL AND end_date >= ?
+                """,
+                (league_id, limit_day.isoformat()),
+            ).fetchone()[0]
+            if active >= LEAGUE_CHALLENGE_MAX_ACTIVE:
+                return "challenge_limit", None
+            end_date = start_date + timedelta(days=duration_days - 1)
+            cid = uuid.uuid4().hex
+            db.execute(
+                """
+                INSERT INTO league_challenges
+                    (id, league_id, created_by, kind, target, duration_days, start_date, end_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    league_id,
+                    user_id,
+                    kind,
+                    target,
+                    duration_days,
+                    start_date.isoformat(),
+                    end_date.isoformat(),
+                    ts,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO league_challenge_participants (challenge_id, user_id, joined_at, water_goal_l)
+                VALUES (?, ?, ?, ?)
+                """,
+                (cid, user_id, ts, water_goal_l),
+            )
+            row = db.execute("SELECT * FROM league_challenges WHERE id = ?", (cid,)).fetchone()
+            return "created", self._challenge_view(
+                db, row, user_id, str(member["role"]), today_date.isoformat(), today
+            )
+
+    def set_league_challenge_participation(
+        self,
+        user_id: str,
+        league_id: str,
+        challenge_id: str,
+        *,
+        join: bool,
+        now: int | None = None,
+        today: date | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            user = db.execute("SELECT timezone FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            member = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT * FROM league_challenges WHERE id = ? AND league_id = ?",
+                (challenge_id, league_id),
+            ).fetchone()
+            if member is None or challenge is None or challenge["cancelled_at"] is not None:
+                return "not_found", None
+            today_date = _today_for_tz(str(user["timezone"]), today)
+            today_str = today_date.isoformat()
+            if join:
+                if str(challenge["end_date"]) < today_str:
+                    return "challenge_closed", None
+                water_goal_l = None
+                if challenge["kind"] == "water_days":
+                    water_goal_l = self._current_water_goal(db, user_id, today_str)
+                    if water_goal_l is None:
+                        return "water_goal_required", None
+                # Coming back keeps the higher of the old and the current goal.
+                db.execute(
+                    """
+                    INSERT INTO league_challenge_participants
+                        (challenge_id, user_id, joined_at, water_goal_l)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (challenge_id, user_id) DO UPDATE SET
+                        left_at = NULL,
+                        water_goal_l = MAX(
+                            COALESCE(water_goal_l, excluded.water_goal_l),
+                            COALESCE(excluded.water_goal_l, water_goal_l)
+                        )
+                    WHERE left_at IS NOT NULL
+                    """,
+                    (challenge_id, user_id, ts, water_goal_l),
+                )
+            else:
+                db.execute(
+                    """
+                    UPDATE league_challenge_participants SET left_at = ?
+                    WHERE challenge_id = ? AND user_id = ? AND left_at IS NULL
+                    """,
+                    (ts, challenge_id, user_id),
+                )
+            return ("joined" if join else "left"), self._challenge_view(
+                db, challenge, user_id, str(member["role"]), today_str, today
+            )
+
+    def cancel_league_challenge(
+        self,
+        user_id: str,
+        league_id: str,
+        challenge_id: str,
+        *,
+        now: int | None = None,
+    ) -> str:
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            member = db.execute(
+                "SELECT role FROM league_members WHERE league_id = ? AND user_id = ?",
+                (league_id, user_id),
+            ).fetchone()
+            challenge = db.execute(
+                "SELECT created_by, cancelled_at FROM league_challenges WHERE id = ? AND league_id = ?",
+                (challenge_id, league_id),
+            ).fetchone()
+            if member is None or challenge is None:
+                return "not_found"
+            if str(challenge["created_by"]) != user_id and str(member["role"]) != "owner":
+                return "forbidden"
+            if challenge["cancelled_at"] is None:
+                db.execute("UPDATE league_challenges SET cancelled_at = ? WHERE id = ?", (ts, challenge_id))
+            return "cancelled"
+
+    # ---- Plan links (spec bloco 3, section 5) --------------------------------------------------
+
+    def plan_share_draft(
+        self, user_id: str
+    ) -> tuple[dict[str, Any], list[dict[str, str]], list[dict[str, str]]]:
+        """What a link would carry now: the snapshot, what was left out and what looks private."""
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+                raise KeyError(f"unknown user_id: {user_id}")
+            plan = self._build_plan_snapshot(db, user_id)["plan"]
+            known_groups = _muscle_group_by_norm(db, user_id)
+            global_norms = {
+                r["name_norm"]
+                for r in db.execute("SELECT name_norm FROM exercises_catalog WHERE user_id IS NULL")
+            }
+
+        def group_of(name: str, stored: str) -> str | None:
+            return normalize_muscle_group(stored) or normalize_muscle_group(
+                known_groups.get(exercise_norm(name))
+            )
+
+        snapshot, warnings = build_snapshot(plan, group_of)
+        privacy = privacy_warnings(snapshot, lambda name: exercise_norm(name) not in global_norms)
+        return snapshot, warnings, privacy
+
+    def create_plan_share(
+        self, user_id: str, snapshot: dict[str, Any], *, now: int | None = None
+    ) -> dict[str, Any] | None:
+        """Store the snapshot and return the link's code, which is never kept. None at the limit."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            db.execute(
+                "DELETE FROM plan_shares WHERE user_id = ? AND (revoked_at IS NOT NULL OR expires_at <= ?)",
+                (user_id, ts),
+            )
+            active = db.execute("SELECT COUNT(*) FROM plan_shares WHERE user_id = ?", (user_id,)).fetchone()[
+                0
+            ]
+            if active >= PLAN_SHARE_MAX_ACTIVE:
+                return None
+            share_id = uuid.uuid4().hex
+            expires_at = ts + PLAN_SHARE_TTL_SECONDS
+            for _ in range(5):
+                code = "".join(secrets.choice(LEAGUE_INVITE_ALPHABET) for _ in range(PLAN_SHARE_CODE_LEN))
+                try:
+                    db.execute(
+                        """
+                        INSERT INTO plan_shares
+                            (id, user_id, code_hash, snapshot_json, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            share_id,
+                            user_id,
+                            hash_session_token(code, self._pepper),
+                            json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+                            ts,
+                            expires_at,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    continue
+                return {
+                    "id": share_id,
+                    "code": code,
+                    "createdAt": ts,
+                    "expiresAt": expires_at,
+                    "snapshot": snapshot,
+                }
+            raise RuntimeError("could not generate a unique plan share code")
+
+    def list_plan_shares(self, user_id: str, *, now: int | None = None) -> list[dict[str, Any]]:
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT id, snapshot_json, created_at, expires_at, import_count FROM plan_shares
+                WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+                ORDER BY created_at DESC, id ASC LIMIT ?
+                """,
+                (user_id, ts, PLAN_SHARE_LIST_LIMIT),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            snapshot = json.loads(row["snapshot_json"])
+            out.append(
+                {
+                    "id": row["id"],
+                    "name": snapshot["name"],
+                    "sessionCount": len(snapshot["sessions"]),
+                    "exerciseCount": sum(len(s["exercises"]) for s in snapshot["sessions"]),
+                    "createdAt": int(row["created_at"]),
+                    "expiresAt": int(row["expires_at"]),
+                    "importCount": int(row["import_count"]),
+                }
+            )
+        return out
+
+    def revoke_plan_share(self, user_id: str, share_id: str, *, now: int | None = None) -> bool:
+        """False when the link is not this user's (or does not exist)."""
+        ts = int(time.time()) if now is None else now
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                "UPDATE plan_shares SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND user_id = ?",
+                (ts, share_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def _active_plan_share(self, db: sqlite3.Connection, code: str | None, ts: int) -> sqlite3.Row | None:
+        """The link for `code` while it is valid. Invalid, expired, revoked and a deactivated author
+        all look the same: None."""
+        normalized = normalize_code(code)
+        if normalized is None:
+            return None
+        return db.execute(
+            """
+            SELECT ps.id, ps.snapshot_json, ps.expires_at, ps.code_hash
+            FROM plan_shares ps JOIN users u ON u.id = ps.user_id
+            WHERE ps.code_hash = ? AND ps.revoked_at IS NULL AND ps.expires_at > ? AND u.is_active = 1
+            """,
+            (hash_session_token(normalized, self._pepper), ts),
+        ).fetchone()
+
+    def get_plan_share(self, code: str, *, now: int | None = None) -> dict[str, Any] | None:
+        ts = int(time.time()) if now is None else now
+        with self.connect() as db:
+            row = self._active_plan_share(db, code, ts)
+        if row is None:
+            return None
+        return {"snapshot": json.loads(row["snapshot_json"]), "expiresAt": int(row["expires_at"])}
+
+    def import_plan_share(
+        self,
+        user_id: str,
+        code: str,
+        request_id: str,
+        build_payload: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        now: int | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Create a NEW active plan from the link; the current one is kept, inactive. Idempotent by
+        `request_id`. `build_payload` validates the snapshot (None = refused).
+
+        Returns ("imported" | "replayed", {plan, previousPlanId}), or ("not_found" | "conflict" |
+        "invalid", None). Workout logs, history and PRs are never touched."""
+        ts = int(time.time()) if now is None else now
+        normalized = normalize_code(code)
+        if normalized is None:
+            return "not_found", None
+        code_hash = hash_session_token(normalized, self._pepper)
+        with self.connect(write=True) as db:
+            receipt = db.execute(
+                """
+                SELECT digest, response_json FROM idempotency_receipts
+                WHERE user_id = ? AND kind = 'plan_import' AND submission_id = ?
+                """,
+                (user_id, request_id),
+            ).fetchone()
+            if receipt is not None:
+                if receipt["digest"] != code_hash:
+                    return "conflict", None
+                return "replayed", json.loads(receipt["response_json"])
+            row = self._active_plan_share(db, normalized, ts)
+            if row is None:
+                return "not_found", None
+            payload = build_payload(json.loads(row["snapshot_json"]))
+            if payload is None:
+                return "invalid", None
+
+            match = _build_exercise_matcher(db, user_id)
+            known_groups = _muscle_group_by_norm(db, user_id)
+            previous = db.execute(
+                "SELECT id FROM training_plans WHERE user_id = ? AND is_active = 1 "
+                "ORDER BY created_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            db.execute("UPDATE training_plans SET is_active = 0 WHERE user_id = ?", (user_id,))
+            plan_id = f"P{uuid.uuid4().hex[:8].upper()}"
+            db.execute(
+                "INSERT INTO training_plans (id, user_id, name, is_active, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (plan_id, user_id, payload["name"], ts),
+            )
+            position = 0
+            for s_idx, session in enumerate(payload["sessions"]):
+                db.execute(
+                    "INSERT INTO plan_sessions (plan_id, name, position) VALUES (?, ?, ?)",
+                    (plan_id, session["name"], s_idx),
+                )
+                for ex in session["exercises"]:
+                    found = match(ex["name"])
+                    if found.name:
+                        name = found.name
+                        group = (
+                            normalize_muscle_group(known_groups.get(exercise_norm(name))) or ex["muscleGroup"]
+                        )
+                    else:
+                        name, group = ex["name"], ex["muscleGroup"]
+                        db.execute(
+                            """
+                            INSERT INTO exercises_catalog (user_id, name, name_norm, muscle_group, source)
+                            VALUES (?, ?, ?, ?, 'user')
+                            ON CONFLICT(user_id, name_norm) DO NOTHING
+                            """,
+                            (user_id, name, exercise_norm(name), group),
+                        )
+                    prescription = (
+                        format_prescription(
+                            ex["setsTarget"], ex["repsMin"], ex["repsMax"], ex["rirTarget"], ex["restSeconds"]
+                        )
+                        if has_full_range(ex)
+                        else NO_RANGE_PRESCRIPTION
+                    )
+                    db.execute(
+                        """
+                        INSERT INTO plan_exercises (
+                            plan_id, session_name, position, exercise_name, muscle_group,
+                            work_sets, reps_min, reps_max, rir_max, rest_s,
+                            alternative, prescription, active
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1)
+                        """,
+                        (
+                            plan_id,
+                            session["name"],
+                            position,
+                            name,
+                            group,
+                            ex["setsTarget"],
+                            ex["repsMin"],
+                            ex["repsMax"],
+                            ex["rirTarget"],
+                            ex["restSeconds"],
+                            prescription,
+                        ),
+                    )
+                    position += 1
+            db.execute("UPDATE plan_shares SET import_count = import_count + 1 WHERE id = ?", (row["id"],))
+            body = {
+                "plan": self._build_plan_snapshot(db, user_id)["plan"],
+                "previousPlanId": previous["id"] if previous is not None else None,
+            }
+            db.execute(
+                """
+                INSERT INTO idempotency_receipts
+                    (user_id, kind, submission_id, digest, status, response_json, created_at)
+                VALUES (?, 'plan_import', ?, ?, 'imported', ?, ?)
+                """,
+                (
+                    user_id,
+                    request_id,
+                    code_hash,
+                    json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                    ts,
+                ),
+            )
+            return "imported", body
+
+    def activate_training_plan(self, user_id: str, plan_id: str) -> dict[str, Any] | None:
+        """Make one of the user's own plans the active one. None when it is not theirs."""
+        with self.connect(write=True) as db:
+            owned = db.execute(
+                "SELECT id FROM training_plans WHERE id = ? AND user_id = ?", (plan_id, user_id)
+            ).fetchone()
+            if owned is None:
+                return None
+            db.execute("UPDATE training_plans SET is_active = 0 WHERE user_id = ?", (user_id,))
+            db.execute(
+                "UPDATE training_plans SET is_active = 1 WHERE id = ? AND user_id = ?", (plan_id, user_id)
+            )
+            return self._build_plan_snapshot(db, user_id)["plan"]
+
     # ---- Catalog / Plan / Food / Check-in helpers (used by import CLI & tests) -----------------
 
     def upsert_exercise(self, user_id: str | None, name: str, muscle_group: str = "") -> int:
@@ -4584,8 +6477,12 @@ class SqliteShapeStore:
                     (norm,),
                 ).fetchone()
                 if row is not None:
+                    # The sheet now owns this row too, so it stays in the page's list (a packaged
+                    # row would not). A blank group never erases the one already there.
                     db.execute(
-                        "UPDATE exercises_catalog SET name = ?, muscle_group = ? WHERE id = ?",
+                        "UPDATE exercises_catalog SET name = ?, "
+                        "muscle_group = COALESCE(NULLIF(?, ''), muscle_group), source = 'legacy' "
+                        "WHERE id = ?",
                         (clean_name, grp, row["id"]),
                     )
                     return int(row["id"])
@@ -4850,7 +6747,17 @@ class SqliteShapeStore:
             exercises = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT name, muscle_group FROM exercises_catalog WHERE user_id = ? ORDER BY id ASC",
+                    "SELECT name, muscle_group, muscle_secondary, equipment FROM exercises_catalog "
+                    "WHERE user_id = ? ORDER BY id ASC",
+                    (user_id,),
+                ).fetchall()
+            ]
+            exercise_aliases = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT a.alias_norm, e.name AS exercise, a.created_at FROM user_exercise_aliases a "
+                    "JOIN exercises_catalog e ON e.id = a.exercise_id "
+                    "WHERE a.user_id = ? ORDER BY a.alias_norm ASC",
                     (user_id,),
                 ).fetchall()
             ]
@@ -4892,7 +6799,7 @@ class SqliteShapeStore:
             workouts: list[dict[str, Any]] = []
             for wl in db.execute(
                 """
-                SELECT id, submission_id, workout_date, session_name, complete, undone_at, created_at
+                SELECT id, submission_id, workout_date, session_name, complete, undone_at, created_at, source
                 FROM workout_logs WHERE user_id = ? ORDER BY workout_date ASC, id ASC
                 """,
                 (user_id,),
@@ -4910,11 +6817,12 @@ class SqliteShapeStore:
                         "pain": r["pain"],
                         "note": r["note"],
                         "equipment": r["equipment"],
+                        "sets": json.loads(r["sets_json"]),
                     }
                     for r in db.execute(
                         """
                         SELECT exercise_name, muscle_group, warmup_json, feeder_json, work_json,
-                               best_kg, best_e1rm, work_sets_count, pain, note, equipment
+                               best_kg, best_e1rm, work_sets_count, pain, note, equipment, sets_json
                         FROM workout_exercises WHERE workout_log_id = ? ORDER BY position ASC, id ASC
                         """,
                         (wl["id"],),
@@ -4928,6 +6836,7 @@ class SqliteShapeStore:
                         "complete": bool(wl["complete"]),
                         "undone_at": wl["undone_at"],
                         "created_at": wl["created_at"],
+                        "source": wl["source"],
                         "exercises": w_ex,
                     }
                 )
@@ -5004,6 +6913,16 @@ class SqliteShapeStore:
                     (user_id,),
                 ).fetchall()
             ]
+            progress_photos = [  # metadata only: the files are never part of the export
+                dict(r)
+                for r in db.execute(
+                    """
+                    SELECT id, angle, taken_date, mime, bytes, width, height, created_at
+                    FROM progress_photos WHERE user_id = ? ORDER BY taken_date ASC, created_at ASC, id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
 
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -5020,6 +6939,7 @@ class SqliteShapeStore:
                 "objectives": objectives,
                 "goals": goals,
                 "exercises": exercises,
+                "exercise_aliases": exercise_aliases,
                 "training_plans": plans,
                 "workouts": workouts,
                 "user_foods": user_foods,
@@ -5027,6 +6947,7 @@ class SqliteShapeStore:
                 "meals": meals,
                 "water_logs": water,
                 "body_checkins": checkins,
+                "progress_photos": progress_photos,
             }
 
     # ---- Personal Access Tokens (Phase 6 · MCP Connect AI) -------------------------------------

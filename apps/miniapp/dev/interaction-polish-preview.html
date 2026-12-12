@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shape · slide e abas (prévia local)</title>
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    body { padding: 16px; max-width: 390px; box-sizing: border-box; } /* phone width, also in headless capture */
+    .demo-block { margin: 0 0 22px; }
+    .demo-cap { margin: 0 0 8px; font-size: 12px; color: var(--hint); }
+  </style>
+</head>
+<body>
+  <!-- Dev-only preview of src/slide-confirm.js and src/seg-pill.js with the real stylesheet.
+       Not staged (scripts/stage-shape.mjs only ships index.html, src/ and assets). -->
+  <main id="demo"></main>
+  <script src="../src/slide-confirm.js"></script>
+  <script src="../src/seg-pill.js"></script>
+  <script>
+    (function () {
+      var q = new URLSearchParams(location.search);
+      if (q.get('scheme') === 'dark') document.documentElement.setAttribute('data-scheme', 'dark');
+      function h(tag, attrs) {
+        var el = document.createElement(tag);
+        Object.keys(attrs || {}).forEach(function (k) {
+          var v = attrs[k];
+          if (v === undefined || v === null || v === false) return;
+          if (k === 'class') el.className = v;
+          else if (k === 'text') el.textContent = v;
+          else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+          else el.setAttribute(k, v === true ? '' : v);
+        });
+        for (var i = 2; i < arguments.length; i++) {
+          var c = arguments[i];
+          if (c) el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+        }
+        return el;
+      }
+      var root = document.getElementById('demo');
+      function block(cap, node) { root.appendChild(h('section', { class: 'demo-block' }, h('p', { class: 'demo-cap', text: cap }), node)); return node; }
+
+      // Tabs: Placar | Marcos (underline), month switch, date bar, food mode segmented control.
+      var tabSel = q.get('tab') || 'board';
+      var tabs = h('div', { class: 'lsoc-tabs seg-line', role: 'tablist' },
+        h('button', { type: 'button', class: 'lsoc-tab', role: 'tab', id: 't-board', 'aria-selected': String(tabSel === 'board'), text: 'Placar' }),
+        h('button', { type: 'button', class: 'lsoc-tab', role: 'tab', id: 't-feed', 'aria-selected': String(tabSel === 'feed'), text: 'Marcos' }));
+      block('Liga · Placar | Marcos', tabs);
+      var month = h('div', { class: 'p6-month-switch', role: 'group' },
+        h('button', { type: 'button', class: 'p6-month-btn', 'aria-pressed': 'true', text: 'Mês atual' }),
+        h('button', { type: 'button', class: 'p6-month-btn', 'aria-pressed': 'false', text: 'Mês anterior' }));
+      block('Liga · mês', month);
+      var dates = h('div', { class: 'dates', role: 'radiogroup' },
+        h('button', { type: 'button', role: 'radio', class: 'date-chip', 'aria-checked': 'true' }, 'Hoje · ', h('small', { text: '09/12' })),
+        h('button', { type: 'button', role: 'radio', class: 'date-chip', 'aria-checked': 'false' }, 'Ontem · ', h('small', { text: '08/12' })),
+        h('button', { type: 'button', role: 'radio', class: 'date-chip', 'aria-checked': 'false' }, 'Anteontem · ', h('small', { text: '07/12' })));
+      block('Data', dates);
+      var seg = h('div', { class: 'seg', role: 'group' },
+        h('button', { type: 'button', 'aria-pressed': 'false', text: 'Alimento' }),
+        h('button', { type: 'button', 'aria-pressed': 'true', text: 'Favorita' }),
+        h('button', { type: 'button', 'aria-pressed': 'false', text: 'Sem cálculo' }));
+      block('Tipo de item', seg);
+      [[tabs, 'tabs'], [month, 'month'], [dates, 'dates'], [seg, 'seg']].forEach(function (p) {
+        window.ShapeSegPill.attach(p[0], p[1]);
+        Array.prototype.forEach.call(p[0].querySelectorAll('button'), function (b) {
+          b.addEventListener('click', function () {
+            var attr = b.hasAttribute('aria-selected') ? 'aria-selected' : b.hasAttribute('aria-checked') ? 'aria-checked' : 'aria-pressed';
+            Array.prototype.forEach.call(p[0].querySelectorAll('button'), function (o) { o.setAttribute(attr, String(o === b)); });
+            window.ShapeSegPill.refresh(p[0]);
+          });
+        });
+      });
+
+      // Slide to confirm: idle, done (after confirming), busy and offline.
+      function confirmRow(cap, opts) {
+        block(cap, h('div', { class: 'p6-inline-confirm', role: 'alert' },
+          h('span', { class: 'p6-confirm-label', text: 'Remover Breno da liga?' }),
+          h('div', { class: 'p6-confirm-btns' },
+            window.ShapeSlideConfirm.render(h, Object.assign({ label: 'Deslize para remover', ariaLabel: 'Remover Breno da liga', doneLabel: 'Removendo…' }, opts)),
+            h('button', { type: 'button', class: 'btn-text', text: 'Cancelar' }))));
+      }
+      confirmRow('Slide · parado', { id: 'sc-idle', onConfirm: function () {} });
+      confirmRow('Slide · ocupado', { id: 'sc-busy', busy: true, busyLabel: 'Removendo…' });
+      confirmRow('Slide · sem conexão', { id: 'sc-off', offline: true });
+      // Progress photo sheet: the actions are a flex column (.pp-actions).
+      block('Foto · apagar (coluna)', h('div', { class: 'pp-actions' },
+        h('p', { class: 'p5-muted', text: 'Apagar esta foto? Não dá para desfazer.' }),
+        window.ShapeSlideConfirm.render(h, { id: 'sc-photo', className: 'pp-delete-yes', label: 'Deslize para apagar', ariaLabel: 'Apagar esta foto', onConfirm: function () {} }),
+        h('button', { type: 'button', class: 'pp-btn', text: 'Cancelar' })));
+      if (q.get('done') === '1') {
+        var t = document.getElementById('sc-idle');
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      }
+      if (q.get('drag') === '1') {
+        var tr = document.getElementById('sc-idle').parentNode;
+        tr.style.setProperty('--sc-x', '120px'); tr.style.setProperty('--sc-p', '0.55'); tr.classList.add('is-dragging');
+      }
+    })();
+  </script>
+</body>
+</html>

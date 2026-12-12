@@ -957,3 +957,29 @@ test('Re-check 2: background flushPendingOnboardingDismiss preserves new onboard
   assert.match(pB.view.textContent, /Entrar no Shape/);
   assert.ok(storageB.getItem('shape-standalone:profile-draft:v1:luan:onboarding'), '401 on background dismiss must preserve draft');
 });
+
+test('field errors: no live role, the errors of one render are spoken together, a second identical submit is spoken again', async () => {
+  const p = await bootStandalone({
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'novato', catalog: workoutCatalog() });
+      if (url === '/api/profile' && (!init || init.method === 'GET')) return jsonRes(200, newUserProfile());
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.view.querySelector('[data-objective="recomposicao"]').click();
+  button(p.view, 'Continuar').click();
+  assert.match(p.view.textContent, /Passo 2 de 4/);
+  button(p.view, 'Continuar').click(); // weight and height both missing
+  const announcer = p.doc.getElementById('sr-announcer');
+  assert.ok(announcer, 'the live region exists');
+  const shown = p.view.querySelectorAll('.field-error').map((e) => e.textContent).filter(Boolean);
+  assert.ok(shown.length >= 2, 'two field errors on screen');
+  assert.equal(p.view.querySelectorAll('.field-error[role="alert"]').length, 0);
+  for (const text of shown) assert.ok(announcer.textContent.includes(text), `"${text}" is spoken`);
+
+  await Promise.resolve(); // a later tap is a later task
+  button(p.view, 'Continuar').click(); // the same two errors, no render in between that clears them
+  assert.equal(announcer.textContent, '', 'cleared first so the same text is read again');
+  p.timers.run(100);
+  for (const text of shown) assert.ok(announcer.textContent.includes(text), `"${text}" is spoken again`);
+});

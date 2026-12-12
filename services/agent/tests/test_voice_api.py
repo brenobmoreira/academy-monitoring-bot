@@ -234,6 +234,8 @@ async def test_exchange_tg_init_data_requires_bot_token_and_succeeds_when_config
         b'{"v": 1, "kind": "tg_link", "credential": ""}',
         b'{"v": 1, "kind": "tg_link", "credential": "x", "extra": 1}',
         b'{"v": 1, "v": 1, "kind": "tg_link", "credential": "x"}',
+        b'{"v": 1, "kind": "tg_link", "credential": "x\\ud800"}',
+        b'{"v": 1, "kind": "tg_link", "credential": "x", "\\udfff": 1}',
     ],
 )
 async def test_exchange_bad_request_shapes(raw_payload: bytes):

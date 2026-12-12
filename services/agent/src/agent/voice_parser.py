@@ -25,12 +25,16 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import litellm
 
 from agent.budget import Budget
+from agent.json_text import has_lone_surrogate
 from agent.logs import describe
+
+if TYPE_CHECKING:
+    from agent.storage.exercise_match import ExerciseMatch
 
 log = logging.getLogger(__name__)
 
@@ -145,10 +149,20 @@ class _Store(Protocol):
     def connect(self, *, write: bool = False) -> Any: ...
 
 
+class _WorkoutStore(_Store, Protocol):
+    def exercise_matcher(self, user_id: str) -> Callable[[str], ExerciseMatch]: ...
+
+
 @dataclass(frozen=True)
 class WorkoutContext:
     sessions: dict[str, list[str]] = field(default_factory=dict)  # session name -> exercise names
     exercises: list[str] = field(default_factory=list)  # plan first, then catalog, at most 80
+    # The full catalog's matcher (aliases). It never goes into the prompt.
+    matcher: Callable[[str], ExerciseMatch] | None = None
+
+    def match_exercise(self, name: str) -> str | None:
+        found = self.matcher(name).name if self.matcher else None
+        return found or self.official_exercise(name)
 
     def official_exercise(self, name: str) -> str | None:
         key = norm(name)
@@ -194,7 +208,7 @@ class FoodContext:
         return None
 
 
-def load_workout_context(store: _Store, user_id: str, text: str) -> WorkoutContext:
+def load_workout_context(store: _WorkoutStore, user_id: str, text: str) -> WorkoutContext:
     """The active plan's sessions and exercises plus the most relevant catalog names (<= 80)."""
     snapshot = store.get_plan(user_id)
     plan = snapshot.get("plan") or {}
@@ -230,7 +244,7 @@ def load_workout_context(store: _Store, user_id: str, text: str) -> WorkoutConte
         if key not in seen:
             seen.add(key)
             names.append(cname)
-    return WorkoutContext(sessions=sessions, exercises=names)
+    return WorkoutContext(sessions=sessions, exercises=names, matcher=store.exercise_matcher(user_id))
 
 
 def load_food_context(store: _Store, user_id: str, text: str, limit: int = FOOD_CANDIDATES) -> FoodContext:
@@ -478,7 +492,7 @@ def sanitize_workout(raw: Any, context: WorkoutContext) -> dict[str, Any]:
         spoken = _name(entry.get("name"))
         if spoken is None:
             continue
-        official = context.official_exercise(spoken)
+        official = context.match_exercise(spoken)
         if official is None:
             warnings.add(f'"{spoken}" não está na sua ficha nem no seu catálogo.')
         label = official or spoken
@@ -572,7 +586,7 @@ def parse_json_object(content: Any) -> dict[str, Any]:
         data = json.loads(text)
     except (ValueError, RecursionError):
         raise VoiceParseError("parse_failed") from None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or has_lone_surrogate(data):
         raise VoiceParseError("parse_failed")
     return data
 

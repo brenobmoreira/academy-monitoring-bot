@@ -19,6 +19,7 @@
   var C = window.ShapeCore;
   var V = window.ShapeVoice || null;
   var VS = window.ShapeVoiceStub || null;
+  var Photo = window.ShapePhoto || null;
   function isStandaloneMode() {
     var bySearch = typeof URLSearchParams === 'function'
       ? new URLSearchParams(location.search).get('mode') === 'standalone'
@@ -52,6 +53,16 @@
     dock: $('dock'), dockRow: $('dock-row'), dockPrimary: $('dock-primary'), dockSecondary: $('dock-secondary'), dockMic: $('dock-mic'),
     sheet: $('sheet'), backdrop: $('sheet-backdrop'),
   };
+
+  // Quick guides ("?" buttons). h, openSheet and closeSheet are hoisted function declarations.
+  var guides = window.ShapeGuides ? window.ShapeGuides.create({
+    h: h,
+    openSheet: openSheet,
+    closeSheet: closeSheet,
+    // Half sets for secondary muscles come from the SQLite backend only (not Telegram/Sheets).
+    countsSecondary: function () { return hasFeature('progress'); },
+  }) : null;
+  function guideHelp(id) { return guides ? guides.helpButton(id) : null; }
 
   var S = {
     catalog: null,
@@ -87,6 +98,11 @@
       else el.setAttribute(k, v === true ? '' : v);
     });
     for (var i = 2; i < arguments.length; i++) append(el, arguments[i]);
+    return el;
+  }
+  /** Shared sliding indicator for segmented controls (src/seg-pill.js); a no-op without it. */
+  function segPill(el, key) {
+    if (window.ShapeSegPill && typeof window.ShapeSegPill.attach === 'function') window.ShapeSegPill.attach(el, key);
     return el;
   }
   function append(el, child) {
@@ -147,6 +163,7 @@
   var Body = window.ShapeBody || null; // the muscle map (src/body.js); the page works without it
   var Stroll = window.ShapeStroll || null; // Ember's stroll between exercises (src/stroll.js); optional
   var ShareCard = window.ShapeShareCard || null; // Shareable Ember PNG cards (src/share-card.js); optional
+  var ProgressPhotos = window.ShapeProgressPhotos || null; // Private photos (src/progress-photos.js); PWA only
   if (Avatar) Avatar.mount(els.shape, els.say);
   if (MM && typeof MM.attachLife === 'function') {
     try { MM.attachLife(els.shape); } catch (e) { /* ignore */ }
@@ -202,7 +219,7 @@
       intro: !S.catalog,
     };
     if (extra) Object.keys(extra).forEach(function (k) { ctx[k] = extra[k]; });
-    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues') ? 'base'
+    var nextForm = (ctx.screen === 'onboarding' || ctx.screen === 'profile' || ctx.screen === 'plan_editor' || ctx.screen === 'progress' || ctx.screen === 'custom_foods' || ctx.screen === 'leagues' || ctx.screen === 'import' || ctx.screen === 'plan_share') ? 'base'
       : Avatar.formFor ? Avatar.formFor(ctx)
         : (ctx.dozing ? 'descanso' : (ctx.screen === 'review' || ctx.screen === 'sent') ? 'revisao'
           : ctx.resting ? 'descanso'
@@ -916,7 +933,7 @@
   /** Mood from the current state: focused while typing, alert on errors shown, happy when ready. */
   function updateMood() {
     if (!S.catalog) return;
-    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues') {
+    if (S.screen === 'onboarding' || S.screen === 'profile' || S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' || S.screen === 'import' || S.screen === 'plan_share') {
       syncForm();
       return;
     }
@@ -1186,10 +1203,12 @@
     }
     return C.buildFood({ date: S.food.date, meal: S.food.meal, items: S.food.items, source: foodSource() }, S.catalog, opts);
   }
-  /** "voice" when the plate holds items the voice draft filled in (they carry its `foodId`). Only
-   *  sent to a backend that knows the field (it advertises foodPortions with it). */
+  /** "photo" when the plate holds items estimated from a photo, else "voice" when it holds items
+   *  the voice draft filled in (they carry its `foodId`). Only sent to a backend that knows the
+   *  field (it advertises foodPortions with it). */
   function foodSource() {
     if (!hasFeature('foodPortions')) return '';
+    if (S.food.items.some(function (it) { return it && it.photo; })) return 'photo';
     return S.food.items.some(function (it) { return it && it.kind === 'food' && it.foodId; }) ? 'voice' : '';
   }
 
@@ -1254,6 +1273,7 @@
         },
       }, d.label + ' · ', h('small', { text: shortDt }));
     }));
+    segPill(els.dates, 'dates');
     if (isVoiceActive()) setFormLocked(true);
   }
 
@@ -1312,7 +1332,7 @@
     var plus = h('button', { type: 'button', class: 'step-btn', 'aria-label': 'Mais ' + stepText + ' em ' + opts.label, onclick: function () { step(1); } }, opts.big ? '+' + stepText : '+');
     var field = h('label', { class: 'step-field' }, input, opts.unit ? h('span', { class: 'step-unit', text: opts.unit }) : null);
     var wrap = h('div', {}, h('div', { class: 'stepper' + (opts.big ? ' big' : '') }, minus, field, plus));
-    if (opts.caption) wrap.appendChild(h('span', { class: 'step-label', text: opts.caption }));
+    if (opts.caption) wrap.appendChild(h('span', { class: 'step-label' + (opts.help ? ' has-help' : ''), text: opts.caption }, opts.help));
     return wrap;
   }
 
@@ -1327,6 +1347,12 @@
   var bodyNote = null; // its sentence ("Músculos trabalhados: …")
   var bodyMeta = null; // compact summary count in the collapsed row
 
+  /** The group of the card named `name`: an exercise from the full catalog is not in S.catalog.ex. */
+  function cardGroup(name) {
+    var card = S.workout.session ? cards().filter(function (c) { return C.sameName(c.name, name); })[0] : null;
+    return card ? card.group : '';
+  }
+
   /** Map levels for `items` ([{name, sets}]), on top of the last 7 days when `withWeek`. */
   function bodyLevels(items, withWeek) {
     return Body.levels(C.muscleEntries(S.catalog, items, withWeek));
@@ -1336,7 +1362,7 @@
     return count ? plural(count, 'grupo', 'grupos') : '';
   }
   function draftSets() {
-    return cards().map(function (c) { return { name: c.name, sets: doneSets(c) }; });
+    return cards().map(function (c) { return { name: c.name, sets: doneSets(c), group: c.group }; });
   }
   /** The week's map follows the form: a muscle lights up when its first valid set is typed. */
   function syncBody() {
@@ -1363,7 +1389,9 @@
       bodyEl, bodyNote);
     box.open = !!S.bodyOpen;
     if (!box.open && box.removeAttribute) box.removeAttribute('open');
-    return box;
+    // <summary> is itself a control, so the "?" is its sibling, laid over the header by CSS.
+    var help = guideHelp('volume');
+    return help ? h('div', { class: 'body-panel-wrap' }, box, help) : box;
   }
 
   function workoutEvolution() {
@@ -1571,7 +1599,8 @@
 
     var reset = h('div', { class: 'foot-actions' }, restoreButton('workout'), h('button', { type: 'button', class: 'btn-text', onclick: resetWorkout, text: 'Limpar este treino' }));
 
-    els.view.replaceChildren.apply(els.view, [head, renderVoiceBanner('workout'), chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset] : [cardsBox], workoutEvolution())
+    var shareEntry = planShareUI ? planShareUI.renderEntry({ hasPlan: !!w.session }) : null;
+    els.view.replaceChildren.apply(els.view, [head, planShareUI ? planShareUI.renderUndo() : null, renderVoiceBanner('workout'), chips].concat(w.session ? [bodyPanel(), cardsBox, addBtn, complete, reset, shareEntry] : [cardsBox, shareEntry], workoutEvolution())
       .filter(function (el) { return !!el; }));
     if (!w.session) bodyEl = bodyNote = null;
     if (isVoiceActive()) setFormLocked(true);
@@ -1910,6 +1939,70 @@
     }
   }
 
+  /* load suggestion (standalone) --------------------------------------------------------------- */
+
+  var suggestionHidden = {}; // survives a blocked localStorage for the length of the page
+
+  function suggestionHiddenKey() {
+    return 'shape-standalone:progression-dismiss:v1:' + encodeURIComponent(account);
+  }
+
+  /** Dismissed until the exercise has a newer session (the next workout). */
+  function suggestionDismissed(name, date) {
+    var id = C.fold(name);
+    var saved = localRead(suggestionHiddenKey());
+    return suggestionHidden[account + '|' + id] === date || !!(saved && saved[id] === date);
+  }
+
+  function dismissSuggestion(name, date) {
+    var id = C.fold(name);
+    var saved = localRead(suggestionHiddenKey()) || {};
+    saved[id] = date;
+    suggestionHidden[account + '|' + id] = date;
+    localWrite(suggestionHiddenKey(), saved);
+  }
+
+  /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
+  function loadSuggestionRow(card, i) {
+    if (!standalone || !account) return null;
+    // Logging a past date: the suggestion may come from a session that happened after it.
+    if (S.workout.date !== S.today) return null;
+    var row = planRowFor(card.name);
+    var next = row && row.next;
+    if (!next || suggestionDismissed(card.name, next.date)) return null;
+    // A cached catalog can be old: same limits as the server (not logged today, 21 days at most).
+    var age = (Date.parse(S.today) - Date.parse(next.date)) / 86400000;
+    if (!(age >= 1 && age <= 21)) return null;
+    if (card.sets[0] && isSetConfirmed(card.sets[0])) return null;
+    var label = 'Sugestão: ' + C.formatBR(next.kg) + ' kg × ' + next.reps;
+    var help = guideHelp('progression');
+    var box = h('div', { class: 'suggest' + (help ? ' has-help' : '') },
+      h('button', {
+        type: 'button', class: 'suggest-chip', text: label,
+        'aria-label': label + '. Preencher a série 1 de ' + card.name,
+        onclick: function () {
+          if (!card.sets[0]) card.sets.push(C.newSet());
+          card.sets[0].kg = C.formatBR(next.kg);
+          card.sets[0].reps = String(next.reps);
+          haptic('light');
+          replaceCard(i);
+          motion('fill', cardEls[i]);
+          // Quiet: filled is not lifted, so no celebration yet.
+          changed(true, { quiet: true });
+        },
+      }),
+      help,
+      h('button', {
+        type: 'button', class: 'btn-x', text: '×', 'aria-label': 'Esconder sugestão de ' + card.name,
+        onclick: function () {
+          dismissSuggestion(card.name, next.date);
+          replaceCard(i);
+        },
+      }),
+      next.why ? h('p', { class: 'suggest-why', text: next.why }) : null);
+    return box;
+  }
+
   function renderCard(card, i, errors) {
     var errs = errors.filter(function (e) { return e.card === i; });
     var status = errs.length ? 'error' : C.cardIsEmpty(card) ? 'empty' : 'filled';
@@ -1970,6 +2063,8 @@
     } else if (refActions.length > 1) {
       body.appendChild(h('div', { class: 'ref-actions' }, refActions));
     }
+    var suggestion = loadSuggestionRow(card, i);
+    if (suggestion) body.appendChild(suggestion);
 
     var trail = h('div', { class: 'set-trail', role: 'group', 'aria-label': 'Séries de ' + card.name });
     renderSetTrail(trail, card, i);
@@ -1988,7 +2083,7 @@
           stepper({ value: s.reps, step: 1, min: C.LIMITS.REPS_MIN, max: C.LIMITS.REPS_MAX, start: hint ? hint.reps : null, label: 'reps da série ' + (j + 1), integer: true, caption: 'reps',
             path: 'work[' + j + '].reps', say: 'Reps de trabalho, sem contar aquecimento.', onChange: function (v) { s.reps = v; liveCard(i, j); } }),
           stepper({ value: s.rir, step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint && hint.rir !== undefined ? hint.rir : null, label: 'RIR da série ' + (j + 1), caption: 'RIR (opcional)',
-            path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', onChange: function (v) { s.rir = v; liveCard(i); } }))));
+            path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', help: j === 0 ? guideHelp('rir') : null, onChange: function (v) { s.rir = v; liveCard(i); } }))));
     });
 
     var confirmBtn = h('button', {
@@ -2500,14 +2595,18 @@
 
   function openExercisePicker() {
     var present = cards().map(function (c) { return C.fold(c.name); });
-    var options = S.catalog.ex.filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
+    var options = [];
+    function build() {
+      options = C.pickerOptions(S.catalog.ex, knownExerciseLibrary())
+        .filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
+    }
     var list = h('ul', { class: 'results' });
     var input = h('input', {
       class: 'text-input', type: 'search', placeholder: 'Buscar no catálogo', autocomplete: 'off', enterkeyhint: 'search',
       'aria-label': 'Buscar exercício', oninput: function () { fill(); },
     });
     function fill() {
-      var found = C.search(input.value, options, 60, function (e) { return e.name + ' ' + e.group; });
+      var found = C.searchExercises(input.value, options, 60);
       list.replaceChildren.apply(list, found.length ? found.map(function (e) {
         return h('li', {}, h('button', {
           type: 'button', class: 'result',
@@ -2515,6 +2614,7 @@
             var row = planRowFor(e.name);
             var card = C.newCard(e.name, e.group, row);
             card.fromPlan = false;
+            if (!S.catalog.ex.some(function (x) { return x.name === e.name; })) card.library = true;
             card.open = true;
             cards().push(card);
             closeSheet();
@@ -2526,12 +2626,45 @@
             motion('enter', el);
             scrollInto(el, 'center');
           },
-        }, h('span', { text: e.name }), h('span', { class: 'tag', text: e.group })));
+        }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })));
       }) : [h('li', { class: 'hint', text: options.length ? 'Nada com esse nome no catálogo.' : 'Todos os exercícios do catálogo já estão na lista.' })]);
     }
+    build();
     fill();
     openSheet('Adicionar exercício', h('div', { class: 'sheet-col' },
       h('label', { class: 'search' }, icon('search'), input), list), input);
+    loadExerciseLibrary().then(function (library) {
+      if (!library || !S.sheetOpen || !isElementConnected(list)) return;
+      build();
+      fill();
+    });
+  }
+
+  /* full exercise catalog (standalone only; memory only, one account at a time) ----------------- */
+
+  var exerciseLib = { owner: '', list: null, pending: null };
+
+  function knownExerciseLibrary() {
+    return exerciseLib.owner && exerciseLib.owner === account ? exerciseLib.list : null;
+  }
+
+  /** Resolves to the catalog, or to what is already known (maybe null) when it cannot be fetched.
+   *  The browser revalidates by ETag, so asking on every opening is cheap. */
+  function loadExerciseLibrary() {
+    if (!standalone || !account || !hasFeature('plan')) return Promise.resolve(null);
+    if (exerciseLib.owner !== account) exerciseLib = { owner: account, list: null, pending: null };
+    var slot = exerciseLib;
+    if (slot.pending) return slot.pending;
+    var done = function (data) {
+      slot.pending = null;
+      if (slot !== exerciseLib || slot.owner !== account) return null;
+      var list = C.exerciseLibrary(data);
+      if (list.length) slot.list = list;
+      return slot.list;
+    };
+    slot.pending = standaloneRequest('exercises/catalog', 'GET', undefined, slot.owner, 'no-cache')
+      .then(done, function () { return done(null); });
+    return slot.pending;
   }
 
   /* food view -------------------------------------------------------------------------------- */
@@ -2720,6 +2853,7 @@
       h('div', { class: 'balance-head' },
         h('div', { class: 'balance-title-wrap' },
           h('span', { class: 'balance-title', text: bal.isToday ? 'Hoje vs. meta' : 'Nesta refeição' }),
+          guideHelp('nutrition'),
           h('b', { class: 'balance-kcal', text: kcalText }),
           deltaEl),
         remEl),
@@ -2748,11 +2882,14 @@
       var stateHead = h('div', { class: 'view-head' },
         h('h1', { class: 'view-title', text: 'Refeição' }),
         h('p', { class: 'view-sub', text: loading ? 'Carregando catálogo nutricional…' : 'Não foi possível carregar os alimentos.' }));
+      var nutritionLoadText = (nutritionError && nutritionError.message) || 'Não foi possível carregar os alimentos agora. Tente novamente.';
+      // The food screen is redrawn on every change: the error is spoken once, not on each redraw.
+      announce(loading ? '' : nutritionLoadText, 'app:nutritionLoadError');
       var stateBody = loading
         ? h('section', { class: 'standalone-nutrition-state is-loading', role: 'status', 'aria-busy': 'true' },
           h('p', { class: 'standalone-nutrition-state-text', text: 'Carregando alimentos e saldo do dia…' }))
-        : h('section', { class: 'standalone-nutrition-state is-error', role: 'alert' },
-          h('p', { class: 'standalone-nutrition-state-text', text: (nutritionError && nutritionError.message) || 'Não foi possível carregar os alimentos agora. Tente novamente.' }),
+        : h('section', { class: 'standalone-nutrition-state is-error' },
+          h('p', { class: 'standalone-nutrition-state-text', text: nutritionLoadText }),
           h('button', {
             type: 'button',
             class: 'btn-soft standalone-nutrition-retry',
@@ -2793,12 +2930,17 @@
     }));
 
     var modes = [['food', 'Alimento'], ['favorite', 'Favorita'], ['description', 'Sem cálculo']];
-    var seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Tipo de item' }, modes.map(function (m) {
+    var seg = segPill(h('div', { class: 'seg', role: 'group', 'aria-label': 'Tipo de item' }, modes.map(function (m) {
       return h('button', {
         type: 'button', 'aria-pressed': String(f.mode === m[0]), text: m[1],
-        onclick: function () { f.mode = m[0]; haptic('select'); renderFood(); },
+        onclick: function () {
+          if (m[0] !== f.mode) f.compose.replace = null; // leaving the swap keeps the estimated item
+          f.mode = m[0];
+          haptic('select');
+          renderFood();
+        },
       });
-    }));
+    })), 'food-mode');
     var panel = h('div', { class: 'panel' }, seg, h('div', { class: 'panel-body' }, composer()));
 
     var plateTitle = h('h2', { class: 'section-title' }, 'No prato', h('span', { class: 'count', text: f.items.length + '/' + C.LIMITS.MAX_FOOD_ITEMS }));
@@ -2820,7 +2962,7 @@
     var total = h('p', { id: 'meal-nutrition', class: 'meal-nutrition', 'aria-live': 'polite', 'aria-atomic': 'true' });
     // Source attribution required by TACO (and courtesy for USDA FoodData Central, CC0).
     var credit = S.catalog.foods ? h('p', { class: 'hint food-source-credit', text: FOOD_SOURCE_CREDIT }) : null;
-    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), notice, panel, plateTitle, plate, total, reset, credit]
+    var foodNodes = [head, renderVoiceBanner('food'), savedStatus, balanceBox, meals, h('h2', { class: 'section-title', text: 'Adicionar' }), renderPhotoBlock(), notice, panel, plateTitle, renderPhotoSeal(), plate, total, reset, credit]
       .filter(function (node) { return !!node; });
     els.view.replaceChildren.apply(els.view, foodNodes);
     if (activeMealChip) {
@@ -2911,6 +3053,12 @@
     // Catalog food (or free name when the catalog's food list did not fit in the link).
     var free = !S.catalog.foods || c.manual;
     var parts = [];
+    var swap = c.replace && f.items.indexOf(c.replace) >= 0
+      ? h('div', { class: 'photo-replacing' },
+        h('p', { class: 'hint', text: 'Trocando “' + itemName(c.replace) + '” do prato.' }),
+        h('button', { type: 'button', class: 'btn-text', text: 'Manter como está', onclick: function () { f.compose = freshCompose(); renderFood(); } }))
+      : null;
+    if (swap) parts.push(swap);
     if (!free && !c.food) {
       var results = h('ul', { class: 'results' });
       var input = h('input', {
@@ -2935,7 +3083,7 @@
         }) : [h('li', { class: 'hint', text: 'Não está no catálogo. Use "Sem cálculo" para registrar mesmo assim.' })]);
       };
       fillResults();
-      return h('div', {}, h('label', { class: 'search' }, icon('search'), input), results,
+      return h('div', {}, swap, h('label', { class: 'search' }, icon('search'), input), results,
         S.catalog.freeFoods ? h('button', { type: 'button', class: 'btn-text', text: 'Digitar outro nome', onclick: function () { c.manual = true; renderFood(); } }) : null);
     }
 
@@ -2956,19 +3104,21 @@
     parts.push(h('p', { class: 'sub-label', text: 'Quantidade' }), qty,
       h('div', { class: 'mt-8' }, unitChips(c.unit, function (u) { c.unit = u; qty._refresh(); renderUnitsOnly(); })),
       h('p', { class: 'sub-label', text: 'Medição' }),
-      h('div', { class: 'seg small', role: 'group', 'aria-label': 'Medição' }, C.MEASURES.map(function (m) {
+      segPill(h('div', { class: 'seg small', role: 'group', 'aria-label': 'Medição' }, C.MEASURES.map(function (m) {
         return h('button', {
           type: 'button', 'aria-pressed': String(c.measure === m), text: m,
           onclick: function () { c.measure = c.measure === m ? '' : m; haptic('select'); renderFood(); },
         });
-      })),
+      })), 'food-measure'),
       h('button', {
         type: 'button', class: 'btn-primary',
         onclick: function () {
           var item = { kind: 'food', food: c.food, qty: c.qty };
           if (c.unit) item.unit = c.unit;
           if (c.measure) item.measure = c.measure;
-          if (addItem(item)) { var keepUnit = c.unit; S.food.compose = freshCompose(); S.food.compose.unit = keepUnit; renderFood(); }
+          var at = c.replace ? S.food.items.indexOf(c.replace) : -1;
+          if (at >= 0) item.photo = true; // the plate was still filled by the photo
+          if (addItem(item, at)) { var keepUnit = c.unit; S.food.compose = freshCompose(); S.food.compose.unit = keepUnit; renderFood(); }
         },
       }, icon('plus'), 'Pôr no prato'));
     return h('div', {}, parts);
@@ -3021,8 +3171,10 @@
     }
   }
 
-  function addItem(item) {
-    if (S.food.items.length >= C.LIMITS.MAX_FOOD_ITEMS) {
+  /** Puts an item on the plate; with `replaceAt` >= 0 it takes that item's place instead. */
+  function addItem(item, replaceAt) {
+    var replacing = replaceAt >= 0;
+    if (!replacing && S.food.items.length >= C.LIMITS.MAX_FOOD_ITEMS) {
       haptic('error');
       nudge(els.view.querySelector('.plate'));
       say('alert', 'O prato já tem ' + C.LIMITS.MAX_FOOD_ITEMS + ' itens. Envie esta refeição e abra outra.');
@@ -3055,11 +3207,12 @@
       glance(target);
       return false;
     }
-    S.food.items.push(item);
+    if (replacing) S.food.items.splice(replaceAt, 1, item);
+    else S.food.items.push(item);
     haptic('light');
     renderFood();
     // After this tap's last re-render (the composer resets too), the new item arrives on the plate.
-    Promise.resolve().then(function () { motion('enter', els.view.querySelector('.plate > :last-child')); });
+    if (!replacing) Promise.resolve().then(function () { motion('enter', els.view.querySelector('.plate > :last-child')); });
     changed(true, { quiet: true });
     say(S.food.meal ? 'happy' : 'idle', itemName(item) + ' no prato.' + (S.food.meal ? '' : ' Falta escolher a refeição.'));
     choreograph('acknowledge');
@@ -3118,6 +3271,7 @@
             criterion = key;
             haptic('select');
             criteriaButtons.forEach(function (pair) { pair[1].setAttribute('aria-pressed', String(pair[0] === criterion)); });
+            if (window.ShapeSegPill) window.ShapeSegPill.refresh(criteriaRow);
             renderResults();
             renderPreview();
           },
@@ -3125,6 +3279,7 @@
         criteriaButtons.push([key, btn]);
         return btn;
       }));
+    segPill(criteriaRow, 'swap-criteria');
 
     var searchInput = h('input', {
       class: 'text-input', type: 'search', placeholder: 'Buscar substituto (ex.: batata, frango)',
@@ -3139,6 +3294,7 @@
       if (!res.ok) return;
       var nextItem = { kind: 'food', food: res.target.food, qty: res.target.qtyText, unit: res.target.unit };
       if (it.measure) nextItem.measure = it.measure;
+      if (it.photo) nextItem.photo = true;
       S.food.items[index] = nextItem;
       closeSheet();
       haptic('success');
@@ -3269,9 +3425,9 @@
         dropping(e.currentTarget.closest('.plate-item'), function () { S.food.items.splice(i, 1); haptic('light'); renderFood(); changed(true); });
       },
     }));
-    var li = h('li', { class: 'plate-item k-' + it.kind + (bad ? ' bad' : '') },
+    var li = h('li', { class: 'plate-item k-' + it.kind + (bad ? ' bad' : '') + (it.lowConfidence ? ' photo-low' : '') },
       h('span', { class: 'plate-bar', 'aria-hidden': 'true' }),
-      h('span', {}, h('span', { class: 'plate-name', text: itemName(it) }), meta, errEl),
+      h('span', {}, h('span', { class: 'plate-name', text: itemName(it) }), meta, errEl, photoItemExtras(it)),
       right);
     li._error = errEl;
     return li;
@@ -3440,7 +3596,7 @@
 
     var map = null;
     if (view === 'workout' && Body) {
-      var levels = bodyLevels(args.exercises.map(function (ex) { return { name: ex.name, sets: ex.work.length }; }), false);
+      var levels = bodyLevels(args.exercises.map(function (ex) { return { name: ex.name, sets: ex.work.length, group: cardGroup(ex.name) }; }), false);
       if (Object.keys(levels).length) {
         map = h('div', { class: 'body-review' },
           Body.create(levels, { title: 'Músculos deste treino' }),
@@ -3512,7 +3668,7 @@
   var sending = false; // between the tap on "Enviar" and Telegram closing the app
   var updateGuardListeners = [];
   function isMutationInFlight() {
-    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || isPhase6Busy() || (lastSaved && lastSaved.status === 'undoing'));
+    return !!(sending || standaloneBusy || nutritionSubmitting || profileSubmitting || voiceParsing || photoBusy || isPhase6Busy() || (importUI && importUI.isBusy()) || (planShareUI && planShareUI.isBusy()) || (leagueChallengesUI && leagueChallengesUI.isBusy()) || (lastSaved && lastSaved.status === 'undoing'));
   }
   function isPhase6Busy() {
     return !!(phase6 && typeof phase6.isBusy === 'function' && phase6.isBusy());
@@ -3553,13 +3709,15 @@
 
   function showForm() {
     var back = S.screen === 'review' || S.screen === 'profile' || S.screen === 'onboarding' ||
-      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues';
+      S.screen === 'plan_editor' || S.screen === 'progress' || S.screen === 'custom_foods' || S.screen === 'leagues' ||
+      S.screen === 'import' || S.screen === 'plan_share';
     if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
       phase6.clearAiConnectSecret();
     }
     clearCopyTimer();
     endSend();
     S.screen = 'form';
+    resetAnnouncer();
     S.reviewView = '';
     els.review.hidden = true;
     els.view.hidden = false;
@@ -3574,6 +3732,7 @@
     if (back) motion('settle', els.view);
     updateBack();
     syncVoiceDock();
+    if (standalone) maybeOpenPlanShare();
   }
 
   function send(json) {
@@ -4207,11 +4366,14 @@
       var card = f.cards.filter(function (c) { return C.sameName(c.name, rawName); })[0];
       if (!card) {
         var catEx = (S.catalog.ex || []).filter(function (e) { return C.sameName(e.name, rawName); })[0];
+        var libEx = catEx ? null : (knownExerciseLibrary() || []).filter(function (e) { return C.sameName(e.name, rawName); })[0];
         var exName = catEx ? catEx.name : rawName;
-        var exGroup = catEx ? catEx.group : '';
+        var exGroup = catEx ? catEx.group : libEx ? libEx.group : '';
         var row = planRowFor(exName);
         card = C.newCard(exName, exGroup, row);
         card.fromPlan = false;
+        // The server matched it against the full catalog, which the page's list does not carry.
+        if (standalone && !catEx) card.library = true;
         f.cards.push(card);
       }
       if (Array.isArray(ex.work) && ex.work.length > 0) {
@@ -4281,6 +4443,198 @@
     syncVoiceUi();
     render();
     say('happy', 'Preenchi seu treino! Confira os valores antes de salvar.');
+  }
+
+  /* meal photo (standalone PWA only; logic in photo-meal.js) ----------------------------------- */
+
+  var photoCtrl = null;
+  var photoBusy = false;
+  var photoInput = null;
+  var photoHint = '';
+  var photoError = '';
+  var photoWarnings = [];
+
+  function photoStorageGet() {
+    try { return !!(storage && storage.getItem(Photo.CONSENT_KEY)); } catch (e) { return false; }
+  }
+
+  /** The "Foto do prato" button, its offline state and the "looking at your plate" status. */
+  function renderPhotoBlock() {
+    if (!hasFeature('photoMeal')) return null;
+    if (photoBusy) {
+      return h('section', { class: 'photo-meal is-busy' },
+        h('p', { class: 'photo-meal-status', role: 'status', text: 'Olhando seu prato…' }),
+        h('button', { type: 'button', class: 'btn-text photo-meal-cancel', text: 'Cancelar', onclick: cancelPhoto }));
+    }
+    if (!photoInput) {
+      photoInput = h('input', {
+        id: 'photo-meal-input', class: 'photo-meal-input', type: 'file', accept: 'image/*', capture: 'environment',
+        tabindex: '-1', 'aria-hidden': 'true',
+        onchange: function () {
+          var file = photoInput.files && photoInput.files[0];
+          photoInput.value = ''; // the same photo may be picked again
+          if (file) sendPhoto(file);
+        },
+      });
+    }
+    var offline = navigator.onLine === false;
+    var button = h('button', { type: 'button', id: 'btn-photo-meal', class: 'btn-soft btn-block', text: 'Foto do prato', onclick: pickPhoto });
+    button.disabled = offline;
+    var hint = h('input', {
+      id: 'photo-meal-hint', class: 'text-input', type: 'text', maxlength: String(Photo.HINT_MAX), autocomplete: 'off',
+      placeholder: 'Dica opcional: arroz integral…', 'aria-label': 'Dica para a foto (opcional)', value: photoHint,
+      oninput: function () { photoHint = hint.value; },
+    });
+    return h('section', { class: 'photo-meal' }, button, photoInput,
+      offline ? h('p', { class: 'hint photo-meal-offline', text: 'Precisa de internet' }) : hint,
+      fieldError('photo', photoError));
+  }
+
+  /** The seal over the plate while it still holds estimated items. */
+  function renderPhotoSeal() {
+    if (!S.food.items.some(function (it) { return it && it.photo; })) return null;
+    return h('section', { class: 'photo-seal', role: 'status' },
+      h('strong', { class: 'photo-seal-title', text: Photo ? Photo.SEAL_TEXT : 'Estimado pela foto' }),
+      photoWarnings.length ? h('ul', { class: 'voice-review-warnings' }, photoWarnings.map(function (w) {
+        return h('li', { text: w });
+      })) : null);
+  }
+
+  /** Under a photo item: the low-confidence mark, portion chips, or a way to pick the food. */
+  function photoItemExtras(it) {
+    if (!it.photo) return null;
+    var nodes = [];
+    if (it.lowConfidence) nodes.push(h('span', { class: 'photo-low-mark', text: 'Pouca certeza: confira' }));
+    if (it.kind === 'food' && hasFeature('foodPortions')) {
+      var portions = C.foodPortions(it.food, S.catalog);
+      if (portions.length) {
+        nodes.push(h('span', { class: 'chip-wrap portion-chips', role: 'group', 'aria-label': 'Porções de ' + it.food }, portions.map(function (p) {
+          return h('button', {
+            type: 'button', class: 'chip', text: p.label + ' · ' + C.formatBR(p.g) + ' g',
+            'aria-pressed': String(it.unit === 'g' && C.parseDecimal(it.qty) === p.g),
+            onclick: function () { it.qty = C.formatBR(p.g); it.unit = 'g'; haptic('select'); renderFood(); changed(true); },
+          });
+        })));
+      }
+    }
+    if (it.kind === 'description') {
+      nodes.push(h('button', {
+        type: 'button', class: 'btn-text photo-pick-food', text: 'Escolher no catálogo',
+        onclick: function () {
+          // The estimate stays on the plate until "Pôr no prato" swaps it.
+          S.food.mode = 'food';
+          S.food.compose = freshCompose();
+          S.food.compose.replace = it;
+          S.food.compose.query = it.description;
+          S.food.compose.qty = it.qty || '';
+          S.food.compose.unit = it.unit || 'g';
+          S.food.compose.measure = 'Estimada';
+          renderFood();
+        },
+      }));
+    }
+    return nodes.length ? h('span', { class: 'photo-item-extras' }, nodes) : null;
+  }
+
+  function pickPhoto() {
+    if (photoBusy || navigator.onLine === false || !photoInput) return;
+    if (photoStorageGet()) {
+      photoInput.click();
+      return;
+    }
+    // A sheet, not window.confirm: the camera only opens from a fresh tap.
+    var agree = h('button', {
+      type: 'button', class: 'btn-primary', id: 'photo-consent-agree', text: 'Concordo, escolher a foto',
+      onclick: function () {
+        try { if (storage) storage.setItem(Photo.CONSENT_KEY, '1'); } catch (e) { /* asks again next time */ }
+        photoInput.click();
+        closeSheet();
+      },
+    });
+    openSheet('Foto do prato', h('div', { class: 'sheet-col' },
+      h('p', { class: 'hint', text: Photo.CONSENT_TEXT }),
+      agree,
+      h('button', { type: 'button', class: 'btn-text', text: 'Agora não', onclick: closeSheet })), agree);
+  }
+
+  function refreshFoodScreen() {
+    if (S.view === 'food' && S.screen === 'form' && S.catalog) renderFood();
+  }
+
+  function sendPhoto(file) {
+    if (!account || photoBusy || !hasFeature('photoMeal')) return;
+    if (!photoCtrl) photoCtrl = Photo.createController({ env: window });
+    var myGen = sessionGen;
+    var myOwner = account;
+    // The plate this photo is for: saving, clearing or restoring a record swaps the items array.
+    var myItems = S.food.items;
+    var myDate = S.food.date;
+    photoBusy = true;
+    photoError = '';
+    notifyUpdateGuard();
+    refreshFoodScreen();
+    setVoiceMascot('thinking', 'Olhando seu prato…');
+    photoCtrl.run(file, { account: myOwner, hint: photoHint }).then(function (out) {
+      if (out.status === 'cancelled' || sessionGen !== myGen || account !== myOwner || !S.catalog) return;
+      photoBusy = false;
+      notifyUpdateGuard();
+      if (out.status === 'error') {
+        if (out.httpStatus === 401) {
+          lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
+          return;
+        }
+        if (out.httpStatus === 409 && out.code === 'account_mismatch') {
+          lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+          return;
+        }
+        forgetAnnouncement('app:field:photo');
+        photoError = out.message;
+        refreshFoodScreen();
+        setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', photoError);
+        return;
+      }
+      // A late estimate is dropped when its plate is gone or already on its way to be saved.
+      if (S.food.items !== myItems || S.food.date !== myDate || S.screen === 'review' || nutritionSubmitting) {
+        clearVoiceMascot();
+        refreshFoodScreen();
+        say('alert', 'O prato mudou: não somei a foto.');
+        return;
+      }
+      applyPhotoFoodResult(out.body);
+    });
+  }
+
+  /** Sibling of applyVoiceFoodResult: appends the estimate to the plate and never saves it. */
+  function applyPhotoFoodResult(result) {
+    var draft = Photo.planDraft(result, S.catalog, C.LIMITS.MAX_FOOD_ITEMS - S.food.items.length);
+    Array.prototype.push.apply(S.food.items, draft.items);
+    photoWarnings = draft.warnings;
+    photoHint = '';
+    if (!draft.items.length) photoError = draft.warnings.join(' ');
+    saveDraft();
+    clearVoiceMascot();
+    if (S.screen === 'form') render();
+    if (draft.items.length) say('happy', 'Estimei seu prato! Confira as quantidades antes de salvar.');
+    else say('alert', photoError);
+  }
+
+  function cancelPhoto() {
+    if (photoCtrl) photoCtrl.cancel();
+    if (!photoBusy) return;
+    photoBusy = false;
+    notifyUpdateGuard();
+    clearVoiceMascot(true);
+    refreshFoodScreen();
+  }
+
+  /** Leaving the account: abort the upload and forget everything about the photo. */
+  function resetPhotoState() {
+    if (photoCtrl) photoCtrl.cancel();
+    photoBusy = false;
+    photoInput = null;
+    photoHint = '';
+    photoError = '';
+    photoWarnings = [];
   }
 
   function applyVoiceFoodResult(result) {
@@ -4445,6 +4799,7 @@
     if (!standalone || !account || !S.catalog) return;
     if (voiceParsing) return;
     if (isMutationInFlight()) {
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Aguarde o salvamento em andamento terminar para preencher.';
       syncVoiceUi();
       return;
@@ -4456,11 +4811,13 @@
 
     var trimmed = String(rawText || '').trim();
     if (!trimmed) {
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Digite ou grave o que deseja preencher.';
       syncVoiceUi();
       return;
     }
     if (trimmed.length > 2000) {
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Texto muito longo (máximo de 2000 caracteres).';
       syncVoiceUi();
       return;
@@ -4526,6 +4883,7 @@
           lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
           return;
         }
+        forgetAnnouncement('app:field:voice-text');
         voiceTextError = voiceParseErrorMessage(res ? res.status : 0, body);
         syncVoiceUi();
         setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
@@ -4534,6 +4892,7 @@
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         voiceParsing = false;
         notifyUpdateGuard();
+        forgetAnnouncement('app:field:voice-text');
         voiceTextError = 'Resposta inválida ao interpretar o texto. Tente novamente.';
         syncVoiceUi();
         setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
@@ -4558,6 +4917,7 @@
         syncVoiceUi();
         return;
       }
+      forgetAnnouncement('app:field:voice-text');
       voiceTextError = 'Sem conexão para interpretar o texto. Tente novamente.';
       syncVoiceUi();
       setVoiceMascot(hasRichState('oops') ? 'oops' : 'alert', voiceTextError);
@@ -4637,7 +4997,8 @@
           }
         },
       });
-      var textErrEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: voiceTextError || '' });
+      announce(voiceTextError, 'app:field:voice-text');
+      var textErrEl = h('p', { id: 'voice-text-error', class: 'field-error', text: voiceTextError || '' });
       textErrEl.hidden = !voiceTextError;
       var textActions = [];
       if (hasRealVoiceMedia() && voiceCtrl) {
@@ -4779,7 +5140,8 @@
           voiceCtrl.editText(ta.value);
         },
       });
-      var errEl = h('p', { id: 'voice-text-error', class: 'field-error', role: 'alert', text: shownErr || '' });
+      announce(shownErr, 'app:field:voice-text');
+      var errEl = h('p', { id: 'voice-text-error', class: 'field-error', text: shownErr || '' });
       errEl.hidden = !shownErr;
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Entendi:' })),
@@ -4803,6 +5165,7 @@
           class: btn.id === 'plan_b' ? 'btn-soft' : 'btn-primary',
           text: label,
           onclick: function () {
+            if (btn.id !== 'plan_b') forgetAnnouncement('app:voiceError'); // a repeat failure is read again
             if (btn.id === 'retry') voiceCtrl.retry();
             else if (btn.id === 'retry_permission') voiceCtrl.retryPermission();
             else if (btn.id === 'rerecord') voiceCtrl.rerecord();
@@ -4824,7 +5187,7 @@
       buttons.push(h('button', { type: 'button', class: 'btn-text', text: 'Cancelar', onclick: function () { voiceCtrl.cancel(); } }));
       panel.replaceChildren(
         h('div', { class: 'voice-head' }, h('h2', { class: 'voice-title', text: 'Não deu para gravar' })),
-        h('p', { class: 'voice-error', role: 'alert', text: err.message }),
+        voiceErrorEl(err.message),
         h('div', { class: 'voice-actions' }, buttons)
       );
     }
@@ -5076,6 +5439,10 @@
       signup: false,
       changePassword: false,
       voice: false,
+      photoMeal: false,
+      progressPhotos: false,
+      leagueFeed: false,
+      leagueChallenges: false,
     },
   };
   var pendingInviteCode = '';
@@ -5138,6 +5505,7 @@
   var profileError = '';
   var profileErrors = {};
   var profileNotice = '';
+  var PROFILE_LOAD_ERROR = 'Não foi possível carregar seu perfil agora. Tente novamente para evitar sobrescrever seus dados.';
   var onboardingStep = 1;
   var onboardingError = '';
   var onboardingErrors = {};
@@ -5594,11 +5962,14 @@
       }
       if (autoOpenOnboarding && canAutoOpenOnboarding(data)) {
         openOnboardingScreen(false, { auto: true });
+        return;
       }
+      maybeOpenPlanShare();
     }).catch(function () {
       if (reqId !== profileReqSeq || owner !== account) return;
       profileState = 'error';
       if (S.screen === 'profile') renderProfile();
+      else maybeOpenPlanShare();
     });
   }
 
@@ -5811,6 +6182,19 @@
         },
       }));
     }
+    if (guides) {
+      menuItems.push(h('button', {
+        type: 'button',
+        class: 'account-menu-item',
+        id: 'btn-guides',
+        text: 'Guias rápidos',
+        onclick: function () {
+          // Focus goes back to the avatar first, so closing the sheet returns it there.
+          closeAccountMenu(true);
+          guides.openIndex();
+        },
+      }));
+    }
     var logoutBlocked = isPhase6Busy();
     menuItems.push(h('button', {
       type: 'button',
@@ -5940,7 +6324,9 @@
     if (S.screen === 'profile' && phase6 && typeof phase6.clearAiConnectSecret === 'function') {
       phase6.clearAiConnectSecret();
     }
+    leaveProgressPhotos();
     S.screen = 'onboarding';
+    resetAnnouncer();
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
     detachSessionPickerKey();
@@ -5969,7 +6355,9 @@
     profileErrors = {};
     profileNotice = '';
     ensureProfileDraftFor('profile');
+    leaveProgressPhotos();
     S.screen = 'profile';
+    resetAnnouncer();
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
     detachSessionPickerKey();
@@ -6017,7 +6405,7 @@
       h('div', { class: 'profile-input-wrap' },
         input,
         opts.unit ? h('span', { class: 'profile-unit', text: opts.unit }) : null),
-      errText ? h('p', { id: opts.id + '-err', class: 'field-error', role: 'alert', text: errText }) : null);
+      fieldError(opts.id, errText, opts.id + '-err'));
   }
 
   function routineStepper(opts) {
@@ -6048,7 +6436,7 @@
         h('button', { type: 'button', class: 'step-btn', disabled: !!opts.disabled, 'aria-label': 'Diminuir ' + opts.label.toLowerCase(), text: '−', onclick: function () { step(-1); } }),
         h('span', { class: 'step-field' }, input, h('span', { class: 'step-unit', text: '×/sem' })),
         h('button', { type: 'button', class: 'step-btn', disabled: !!opts.disabled, 'aria-label': 'Aumentar ' + opts.label.toLowerCase(), text: '+', onclick: function () { step(1); } })),
-      errText ? h('p', { class: 'field-error', role: 'alert', text: errText }) : null);
+      fieldError(opts.id, errText));
   }
 
   function emberOnboardingLine(step) {
@@ -6119,7 +6507,7 @@
             h('strong', { class: 'objective-card-title', text: opt.label }),
             h('span', { class: 'objective-card-desc', text: opt.desc }));
         })),
-        onboardingErrors.analysisType ? h('p', { class: 'field-error', role: 'alert', text: onboardingErrors.analysisType }) : null);
+        fieldError('onboarding-analysisType', onboardingErrors.analysisType));
     } else if (step === 2) {
       body = h('div', { class: 'onboarding-step-body' },
         h('h1', { class: 'view-title', text: 'Peso e medidas' }),
@@ -6203,8 +6591,9 @@
           })));
     }
 
+    announce(onboardingError, 'app:onboardingError');
     var errBanner = onboardingError
-      ? h('p', { class: 'standalone-profile-error', role: 'alert', text: onboardingError })
+      ? h('p', { class: 'standalone-profile-error', text: onboardingError })
       : null;
 
     var actions = [];
@@ -6256,6 +6645,7 @@
     if (profileSubmitting || !profileDraft) return;
     var check = validateOnboardingStep(profileDraft, onboardingStep);
     if (!check.ok) {
+      forgetAnnouncement('app:field:*');
       onboardingErrors = check.errors;
       var firstKey = Object.keys(check.errors)[0];
       haptic('error');
@@ -6312,12 +6702,13 @@
         onclick: showForm,
       }));
 
+    announce(isLoadErrorInitial ? PROFILE_LOAD_ERROR : '', 'app:profileLoadError');
     if (isLoadErrorInitial) {
       els.view.replaceChildren(
         h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
           head,
-          h('div', { class: 'standalone-nutrition-state is-error', role: 'alert' },
-            h('p', { class: 'standalone-nutrition-state-text', text: 'Não foi possível carregar seu perfil agora. Tente novamente para evitar sobrescrever seus dados.' }),
+          h('div', { class: 'standalone-nutrition-state is-error' },
+            h('p', { class: 'standalone-nutrition-state-text', text: PROFILE_LOAD_ERROR }),
             h('button', {
               type: 'button',
               class: 'btn-soft standalone-nutrition-retry',
@@ -6335,12 +6726,15 @@
       ? h('p', { class: 'profile-readonly-notice', role: 'status', text: 'Edição indisponível nesta versão da planilha (@12). Assim que atualizar para @13, você poderá salvar alterações por aqui.' })
       : null;
 
+    // Redrawn on every change: no live role, spoken once through the fixed live region instead.
+    announce(profileNotice, 'app:profileNotice');
+    announce(profileError, 'app:profileError');
     var noticeBanner = profileNotice
-      ? h('p', { class: 'standalone-nutrition-status', role: 'status', text: profileNotice })
+      ? h('p', { class: 'standalone-nutrition-status', text: profileNotice })
       : null;
 
     var errBanner = profileError
-      ? h('p', { class: 'standalone-profile-error', role: 'alert', text: profileError })
+      ? h('p', { class: 'standalone-profile-error', text: profileError })
       : null;
 
     var opts = objectiveOptionsFor(d);
@@ -6364,7 +6758,7 @@
           },
         }, h('strong', { class: 'objective-card-title', text: opt.label }));
       })),
-      profileErrors.analysisType ? h('p', { class: 'field-error', role: 'alert', text: profileErrors.analysisType }) : null);
+      fieldError('profile-analysisType', profileErrors.analysisType));
 
     var bodySection = h('div', { class: 'profile-section' },
       h('h2', { class: 'section-title m-0', text: 'Dados e medidas' }),
@@ -6462,6 +6856,8 @@
       ? phase6.renderAiConnectSection()
       : null;
 
+    var importSection = importUI ? importUI.renderEntry() : null;
+
     els.view.replaceChildren(
       h('section', { class: 'standalone-panel profile-panel', 'aria-label': 'Meu perfil' },
         head,
@@ -6474,6 +6870,7 @@
         routineSection,
         goalsSection,
         footerActions.length ? h('div', { class: 'standalone-actions' }, footerActions) : null,
+        importSection,
         securitySection,
         aiConnectSection));
   }
@@ -6484,9 +6881,11 @@
     var built = buildProfilePayload(profileDraft, isOnboarding);
     if (!built.ok) {
       if (isOnboarding) {
+        forgetAnnouncement('app:field:*');
         onboardingErrors = built.errors;
         onboardingError = '';
       } else {
+        forgetAnnouncement('app:field:*');
         profileErrors = built.errors;
         profileError = '';
       }
@@ -6507,8 +6906,8 @@
 
     if (navigator.onLine === false) {
       var offMsg = 'Sem conexão para salvar o perfil. Seu rascunho foi guardado neste dispositivo; tente novamente quando a internet voltar.';
-      if (isOnboarding) { onboardingError = offMsg; renderOnboarding(); }
-      else { profileError = offMsg; renderProfile(); }
+      if (isOnboarding) { forgetAnnouncement('app:onboardingError'); onboardingError = offMsg; renderOnboarding(); }
+      else { forgetAnnouncement('app:profileError'); profileError = offMsg; renderProfile(); }
       haptic('error');
       say('alert', offMsg);
       return;
@@ -6533,8 +6932,8 @@
       setProfileSubmitting(false);
       if (!res || res.ok !== true) {
         var uncMsg = 'Não foi possível confirmar o salvamento do perfil. Tente novamente sem alterar os dados.';
-        if (isOnboarding) { onboardingError = uncMsg; renderOnboarding(); }
-        else { profileError = uncMsg; renderProfile(); }
+        if (isOnboarding) { forgetAnnouncement('app:onboardingError'); onboardingError = uncMsg; renderOnboarding(); }
+        else { forgetAnnouncement('app:profileError'); profileError = uncMsg; renderProfile(); }
         haptic('error');
         say('alert', uncMsg);
         return;
@@ -6560,6 +6959,7 @@
       } else {
         profileError = '';
         profileErrors = {};
+        forgetAnnouncement('app:profileNotice');
         profileNotice = 'Perfil salvo na planilha.';
         renderProfile();
         say('happy', 'Perfil atualizado na planilha!');
@@ -6605,8 +7005,8 @@
       } else {
         msg = 'Não foi possível salvar o perfil agora. Seu rascunho está guardado — tente novamente.';
       }
-      if (isOnboarding) { onboardingError = msg; renderOnboarding(); }
-      else { profileError = msg; renderProfile(); }
+      if (isOnboarding) { forgetAnnouncement('app:onboardingError'); onboardingError = msg; renderOnboarding(); }
+      else { forgetAnnouncement('app:profileError'); profileError = msg; renderProfile(); }
       haptic('error');
       say('alert', msg);
     });
@@ -6966,6 +7366,13 @@
     return owner + '\0' + C.fold(name);
   }
 
+  /** The import screens disable their actions while offline. */
+  function refreshImportScreens() {
+    if (!importUI || !hasFeature('workoutImport')) return;
+    if (S.screen === 'import') importUI.render();
+    else if (S.screen === 'profile') renderProfile();
+  }
+
   function clearExerciseHistoryCache() {
     exerciseHistoryCache = Object.create(null);
     historyCacheGen++;
@@ -7045,6 +7452,12 @@
     return maxKg !== null ? countText + ' · maior carga: ' + C.formatBR(maxKg) + ' kg' : countText;
   }
 
+  /** The quiet "Hevy"/"Strong" seal of an imported record. */
+  function importBadge(source) {
+    var label = window.ShapeImportUI ? window.ShapeImportUI.sourceLabel(source) : '';
+    return label ? h('span', { class: 'import-tag', text: label }) : null;
+  }
+
   function renderHistoryBody(bodyEl, state, onRetry) {
     if (state.kind === 'loading') {
       bodyEl.setAttribute('aria-busy', 'true');
@@ -7093,6 +7506,7 @@
       return h('li', { class: 'history-session' },
         h('div', { class: 'history-session-head' },
           h('strong', { class: 'history-date', text: formatHistoryDate(session.date) }),
+          importBadge(session.source),
           h('span', { class: 'history-session-meta', text: meta })),
         setsEl);
     }));
@@ -7313,7 +7727,7 @@
     else savePending();
   }
 
-  function standaloneRequest(path, method, body, owner) {
+  function standaloneRequest(path, method, body, owner, cacheMode) {
     var headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (owner) headers['X-Shape-Account'] = owner;
@@ -7327,7 +7741,7 @@
     });
     var request = Promise.resolve().then(function () {
       return fetch('/api/' + path, {
-        method: method, credentials: 'same-origin', cache: 'no-store',
+        method: method, credentials: 'same-origin', cache: cacheMode || 'no-store',
         headers: headers, body: body, signal: abort ? abort.signal : undefined,
       });
     }).then(function (res) {
@@ -7355,7 +7769,157 @@
     });
   }
 
+  /* screen reader announcements ------------------------------------------------------------- */
+
+  var announcerKeys = Object.create(null);
+  var announcerTimer = null;
+  var announcerPending = ''; // text waiting for the repeat timer
+  var announcerBatch = null; // messages spoken in the current tick
+  var announcerScreen = '';
+
+  /** The fixed live region of index.html (created empty if an older page lacks it). */
+  function announcerEl() {
+    var el = document.getElementById('sr-announcer');
+    if (!el && document.body && typeof document.body.appendChild === 'function') {
+      el = h('div', { id: 'sr-announcer', class: 'sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  /**
+   * Empties the region and forgets every slot: on a screen change and when the session locks, so
+   * nothing (an invite code, a member's name) stays in the page for the next screen or account.
+   */
+  function resetAnnouncer() {
+    announcerKeys = Object.create(null);
+    if (announcerTimer) { clearTimeout(announcerTimer); announcerTimer = null; }
+    announcerPending = '';
+    announcerBatch = null;
+    announcerScreen = S.screen;
+    var el = document.getElementById('sr-announcer');
+    if (el) el.textContent = '';
+  }
+
+  /**
+   * Forgets one slot, so its next text is spoken even when it is the same as before. Called when
+   * a submit or an action starts: a second identical failure (or a second "Link copiado.") must
+   * be read again, and local validations set the same error without a render in between.
+   */
+  function forgetAnnouncement(key) {
+    if (!key) return;
+    var k = String(key);
+    if (k.charAt(k.length - 1) !== '*') { delete announcerKeys[k]; return; }
+    var prefix = k.slice(0, -1); // 'app:field:*' forgets every field slot
+    Object.keys(announcerKeys).forEach(function (slot) {
+      if (slot.indexOf(prefix) === 0) delete announcerKeys[slot];
+    });
+  }
+
+  /** A field error under its input: no live role (the form is redrawn), spoken once instead. */
+  function voiceErrorEl(text) {
+    announce(text, 'app:voiceError');
+    return h('p', { class: 'voice-error', text: text });
+  }
+
+  function fieldError(slot, text, id) {
+    announce(text, 'app:field:' + slot);
+    return text ? h('p', { id: id || undefined, class: 'field-error', text: text }) : null;
+  }
+
+  function joinAnnouncements(list) {
+    return list.map(function (m, i) {
+      return i < list.length - 1 && !/[.!?…:]$/.test(m) ? m + '.' : m;
+    }).join(' ');
+  }
+
+  /** Writes the messages of this tick together; the same text as the region is cleared first. */
+  function speakAnnouncement(msg, repeat) {
+    var el = announcerEl();
+    if (!el) return;
+    if (!announcerBatch) {
+      // One batch per tick (one render): its messages are read together. `before` is what the
+      // region held (or was about to hold) when the tick began, so a batch that rebuilds the same
+      // text is a repeat even when its first message alone differed.
+      var batch = {
+        msgs: announcerPending ? [announcerPending] : [],
+        before: announcerPending || el.textContent,
+        folding: !!announcerTimer,
+        repeat: false,
+      };
+      announcerBatch = batch;
+      Promise.resolve().then(function () { if (announcerBatch === batch) announcerBatch = null; });
+    }
+    var b = announcerBatch;
+    b.repeat = b.repeat || repeat;
+    if (b.msgs.indexOf(msg) < 0) b.msgs.push(msg);
+    var text = joinAnnouncements(b.msgs);
+    if (announcerTimer) { clearTimeout(announcerTimer); announcerTimer = null; announcerPending = ''; }
+    // A repeat in flight (region cleared, write pending) takes this message along instead of
+    // losing it or writing early over the clear; the same text again on purpose is cleared now
+    // and written on the next tick so it is read again.
+    if (b.folding || (b.repeat && text === b.before)) {
+      el.textContent = '';
+      scheduleAnnouncement(el, text);
+      return;
+    }
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function scheduleAnnouncement(el, text) {
+    announcerPending = text;
+    announcerTimer = setTimeout(function () {
+      announcerTimer = null;
+      announcerPending = '';
+      el.textContent = text;
+    }, 60);
+  }
+
+  /**
+   * Speaks `text` through the one live region. The screens redraw their messages on every render,
+   * so the visible paragraphs carry no role and call this instead.
+   * - Without `key`: written only when it differs from what the region holds.
+   * - With `key` (one per message slot, e.g. 'p6:createError'): called on every render with the
+   *   slot's current text (or ''); only a change of that slot is spoken. A slot that went back to
+   *   '' or was forgotten (forgetAnnouncement, at the start of a submit) speaks its text again even
+   *   when it is the same as the region's: cleared, then written on the next tick.
+   * - Several messages in the same tick are read together.
+   */
+  function announce(text, key) {
+    if (announcerScreen !== S.screen) resetAnnouncer();
+    var msg = text ? String(text) : '';
+    if (key) {
+      var slot = String(key);
+      if ((announcerKeys[slot] || '') === msg) return;
+      announcerKeys[slot] = msg;
+    }
+    if (!msg) return;
+    speakAnnouncement(msg, !!key);
+  }
+
   function standAuthFailure(error) { return error && (error.status === 401 || error.status === 403); }
+
+  /**
+   * The one session check of the PWA screens (phase 5/6, import, plan share, league challenges):
+   * 401/403 (standAuthFailure) lock the app as an expired session, except a 403 `forbidden`, which
+   * is a refused action on someone else's resource and stays with the screen; 409 `account` means
+   * another account signed in on this device. Returns true when the session was handled here.
+   */
+  function handleSessionError(error) {
+    if (!error) return false;
+    if (error.status === 403 && error.code === 'forbidden') return false;
+    if (standAuthFailure(error)) {
+      saveDraft();
+      lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
+      return true;
+    }
+    if (error.status === 409 && error.code === 'account') {
+      saveDraft();
+      lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
+      return true;
+    }
+    return false;
+  }
   function standRejectStatus(status) { return status === 400 || status === 413 || status === 415 || status === 422; }
 
   var authV4Timers = [];
@@ -7391,6 +7955,7 @@
 
   function standalonePanel(title, message, control) {
     cleanupAuthV4();
+    leaveProgressPhotos();
     els.tabBar.hidden = true;
     els.dates.hidden = true;
     els.dock.hidden = true;
@@ -7422,7 +7987,10 @@
     }
     if (name === 'signup' || name === 'foodPortions') return true;
     if (name === 'voice') return !!V;
-    if (name === 'leagues' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
+    if (name === 'photoMeal') return !!Photo;
+    if (name === 'workoutImport') return !!importUI;
+    if (name === 'planShare') return !!planShareUI;
+    if (name === 'leagues' || name === 'leagueFeed' || name === 'planTemplates' || name === 'aiConnect' || name === 'changePassword') return !!phase6;
     return !!phase5;
   }
 
@@ -7437,7 +8005,9 @@
     cancelReview();
     if (standalone) resetStandaloneVoiceState(false);
     if (S.sheetOpen) closeSheet();
+    if (screenName !== 'progress') leaveProgressPhotos();
     S.screen = screenName;
+    resetAnnouncer();
     closeAccountMenu(false);
     S.sessionPickerOpen = false;
     detachSessionPickerKey();
@@ -7574,7 +8144,7 @@
       if (!ex || typeof ex !== 'object') return;
       var cnt = Array.isArray(ex.work) ? ex.work.length : 0;
       validSets += cnt;
-      if (cnt > 0 && ex.name) itemsForGroups.push({ name: ex.name, sets: cnt });
+      if (cnt > 0 && ex.name) itemsForGroups.push({ name: ex.name, sets: cnt, group: cardGroup(ex.name) });
     });
     var groups = [];
     if (S.catalog && C && typeof C.muscleEntries === 'function') {
@@ -7596,6 +8166,9 @@
   }
 
   var phase6 = null;
+  var importUI = null;
+  var planShareUI = null;
+  var leagueChallengesUI = null;
   var phase5 = (standalone && window.ShapePhase5UI && typeof window.ShapePhase5UI.create === 'function')
     ? window.ShapePhase5UI.create({
       h: h,
@@ -7608,15 +8181,40 @@
       getSessionGen: function () { return sessionGen; },
       getPhase6: function () { return phase6; },
       standaloneRequest: standaloneRequest,
-      standAuthFailure: standAuthFailure,
+      handleSessionError: handleSessionError,
+      announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
       showForm: showForm,
       say: say,
+      openSheet: openSheet,
+      closeSheet: closeSheet,
       openShareCard: openShareCard,
+      loadExerciseLibrary: loadExerciseLibrary,
+      getExerciseLibrary: knownExerciseLibrary,
       reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
       invalidateNutritionCatalog: invalidateNutritionCatalog,
+    })
+    : null;
+
+  leagueChallengesUI = (standalone && window.ShapeLeagueChallenges && typeof window.ShapeLeagueChallenges.create === 'function')
+    ? window.ShapeLeagueChallenges.create({
+      h: h,
+      C: C,
+      env: window,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      handleSessionError: handleSessionError,
+      announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      onBusyChange: notifyUpdateGuard,
+      rerender: function () { if (phase6 && S.screen === 'leagues') phase6.renderLeagues(); },
     })
     : null;
 
@@ -7628,10 +8226,13 @@
       S: S,
       hasFeature: hasFeature,
       getAccount: function () { return account; },
+      challengesUI: leagueChallengesUI,
       getDisplayName: getDisplayName,
       getSessionGen: function () { return sessionGen; },
       standaloneRequest: standaloneRequest,
-      standAuthFailure: standAuthFailure,
+      handleSessionError: handleSessionError,
+      announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
       saveDraft: saveDraft,
       lockStandalone: lockStandalone,
       prepareSubScreen: prepareSubScreen,
@@ -7665,6 +8266,86 @@
       },
     })
     : null;
+
+  importUI = (standalone && window.ShapeImportUI && typeof window.ShapeImportUI.create === 'function')
+    ? window.ShapeImportUI.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      env: window,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      handleSessionError: handleSessionError,
+      announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      openProfile: openProfileScreen,
+      say: say,
+      onBusyChange: notifyUpdateGuard,
+      // Imported (or undone) workouts change "Última", the muscle map and the history sheet.
+      onHistoryChanged: function (owner) {
+        clearExerciseHistoryCache();
+        refreshStandaloneCatalog(owner);
+      },
+    })
+    : null;
+
+  planShareUI = (standalone && window.ShapePlanShare && typeof window.ShapePlanShare.create === 'function')
+    ? window.ShapePlanShare.create({
+      h: h,
+      C: C,
+      els: els,
+      S: S,
+      env: window,
+      hasFeature: hasFeature,
+      getAccount: function () { return account; },
+      getSessionGen: function () { return sessionGen; },
+      standaloneRequest: standaloneRequest,
+      handleSessionError: handleSessionError,
+      announce: announce,
+      forgetAnnouncement: forgetAnnouncement,
+      saveDraft: saveDraft,
+      lockStandalone: lockStandalone,
+      prepareSubScreen: prepareSubScreen,
+      showForm: showForm,
+      say: say,
+      onBusyChange: notifyUpdateGuard,
+      // A new active plan (or the old one back) changes the sessions, "next" and the plan screen.
+      onPlanChanged: function (owner, gen) { return reloadCatalogAfterPlanSave(owner, gen); },
+      rerender: function () { if (S.screen === 'form' && S.view === 'workout') renderWorkout(); },
+    })
+    : null;
+
+  /** `#ficha=CODE`: read once and taken off the address bar; the code waits for a signed-in person. */
+  function consumePlanShareFromUrl() {
+    if (standalone && window.ShapePlanShare) window.ShapePlanShare.consumeFromUrl(window);
+  }
+
+  /** The confirmation of a received link, once the person is in and nothing else holds the screen. */
+  function maybeOpenPlanShare() {
+    if (!planShareUI || !account || !S.catalog || S.catalog.view || S.screen !== 'form') return;
+    if (!planShareUI.hasPending() || !hasFeature('planShare')) return;
+    if (profileState === 'loading') return; // onboarding goes first
+    if (pending || sending || standaloneBusy || S.sheetOpen || nutritionSubmitting || profileSubmitting) return;
+    if (rest.active || rest.alertActive || isStrollActive() || isVoiceActive()) return;
+    planShareUI.openPending();
+  }
+
+  /** The league screen (challenges, feed, member actions) enables or disables its buttons. */
+  function refreshLeagueScreens() {
+    if (phase6 && typeof phase6.refreshLeaguesForNetwork === 'function') phase6.refreshLeaguesForNetwork();
+  }
+
+  function refreshPlanShareScreens() {
+    if (!planShareUI || !hasFeature('planShare')) return;
+    if (S.screen === 'plan_share') planShareUI.render();
+    else if (S.screen === 'form' && S.view === 'workout') renderWorkout();
+  }
 
   function fetchStandaloneCapabilities() {
     if (capabilitiesPromise) return capabilitiesPromise;
@@ -8142,10 +8823,13 @@
   }
 
   function lockStandalone(message, writeLock) {
+    resetAnnouncer();
     cleanupAuthV4();
     consumeInviteFromUrl();
+    consumePlanShareFromUrl();
     sessionGen++;
     resetStandaloneVoiceState(true);
+    resetPhotoState();
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
     if (writeLock) localWrite(sessionKey, { locked: true });
@@ -8157,7 +8841,12 @@
     clearStandaloneProfile();
     if (phase5) phase5.resetState();
     if (phase6) phase6.resetState();
+    if (leagueChallengesUI) leagueChallengesUI.resetState();
+    if (importUI) importUI.resetState();
+    if (planShareUI) planShareUI.resetState();
     if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+    if (ProgressPhotos) ProgressPhotos.reset();
+    exerciseLib = { owner: '', list: null, pending: null };
     detachSheetDrag();
     motion('clearToasts');
     // Discard all DOM and in-memory UI belonging to the old account.
@@ -8876,6 +9565,8 @@
     saveDraft();
     clearProfileDraftLocal();
     clearPendingDismissLocal();
+    // A received plan link belongs to the visit that opened it, not to whoever signs in next.
+    if (window.ShapePlanShare) window.ShapePlanShare.clearPending(window);
     lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
     var loginBtns = els.view.querySelectorAll('.standalone-login button');
@@ -8949,7 +9640,11 @@
       clearStandaloneProfile();
       if (phase5) phase5.resetState();
       if (phase6) phase6.resetState();
+      if (leagueChallengesUI) leagueChallengesUI.resetState();
+      if (importUI) importUI.resetState();
+      if (planShareUI) planShareUI.resetState();
       if (ShareCard && typeof ShareCard.reset === 'function') ShareCard.reset();
+      if (ProgressPhotos) ProgressPhotos.reset();
       motion('clearToasts');
       S.workout = { date: '', session: '', forms: {} };
       S.food = { date: '', meal: '', items: [], mode: 'food', compose: null, waterAdd: 0, waterId: '', waterLegacyL: null, waterRestored: false };
@@ -8990,6 +9685,7 @@
             if (S.view === 'workout') renderWorkout();
             else if (S.view === 'food') renderFood();
           }
+          maybeOpenPlanShare();
         });
       }
     }
@@ -9034,6 +9730,7 @@
 
   function initStandalone() {
     consumeInviteFromUrl();
+    consumePlanShareFromUrl();
     sessionControls = h('div', { class: 'standalone-controls' });
     var coachHost = els.coach || (els.shape && els.shape.parentNode);
     if (coachHost && coachHost.appendChild) {
@@ -9043,7 +9740,12 @@
     }
     standalonePanel('Shape', 'Abrindo a ficha…');
     if (window.addEventListener) {
-      window.addEventListener('online', function () { resumeQueue(false); });
+      window.addEventListener('online', function () { resumeQueue(false); refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); refreshLeagueScreens(); maybeOpenPlanShare(); });
+      window.addEventListener('offline', function () { refreshFoodScreen(); refreshImportScreens(); refreshPlanShareScreens(); refreshLeagueScreens(); });
+      window.addEventListener('hashchange', function () {
+        consumePlanShareFromUrl();
+        maybeOpenPlanShare();
+      });
       window.addEventListener('storage', function (event) {
         if (!account) return;
         if (event.key === sessionKey || event.key === null) {
@@ -9183,12 +9885,14 @@
     var owner = account;
     if (!C.isSubmissionId(id) || !lastSaved.removed || isQueuedLocally(id)) {
       lastSaved.status = 'unavailable';
+      forgetAnnouncement('app:undoError');
       lastSaved.error = 'Este treino ainda não foi sincronizado e não pode ser desfeito no servidor.';
       renderStandaloneSavedResult();
       return;
     }
     if (navigator.onLine === false) {
       lastSaved.status = 'saved';
+      forgetAnnouncement('app:undoError');
       lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
       renderStandaloneSavedResult();
       return;
@@ -9209,6 +9913,7 @@
         return;
       }
       lastSaved.status = 'saved';
+      forgetAnnouncement('app:undoError');
       lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
       setStandaloneBusy(false);
       renderStandaloneSavedResult();
@@ -9228,10 +9933,13 @@
       if (err && (err.status === 404 || err.status === 409)) {
         lastSaved.status = 'unavailable';
         if (err.code === 'not_latest') {
+          forgetAnnouncement('app:undoError');
           lastSaved.error = 'Não é possível desfazer: já existe um registro mais recente na planilha.';
         } else if (err.status === 404 || err.code === 'unavailable') {
+          forgetAnnouncement('app:undoError');
           lastSaved.error = 'Este treino não está mais disponível para desfazer.';
         } else {
+          forgetAnnouncement('app:undoError');
           lastSaved.error = 'Não foi possível desfazer este treino na planilha.';
         }
         renderStandaloneSavedResult();
@@ -9239,12 +9947,16 @@
       }
       lastSaved.status = 'saved';
       if (err && err.status === 503) {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Não foi possível confirmar o desfazimento agora. Confira na planilha ou tente novamente.';
       } else if (err && err.status >= 500) {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Erro no servidor ao desfazer o treino. Tente novamente em instantes.';
       } else if (navigator.onLine === false) {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Sem conexão para desfazer o treino. Verifique sua internet e tente novamente.';
       } else {
+        forgetAnnouncement('app:undoError');
         lastSaved.error = 'Não foi possível confirmar o desfazimento. Confira a planilha ou tente novamente.';
       }
       renderStandaloneSavedResult();
@@ -9272,8 +9984,10 @@
     var confirmBtn = null;
     var undoBtn = null;
     var controls = h('div', { class: 'standalone-actions' });
+    // Redrawn with every status change of the saved card: spoken once through the live region.
+    announce(lastSaved.error, 'app:undoError');
     if (lastSaved.error) {
-      controls.appendChild(h('p', { class: 'standalone-undo-error', role: 'alert', text: lastSaved.error }));
+      controls.appendChild(h('p', { class: 'standalone-undo-error', text: lastSaved.error }));
     }
     if (isConfirming || isUndoing) {
       confirmBtn = h('button', {
@@ -9496,7 +10210,12 @@
 
   /* render / init ---------------------------------------------------------------------------- */
 
+  function leaveProgressPhotos() {
+    if (ProgressPhotos) ProgressPhotos.leave();
+  }
+
   function render() {
+    leaveProgressPhotos();
     clearRestAlert();
     strollStop(true);
     cancelReview(); // navigation (tab, date, restore) drops a review being prepared

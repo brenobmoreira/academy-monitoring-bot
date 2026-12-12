@@ -72,6 +72,13 @@ function makeMockCanvas(opts = {}) {
       ops.push({ op: 'fillText', text: String(text), x, y, fillStyle: this.fillStyle, font: this.font });
     },
     measureText(text) { return { width: String(text || '').length * 14 }; },
+    drawImage(image, x, y, w, h) { ops.push({ op: 'drawImage', image, x, y, w, h }); },
+    createLinearGradient(x0, y0, x1, y1) {
+      const stops = [];
+      const g = { addColorStop(offset, color) { stops.push([offset, color]); }, stops };
+      ops.push({ op: 'createLinearGradient', x0, y0, x1, y1, stops });
+      return g;
+    },
     createRadialGradient(x0, y0, r0, x1, y1, r1) {
       const stops = [];
       const g = { addColorStop(offset, color) { stops.push([offset, color]); }, stops };
@@ -81,16 +88,19 @@ function makeMockCanvas(opts = {}) {
   };
 
   const fakePngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const blobRequests = [];
   const canvas = {
     width: 0,
     height: 0,
     ops,
     texts,
+    blobRequests,
     getContext(kind) {
       if (kind !== '2d') return null;
       return ctx2d;
     },
-    toBlob(cb, mime) {
+    toBlob(cb, mime, quality) {
+      blobRequests.push({ mime, quality });
       if (opts.failToBlob) { cb(null); return; }
       cb(new Blob([fakePngBytes], { type: mime || 'image/png' }));
     },
@@ -229,7 +239,7 @@ function bootShareApp(opts = {}) {
         this.width = 0;
         this.height = 0;
         this.getContext = (kind) => mc.getContext(kind);
-        this.toBlob = (cb, mime) => mc.toBlob(cb, mime);
+        this.toBlob = (cb, mime, quality) => mc.toBlob(cb, mime, quality);
         this.toDataURL = () => mc.toDataURL();
         canvasInstances.push(this);
       }
@@ -388,6 +398,9 @@ function bootShareApp(opts = {}) {
     sessionStorage,
     navigator: navigatorObj,
     fetch: fetchImpl,
+    XMLHttpRequest: function XMLHttpRequest() { calls.push({ url: 'xhr' }); },
+    createImageBitmap: opts.createImageBitmap,
+    Image: opts.Image,
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { at: now + (ms || 0), fn }); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -464,7 +477,7 @@ test('buildWorkoutCardModel formats title, muscles, tabular metrics and strips p
     { label: 'SEQUÊNCIA', value: '12d', accent: false },
   ]);
   assert.equal(model.footerLeft, '@luan');
-  assert.equal(model.footerRight, 'shape.app');
+  assert.equal(model.footerRight, 'Shape');
 
   const serialized = JSON.stringify(model);
   for (const forbidden of ['78.4', '78,4', '82.5', '14.2', '2450', '165', '100', '102.5', 'kcal', 'kg', 'cm']) {
@@ -613,7 +626,8 @@ test('renderCardToCanvas draws 1080x1920 and 1080x1350 in dark & light themes wi
   assert.match(joinedText, /16/);
   assert.match(joinedText, /1 PR/);
   assert.match(joinedText, /@luan/);
-  assert.match(joinedText, /shape\.app/);
+  assert.ok(storyCanvas.texts.includes('Shape'), 'footer brand is "Shape"');
+  assert.doesNotMatch(joinedText, /shape\.app/);
   assert.ok(!joinedText.includes('80.5'), 'rendered canvas text must never leak weightKg');
 
   const feedCanvas = makeMockCanvas();
@@ -749,6 +763,7 @@ test('Integration: Workout review & saved result share card, toggle format/theme
   assert.ok(lastBgFill.some((o) => o.fillStyle === '#F6F3EE'), 'expected Stone Claro background');
 
   // Share PNG -> Web Share + Shaping celebrates
+  await flush(4); // the button enables once the redrawn card is encoded
   env.doc.getElementById('sc-share-primary').click();
   await flush(10);
   assert.equal(env.sharedPayloads.length, 1);
@@ -998,7 +1013,9 @@ test('Stale Web Share rejection after modal close or logout never triggers fallb
     exercisesCount: 4,
     handle: 'luan',
   });
+  await flush(20); // app boot closes any modal while it locks the session
   env.ctx.ShapeShareCard.openShareModal(model, { navigator: pendingNav });
+  await flush(4); // the share button enables once the image is encoded
   env.doc.getElementById('sc-share-primary').click();
   await flush(6);
   assert.equal(typeof rejectShare, 'function', 'expected pending navigator.share call');
@@ -1036,4 +1053,403 @@ test('Invalid, empty, or malformed models (metrics: [null], 0-set workout) are r
   assert.equal(env.ctx.ShapeShareCard.openShareModal({ title: 'Teste', metrics: [null] }), null);
   assert.equal(env.doc.getElementById('share-card-modal'), null, 'no modal attached for invalid model');
   assert.equal(env.ctx.ShapeShareCard.isOpen(), false);
+});
+
+// -----------------------------------------------------------------------------
+// 5. PR 3B · Ember Share Card 2.0: local photo background
+// -----------------------------------------------------------------------------
+
+const PHOTO_MODEL_INPUT = {
+  session: 'Push A',
+  date: '2026-12-06',
+  muscleGroups: ['Peito', 'Tríceps'],
+  validSets: 16,
+  prCount: 1,
+  streakDays: 7,
+  handle: 'luan',
+};
+
+function opsDigest(ops) {
+  return require('node:crypto').createHash('sha256').update(JSON.stringify(ops)).digest('hex');
+}
+
+function makeBitmap(width, height) {
+  const bmp = { width, height, closed: 0, close() { bmp.closed += 1; } };
+  return bmp;
+}
+
+async function bootPhotoModal(opts = {}) {
+  const bitmaps = [];
+  const sizes = (opts.sizes || []).slice();
+  const env = bootShareApp(Object.assign({
+    fetch: async () => jsonRes(404, {}),
+    createImageBitmap: async () => {
+      const [w, h] = sizes.shift() || [2000, 1500];
+      const bmp = makeBitmap(w, h);
+      bitmaps.push(bmp);
+      return bmp;
+    },
+  }, opts));
+  const SC = env.ctx.ShapeShareCard;
+  await flush(20); // app boot closes any modal while it locks the session
+  const model = opts.model || SC.buildWorkoutCardModel(PHOTO_MODEL_INPUT);
+  SC.openShareModal(model, opts.modalOpts);
+  const byId = (id) => env.doc.getElementById(id);
+  const canvas = byId('sc-canvas');
+  const mc = canvas._mockCanvas;
+  return {
+    env,
+    SC,
+    bitmaps,
+    byId,
+    canvas,
+    mc,
+    async pick(file) {
+      const input = byId('sc-photo-input');
+      input.files = [file || new File([new Uint8Array([1, 2, 3])], 'foto.heic', { type: 'image/heic' })];
+      input.dispatchEvent({ type: 'change' });
+      await flush(8);
+    },
+    lastDraw: () => mc.ops.filter((o) => o.op === 'drawImage').pop(),
+  };
+}
+
+test('Without photo the drawing sequence is identical to the previous release (only the footer brand changed)', () => {
+  const model = ShareCard.buildWorkoutCardModel(PHOTO_MODEL_INPUT);
+  const story = makeMockCanvas();
+  ShareCard.renderCardToCanvas(story, model, { format: 'story', theme: 'dark' });
+  assert.equal(opsDigest(story.ops), 'c89ee06795ebbbd91843718db1cce251f746f66aec75cb3d8e63bde60bde567d');
+  const feed = makeMockCanvas();
+  ShareCard.renderCardToCanvas(feed, model, { format: 'feed', theme: 'light', photo: null });
+  assert.equal(opsDigest(feed.ops), 'b72e67a8f30148672352ef658b3ddfe15bf10810469647b38c099cad5192d7fd');
+});
+
+test('With photo: layers are photo -> #0B0A09 scrim -> texts -> Shaping -> "Shape" footer, in dark photo palette', () => {
+  for (const [format, height] of [['story', 1920], ['feed', 1350]]) {
+    const bitmap = makeBitmap(2000, 1500);
+    const canvas = makeMockCanvas();
+    const res = ShareCard.renderCardToCanvas(canvas, ShareCard.buildWorkoutCardModel(PHOTO_MODEL_INPUT), {
+      format, theme: 'light', photo: { background: bitmap },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.theme, 'dark', 'light theme is unavailable with a photo');
+
+    const ops = canvas.ops;
+    const iPhoto = ops.findIndex((o) => o.op === 'drawImage');
+    const iScrim = ops.findIndex((o) => o.op === 'createLinearGradient');
+    const iScrimFill = ops.findIndex((o, i) => i > iScrim && o.op === 'fillRect' && o.w === 1080 && o.h === height);
+    const textIdx = ops.map((o, i) => (o.op === 'fillText' ? i : -1)).filter((i) => i >= 0);
+    const iMascot = ops.findIndex((o) => o.op === 'arc');
+    const iBrand = ops.findIndex((o) => o.op === 'fillText' && o.text === 'Shape');
+    const bodyTexts = textIdx.filter((i) => i < iMascot);
+    const footerTexts = textIdx.filter((i) => i > iMascot);
+
+    assert.ok(iPhoto >= 0 && iPhoto < iScrim && iScrimFill > iScrim, 'photo then scrim');
+    assert.ok(bodyTexts.length >= 8 && bodyTexts[0] > iScrimFill, 'texts above the scrim');
+    assert.deepEqual(footerTexts.map((i) => ops[i].text), ['@luan', 'Shape'], 'only the footer comes after Shaping');
+    assert.equal(iBrand, textIdx[textIdx.length - 1]);
+
+    // cover framing: fills the whole card, centred by default
+    const draw = ops[iPhoto];
+    assert.equal(draw.image, bitmap);
+    assert.ok(draw.w >= 1080 && draw.h >= height - 0.001);
+    assert.ok(Math.abs(draw.x - (1080 - draw.w) / 2) < 0.001);
+    assert.ok(Math.abs(draw.y - (height - draw.h) / 2) < 0.001);
+
+    // scrim alpha >= 0.72 on every pixel row that carries text; the open middle never below 0.25
+    const stops = ops[iScrim].stops.map(([at, color]) => {
+      const m = /^rgba\(11, 10, 9, ([0-9.]+)\)$/.exec(color);
+      assert.ok(m, 'scrim must be #0B0A09, got ' + color);
+      return [at * height, Number(m[1])];
+    });
+    const alphaAt = (y) => {
+      for (let k = 1; k < stops.length; k++) {
+        const [y0, a0] = stops[k - 1];
+        const [y1, a1] = stops[k];
+        if (y >= y0 && y <= y1) return y1 === y0 ? a1 : a0 + (a1 - a0) * ((y - y0) / (y1 - y0));
+      }
+      return 0;
+    };
+    for (const i of textIdx) {
+      const o = ops[i];
+      const size = Number(/(\d+)px/.exec(o.font)[1]);
+      for (const y of [o.y - size, o.y, o.y + size * 0.25]) {
+        assert.ok(alphaAt(y) >= 0.72 - 1e-9, format + ' "' + o.text + '" sits on alpha ' + alphaAt(y).toFixed(2));
+      }
+    }
+    assert.ok(Math.min(...stops.map((p) => p[1])) >= 0.25);
+    assert.ok(stops.some((p) => p[1] <= 0.25), 'the text-free middle opens up');
+
+    const allowed = ['#FAF7F5', '#E7E0DA', '#FDBA74'];
+    for (const i of textIdx) assert.ok(allowed.includes(ops[i].fillStyle), 'text colour ' + ops[i].fillStyle);
+    const used = JSON.stringify(ops.map((o) => [o.fillStyle, o.strokeStyle]));
+    assert.doesNotMatch(used, /#F97316|#A39A93/i, 'colours that fail over a photo must not be used');
+  }
+});
+
+test('Photo palette passes WCAG (>= 4.5:1) over a pure white photo under #0B0A09 at alpha 0.72', () => {
+  const P = ShareCard.PHOTO_PALETTE;
+  assert.deepEqual(
+    [P.scrim, P.scrimTextAlpha, P.text, P.secondary, P.accent],
+    ['#0B0A09', 0.72, '#FAF7F5', '#E7E0DA', '#FDBA74'],
+  );
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const lum = (c) => {
+    const [r, g, b] = c.map((v) => {
+      const x = v / 255;
+      return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const worst = rgb(P.scrim).map((v) => v * P.scrimTextAlpha + 255 * (1 - P.scrimTextAlpha));
+  const ratio = (hex) => (lum(rgb(hex)) + 0.05) / (lum(worst) + 0.05);
+  assert.ok(ratio(P.text) >= 7.7, 'title/numbers ' + ratio(P.text).toFixed(2));
+  assert.ok(ratio(P.secondary) >= 6.29, 'secondary ' + ratio(P.secondary).toFixed(2));
+  assert.ok(ratio(P.accent) >= 4.87, 'accent ' + ratio(P.accent).toFixed(2));
+});
+
+test('PR variant says "Novo recorde · <exercise>" and the privacy guard still blocks any load', () => {
+  const pr = ShareCard.buildWorkoutCardModel({ validSets: 12, prExercise: 'Supino Reto', session: 'Push A' });
+  assert.equal(pr.title, 'Novo recorde · Supino Reto');
+  assert.deepEqual(pr.metrics[1], { label: 'NOVOS RECORDES', value: '1 PR', accent: false });
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 3, prExercise: 'Leg Press 45°' }).title,
+    'Novo recorde · Leg Press 45°');
+
+  for (const bad of ['Supino Reto 100 kg', 'Supino 100', 'Supino ８０ｋｇ', 'Supino 90% 1RM']) {
+    const model = ShareCard.buildWorkoutCardModel({ validSets: 12, prExercise: bad });
+    assert.equal(model.title, 'Novo recorde.', bad);
+    const canvas = makeMockCanvas();
+    ShareCard.renderCardToCanvas(canvas, model, { photo: { background: makeBitmap(800, 800) } });
+    assert.doesNotMatch(canvas.texts.join(' | '), /kg|ｋｇ|Supino|90%/i);
+  }
+  // A hand-built model cannot smuggle a load through the renderer either
+  const forged = Object.assign({}, pr, { title: 'Novo recorde · Supino 100 kg' });
+  assert.equal(ShareCard.renderCardToCanvas(makeMockCanvas(), forged).ok, false);
+  assert.equal(ShareCard.buildWorkoutCardModel({ prExercise: 'Supino Reto' }).exportable, false);
+});
+
+test('Modal photo flow: add/swap/remove closes bitmaps, locks the light theme, exports JPEG 0.9 and never touches the network', async () => {
+  const ui = await bootPhotoModal({ webShare: true, modalOpts: { theme: 'light' } });
+  const { env, byId, mc } = ui;
+  await flush(8);
+  const callsBefore = env.calls.length;
+  const input = byId('sc-photo-input');
+  assert.equal(input.getAttribute('type'), 'file');
+  assert.equal(input.getAttribute('accept'), 'image/*');
+  assert.equal(byId('sc-photo-add').textContent, 'Adicionar foto');
+  assert.equal(byId('sc-photo-remove').hidden, true);
+
+  await ui.pick();
+  assert.equal(ui.lastDraw().image, ui.bitmaps[0]);
+  assert.equal(byId('sc-photo-add').textContent, 'Trocar');
+  assert.equal(byId('sc-photo-remove').hidden, false);
+  assert.equal(byId('sc-theme-light').disabled, true);
+  assert.equal(byId('sc-theme-light').getAttribute('aria-pressed'), 'false');
+  assert.equal(byId('sc-theme-dark').getAttribute('aria-pressed'), 'true');
+  assert.equal(byId('sc-theme-note').hidden, false);
+  assert.deepEqual(mc.blobRequests.pop(), { mime: 'image/jpeg', quality: 0.9 });
+
+  // Blob is pre-generated: navigator.share fires synchronously inside the tap (iOS gesture window)
+  byId('sc-share-primary').click();
+  assert.equal(env.sharedPayloads.length, 1);
+  assert.equal(env.sharedPayloads[0].files[0].name, 'shape-treino-2026-12-06.jpg');
+  assert.equal(env.sharedPayloads[0].files[0].type, 'image/jpeg');
+  await flush(8);
+  byId('sc-download-btn').click();
+  await flush(8);
+  assert.equal(env.downloads[0].download, 'shape-treino-2026-12-06.jpg');
+
+  await ui.pick();
+  assert.equal(ui.bitmaps[0].closed, 1, 'previous bitmap closed on swap');
+  assert.equal(ui.bitmaps[1].closed, 0);
+
+  byId('sc-photo-remove').click();
+  await flush(8);
+  assert.equal(ui.bitmaps[1].closed, 1, 'bitmap closed on remove');
+  assert.equal(byId('sc-photo-add').textContent, 'Adicionar foto');
+  assert.equal(byId('sc-theme-light').disabled, false);
+  assert.equal(byId('sc-theme-light').getAttribute('aria-pressed'), 'true', 'theme choice restored');
+  assert.equal(byId('sc-theme-note').hidden, true);
+  assert.deepEqual(mc.blobRequests.pop(), { mime: 'image/png', quality: undefined });
+  byId('sc-share-primary').click();
+  assert.equal(env.sharedPayloads[1].files[0].name, 'shape-treino-2026-12-06.png');
+  assert.equal(env.sharedPayloads[1].files[0].type, 'image/png');
+
+  await ui.pick();
+  ui.SC.closeShareModal();
+  assert.equal(ui.bitmaps[2].closed, 1, 'bitmap closed with the modal');
+  assert.equal(env.calls.length, callsBefore, 'the photo flow must not use fetch/XHR');
+  assert.doesNotMatch(SHARE_SRC, /\bfetch\s*\(|XMLHttpRequest|sendBeacon|WebSocket/);
+  assert.doesNotMatch(SHARE_SRC, /innerHTML/);
+});
+
+test('A photo that finishes decoding after the modal closed is released immediately', async () => {
+  let finish;
+  const bmp = makeBitmap(900, 900);
+  const ui = await bootPhotoModal({ createImageBitmap: () => new Promise((resolve) => { finish = () => resolve(bmp); }) });
+  await ui.pick();
+  ui.SC.reset();
+  finish();
+  await flush(8);
+  assert.equal(bmp.closed, 1);
+});
+
+test('Large photos are reduced to 2160px on the long side and the full-size bitmap is closed', async () => {
+  const ui = await bootPhotoModal({ sizes: [[6000, 4000]] });
+  await ui.pick();
+  const source = ui.lastDraw().image;
+  assert.equal(source.width, 2160);
+  assert.equal(source.height, 1440);
+  assert.equal(ui.bitmaps[0].closed, 1);
+  ui.SC.closeShareModal();
+  assert.equal(source.width, 0, 'downscaled canvas memory is released on close');
+});
+
+test('Without createImageBitmap the photo decodes through a local object URL, which is revoked', async () => {
+  class FakeImage {
+    set src(v) {
+      this.naturalWidth = 1200;
+      this.naturalHeight = 1600;
+      setImmediate(() => this.onload());
+      this.url = v;
+    }
+  }
+  const ui = await bootPhotoModal({ createImageBitmap: undefined, Image: FakeImage });
+  await ui.pick();
+  await flush(4);
+  assert.match(ui.lastDraw().image.url, /^blob:/);
+  assert.deepEqual(ui.env.revokedUrls, [ui.lastDraw().image.url]);
+});
+
+test('An unreadable photo keeps the previous card and reports it', async () => {
+  const ui = await bootPhotoModal({ createImageBitmap: async () => { throw new Error('bad'); } });
+  await ui.pick();
+  assert.equal(ui.lastDraw(), undefined);
+  assert.equal(ui.byId('sc-status').textContent, 'Não consegui abrir essa foto.');
+  assert.equal(ui.byId('sc-share-primary').disabled, false);
+  assert.equal(ui.byId('sc-theme-light').disabled, false);
+});
+
+test('Framing: keyboard slider and pointer drag move the photo along the overflowing axis', async () => {
+  const ui = await bootPhotoModal({ sizes: [[2000, 1500]] });
+  const { byId, canvas } = ui;
+  assert.equal(byId('sc-photo-frame').hidden, true);
+  await ui.pick();
+  const slider = byId('sc-photo-slider');
+  assert.equal(byId('sc-photo-frame').hidden, false);
+  assert.equal(slider.getAttribute('type'), 'range', 'native range input: arrows/Home/End work');
+  assert.equal(slider.getAttribute('aria-label'), 'Posição horizontal da foto');
+  assert.equal(slider.value, '50');
+
+  slider.value = '0';
+  slider.dispatchEvent({ type: 'input' });
+  assert.equal(ui.lastDraw().x, 0);
+  slider.value = '100';
+  slider.dispatchEvent({ type: 'input' });
+  slider.dispatchEvent({ type: 'change' });
+  assert.ok(Math.abs(ui.lastDraw().x - (1080 - ui.lastDraw().w)) < 0.001);
+
+  // Drag: finger moves right -> photo follows (preview is 270 CSS px wide for 1080 canvas px)
+  canvas.clientWidth = 270;
+  const before = ui.lastDraw().x;
+  canvas.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 100, clientY: 100 });
+  canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 150, clientY: 160 });
+  assert.ok(Math.abs(ui.lastDraw().x - (before + 200)) < 0.001);
+  assert.equal(ui.lastDraw().y, 0, 'no zoom: the fitted axis never moves');
+  canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 5000, clientY: 100 });
+  assert.equal(ui.lastDraw().x, 0, 'clamped: no empty edge');
+  canvas.dispatchEvent({ type: 'pointerup', pointerId: 1 });
+  assert.equal(slider.value, '0');
+  const count = ui.mc.ops.length;
+  canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 0, clientY: 0 });
+  assert.equal(ui.mc.ops.length, count, 'no redraw after release');
+});
+
+test('Streak and league cards also accept a photo', async () => {
+  for (const input of [{ source: 'league', rank: 1, points: 300 }, { source: 'progress', workoutsCount: 9 }]) {
+    const ui = await bootPhotoModal({ model: ShareCard.buildStreakCardModel(input) });
+    await ui.pick();
+    assert.equal(ui.lastDraw().image, ui.bitmaps[0]);
+    ui.SC.reset();
+    assert.equal(ui.bitmaps[0].closed, 1);
+  }
+});
+
+test('PR exercise names: load shorthands are blocked, "Peso Morto" is a legitimate name', () => {
+  const build = (prExercise) => ShareCard.buildWorkoutCardModel({ validSets: 8, prExercise });
+  for (const bad of ['Supino 80x5', 'Supino 100kilos', 'Supino (80k)', 'Supino 80 K', 'Supino 5x80',
+    'Supino cem kilos', 'Peso Morto 140', 'Peso 8', 'Peso Morto 8 reps']) {
+    assert.equal(build(bad).title, 'Novo recorde.', bad);
+    const forged = Object.assign(build('Supino Reto'), { title: 'Novo recorde · ' + bad });
+    assert.equal(ShareCard.renderCardToCanvas(makeMockCanvas(), forged).ok, false, 'forged ' + bad);
+  }
+  for (const good of ['Peso Morto', 'Peso Morto Romeno', 'Leg Press 45°', 'Supino Reto']) {
+    const model = build(good);
+    assert.equal(model.title, 'Novo recorde · ' + good);
+    const canvas = makeMockCanvas();
+    assert.equal(ShareCard.renderCardToCanvas(canvas, model).ok, true, good);
+    assert.ok(canvas.texts.join(' ').includes(good.split(' ')[0]));
+  }
+  // The "peso" allowance is exercise-name only: other free text stays blocked
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 8, session: 'Meu peso' }).title, 'Treino feito.');
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 8, session: 'Supino 80x5' }).title, 'Treino feito.');
+  assert.equal(ShareCard.buildWorkoutCardModel({ validSets: 8, session: 'Treino 5x5' }).title, 'Treino 5x5 feito.');
+});
+
+test('Share buttons stay disabled until the image is encoded, and come back if encoding fails', async () => {
+  const ui = await bootPhotoModal({ webShare: true });
+  const { env, byId, canvas } = ui;
+  const primary = byId('sc-share-primary');
+  const download = byId('sc-download-btn');
+  await flush(6);
+  assert.equal(primary.disabled, false);
+
+  let finish;
+  canvas.toBlob = (cb) => { finish = cb; };
+  byId('sc-fmt-feed').click();
+  assert.equal(primary.disabled, true, 'disabled while encoding');
+  assert.equal(download.disabled, true);
+  primary.click();
+  assert.equal(env.sharedPayloads.length, 0);
+  finish(new Blob([new Uint8Array([1])], { type: 'image/png' }));
+  await flush(4);
+  assert.equal(primary.disabled, false);
+  primary.click();
+  assert.equal(env.sharedPayloads.length, 1, 'shares synchronously inside the tap');
+  await flush(6);
+
+  canvas.toBlob = (cb) => cb(null);
+  canvas.toDataURL = () => { throw new Error('tainted'); };
+  byId('sc-fmt-story').click();
+  await flush(6);
+  assert.equal(primary.disabled, false, 're-enabled after failure so the user can retry');
+  assert.equal(download.disabled, false);
+  primary.click();
+  await flush(6);
+  assert.equal(byId('sc-status').textContent, 'Não foi possível exportar o card agora.');
+  assert.equal(primary.disabled, false);
+});
+
+test('Slider without a "change" event still re-enables sharing on release', async () => {
+  const ui = await bootPhotoModal();
+  await ui.pick();
+  const slider = ui.byId('sc-photo-slider');
+  const primary = ui.byId('sc-share-primary');
+  for (const release of ['pointerup', 'blur']) {
+    slider.value = '70';
+    slider.dispatchEvent({ type: 'input' });
+    assert.equal(primary.disabled, true);
+    slider.dispatchEvent({ type: release });
+    await flush(4);
+    assert.equal(primary.disabled, false, release);
+  }
+});
+
+test('Initial focus reaches the share button once the image is ready', async () => {
+  const env = bootShareApp({ fetch: async () => jsonRes(404, {}) });
+  await flush(20);
+  const SC = env.ctx.ShapeShareCard;
+  SC.openShareModal(SC.buildWorkoutCardModel(PHOTO_MODEL_INPUT));
+  await flush(4);
+  assert.equal(env.doc.activeElement, env.doc.getElementById('sc-share-primary'));
 });

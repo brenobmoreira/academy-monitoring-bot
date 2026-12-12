@@ -5,6 +5,8 @@
  */
 (function (root) {
   'use strict';
+  // Shared slide-to-confirm (src/slide-confirm.js, loaded first by index.html).
+  var SlideConfirm = root.ShapeSlideConfirm || (typeof require === 'function' ? require('./slide-confirm.js') : null);
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var CUSTOM_FOOD_UNITS = ['g', 'ml', 'kg', 'l', 'un'];
@@ -24,10 +26,45 @@
   var CHECKIN_WEIGHT_MAX = 350;
   var CHECKIN_WAIST_MIN = 10;
   var CHECKIN_WAIST_MAX = 250;
+  var PR_PAGE_SIZE = 5;
+  var PR_RECENT_DAYS = 30;
+  var PR_HISTORY_LIMIT = 10; // the most GET /api/exercises/history accepts
 
   function create(ctx) {
     var h = ctx.h;
+
+    function isOffline() {
+      return !!(root.navigator && root.navigator.onLine === false);
+    }
+
+    function focusById(id) {
+      var d = root.document;
+      var el = d && d.getElementById ? d.getElementById(id) : null;
+      if (el && typeof el.focus === 'function') el.focus();
+    }
+
+    /** Deleting cannot be undone: it ends on the shared slide-to-confirm (src/slide-confirm.js). */
+    function slideConfirm(opts) {
+      return SlideConfirm.render(h, opts);
+    }
     var C = ctx.C;
+
+    /**
+     * Messages are plain paragraphs: every render recreates them, so a live role would announce
+     * them again on each redraw. Their text is spoken once through the app's fixed live region
+     * (ctx.announce, one slot per key; see src/app.js).
+     */
+    function announce(key, text) {
+      if (typeof ctx.announce === 'function') ctx.announce(text, 'p5:' + key);
+    }
+    /** Forgets a slot right before its message is set, so the same text twice is read twice. */
+    function forget(key) {
+      if (typeof ctx.forgetAnnouncement === 'function') ctx.forgetAnnouncement('p5:' + key);
+    }
+    function messageEl(key, className, text) {
+      announce(key, text);
+      return text ? h('p', { class: className, text: text }) : null;
+    }
     var els = ctx.els;
     var S = ctx.S;
 
@@ -35,6 +72,7 @@
     var planReqSeq = 0;
     var progressReqSeq = 0;
     var foodsReqSeq = 0;
+    var prReqSeq = 0;
 
     // -------------------------------------------------------------------------
     // Isolated in-memory state (cleared 100% on logout or account switch)
@@ -59,6 +97,7 @@
         muscleGroups: [],
         pickerSessionIdx: -1,
         pickerQuery: '',
+        refillPicker: null,
         newExOpen: false,
         newExName: '',
         newExGroup: '',
@@ -80,6 +119,9 @@
         checkinBusy: false,
         checkinError: '',
         checkinNotice: '',
+        prGroup: '', // '' = all muscle groups
+        prQuery: '',
+        prExpanded: false,
       };
     }
 
@@ -174,6 +216,8 @@
       if (err.status === 409 && err.code === 'exercise_conflict') {
         return 'Já existe um exercício com este nome no catálogo.';
       }
+      var shared = C && typeof C.apiErrorText === 'function' ? C.apiErrorText(err) : '';
+      if (shared) return shared;
       if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
         var parts = err.errors.slice(0, 3).map(function (item) {
           var p = item && item.path ? String(item.path) : '';
@@ -181,9 +225,6 @@
           return p && m ? (p + ': ' + m) : (m || p);
         }).filter(Boolean);
         if (parts.length) return 'Dados inválidos: ' + parts.join(' · ');
-      }
-      if (err.message === 'timeout') {
-        return 'O servidor demorou para responder. Tente novamente.';
       }
       return fallback;
     }
@@ -200,17 +241,8 @@
       // Always validate session generation and account BEFORE interpreting 401/409
       // or triggering any side effect (saveDraft / lockStandalone).
       if (!isCurrentSession(gen, owner)) return true;
-      if (ctx.standAuthFailure(err)) {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão expirou. Entre novamente para continuar.', true);
-        return true;
-      }
-      if (err && err.status === 409 && err.code === 'account') {
-        ctx.saveDraft();
-        ctx.lockStandalone('A sessão mudou para outra conta. Entre novamente para abrir sua ficha.', false);
-        return true;
-      }
-      return false;
+      // One rule for every PWA screen (app.js handleSessionError): 401/403 lock, except 403 forbidden.
+      return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
     function apiRequest(path, method, body, owner, gen) {
@@ -319,6 +351,7 @@
       planState.newExError = '';
       markPlanDirty();
       planState.submitId = C.newSubmissionId();
+      forget('templateNotice');
       planState.templateNotice = 'Ficha pronta carregada — revise ou toque em Salvar ficha.';
       if (S.screen === 'plan_editor') renderPlanEditor();
       return true;
@@ -456,11 +489,13 @@
       var name = String(planState.newExName || '').trim();
       var group = String(planState.newExGroup || '').trim();
       if (!name) {
+        forget('newExError');
         planState.newExError = 'Informe o nome do exercício.';
         renderPlanEditor();
         return;
       }
       if (!group) {
+        forget('newExError');
         planState.newExError = 'Escolha o grupo muscular.';
         renderPlanEditor();
         return;
@@ -472,6 +507,7 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         planState.newExBusy = false;
         if (!res.ok) {
+          forget('newExError');
           planState.newExError = formatApiError(res.err, 'Não foi possível criar o exercício.');
           if (S.screen === 'plan_editor') renderPlanEditor();
           return;
@@ -551,6 +587,7 @@
       if (planState.saving || planState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      forget('planReload'); // the same failure again must be read again
       var gen = currentGen();
       runCatalogReloadAfterPlanSave(owner, gen);
     }
@@ -573,6 +610,7 @@
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             planState.submitId = '';
           }
+          forget('planSaveError');
           planState.saveError = formatApiError(res.err, 'Não foi possível salvar a ficha. Tente novamente.');
           if (S.screen === 'plan_editor') renderPlanEditor();
           return;
@@ -583,25 +621,27 @@
     }
 
     function renderExercisePicker(sIdx) {
-      var q = normalizeTextKey(planState.pickerQuery);
-      var filtered = planState.exercisesCatalog.filter(function (item) {
-        if (!q) return true;
-        return normalizeTextKey(item.name).indexOf(q) >= 0 || normalizeTextKey(item.muscleGroup).indexOf(q) >= 0;
-      });
       var resultsList = h('div', { class: 'p5-picker-list', role: 'list' });
-      if (!filtered.length) {
-        resultsList.appendChild(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
-      } else {
-        filtered.slice(0, 20).forEach(function (item) {
-          resultsList.appendChild(h('button', {
+      function fill() {
+        var options = C.pickerOptions(planState.exercisesCatalog,
+          typeof ctx.getExerciseLibrary === 'function' ? ctx.getExerciseLibrary() : null);
+        var found = C.searchExercises(planState.pickerQuery, options, 20);
+        if (!found.length) {
+          resultsList.replaceChildren(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
+          return;
+        }
+        resultsList.replaceChildren.apply(resultsList, found.map(function (item) {
+          return h('button', {
             type: 'button',
             class: 'p5-picker-item',
-            onclick: function () { appendCatalogExercise(sIdx, item); },
+            onclick: function () { appendCatalogExercise(sIdx, { name: item.name, muscleGroup: item.group }); },
           },
           h('span', { class: 'p5-picker-name', text: item.name }),
-          h('span', { class: 'p5-picker-group', text: item.muscleGroup })));
-        });
+          h('span', { class: 'p5-picker-group', text: C.exerciseMeta(item) }));
+        }));
       }
+      fill();
+      planState.refillPicker = fill;
 
       var searchInput = h('input', {
         type: 'search',
@@ -612,24 +652,7 @@
         oninput: function () {
           planState.pickerQuery = searchInput.value;
           // Update list in-place so the search input keeps focus while typing
-          var nextQ = normalizeTextKey(planState.pickerQuery);
-          var nextFiltered = planState.exercisesCatalog.filter(function (item) {
-            if (!nextQ) return true;
-            return normalizeTextKey(item.name).indexOf(nextQ) >= 0 || normalizeTextKey(item.muscleGroup).indexOf(nextQ) >= 0;
-          });
-          if (!nextFiltered.length) {
-            resultsList.replaceChildren(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
-          } else {
-            resultsList.replaceChildren.apply(resultsList, nextFiltered.slice(0, 20).map(function (item) {
-              return h('button', {
-                type: 'button',
-                class: 'p5-picker-item',
-                onclick: function () { appendCatalogExercise(sIdx, item); },
-              },
-              h('span', { class: 'p5-picker-name', text: item.name }),
-              h('span', { class: 'p5-picker-group', text: item.muscleGroup }));
-            }));
-          }
+          fill();
         },
       });
 
@@ -660,7 +683,7 @@
           nameInput,
           h('label', { class: 'field-label mt-8', for: 'p5-new-ex-group', text: 'Grupo muscular' }),
           groupSelect,
-          planState.newExError ? h('p', { class: 'p5-error', role: 'alert', text: planState.newExError }) : null,
+          messageEl('newExError', 'p5-error', planState.newExError),
           h('div', { class: 'p5-row-actions mt-8' },
             h('button', {
               type: 'button',
@@ -825,13 +848,16 @@
           h('p', { class: 'view-sub', text: 'Monte suas sessões e exercícios sem sair do app.' })),
         tplBtn ? h('div', { class: 'p6-head-actions' }, tplBtn, backBtn) : backBtn);
 
+      announce('planError', planState.status === 'error' ? planState.error : '');
+      announce('planSaveError', planState.saveError);
+      announce('planReload', planState.catalogReloadPending ? planState.catalogReloadError : '');
       if (planState.status === 'loading') {
         els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state', role: 'status', 'aria-busy': 'true' },
           h('p', { class: 'p5-muted', text: 'Carregando sua ficha…' })));
         return;
       }
       if (planState.status === 'error') {
-        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: planState.error }),
           h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadPlan })));
         return;
@@ -900,6 +926,11 @@
                 planState.newExOpen = false;
                 planState.newExError = '';
                 renderPlanEditor();
+                if (typeof ctx.loadExerciseLibrary !== 'function') return;
+                var opened = planState;
+                ctx.loadExerciseLibrary().then(function (library) {
+                  if (library && opened === planState && opened.refillPicker && S.screen === 'plan_editor') opened.refillPicker();
+                });
               },
             });
 
@@ -915,12 +946,10 @@
         onclick: addSession,
       });
 
-      var saveErr = planState.saveError
-        ? h('p', { class: 'p5-error', role: 'alert', text: planState.saveError })
-        : null;
+      var saveErr = planState.saveError ? h('p', { class: 'p5-error', text: planState.saveError }) : null;
 
       var reloadBanner = planState.catalogReloadPending
-        ? h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        ? h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: planState.catalogReloadError }),
           h('button', {
             type: 'button',
@@ -951,9 +980,7 @@
         }));
 
       var templatesPanel = (p6 && p6.isTemplatesOpen()) ? p6.renderTemplatesPanel() : null;
-      var templateNotice = planState.templateNotice
-        ? h('p', { class: 'p6-notice', role: 'status', text: planState.templateNotice })
-        : null;
+      var templateNotice = messageEl('templateNotice', 'p6-notice', planState.templateNotice);
 
       els.view.replaceChildren.apply(els.view, [header, templatesPanel, templateNotice, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
     }
@@ -1014,18 +1041,21 @@
       var weightRes = parseCheckinMetric(progressState.checkinWeight, CHECKIN_WEIGHT_MIN, CHECKIN_WEIGHT_MAX, 'Peso inválido', 'kg');
       var waistRes = parseCheckinMetric(progressState.checkinWaist, CHECKIN_WAIST_MIN, CHECKIN_WAIST_MAX, 'Cintura inválida', 'cm');
       if (weightRes.error) {
+        forget('checkinError');
         progressState.checkinError = weightRes.error;
         progressState.checkinNotice = '';
         renderProgress();
         return;
       }
       if (waistRes.error) {
+        forget('checkinError');
         progressState.checkinError = waistRes.error;
         progressState.checkinNotice = '';
         renderProgress();
         return;
       }
       if (weightRes.empty && waistRes.empty) {
+        forget('checkinError');
         progressState.checkinError = 'Informe ao menos o peso ou a cintura.';
         progressState.checkinNotice = '';
         renderProgress();
@@ -1050,6 +1080,7 @@
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             progressState.checkinSubmitId = '';
           }
+          forget('checkinError');
           progressState.checkinError = formatApiError(res.err, 'Não foi possível registrar o check-in.');
           if (S.screen === 'progress') renderProgress();
           return;
@@ -1057,7 +1088,9 @@
         progressState.checkinSubmitId = '';
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
+        forget('checkinNotice');
         progressState.checkinNotice = 'Check-in registrado!';
+        if (root.ShapeProgressPhotos) root.ShapeProgressPhotos.invalidate();
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
           root.ShapeMotion.toast('Check-in registrado!');
         }
@@ -1070,10 +1103,11 @@
       var title = opts.title;
       var unit = opts.unit;
       var emptyText = opts.emptyText;
+      var digits = typeof opts.digits === 'number' ? opts.digits : 1;
 
       if (points.length < 2) {
         var latestOne = points.length === 1
-          ? h('p', { class: 'p5-chart-single', text: 'Último registro: ' + fmtNum(points[0].value, 1) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
+          ? h('p', { class: 'p5-chart-single', text: 'Último registro: ' + fmtNum(points[0].value, digits) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
           : null;
         return h('section', { class: 'p5-card p5-flat-section' },
           h('h2', { class: 'p5-section-title', text: title }),
@@ -1100,13 +1134,13 @@
       var first = points[0];
       var last = points[points.length - 1];
       var delta = Math.round((last.value - first.value) * 10) / 10;
-      var deltaText = (delta > 0 ? '+' : '') + fmtNum(delta, 1) + ' ' + unit;
+      var deltaText = (delta > 0 ? '+' : '') + fmtNum(delta, digits) + ' ' + unit;
 
       var svg = svgEl('svg', {
         class: 'p5-chart-svg',
         viewBox: '0 0 ' + W + ' ' + H,
         role: 'img',
-        'aria-label': title + ': atual ' + fmtNum(last.value, 1) + ' ' + unit + ', variação ' + deltaText,
+        'aria-label': title + ': atual ' + fmtNum(last.value, digits) + ' ' + unit + ', variação ' + deltaText,
       });
 
       // Baseline grid
@@ -1127,7 +1161,7 @@
       coords.forEach(function (c) {
         var dot = svgEl('circle', { cx: c.x, cy: c.y, r: 3.5, class: 'p5-chart-dot' });
         var t = svgEl('title');
-        t.textContent = shortIsoDate(c.date) + ': ' + fmtNum(c.value, 1) + ' ' + unit;
+        t.textContent = shortIsoDate(c.date) + ': ' + fmtNum(c.value, digits) + ' ' + unit;
         dot.appendChild(t);
         svg.appendChild(dot);
       });
@@ -1145,7 +1179,7 @@
         h('div', { class: 'p5-chart-head' },
           h('h2', { class: 'p5-section-title', text: title }),
           h('div', { class: 'p5-chart-stats' },
-            h('strong', { class: 'p5-chart-current', text: fmtNum(last.value, 1) + ' ' + unit }),
+            h('strong', { class: 'p5-chart-current', text: fmtNum(last.value, digits) + ' ' + unit }),
             h('span', { class: 'p5-chart-delta', text: 'Δ ' + deltaText }))),
         svg);
     }
@@ -1165,6 +1199,36 @@
         date: (S.catalog && S.catalog.today) || '',
       });
       ctx.openShareCard(model, triggerEl);
+    }
+
+    // Private photos (PWA session + server flag). The card node and its cache live in the module,
+    // so the replaceChildren re-renders below do not download anything again.
+    function photosCard() {
+      var photos = root.ShapeProgressPhotos;
+      if (!photos) return null;
+      if (!ctx.hasFeature('progressPhotos')) {
+        photos.leave();
+        return null;
+      }
+      return photos.card({
+        env: root,
+        h: h,
+        announce: ctx.announce,
+        forgetAnnouncement: ctx.forgetAnnouncement,
+        getAccount: ctx.getAccount,
+        getSessionGen: currentGen,
+        getToday: function () {
+          return (progressState.data && progressState.data.today) || (S.catalog && S.catalog.today) || S.today || '';
+        },
+        request: function (path, method, owner) {
+          return ctx.standaloneRequest(path, method, undefined, owner);
+        },
+        handleAuthError: function (err) {
+          return handleAuthOrAccountError(err, ctx.getAccount(), currentGen());
+        },
+        openSheet: ctx.openSheet,
+        closeSheet: ctx.closeSheet,
+      });
     }
 
     function renderProgress() {
@@ -1251,10 +1315,11 @@
               text: progressState.checkinBusy ? 'Salvando…' : 'Registrar',
               onclick: submitCheckin,
             })),
-          progressState.checkinError ? h('p', { class: 'p5-error mt-8', role: 'alert', text: progressState.checkinError }) : null,
-          progressState.checkinNotice ? h('p', { class: 'p5-notice mt-8', role: 'status', text: progressState.checkinNotice }) : null);
+          messageEl('checkinError', 'p5-error mt-8', progressState.checkinError),
+          messageEl('checkinNotice', 'p5-notice mt-8', progressState.checkinNotice));
       }
 
+      announce('progressError', progressState.status === 'error' ? progressState.error : '');
       if (progressState.status === 'loading') {
         els.view.replaceChildren.apply(els.view, [
           header, periodBar, checkinCard,
@@ -1267,12 +1332,13 @@
       if (progressState.status === 'error') {
         els.view.replaceChildren.apply(els.view, [
           header, periodBar, checkinCard,
-          h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+          h('section', { class: 'p5-card p5-state is-error' },
             h('p', { class: 'p5-error-text', text: progressState.error }),
             h('button', {
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
               onclick: function () { loadProgress(progressState.weeks); },
             })),
+          photosCard(),
         ].filter(Boolean));
         return;
       }
@@ -1351,22 +1417,245 @@
         })) : h('p', { class: 'p5-muted', text: 'Ainda sem semanas registradas.' }));
 
       // PRs
-      var prs = Array.isArray(data.prs) ? data.prs : [];
-      var prsCard = h('section', { class: 'p5-card p5-flat-section' },
-        h('h2', { class: 'p5-section-title', text: 'Recordes pessoais (PRs)' }),
-        prs.length ? h('ul', { class: 'p5-pr-list' }, prs.map(function (pr) {
-          return h('li', { class: 'p5-pr-item' },
-            h('div', { class: 'p5-pr-main' },
-              h('strong', { class: 'p5-pr-name', text: pr.exercise }),
-              pr.muscleGroup ? h('span', { class: 'p5-pr-group', text: pr.muscleGroup }) : null),
-            h('div', { class: 'p5-pr-stats' },
-              h('strong', { text: fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps }),
-              h('span', { class: 'p5-pr-meta', text: 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ' + shortIsoDate(pr.date) })));
-        })) : h('p', { class: 'p5-muted', text: 'Registre seus treinos para acompanhar seus recordes por exercício.' }));
+      var prsCard = buildPrCard(Array.isArray(data.prs) ? data.prs : [], data.today || (S.catalog && S.catalog.today) || '');
 
       els.view.replaceChildren.apply(els.view, [
-        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, weeklyCard, prsCard,
+        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, photosCard(), weeklyCard, prsCard.el,
       ].filter(Boolean));
+      prsCard.align(); // needs layout, so only once the chips are on screen
+    }
+
+    // -------------------------------------------------------------------------
+    // Personal records: filter by muscle, search, newest first, tap for evolution
+    // -------------------------------------------------------------------------
+    function isRecentPr(date, today) {
+      var age = (Date.parse(today) - Date.parse(date)) / 86400000;
+      return age >= 0 && age <= PR_RECENT_DAYS;
+    }
+
+    /** A bodyweight record has no load, so "0 kg" and "e1RM 0" would only be noise. */
+    function prSetText(pr) {
+      if (Number(pr.bestKg) === 0) return pr.bestReps + (Number(pr.bestReps) === 1 ? ' rep' : ' reps');
+      return fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps;
+    }
+
+    function prDetailText(pr) {
+      var e1rm = Number(pr.bestKg) === 0 ? '' : 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ';
+      return e1rm + shortIsoDate(pr.date);
+    }
+
+    function prRow(pr, today) {
+      var btn = h('button', {
+        type: 'button',
+        class: 'p5-pr-btn',
+        'aria-haspopup': 'dialog',
+        onclick: function () {
+          // iOS does not focus a tapped button; the sheet returns focus to whatever has it now.
+          if (btn.focus) btn.focus();
+          openPrEvolution(pr);
+        },
+      },
+      h('span', { class: 'p5-pr-main' },
+        h('span', { class: 'p5-pr-title' },
+          h('strong', { class: 'p5-pr-name', text: pr.exercise }),
+          isRecentPr(pr.date, today) ? h('span', { class: 'p5-pr-recent', text: 'Recente' }) : null),
+        pr.muscleGroup ? h('span', { class: 'p5-pr-group', text: pr.muscleGroup }) : null),
+      h('span', { class: 'p5-pr-stats' },
+        h('strong', { text: prSetText(pr) }),
+        h('span', { class: 'p5-pr-meta', text: prDetailText(pr) })),
+      h('span', { class: 'p5-pr-chevron', 'aria-hidden': 'true', text: '›' }));
+      return h('li', {}, btn);
+    }
+
+    /** Filters redraw only the list, so the page does not jump and the keyboard stays up. */
+    function buildPrCard(all, today) {
+      var title = h('h2', { class: 'p5-section-title', text: 'Recordes pessoais (PRs)' });
+      if (!all.length) {
+        return {
+          el: h('section', { class: 'p5-card p5-flat-section' }, title,
+            h('p', { class: 'p5-muted', text: 'Registre seus treinos para acompanhar seus recordes por exercício.' })),
+          align: function () {},
+        };
+      }
+      var sorted = all.slice().sort(function (a, b) {
+        return String(b.date).localeCompare(String(a.date)) || Number(b.bestE1rm) - Number(a.bestE1rm);
+      });
+      var groups = [];
+      sorted.forEach(function (pr) {
+        if (pr.muscleGroup && groups.indexOf(pr.muscleGroup) < 0) groups.push(pr.muscleGroup);
+      });
+      groups.sort(function (a, b) { return a.localeCompare(b, 'pt-BR'); });
+      // A filter whose control is gone would hide records with no way back.
+      if (groups.length < 2 || groups.indexOf(progressState.prGroup) < 0) progressState.prGroup = '';
+      if (all.length <= PR_PAGE_SIZE) progressState.prQuery = '';
+
+      var listBox = h('div', { class: 'p5-pr-box' });
+      function fill() {
+        var query = C.fold(progressState.prQuery);
+        var found = sorted.filter(function (pr) {
+          if (progressState.prGroup && pr.muscleGroup !== progressState.prGroup) return false;
+          return !query || C.fold(pr.exercise).indexOf(query) >= 0 || C.fold(pr.muscleGroup).indexOf(query) >= 0;
+        });
+        var shown = query || progressState.prExpanded ? found : found.slice(0, PR_PAGE_SIZE);
+        var more = !query && found.length > PR_PAGE_SIZE
+          ? h('button', {
+            type: 'button',
+            class: 'btn-text p5-pr-more',
+            'aria-expanded': String(progressState.prExpanded),
+            text: progressState.prExpanded ? 'Mostrar menos' : 'Ver todos (' + found.length + ')',
+            onclick: function () {
+              progressState.prExpanded = !progressState.prExpanded;
+              fill();
+              var next = listBox.querySelector('.p5-pr-more');
+              if (next && next.focus) next.focus({ preventScroll: true });
+            },
+          })
+          : null;
+        listBox.replaceChildren.apply(listBox, [
+          found.length
+            ? h('ul', { class: 'p5-pr-list' }, shown.map(function (pr) { return prRow(pr, today); }))
+            : h('p', { class: 'p5-muted', role: 'status', text: 'Nenhum recorde encontrado com esse filtro.' }),
+          more,
+        ].filter(Boolean));
+      }
+
+      var chips = [];
+      var chipRow = null;
+      // Horizontal only: scrollIntoView would also move the page.
+      function align() {
+        var on = chips.filter(function (c) { return c.getAttribute('aria-pressed') === 'true'; })[0];
+        if (on && chipRow) chipRow.scrollLeft = Math.max(0, on.offsetLeft - (chipRow.clientWidth - on.offsetWidth) / 2) || 0;
+      }
+      if (groups.length >= 2) {
+        chips = [''].concat(groups).map(function (group) {
+          return h('button', {
+            type: 'button',
+            class: 'chip p5-pr-chip',
+            'data-group': group,
+            'aria-pressed': String(progressState.prGroup === group),
+            text: group || 'Todos',
+            onclick: function () {
+              progressState.prGroup = group;
+              progressState.prExpanded = false;
+              chips.forEach(function (c) { c.setAttribute('aria-pressed', String(c.getAttribute('data-group') === group)); });
+              align();
+              fill();
+            },
+          });
+        });
+        chipRow = h('div', { class: 'chip-row p5-pr-chips', role: 'group', 'aria-label': 'Filtrar recordes por músculo' }, chips);
+      }
+
+      var search = null;
+      if (all.length > PR_PAGE_SIZE) {
+        search = h('input', {
+          id: 'p5-pr-search',
+          type: 'search',
+          class: 'text-input p5-pr-search',
+          'aria-label': 'Buscar recorde por exercício ou músculo',
+          placeholder: 'Buscar exercício ou músculo',
+          autocomplete: 'off',
+          value: progressState.prQuery,
+          oninput: function () { progressState.prQuery = search.value; fill(); },
+        });
+      }
+
+      fill();
+      return { el: h('section', { class: 'p5-card p5-flat-section' }, title, chipRow, search, listBox), align: align };
+    }
+
+    function workSetText(set) {
+      var kg = set && typeof set.kg === 'number' ? set.kg : null;
+      var reps = set && typeof set.reps === 'number' ? set.reps : null;
+      if (kg !== null && reps !== null) return fmtNum(kg) + ' kg × ' + reps;
+      if (kg !== null) return fmtNum(kg) + ' kg';
+      return reps !== null ? reps + ' reps' : '—';
+    }
+
+    /** Best estimated 1RM (Epley, as the server computes it) and best reps of one session. */
+    function sessionBest(session) {
+      var best = { date: session.date, e1rm: 0, reps: 0 };
+      (Array.isArray(session.work) ? session.work : []).forEach(function (set) {
+        var kg = Number(set && set.kg) || 0;
+        var reps = Number(set && set.reps) || 0;
+        best.e1rm = Math.max(best.e1rm, reps <= 1 ? kg : Math.round(kg * (1 + reps / 30) * 100) / 100);
+        best.reps = Math.max(best.reps, reps);
+      });
+      return best;
+    }
+
+    function evolutionContent(sessions) {
+      if (!sessions.length) {
+        return [h('p', { class: 'p5-muted', role: 'status', text: 'Nenhuma sessão registrada para este exercício.' })];
+      }
+      var bests = sessions.map(sessionBest).reverse(); // the API sends newest first
+      // Bodyweight moves have no load to estimate from, so they chart repetitions.
+      var byReps = bests.every(function (b) { return b.e1rm <= 0; });
+      // In a mixed history, an unloaded session is not a drop to 0 kg: it stays off the curve.
+      var plotted = byReps ? bests : bests.filter(function (b) { return b.e1rm > 0; });
+      var omitted = bests.length - plotted.length;
+      var caption = (sessions.length === 1 ? 'Última sessão' : 'Últimas ' + sessions.length + ' sessões') +
+        (omitted ? ' · sem carga fora da curva: ' + omitted : '');
+      return [
+        buildLineChartCard({
+          title: byReps ? 'Repetições por sessão' : 'Evolução do e1RM',
+          unit: byReps ? 'reps' : 'kg',
+          digits: byReps ? 0 : 1,
+          points: plotted.map(function (b) { return { date: b.date, value: byReps ? b.reps : b.e1rm }; }),
+          emptyText: 'Registre mais uma sessão para ver a curva de evolução.',
+        }),
+        h('p', { class: 'p5-evo-caption', text: caption }),
+        h('h3', { class: 'p5-evo-heading', text: 'Últimas sessões' }),
+        h('ol', { class: 'p5-evo-list' }, sessions.map(function (session) {
+          var work = Array.isArray(session.work) ? session.work : [];
+          return h('li', {},
+            h('strong', { text: shortIsoDate(session.date) }),
+            h('span', { text: work.map(workSetText).join(' · ') || 'Sem séries registradas' }));
+        })),
+      ];
+    }
+
+    function openPrEvolution(pr) {
+      var owner = ctx.getAccount();
+      if (!owner) return;
+      var gen = currentGen();
+      var close = h('button', { type: 'button', class: 'btn-text p5-evo-close', text: 'Fechar', onclick: ctx.closeSheet });
+      var body = h('div', { class: 'p5-evo-body', 'aria-live': 'polite' });
+      var sheet = h('div', { class: 'sheet-col p5-evo' },
+        h('div', { class: 'p5-evo-toolbar' },
+          h('p', { class: 'p5-evo-best', text: 'Melhor: ' + prSetText(pr) + ' · ' + prDetailText(pr) }),
+          close),
+        body);
+
+      function load() {
+        var reqId = ++prReqSeq;
+        body.setAttribute('aria-busy', 'true');
+        body.replaceChildren(h('p', { class: 'p5-muted', role: 'status', text: 'Carregando evolução…' }));
+        var path = 'exercises/history?name=' + encodeURIComponent(pr.exercise) + '&limit=' + PR_HISTORY_LIMIT;
+        apiRequest(path, 'GET', undefined, owner, gen).then(function (res) {
+          // Closed, or the sheet now shows something else.
+          if (res.stale || res.handledAuth || reqId !== prReqSeq || !S.sheetOpen || sheet.parentNode !== els.sheet) return;
+          body.removeAttribute('aria-busy');
+          if (res.ok && res.data && Array.isArray(res.data.sessions)) {
+            body.replaceChildren.apply(body, evolutionContent(res.data.sessions));
+            return;
+          }
+          var missing = !!(res.err && res.err.status === 404);
+          body.replaceChildren.apply(body, [
+            // No role: the sheet body is itself a fixed aria-live region, written once per request.
+            h('p', { class: 'p5-error-text', text: missing
+              ? 'Não encontramos o histórico deste exercício.'
+              : 'Não foi possível carregar a evolução agora. Confira sua conexão.' }),
+            missing ? null : h('button', {
+              type: 'button', class: 'btn-soft p5-evo-retry', text: 'Tentar novamente',
+              onclick: function () { if (close.focus) close.focus(); load(); },
+            }),
+          ].filter(Boolean));
+        });
+      }
+
+      ctx.openSheet(pr.exercise, sheet, close);
+      load();
     }
 
     // =========================================================================
@@ -1429,6 +1718,7 @@
       if (foodsState.catalogReloadBusy) return;
       var owner = ctx.getAccount();
       if (!owner) return;
+      forget('nutritionReload'); // the same failure again must be read again
       var gen = currentGen();
       foodsState.catalogReloadBusy = true;
       renderCustomFoods();
@@ -1443,6 +1733,7 @@
         foodsState.catalogReloadBusy = false;
         if (reloadRes.ok) {
           foodsState.catalogReloadWarning = '';
+          forget('foodNotice');
           foodsState.foodNotice = 'Catálogo de alimentos atualizado!';
         } else {
           foodsState.catalogReloadWarning = 'Ainda não foi possível atualizar o catálogo de alimentos. Tente novamente.';
@@ -1468,6 +1759,7 @@
       var altUnitQty = parseNum(d.altUnitQty);
 
       if (!name || baseQty === null || kcal === null || protein === null || carbs === null || fat === null) {
+        forget('foodError');
         foodsState.foodError = 'Preencha nome, quantidade base e todos os macros (kcal, proteína, carbo e gordura).';
         renderCustomFoods();
         return;
@@ -1497,12 +1789,14 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.foodBusy = false;
         if (!res.ok) {
+          forget('foodError');
           foodsState.foodError = formatApiError(res.err, 'Não foi possível salvar o alimento.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
         foodsState.foodFormOpen = false;
         foodsState.foodDraft = freshFoodDraft();
+        forget('foodNotice');
         foodsState.foodNotice = 'Alimento salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1511,7 +1805,7 @@
 
     function deleteCustomFood(foodId) {
       var owner = ctx.getAccount();
-      if (!owner || foodsState.deletingKey) return;
+      if (!owner || foodsState.deletingKey) return false;
       var gen = currentGen();
       foodsState.deletingKey = 'food:' + foodId;
       foodsState.foodError = '';
@@ -1521,14 +1815,17 @@
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFoodId = null;
         if (!res.ok) {
+          forget('foodError');
           foodsState.foodError = formatApiError(res.err, 'Não foi possível remover o alimento.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
+        forget('foodNotice');
         foodsState.foodNotice = 'Alimento removido.';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
+      return true;
     }
 
     function submitFavorite() {
@@ -1545,6 +1842,7 @@
         return obj;
       });
       if (!name || !items.length || items.some(function (it) { return !it.food || it.qty === null || it.qty <= 0; })) {
+        forget('favError');
         foodsState.favError = 'Informe o nome do combo e preencha alimento e quantidade (> 0) de cada ingrediente.';
         renderCustomFoods();
         return;
@@ -1559,12 +1857,14 @@
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.favBusy = false;
         if (!res.ok) {
+          forget('favError');
           foodsState.favError = formatApiError(res.err, 'Não foi possível salvar o combo favorito.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
         foodsState.favFormOpen = false;
         foodsState.favDraft = freshFavDraft();
+        forget('favNotice');
         foodsState.favNotice = 'Combo favorito salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
@@ -1573,7 +1873,7 @@
 
     function deleteFavorite(favId) {
       var owner = ctx.getAccount();
-      if (!owner || foodsState.deletingKey) return;
+      if (!owner || foodsState.deletingKey) return false;
       var gen = currentGen();
       foodsState.deletingKey = 'fav:' + favId;
       foodsState.favError = '';
@@ -1583,14 +1883,17 @@
         foodsState.deletingKey = '';
         foodsState.confirmDeleteFavId = null;
         if (!res.ok) {
+          forget('favError');
           foodsState.favError = formatApiError(res.err, 'Não foi possível remover o favorito.');
           if (S.screen === 'custom_foods') renderCustomFoods();
           return;
         }
+        forget('favNotice');
         foodsState.favNotice = 'Favorito removido.';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
+      return true;
     }
 
     function allKnownFoodNames() {
@@ -1622,13 +1925,19 @@
           onclick: function () { ctx.showForm(); },
         }));
 
+      announce('foodsError', foodsState.status === 'error' ? foodsState.error : '');
+      announce('foodError', foodsState.foodError);
+      announce('foodNotice', foodsState.foodNotice);
+      announce('favError', foodsState.favError);
+      announce('favNotice', foodsState.favNotice);
+      announce('nutritionReload', foodsState.catalogReloadWarning);
       if (foodsState.status === 'loading') {
         els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state', role: 'status', 'aria-busy': 'true' },
           h('p', { class: 'p5-muted', text: 'Carregando alimentos próprios e favoritos…' })));
         return;
       }
       if (foodsState.status === 'error') {
-        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        els.view.replaceChildren(header, h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: foodsState.error }),
           h('button', { type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente', onclick: loadCustomFoods })));
         return;
@@ -1645,19 +1954,33 @@
             (Number(food.fiber) > 0 ? (' · F ' + fmtNum(Number(food.fiber)) + 'g') : '') +
             (food.altUnit && food.altUnitQty ? (' · 1 ' + food.altUnit + ' = ' + fmtNum(Number(food.altUnitQty)) + ' ' + food.baseUnit) : '');
           var actions = confirming
-            ? h('div', { class: 'p5-confirm-row' },
-              h('button', {
-                type: 'button', class: 'btn-danger p5-btn-compact', disabled: busy,
-                text: busy ? 'Excluindo…' : 'Confirmar',
-                onclick: function () { deleteCustomFood(food.id); },
+            ? h('div', { class: 'p5-confirm-row has-slide' },
+              slideConfirm({
+                id: 'p5-del-yes-food-' + food.id,
+                label: 'Deslize para excluir',
+                ariaLabel: 'Excluir ' + String(food.name || 'o alimento'),
+                busyLabel: 'Excluindo…',
+                doneLabel: 'Excluindo…',
+                busy: busy,
+                disabled: !!foodsState.deletingKey && !busy,
+                offline: isOffline(),
+                onConfirm: function () { return deleteCustomFood(food.id); },
               }),
               h('button', {
                 type: 'button', class: 'btn-text', disabled: busy, text: 'Cancelar',
-                onclick: function () { foodsState.confirmDeleteFoodId = null; renderCustomFoods(); },
+                onclick: function () {
+                  foodsState.confirmDeleteFoodId = null;
+                  renderCustomFoods();
+                  focusById('p5-del-food-' + food.id);
+                },
               }))
             : h('button', {
-              type: 'button', class: 'btn-text p5-del-btn', text: 'Excluir',
-              onclick: function () { foodsState.confirmDeleteFoodId = food.id; renderCustomFoods(); },
+              type: 'button', id: 'p5-del-food-' + food.id, class: 'btn-text p5-del-btn', text: 'Excluir',
+              onclick: function () {
+                foodsState.confirmDeleteFoodId = food.id;
+                renderCustomFoods();
+                focusById('p5-del-yes-food-' + food.id);
+              },
             });
           return h('li', { class: 'p5-list-item' },
             h('div', { class: 'p5-list-main' },
@@ -1701,7 +2024,7 @@
           h('div', { class: 'p5-grid-2 mt-8' },
             h('label', { class: 'p5-mini-field', for: 'p5-food-alt-unit' }, h('span', { text: 'Medida caseira (opc.)' }), fAltU),
             h('label', { class: 'p5-mini-field', for: 'p5-food-alt-qty' }, h('span', { text: 'Qtd na medida' }), fAltQ)),
-          foodsState.foodError ? h('p', { class: 'p5-error mt-8', role: 'alert', text: foodsState.foodError }) : null,
+          foodsState.foodError ? h('p', { class: 'p5-error mt-8', text: foodsState.foodError }) : null,
           h('div', { class: 'p5-row-actions mt-12' },
             h('button', {
               type: 'button', id: 'p5-submit-food', class: 'btn-primary p5-btn-compact',
@@ -1721,8 +2044,8 @@
             type: 'button', id: 'p5-open-food-form', class: 'btn-soft p5-btn-compact', text: '+ Novo alimento próprio',
             onclick: function () { foodsState.foodFormOpen = true; foodsState.foodError = ''; foodsState.foodNotice = ''; renderCustomFoods(); },
           }) : null),
-        foodsState.foodNotice ? h('p', { class: 'p5-notice', role: 'status', text: foodsState.foodNotice }) : null,
-        !foodsState.foodFormOpen && foodsState.foodError ? h('p', { class: 'p5-error', role: 'alert', text: foodsState.foodError }) : null,
+        foodsState.foodNotice ? h('p', { class: 'p5-notice', text: foodsState.foodNotice }) : null,
+        !foodsState.foodFormOpen && foodsState.foodError ? h('p', { class: 'p5-error', text: foodsState.foodError }) : null,
         foodsList,
         foodForm);
 
@@ -1738,19 +2061,33 @@
             return it.food + ' (' + fmtNum(Number(it.qty)) + (it.unit ? ' ' + it.unit : '') + ')';
           }).join(' + ') : '';
           var actions = confirming
-            ? h('div', { class: 'p5-confirm-row' },
-              h('button', {
-                type: 'button', class: 'btn-danger p5-btn-compact', disabled: busy,
-                text: busy ? 'Excluindo…' : 'Confirmar',
-                onclick: function () { deleteFavorite(fav.id); },
+            ? h('div', { class: 'p5-confirm-row has-slide' },
+              slideConfirm({
+                id: 'p5-del-yes-fav-' + fav.id,
+                label: 'Deslize para excluir',
+                ariaLabel: 'Excluir ' + String(fav.name || 'o favorito'),
+                busyLabel: 'Excluindo…',
+                doneLabel: 'Excluindo…',
+                busy: busy,
+                disabled: !!foodsState.deletingKey && !busy,
+                offline: isOffline(),
+                onConfirm: function () { return deleteFavorite(fav.id); },
               }),
               h('button', {
                 type: 'button', class: 'btn-text', disabled: busy, text: 'Cancelar',
-                onclick: function () { foodsState.confirmDeleteFavId = null; renderCustomFoods(); },
+                onclick: function () {
+                  foodsState.confirmDeleteFavId = null;
+                  renderCustomFoods();
+                  focusById('p5-del-fav-' + fav.id);
+                },
               }))
             : h('button', {
-              type: 'button', class: 'btn-text p5-del-btn', text: 'Excluir',
-              onclick: function () { foodsState.confirmDeleteFavId = fav.id; renderCustomFoods(); },
+              type: 'button', id: 'p5-del-fav-' + fav.id, class: 'btn-text p5-del-btn', text: 'Excluir',
+              onclick: function () {
+                foodsState.confirmDeleteFavId = fav.id;
+                renderCustomFoods();
+                focusById('p5-del-yes-fav-' + fav.id);
+              },
             });
           return h('li', { class: 'p5-list-item' },
             h('div', { class: 'p5-list-main' },
@@ -1804,7 +2141,7 @@
             text: '+ Adicionar ingrediente',
             onclick: function () { favD.items.push({ food: '', qty: '100', unit: 'g' }); renderCustomFoods(); },
           }),
-          foodsState.favError ? h('p', { class: 'p5-error mt-8', role: 'alert', text: foodsState.favError }) : null,
+          foodsState.favError ? h('p', { class: 'p5-error mt-8', text: foodsState.favError }) : null,
           h('div', { class: 'p5-row-actions mt-12' },
             h('button', {
               type: 'button', id: 'p5-submit-fav', class: 'btn-primary p5-btn-compact',
@@ -1824,13 +2161,13 @@
             type: 'button', id: 'p5-open-fav-form', class: 'btn-soft p5-btn-compact', text: '+ Novo favorito',
             onclick: function () { foodsState.favFormOpen = true; foodsState.favError = ''; foodsState.favNotice = ''; renderCustomFoods(); },
           }) : null),
-        foodsState.favNotice ? h('p', { class: 'p5-notice', role: 'status', text: foodsState.favNotice }) : null,
-        !foodsState.favFormOpen && foodsState.favError ? h('p', { class: 'p5-error', role: 'alert', text: foodsState.favError }) : null,
+        foodsState.favNotice ? h('p', { class: 'p5-notice', text: foodsState.favNotice }) : null,
+        !foodsState.favFormOpen && foodsState.favError ? h('p', { class: 'p5-error', text: foodsState.favError }) : null,
         favsList,
         favForm);
 
       var catalogReloadBanner = foodsState.catalogReloadWarning
-        ? h('section', { class: 'p5-card p5-state is-error', role: 'alert' },
+        ? h('section', { class: 'p5-card p5-state is-error' },
           h('p', { class: 'p5-error-text', text: foodsState.catalogReloadWarning }),
           h('button', {
             type: 'button', id: 'p5-retry-nutrition-reload', class: 'btn-soft mt-8',

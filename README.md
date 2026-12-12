@@ -69,6 +69,20 @@ list them: `install`, `test`, `lint`, `fmt`, `e2e`, `poll`, `serve`, `webhook-se
 `webhook-info` / `webhook-delete`, `commands`, `push-sheet`. Each target is a thin wrapper, so the
 underlying commands in the READMEs still work as written. CI calls the tools directly.
 
+## Local server by name (optional)
+
+`make serve` is unchanged. To run several git worktrees side by side without fighting for port 8080
+(Windows only, Node 24+, from the repo root):
+
+```sh
+npm ci
+npm run serve:nome        # http://<branch>.academy-monitoring-bot.localhost:1355
+npm run serve:nome:parar  # stops the local proxy
+```
+
+The proxy is shared by every worktree and project: stopping it takes down the named address of all of
+them. A new worktree has no `services/agent/.env`. The voice server (`make serve-voice`) is not covered.
+
 ## Testing
 
 ```bash

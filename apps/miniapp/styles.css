@@ -3219,6 +3219,54 @@ body:has(.onboarding-panel) .bubble-text { color: var(--hint); font-size: 12.5px
   background: var(--accent-soft);
   color: var(--accent-text);
 }
+body:has(.exercise-guide[open]) { overflow: hidden; }
+.exercise-guide-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--accent-text);
+  min-height: 44px; padding: 4px 6px; border-radius: var(--radius-sm);
+  font-size: 13px; line-height: 1.2; font-weight: 700;
+}
+.exercise-guide-btn:active { background: var(--accent-soft); }
+.exercise-guide-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ref-box .exercise-guide-btn { display: flex; margin-left: -6px; }
+.sheet .results li:has(.exercise-guide-btn) > .result {
+  flex-direction: column; align-items: flex-start; justify-content: center;
+  gap: 3px; padding: 10px 4px; overflow-wrap: anywhere;
+}
+.sheet .results li:has(.exercise-guide-btn) > .result .tag { text-align: left; }
+.focus-meta .exercise-guide-btn { margin-left: 4px; }
+.exercise-guide {
+  width: min(440px, calc(100% - 24px)); margin: auto; border: 0; border-radius: 22px;
+  background: var(--surface); color: var(--text); padding: 0; max-height: none;
+}
+.exercise-guide::backdrop { background: rgba(15, 12, 10, .60); }
+.exercise-guide-scroll {
+  padding: 0 18px 18px; max-height: 85vh; max-height: 85dvh; overflow: auto;
+  overscroll-behavior: contain; overflow-wrap: anywhere; font-size: 15px; line-height: 1.5;
+}
+.exercise-guide header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 16px 0; position: sticky; top: 0; z-index: 1; background: var(--surface);
+}
+.exercise-guide header small { color: var(--accent-text); font-weight: 700; }
+.exercise-guide header button { flex: none; min-height: 44px; }
+.exercise-guide h2 { margin: 2px 0 0; font-size: 20px; line-height: 1.2; }
+.exercise-poses { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.exercise-poses figure { margin: 0; background: var(--fill); padding: 6px; border-radius: 14px; }
+.exercise-poses svg { display: block; width: 100%; }
+.exercise-poses figcaption { font-size: 13px; text-align: center; color: var(--hint); font-weight: 650; }
+.exercise-guide ol { padding-left: 22px; }
+.exercise-guide li + li { margin-top: 10px; }
+.exercise-guide li::marker { color: var(--accent-text); font-weight: 750; }
+.exercise-guide summary { padding: 12px 0; border-top: 1px solid var(--line); font-weight: 650; }
+.exercise-info p { margin: 8px 0 0; }
+.p5-picker-entry { display: flex; align-items: center; gap: 4px; }
+.p5-picker-entry .p5-picker-item { flex: 1; min-width: 0; flex-wrap: wrap; }
+.p5-picker-entry .p5-picker-name { flex-basis: 100%; }
+.p5-picker-entry .p5-picker-group { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.p5-picker-filters { display: flex; gap: 6px; margin-top: 8px; }
+.p5-picker-filters select { min-width: 0; flex: 1; text-overflow: ellipsis; }
+.p5-picker-summary { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: var(--hint); }
 .p5-picker {
   margin-top: 10px;
   padding: 12px;
@@ -6328,3 +6376,25 @@ body.is-auth-v4 #view {
   transform: translate(var(--seg-x, 0px), calc(var(--seg-y, 0px) + var(--seg-h, 0px) - 2px));
 }
 .lsoc-tabs.seg-ready > .lsoc-tab[aria-selected="true"] { border-bottom-color: transparent; }
+
+/* Exercise picker: filters by muscle group and equipment, result count, paging ---------------- */
+.ex-picker-filters { flex: 0 0 auto; display: grid; gap: 4px; margin-top: 10px; }
+.ex-picker-chips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 4px;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.ex-picker-chips::-webkit-scrollbar { display: none; }
+.ex-picker-chips .chip { padding: 0 13px; font-size: 14px; }
+.ex-picker-bar { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; margin-top: 2px; }
+.ex-picker-count { margin: 0; font-size: 13px; color: var(--hint); font-variant-numeric: tabular-nums; }
+.ex-picker-clear { flex: 0 0 auto; }
+.sheet .ex-picker .results { margin-top: 0; }
+.ex-picker-row { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--line); }
+.sheet .ex-picker-row > .result { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
+.ex-picker-row > .result > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.ex-picker-row > :not(.result) { flex: 0 0 auto; }
+.ex-picker-more { padding: 12px 0 4px; }

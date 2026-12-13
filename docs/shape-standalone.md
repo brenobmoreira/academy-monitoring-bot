@@ -8,6 +8,10 @@ node scripts/stage-shape.mjs /srv/shape/releases/piloto-01
 
 O diretório pai precisa existir. O comando exige um diretório de destino novo e monta o HTML, os scripts públicos, o CSS, os ícones, o manifest e o service worker. Publique o diretório preparado como uma unidade e aponte `/srv/shape/current` para ele. A cada atualização, prepare outro diretório e troque o apontador atomicamente.
 
+O empacotamento lê também `services/agent/src/agent/data/exercises.shape-br.json`. Mantenha esse arquivo na árvore de origem. O pacote individual inclui os nomes, apelidos, grupos musculares e equipamentos públicos em `exercise-guides.js`, com verificação de integridade pelo service worker. Os exercícios pessoais continuam na conta. Os guias usam o nome completo ou um apelido exato e não alteram o nome salvo no histórico.
+
+Para testar os guias, use o pacote gerado. O HTML de desenvolvimento e o Telegram não carregam esse módulo. A opção **Ver músculos** abre o mapa muscular. Quando existe um esquema de execução, **Ver execução** abre duas posições ilustradas e três passos, com o mapa em **Músculos trabalhados**. As figuras são esquemas originais. As referências de movimento incluem a [coleção da Mayo Clinic](https://www.mayoclinic.org/healthy-lifestyle/fitness/in-depth/strength-training/art-20046031) e a [biblioteca da ACE](https://www.acefitness.org/resources/everyone/exercise-library/317/romanian-deadlift/).
+
 No bloco HTTPS do **mesmo hostname da API**, adicione os handlers a seguir antes do handler genérico:
 
 ```caddyfile

@@ -3,6 +3,9 @@ import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ShapeCore from '../src/core.js';
+import ShapeBody from '../src/body.js';
 
 import { stageShape } from '../../../scripts/stage-shape.mjs';
 
@@ -91,6 +94,36 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     }
 
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
+    const script = 'exercise-guides.js';
+    assert.ok(html.indexOf(script) > html.indexOf('src/body.js'));
+    assert.ok(html.indexOf(script) < html.indexOf('src/app.js'));
+    assert.ok(sw.includes(script));
+    const window = { ShapeCore, ShapeBody };
+    runInNewContext(await readFile(join(dest, script), 'utf8'), { window });
+    const guides = window.ShapeExerciseGuides;
+    const source = JSON.parse(await readFile(new URL(
+      '../../../services/agent/src/agent/data/exercises.shape-br.json', import.meta.url), 'utf8'));
+    assert.equal(guides.library.length, source.count);
+    const equipment = ShapeCore.exerciseFacets(guides.library).equipment.map(item => item.key);
+    assert.deepEqual(equipment.sort(), [...new Set(source.exercises.map(e => e.equipment))].sort());
+    for (const exercise of source.exercises) {
+      const row = guides.find(exercise);
+      assert.equal(row.slug, exercise.slug);
+      assert.equal(row.ref, undefined);
+      for (const name of [...exercise.aliasesPt, ...exercise.aliasesEn]) {
+        assert.equal(guides.find({ name })?.slug, exercise.slug, name);
+      }
+    }
+    assert.equal(guides.find({ name: 'Supino reto com barra', group: 'Pernas' }), null);
+    assert.equal(guides.find({ name: 'Supino reto com barra', equipment: 'halter' }), null);
+    assert.equal(guides.find({ name: 'Supino personalizado' }), null);
+    assert.equal(guides.find({ name: 'constructor' }), null);
+    assert.equal(guides.illustrated(guides.find({ name: 'Supino Declinado Barra' })), false);
+    const sample = JSON.parse(await readFile(new URL('../dev/sample-catalog.json', import.meta.url), 'utf8'));
+    for (const { e: name, g: group } of sample.plan) {
+      const row = guides.find({ name, group });
+      assert.ok(row && guides.illustrated(row), name);
+    }
     assert.match(sw, /src\/slide-confirm\.js/);
     assert.match(sw, /src\/seg-pill\.js/);
     assert.match(sw, /src\/progress-photos\.js/);

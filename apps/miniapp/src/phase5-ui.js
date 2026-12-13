@@ -622,26 +622,69 @@
 
     function renderExercisePicker(sIdx) {
       var resultsList = h('div', { class: 'p5-picker-list', role: 'list' });
-      function fill() {
-        var options = C.pickerOptions(planState.exercisesCatalog,
+      var options, found, offset;
+      var count = h('span', { role: 'status' });
+      var group = h('select', { class: 'p5-select', 'aria-label': 'Grupo muscular', onchange: fill });
+      var gear = h('select', { class: 'p5-select', 'aria-label': 'Equipamento', onchange: fill });
+      var clear = h('button', { type: 'button', class: 'btn-text', text: 'Limpar filtros', onclick: function () {
+        group.value = gear.value = searchInput.value = planState.pickerQuery = '';
+        fill();
+        searchInput.focus();
+      } });
+      function choices(select, values, label, value) {
+        select.replaceChildren(h('option', { value: '', text: label }));
+        values.forEach(function (item) { select.appendChild(h('option', { value: item.key, text: item.label })); });
+        select.value = values.some(function (item) { return item.key === value; }) ? value : '';
+      }
+      function refresh() {
+        options = C.pickerOptions(planState.exercisesCatalog,
           typeof ctx.getExerciseLibrary === 'function' ? ctx.getExerciseLibrary() : null);
-        var found = C.searchExercises(planState.pickerQuery, options, 20);
-        if (!found.length) {
-          resultsList.replaceChildren(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
-          return;
-        }
-        resultsList.replaceChildren.apply(resultsList, found.map(function (item) {
-          return h('button', {
+        var facets = C.exerciseFacets(options);
+        choices(group, facets.groups, 'Músculos', planState.pickerGroup);
+        choices(gear, facets.equipment, 'Equipamento', planState.pickerEquipment);
+        fill();
+      }
+      function more() {
+        var first;
+        found.slice(offset, offset + 20).forEach(function (item) {
+          var add = h('button', {
             type: 'button',
             class: 'p5-picker-item',
             onclick: function () { appendCatalogExercise(sIdx, { name: item.name, muscleGroup: item.group }); },
           },
           h('span', { class: 'p5-picker-name', text: item.name }),
           h('span', { class: 'p5-picker-group', text: C.exerciseMeta(item) }));
-        }));
+          if (!first) first = add;
+          resultsList.appendChild(h('div', { role: 'listitem', class: 'p5-picker-entry' }, add,
+            ctx.exerciseGuideButton ? ctx.exerciseGuideButton(item) : null));
+          offset++;
+        });
+        if (offset < found.length) {
+          var next = h('button', { type: 'button', class: 'btn-soft', text: 'Mostrar mais', onclick: function () {
+            resultsList.removeChild(next);
+            more().focus();
+          } });
+          resultsList.appendChild(next);
+        }
+        return first;
       }
-      fill();
-      planState.refillPicker = fill;
+      function fill() {
+        planState.pickerGroup = group.value;
+        planState.pickerEquipment = gear.value;
+        var filtered = C.filterExercises(options, {
+          groups: group.value ? [group.value] : [], equipment: gear.value ? [gear.value] : [],
+        });
+        found = C.searchExercises(planState.pickerQuery, filtered);
+        count.textContent = found.length + (found.length === 1 ? ' exercício' : ' exercícios');
+        clear.hidden = !(group.value || gear.value || planState.pickerQuery);
+        resultsList.replaceChildren();
+        resultsList.scrollTop = 0;
+        offset = 0;
+        if (found.length) more();
+        else resultsList.appendChild(h('p', { class: 'p5-muted', text: 'Nenhum exercício encontrado no catálogo.' }));
+      }
+      refresh();
+      planState.refillPicker = refresh;
 
       var searchInput = h('input', {
         type: 'search',
@@ -710,6 +753,8 @@
             onclick: function () { planState.pickerSessionIdx = -1; planState.newExOpen = false; renderPlanEditor(); },
           })),
         searchInput,
+        h('div', { class: 'p5-picker-filters' }, group, gear),
+        h('div', { class: 'p5-picker-summary' }, count, clear),
         resultsList,
         !planState.newExOpen ? h('button', {
           type: 'button',
@@ -923,6 +968,7 @@
               onclick: function () {
                 planState.pickerSessionIdx = sIdx;
                 planState.pickerQuery = '';
+                planState.pickerGroup = planState.pickerEquipment = '';
                 planState.newExOpen = false;
                 planState.newExError = '';
                 renderPlanEditor();

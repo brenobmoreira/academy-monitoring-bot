@@ -428,7 +428,7 @@
 
   var EQUIPMENT_LABELS = {
     barra: 'Barra', halter: 'Halter', maquina: 'Máquina', polia: 'Polia', smith: 'Smith',
-    peso_corporal: 'Peso corporal', kettlebell: 'Kettlebell', elastico: 'Elástico', anilha: 'Anilha',
+    peso_corporal: 'Peso corporal', kettlebell: 'Kettlebell', elastico: 'Elástico', anilha: 'Anilha', outro: 'Outro',
   };
 
   /** GET /api/exercises/catalog → [{name, group, equipment, aliases}]; malformed rows are dropped. */
@@ -467,9 +467,151 @@
     return out;
   }
 
+  /** Label of a catalogue equipment key ("peso_corporal" → "Peso corporal"); '' when unknown. */
+  function equipmentLabel(key) {
+    return typeof key === 'string' && Object.prototype.hasOwnProperty.call(EQUIPMENT_LABELS, key) ? EQUIPMENT_LABELS[key] : '';
+  }
+
+  /**
+   * Folded texts of a picker option, kept per object (WeakMap) and rebuilt when one of its fields
+   * changes, so typing over the full catalogue folds each exercise once: `head` is "name group"
+   * (what the ranking reads), `aliases` the other names, `all` every searchable word (name, group,
+   * equipment label, aliases) and `group` the folded group (the filter key).
+   */
+  var exerciseTextCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+  function sameExerciseSource(cached, e, aliases) {
+    if (cached.name !== e.name || cached.groupSrc !== e.group || cached.equipment !== e.equipment) return false;
+    if (cached.aliasSrc.length !== aliases.length) return false;
+    for (var i = 0; i < aliases.length; i++) {
+      if (cached.aliasSrc[i] !== aliases[i]) return false;
+    }
+    return true;
+  }
+
+  function exerciseText(e) {
+    var aliases = Array.isArray(e.aliases) ? e.aliases : [];
+    var cached = exerciseTextCache ? exerciseTextCache.get(e) : null;
+    if (cached && sameExerciseSource(cached, e, aliases)) return cached;
+    var folded = [];
+    aliases.forEach(function (a) {
+      var fa = fold(a);
+      if (fa) folded.push(fa);
+    });
+    var head = fold(str(e.name) + ' ' + str(e.group));
+    var entry = {
+      name: e.name,
+      groupSrc: e.group,
+      equipment: e.equipment,
+      aliasSrc: aliases.slice(),
+      head: head,
+      aliases: folded,
+      all: [head, fold(equipmentLabel(e.equipment))].concat(folded).join(' '),
+      group: fold(e.group),
+    };
+    if (exerciseTextCache) exerciseTextCache.set(e, entry);
+    return entry;
+  }
+
+  /**
+   * Search of "Adicionar exercício": every word of the query, in any order, without accents or
+   * case, must appear in the name, group, equipment or an alias. Hits on "name group" rank first
+   * (exact, prefix, word start, anywhere: as `search`), each right before the same kind of hit on
+   * an alias, then words spread over several fields; ties keep the list order. The items
+   * themselves are returned, never copied nor renamed to the alias. No `limit`: every hit.
+   */
   function searchExercises(query, list, limit) {
-    return search(query, list, limit, function (e) { return e.name + ' ' + e.group; },
-      { aliases: function (e) { return e.aliases; } });
+    var items = Array.isArray(list) ? list : [];
+    var max = limit === undefined ? Infinity : limit;
+    var q = fold(query);
+    if (!q) return items.slice(0, max);
+    var words = q.split(' ');
+    var hits = [];
+    items.forEach(function (e, i) {
+      if (!e || typeof e !== 'object') return;
+      var t = exerciseText(e);
+      var score = matchScore(t.head, q, words);
+      var best = score === null ? Infinity : score;
+      t.aliases.forEach(function (fa) {
+        var s = matchScore(fa, q, words);
+        if (s !== null) best = Math.min(best, s + 0.5);
+      });
+      if (best === Infinity && words.every(function (w) { return t.all.indexOf(w) >= 0; })) best = 4;
+      if (best !== Infinity) hits.push({ item: e, score: best, i: i });
+    });
+    hits.sort(function (a, b) { return a.score - b.score || a.i - b.i; });
+    return hits.slice(0, max).map(function (x) { return x.item; });
+  }
+
+  /**
+   * Values of the picker filters found in `list`: {groups: [{key, label}], equipment: [{key, label}]}.
+   * A group key is the folded group (one chip for "Costas" and "costas", labelled as first seen),
+   * sorted by key; equipment keeps the catalogue keys EQUIPMENT_LABELS knows, in its order.
+   */
+  function exerciseFacets(list) {
+    var seenGroup = Object.create(null);
+    var seenEquipment = Object.create(null);
+    var groups = [];
+    (Array.isArray(list) ? list : []).forEach(function (e) {
+      if (!e || typeof e !== 'object') return;
+      var g = exerciseText(e).group;
+      if (g && !seenGroup[g]) {
+        seenGroup[g] = true;
+        groups.push({ key: g, label: str(e.group) });
+      }
+      if (equipmentLabel(e.equipment)) seenEquipment[e.equipment] = true;
+    });
+    groups.sort(function (a, b) { return a.key < b.key ? -1 : a.key > b.key ? 1 : 0; });
+    return {
+      groups: groups,
+      equipment: Object.keys(EQUIPMENT_LABELS).filter(function (k) { return seenEquipment[k]; })
+        .map(function (k) { return { key: k, label: EQUIPMENT_LABELS[k] }; }),
+    };
+  }
+
+  /** Array of keys → lookup (no prototype), or null when nothing is chosen. */
+  function keySet(keys) {
+    if (!Array.isArray(keys) || !keys.length) return null;
+    var set = Object.create(null);
+    keys.forEach(function (k) { if (typeof k === 'string') set[k] = true; });
+    return set;
+  }
+
+  function inSet(set, key) {
+    return !set || (typeof key === 'string' && set[key] === true);
+  }
+
+  /**
+   * The items of `list` (same objects, same order) that pass `filters` = {groups, equipment}:
+   * one of the chosen group keys AND one of the chosen equipment keys. An empty or missing side
+   * lets everything through.
+   */
+  function filterExercises(list, filters) {
+    var groups = keySet(filters && filters.groups);
+    var equipment = keySet(filters && filters.equipment);
+    return (Array.isArray(list) ? list : []).filter(function (e) {
+      if (!e || typeof e !== 'object') return false;
+      return inSet(groups, exerciseText(e).group) && inSet(equipment, e.equipment);
+    });
+  }
+
+  /**
+   * How many items of `list` each chip would show: {groups: {key: n}, equipment: {key: n}}, each
+   * side counted under the other side's filter (choosing a group updates the equipment counts).
+   */
+  function facetCounts(list, filters) {
+    var groups = keySet(filters && filters.groups);
+    var equipment = keySet(filters && filters.equipment);
+    var out = { groups: Object.create(null), equipment: Object.create(null) };
+    (Array.isArray(list) ? list : []).forEach(function (e) {
+      if (!e || typeof e !== 'object') return;
+      var g = exerciseText(e).group;
+      if (g && inSet(equipment, e.equipment)) out.groups[g] = (out.groups[g] || 0) + 1;
+      if (equipmentLabel(e.equipment) && inSet(groups, g)) {
+        out.equipment[e.equipment] = (out.equipment[e.equipment] || 0) + 1;
+      }
+    });
+    return out;
   }
 
   /** "Peito · Barra": the muscle group and the equipment, when known. */
@@ -2406,6 +2548,9 @@
     exerciseLibrary: exerciseLibrary,
     pickerOptions: pickerOptions,
     searchExercises: searchExercises,
+    exerciseFacets: exerciseFacets,
+    filterExercises: filterExercises,
+    facetCounts: facetCounts,
     exerciseMeta: exerciseMeta,
     parseHash: parseHash,
     parseLastWork: parseLastWork,

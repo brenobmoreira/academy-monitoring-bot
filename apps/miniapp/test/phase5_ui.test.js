@@ -1320,6 +1320,38 @@ test('plan editor picker searches the full catalog by alias and shows group and 
   assert.match(p.view.textContent, /Puxada Alta Pronada/);
 });
 
+test('plan picker pages the full list and combines search, group and equipment without losing the input', async () => {
+  const exercises = Array.from({ length: 43 }, (_, i) => ({
+    name: 'Variação ' + i, group: i % 2 ? 'Ombros' : 'Peito',
+    equipment: i % 3 ? 'barra' : 'halter', aliases: ['alternativa'],
+  }));
+  const p = await bootPhase5({ fetch: pickerFetch(() => jsonRes(200, { exercises })) });
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  findBtn(p.view, '+ Adicionar exercício').click();
+  await flush();
+  typeSearch(p.view, 'alternativa');
+  const list = p.view.querySelector('.p5-picker-list');
+  const input = p.view.querySelector('.p5-picker-search');
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 20);
+  findBtn(list, 'Mostrar mais').click();
+  findBtn(list, 'Mostrar mais').click();
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 43);
+  const [group, gear] = p.view.querySelector('.p5-picker-filters').querySelectorAll('select');
+  group.value = 'ombros';
+  group.dispatchEvent({ type: 'change' });
+  gear.value = 'halter';
+  gear.dispatchEvent({ type: 'change' });
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 7);
+  assert.equal(p.view.querySelector('.p5-picker-search'), input);
+  findBtn(p.view, 'Limpar filtros').click();
+  assert.equal(input.value, '');
+  assert.equal(group.value, '');
+  assert.equal(gear.value, '');
+  assert.equal(p.doc.activeElement, input);
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 20);
+});
+
 test('plan editor picker keeps the local exercises when the catalog cannot be fetched', async () => {
   const p = await bootPhase5({ fetch: pickerFetch(() => { throw new Error('offline'); }) });
   p.doc.getElementById('btn-edit-plan').click();

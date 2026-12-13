@@ -977,6 +977,23 @@ function notedCards(note) {
 }
 const noteOf = (json) => JSON.parse(json).args.exercises.find(e => e.note)?.note;
 
+test('only cached SQLite workouts can browse the public exercise dictionary on cold offline start', async () => {
+  for (const flexible of [true, false]) {
+    const catalog = workoutCatalog(flexible ? { workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } } : {});
+    const storage = storageWith();
+    await bootStandalone({ storage, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'demo', catalog }) : jsonRes(404, {}) });
+    const page = await bootStandalone({
+      storage, online: false, fetch: async () => { throw new Error('offline'); },
+      prelude: [['exercise-guides.js', 'window.ShapeExerciseGuides = {library:[{name:"Teste público",group:"Costas",equipment:"polia",aliases:[]}]}']],
+    });
+    page.view.querySelector('.add-ex').click();
+    const sheet = page.doc.getElementById('sheet');
+    assert.equal(sheet.textContent.includes('Teste público'), flexible);
+    assert.equal(page.calls.some(call => call.url === '/api/exercises/catalog'), false);
+  }
+});
+
 test('four work sets survive offline reopening, explicit review and a single reconnect', async () => {
   const catalog = workoutCatalog({ workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } });
   const cards = notedCards('4×8');

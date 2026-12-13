@@ -2326,6 +2326,7 @@
   function leaveTrainingFocus(restore) {
     var f = trainingFocus;
     if (!f) return;
+    closeExerciseGuide();
     var origin = restore && f.face.getBoundingClientRect();
     trainingFocus = null;
     f.app.removeAttribute('data-training-focus');
@@ -2479,6 +2480,7 @@
         onclick: function () { leaveTrainingFocus(true); } }));
     } else {
       meta.textContent = reference(hint) ? (idx ? 'Referência · ' : 'Última sessão · ') + reference(hint) : card.p || 'Preencha a carga e as repetições.';
+      append(meta, exerciseGuideButton(card));
       var error = h('p', { class: 'focus-error', role: 'alert' });
       function control(key, label, stepSize, min, max, unit) {
         var start = hint && !isBlank(hint[key]) ? C.parseDecimal(hint[key]) : null;
@@ -2858,6 +2860,7 @@
     var refs = h('div', { class: 'ref' },
       h('div', { class: 'ref-box' + (card.p ? '' : ' empty') }, h('small', { text: 'Plano' }), h('b', { text: card.p || 'sem prescrição' })));
     body.appendChild(refs);
+    append(refs.firstChild, exerciseGuideButton(card));
 
     var refActions = [];
     if (C.repeatSets(card.l, S.catalog)) {
@@ -3415,7 +3418,7 @@
   }
 
   function onSheetKeydown(e) {
-    if (!S.sheetOpen) return;
+    if (!S.sheetOpen || exerciseGuideDialog) return;
     if (e.key === 'Escape') {
       closeSheet();
       return;
@@ -3501,46 +3504,150 @@
   }
   els.backdrop.addEventListener('click', closeSheet);
 
+  /** Rows the exercise picker draws at a time; "Mostrar mais" adds the next ones. */
+  var PICKER_PAGE = 60;
+
+  function pickerCountText(total, drawn) {
+    var label = total === 1 ? '1 exercício' : total + ' exercícios';
+    return drawn < total ? label + ' · mostrando ' + drawn : label;
+  }
+
   function openExercisePicker() {
     var present = cards().map(function (c) { return C.fold(c.name); });
     var options = [];
+    var filters = { groups: [], equipment: [] };
+    var chips = { groups: [], equipment: [] };
+    var visible = [];
+    var drawn = PICKER_PAGE;
+    var filterBox = h('div', { class: 'ex-picker-filters' });
+    var count = h('p', { class: 'ex-picker-count', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+    var clearBtn = h('button', {
+      type: 'button', class: 'btn-text ex-picker-clear', hidden: true, text: 'Limpar filtros',
+      onclick: function () {
+        filters.groups = [];
+        filters.equipment = [];
+        drawn = PICKER_PAGE;
+        fill();
+        input.focus();
+      },
+    });
+    function facetRow(facet, label, values) {
+      chips[facet] = values.map(function (f) {
+        var tag = h('span', { class: 'tag' });
+        var el = h('button', {
+          type: 'button', class: 'chip', 'aria-pressed': String(filters[facet].indexOf(f.key) >= 0),
+          onclick: function () {
+            var chosen = filters[facet];
+            var at = chosen.indexOf(f.key);
+            if (at < 0) chosen.push(f.key);
+            else chosen.splice(at, 1);
+            drawn = PICKER_PAGE;
+            haptic('select');
+            fill();
+          },
+        }, h('span', { text: f.label }), tag);
+        return { key: f.key, el: el, tag: tag };
+      });
+      return chips[facet].length ? h('div', { class: 'ex-picker-chips', role: 'group', 'aria-label': label },
+        chips[facet].map(function (c) { return c.el; })) : null;
+    }
     function build() {
       options = C.pickerOptions(S.catalog.ex, knownExerciseLibrary())
         .filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
+      var facets = C.exerciseFacets(options);
+      ['groups', 'equipment'].forEach(function (facet) {
+        filters[facet] = filters[facet].filter(function (k) {
+          return facets[facet].some(function (f) { return f.key === k; });
+        });
+      });
+      var active = document.activeElement;
+      var refocus = null;
+      ['groups', 'equipment'].forEach(function (facet) {
+        chips[facet].forEach(function (c) { if (c.el === active) refocus = { facet: facet, key: c.key }; });
+      });
+      filterBox.replaceChildren.apply(filterBox, [
+        facetRow('groups', 'Filtrar por grupo muscular', facets.groups),
+        facetRow('equipment', 'Filtrar por equipamento', facets.equipment),
+      ].filter(Boolean));
+      if (refocus) {
+        var again = chips[refocus.facet].filter(function (c) { return c.key === refocus.key; })[0];
+        if (again) again.el.focus();
+      }
     }
     var list = h('ul', { class: 'results' });
     var input = h('input', {
       class: 'text-input', type: 'search', placeholder: 'Buscar no catálogo', autocomplete: 'off', enterkeyhint: 'search',
-      'aria-label': 'Buscar exercício', oninput: function () { fill(); },
+      'aria-label': 'Buscar exercício', oninput: function () { drawn = PICKER_PAGE; fill(); },
     });
+    function moreRow() {
+      var rest = visible.length - drawn;
+      if (rest <= 0) return null;
+      var li = h('li', { class: 'ex-picker-more' });
+      li.appendChild(h('button', {
+        type: 'button', class: 'btn-soft btn-block', text: 'Mostrar mais ' + Math.min(rest, PICKER_PAGE),
+        onclick: function () {
+          var from = drawn;
+          drawn = Math.min(visible.length, drawn + PICKER_PAGE);
+          var rows = visible.slice(from, drawn).map(resultRow);
+          list.removeChild(li);
+          rows.forEach(function (r) { list.appendChild(r); });
+          var next = moreRow();
+          if (next) list.appendChild(next);
+          count.textContent = pickerCountText(visible.length, drawn);
+          if (rows[0] && rows[0].firstChild) rows[0].firstChild.focus();
+        },
+      }));
+      return li;
+    }
     function fill() {
-      var found = C.searchExercises(input.value, options, 60);
-      list.replaceChildren.apply(list, found.length ? found.map(function (e) {
-        return h('li', {}, h('button', {
-          type: 'button', class: 'result',
-          onclick: function () {
-            var row = planRowFor(e.name);
-            var card = C.newCard(e.name, e.group, row);
-            card.fromPlan = false;
-            if (!S.catalog.ex.some(function (x) { return x.name === e.name; })) card.library = true;
-            card.open = true;
-            cards().push(card);
-            closeSheet();
-            haptic('light');
-            renderWorkout();
-            changed(true);
-            say('idle', e.name + ' entrou na lista. Preencha as séries.');
-            var el = cardEls[cardEls.length - 1];
-            motion('enter', el);
-            scrollInto(el, 'center');
-          },
-        }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })));
-      }) : [h('li', { class: 'hint', text: options.length ? 'Nada com esse nome no catálogo.' : 'Todos os exercícios do catálogo já estão na lista.' })]);
+      var found = C.searchExercises(input.value, options);
+      var counts = C.facetCounts(found, filters);
+      ['groups', 'equipment'].forEach(function (facet) {
+        chips[facet].forEach(function (c) {
+          c.el.setAttribute('aria-pressed', String(filters[facet].indexOf(c.key) >= 0));
+          c.tag.textContent = String(counts[facet][c.key] || 0);
+        });
+      });
+      visible = C.filterExercises(found, filters);
+      drawn = Math.min(Math.max(drawn, PICKER_PAGE), Math.max(visible.length, PICKER_PAGE));
+      clearBtn.hidden = !(filters.groups.length || filters.equipment.length);
+      count.textContent = options.length ? pickerCountText(visible.length, Math.min(drawn, visible.length)) : '';
+      if (!visible.length) {
+        list.replaceChildren(h('li', {
+          class: 'hint',
+          text: !options.length ? 'Todos os exercícios do catálogo já estão na lista.'
+            : !found.length ? 'Nada com esse nome no catálogo.' : 'Nenhum exercício com esses filtros.',
+        }));
+        return;
+      }
+      list.replaceChildren.apply(list, visible.slice(0, drawn).map(resultRow).concat(moreRow() || []));
+    }
+    function resultRow(e) {
+      return h('li', { class: 'ex-picker-row' }, h('button', {
+        type: 'button', class: 'result',
+        onclick: function () {
+          var row = planRowFor(e.name);
+          var card = C.newCard(e.name, e.group, row);
+          card.fromPlan = false;
+          if (!S.catalog.ex.some(function (x) { return x.name === e.name; })) card.library = true;
+          card.open = true;
+          cards().push(card);
+          closeSheet();
+          haptic('light');
+          renderWorkout();
+          changed(true);
+          say('idle', e.name + ' entrou na lista. Preencha as séries.');
+          var el = cardEls[cardEls.length - 1];
+          motion('enter', el);
+          scrollInto(el, 'center');
+        },
+      }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })), exerciseGuideButton(e));
     }
     build();
     fill();
-    openSheet('Adicionar exercício', h('div', { class: 'sheet-col' },
-      h('label', { class: 'search' }, icon('search'), input), list), input);
+    openSheet('Adicionar exercício', h('div', { class: 'sheet-col ex-picker' },
+      h('label', { class: 'search' }, icon('search'), input), filterBox,
+      h('div', { class: 'ex-picker-bar' }, count, clearBtn), list), input);
     loadExerciseLibrary().then(function (library) {
       if (!library || !S.sheetOpen || !isElementConnected(list)) return;
       build();
@@ -3552,8 +3659,53 @@
 
   var exerciseLib = { owner: '', list: null, pending: null };
 
+  // A separate native modal preserves the picker query, scroll, and any active focus set.
+  var exerciseGuideDialog = null;
+  function closeExerciseGuide() {
+    if (!exerciseGuideDialog) return;
+    var dialog = exerciseGuideDialog;
+    exerciseGuideDialog = null;
+    dialog.close();
+    dialog.remove();
+  }
+
+  function exerciseGuideButton(item) {
+    var guides = window.ShapeExerciseGuides;
+    if (!standalone || !account || !guides || !window.HTMLDialogElement ||
+        !window.HTMLDialogElement.prototype.showModal) return null;
+    var row = guides.find(item);
+    if (!row) return null;
+    var label = guides.illustrated(row) ? 'Ver execução' : 'Ver músculos';
+    var button = h('button', {
+      type: 'button', class: 'exercise-guide-btn', text: label,
+      'aria-haspopup': 'dialog', 'aria-label': label + ' de ' + item.name,
+      onclick: function () {
+        if (exerciseGuideDialog) return;
+        var dialog = h('dialog', { class: 'exercise-guide', 'aria-labelledby': 'exercise-guide-title',
+          oncancel: function (event) { event.preventDefault(); closeExerciseGuide(); },
+          onclick: function (event) { if (event.target === dialog) closeExerciseGuide(); },
+        }, h('div', { class: 'exercise-guide-scroll' },
+          h('header', {}, h('div', {},
+            h('small', { text: C.exerciseMeta(row) }),
+            h('h2', { id: 'exercise-guide-title', text: row.name })),
+            h('button', { type: 'button', class: 'btn-text', text: 'Fechar', onclick: closeExerciseGuide })),
+          guides.content(row, h)));
+        exerciseGuideDialog = dialog;
+        button.focus({ preventScroll: true });
+        document.body.appendChild(dialog);
+        dialog.showModal();
+      },
+    });
+    return button;
+  }
+
   function knownExerciseLibrary() {
-    return exerciseLib.owner && exerciseLib.owner === account ? exerciseLib.list : null;
+    if (exerciseLib.owner === account && exerciseLib.list) return exerciseLib.list;
+    // On a cold offline start capabilities are unavailable. A cached flexible workout is
+    // SQLite-only, so it can still use the public dictionary without changing Sheet mode.
+    var cachedPlan = standaloneOffline && C.maxWorkSets(S.catalog) === C.LIMITS.FLEX_WORK_SETS;
+    return standalone && account && (hasFeature('plan') || cachedPlan) && window.ShapeExerciseGuides
+      ? window.ShapeExerciseGuides.library : null;
   }
 
   /** Resolves to the catalog, or to what is already known (maybe null) when it cannot be fetched.
@@ -3568,7 +3720,9 @@
       if (slot !== exerciseLib || slot.owner !== account) return null;
       var list = C.exerciseLibrary(data);
       if (list.length) slot.list = list;
-      return slot.list;
+      // Replacing the results behind a guide would remove the button that regains focus.
+      // Keep the refreshed list for the next opening in this case.
+      return exerciseGuideDialog ? null : slot.list;
     };
     slot.pending = standaloneRequest('exercises/catalog', 'GET', undefined, slot.owner, 'no-cache')
       .then(done, function () { return done(null); });
@@ -9517,6 +9671,7 @@
       openShareCard: openShareCard,
       loadExerciseLibrary: loadExerciseLibrary,
       getExerciseLibrary: knownExerciseLibrary,
+      exerciseGuideButton: exerciseGuideButton,
       reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
       invalidateNutritionCatalog: invalidateNutritionCatalog,
     })
@@ -10146,6 +10301,7 @@
   }
 
   function lockStandalone(message, writeLock) {
+    closeExerciseGuide();
     leaveTrainingFocus(false);
     resetAnnouncer();
     cleanupAuthV4();

@@ -719,6 +719,30 @@ test('6. lockStandalone / 401 aborts in-flight parse, stops mic tracks, clears p
   assert.equal(app2.doc.getElementById('voice-panel').hidden, true, 'stale response must not reopen voice panel');
 });
 
+test('voice fills the empty base before a planned drop and preserves the pair in the saved draft', async () => {
+  const catalog = makeStandaloneCatalog({ workoutLimits: { sets: 20, exercises: 30, bytes: 65536, techniques: true } });
+  const storage = storageWith();
+  const store = C.draftStore(storage, 'standalone:luan');
+  const date = C.todayIn(catalog.tz);
+  const cards = C.planCards(catalog, catalog.next);
+  cards[0].sets = [C.newSet(), { ...C.newSet(), type: 'dropset' }];
+  store.saveWorkout({ id: 'b'.repeat(32), date, session: catalog.next, cards });
+  const app = await bootStandaloneVoice({ storage, catalog, voiceFeature: true, media: null,
+    onFetch: async url => url === '/api/voice/parse' ? jsonRes(200, {
+      view: 'workout', session: catalog.next, warnings: [],
+      exercises: [{ name: cards[0].name, matched: true, work: [{ kg: 60, reps: 8 }, { kg: 65, reps: 6 }] }],
+    }) : undefined });
+  app.doc.getElementById('dock-mic').click();
+  await flush(4);
+  const input = app.doc.getElementById('voice-textarea');
+  input.value = 'Supino reto 60 por 8 e 65 por 6';
+  input.dispatchEvent({ type: 'input' });
+  app.doc.getElementById('dock-primary').click();
+  await flush(8);
+  const sets = JSON.parse(storage.getItem(store.workoutKey(date, catalog.next))).cards[0].sets;
+  assert.deepEqual(sets.map(s => [s.kg, s.type]), [['60', undefined], ['', 'dropset'], ['65', undefined]]);
+});
+
 for (const flexible of [false, true]) test('voice respects the catalog set limit and preserves manual entries, flexible=' + flexible, async () => {
   const app = await bootStandaloneVoice({
     catalog: makeStandaloneCatalog(flexible ? { workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } } : {}),

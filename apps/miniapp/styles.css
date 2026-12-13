@@ -752,10 +752,20 @@ body:has(.training-focus[open]) { overflow:hidden; }
 [data-scheme="dark"] .training-focus { --paper:#191917; --ink:#faf5e8; --sub:#bdb7ab; --rule:#45433c; --fire:#ff8854; }
 .training-focus::backdrop { background:rgb(22 20 18 / .72); }
 .focus-panel {
+  --focus-gutter:clamp(18px,6vw,28px);
   min-height:100%; display:flex; flex-direction:column;
-  padding:max(12px,env(safe-area-inset-top)) clamp(18px,6vw,28px) max(24px,env(safe-area-inset-bottom));
+  padding:max(12px,env(safe-area-inset-top)) var(--focus-gutter) max(24px,env(safe-area-inset-bottom));
 }
 .focus-panel > * { flex-shrink:0; }
+/* Keep confirmation and validation outside the scrollable fields. On very short
+   viewports (landscape or keyboard), let the whole dialog scroll instead. */
+@media (min-height:480px) {
+  .focus-panel:has(> .focus-fields) { height:100%; }
+  .focus-panel > .focus-fields {
+    flex:1 1 auto; min-height:0; overflow-y:auto;
+    margin-inline:calc(-1 * var(--focus-gutter)); padding-inline:var(--focus-gutter);
+  }
+}
 .focus-header,.focus-header > span { display:flex; align-items:center; gap:7px; }
 .focus-header {
   min-height:64px; justify-content:space-between; color:var(--ink);
@@ -2315,8 +2325,21 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
 @media (max-height: 740px) {
   .training-focus .suggest + .focus-set .stepper { min-height: 64px; }
   .training-focus .suggest + .focus-set .focus-rir { margin-top: 5px; }
-  .training-focus .suggest ~ .focus-footer p { margin-bottom: 5px; }
-  .training-focus .suggest ~ .focus-footer .focus-confirm { margin-top: 5px; }
+  .focus-fields:has(.suggest) ~ .focus-footer p { margin-bottom: 5px; }
+  .focus-fields:has(.suggest) ~ .focus-footer .focus-confirm { margin-top: 5px; }
+}
+@media (max-height: 660px) {
+  .focus-panel:has(> .focus-fields) {
+    padding-block: max(6px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom));
+  }
+  .focus-fields .focus-header { min-height: 44px; padding-bottom: 3px; }
+  .focus-fields .focus-face { width: 40px; height: 40px; }
+  .focus-fields .focus-title { font-size: 24px; margin: 8px 0 0; }
+  .focus-fields .suggest { margin-top: 2px; }
+  .focus-fields .focus-set .step-input { padding-block: 0; font-size: 32px; }
+  .focus-fields .focus-ruler { height: 44px; margin-bottom: 0; }
+  .focus-fields .focus-rir summary { min-height: 44px; padding: 11px 0; }
+  .focus-footer { padding-top: 6px; }
 }
 .history-sheet {
   gap: 10px;
@@ -3354,6 +3377,18 @@ body:has(.exercise-guide[open]) { overflow: hidden; }
   letter-spacing: -.035em; text-wrap: balance; margin: 0;
 }
 .p5-progress-change { font-size: 15px; line-height: 1.45; margin: 8px 0 0; }
+.p5-week-insight, .p5-evo-insight {
+  margin: 14px 0 0;
+  padding-inline-start: 12px;
+  border-inline-start: 3px solid var(--accent);
+  font: 500 14px/1.45 var(--font-display);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.p5-week-insight strong, .p5-evo-insight strong { font-weight: 750; }
+.p5-week-insight p, .p5-evo-insight p { margin: 4px 0 0; }
+.p5-evo-insight { margin: 8px 0 16px; }
+.p5-evo-insight small { display: block; margin-top: 4px; font-size: 12.5px; color: var(--hint); }
 .p5-progress-figure { margin: 20px 0 0; }
 .p5-progress-figure figcaption { margin-top: 8px; font-size: 12.5px; }
 .p5-progress-bars {

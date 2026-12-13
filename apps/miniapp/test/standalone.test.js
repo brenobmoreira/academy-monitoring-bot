@@ -300,8 +300,8 @@ async function bootStandalone(opts = {}) {
     storage,
     sessionStorage,
     calls,
-    storageEvent(key) {
-      for (const listener of windowListeners.storage || []) listener({ key, newValue: storage.getItem(key) });
+    storageEvent(key, oldValue = null) {
+      for (const listener of windowListeners.storage || []) listener({ key, oldValue, newValue: storage.getItem(key) });
     },
     pageEvent(type, persisted = false) {
       for (const listener of windowListeners[type] || []) listener({ type, persisted });
@@ -1386,6 +1386,72 @@ test('saving from review replaces a corrupt pending record and sends the workout
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
 });
 
+test('late refresh after saving a workout cannot replace another tab’s account before storage fires', async () => {
+  const storage = storageWith(standaloneDraft('first', today(), SAMPLE.next));
+  let release;
+  let gets = 0;
+  const first = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/catalog') {
+      if (++gets === 1) return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+      return new Promise(r => { release = r; });
+    }
+    if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+    return jsonRes(404, {});
+  } });
+  first.press();
+  first.timers.run(1000);
+  first.press();
+  await flush(10);
+  assert.equal(gets, 2);
+  storage.setItem(SESSION_KEY, JSON.stringify({ account: 'second', catalog: workoutCatalog() }));
+  release(jsonRes(200, { account: 'first', catalog: workoutCatalog() }));
+  await flush(10);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'second');
+  assert.ok(first.doc.getElementById('standalone-code'));
+});
+
+test('malformed workout cards never trap startup or erase the saved draft', async () => {
+  for (const cards of [[null], [{ name: 'Supino', sets: [null] }]]) {
+    const entry = standaloneDraft('first', today(), SAMPLE.next, { cards });
+    const key = Object.keys(entry)[0];
+    const storage = storageWith(entry);
+    const before = storage.getItem(key);
+    const p = await bootStandalone({ storage, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'first', catalog: workoutCatalog() }) : jsonRes(404, {}) });
+    assert.ok(p.view.querySelectorAll('.card').length > 0);
+    assert.match(p.say(), /rascunho/i);
+    p.pageEvent('pagehide');
+    assert.equal(storage.getItem(key), before);
+  }
+});
+
+test('a failed first snapshot write does not lock a valid session on the next catalog refresh', async () => {
+  const storage = storageWith(standaloneDraft('first', today(), SAMPLE.next));
+  const write = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key === SESSION_KEY) throw new Error('quota');
+    write(key, value);
+  };
+  let gets = 0;
+  const p = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/catalog') {
+      gets++;
+      return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    }
+    if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+    return jsonRes(404, {});
+  } });
+  assert.equal(storage.getItem(SESSION_KEY), null);
+  storage.setItem = write;
+  p.press();
+  p.timers.run(1000);
+  p.press();
+  await flush(14);
+  assert.equal(gets, 2);
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'first');
+});
+
 test('finishPending(saved) triggers best-effort GET /api/catalog refresh updating sessionKey', async () => {
   const acct = 'luan';
   let catalogCalls = 0;
@@ -1408,6 +1474,71 @@ test('finishPending(saved) triggers best-effort GET /api/catalog refresh updatin
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
   assert.equal(catalogCalls, 2, 'refreshed catalog after save');
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).catalog.next, SAMPLE.sessions[1]);
+});
+
+for (const status of [200, 401, 503]) test('cold start ignores an old catalog after another tab signs in: ' + status, async () => {
+  const storage = storageWith({ [SESSION_KEY]: { account: 'first', catalog: workoutCatalog() } });
+  let resolve;
+  const pending = new Promise(r => { resolve = r; });
+  const first = await bootStandalone({ storage, noFlush: true,
+    fetch: url => url === '/api/catalog' ? pending : jsonRes(404, {}) });
+  const second = await bootStandalone({ storage, fetch: async url => url === '/api/catalog'
+    ? jsonRes(200, { account: 'second', catalog: workoutCatalog() }) : jsonRes(404, {}) });
+  const snapshot = storage.getItem(SESSION_KEY);
+  assert.equal(JSON.parse(snapshot).account, 'second');
+  // A storage event can arrive after the HTTP result. Both orders must be safe.
+  if (status !== 401) first.storageEvent(SESSION_KEY);
+  resolve(jsonRes(status, { account: 'first', catalog: workoutCatalog() }));
+  await flush(16);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'second');
+  assert.equal(storage.getItem(SESSION_KEY) === snapshot, true);
+  assert.ok(first.doc.getElementById('standalone-code'));
+  assert.equal(first.view.querySelectorAll('.card').length, 0);
+  second.storageEvent(SESSION_KEY);
+  assert.ok(second.view.querySelectorAll('.card').length > 0);
+});
+
+for (const status of [200, 401]) test('same account login invalidates an old request before storage fires: ' + status, async () => {
+  const storage = storageWith({ [SESSION_KEY]: { account: 'first', catalog: workoutCatalog() } });
+  let release;
+  const pending = new Promise(r => { release = r; });
+  const old = await bootStandalone({ storage, noFlush: true,
+    fetch: url => url === '/api/catalog' ? pending : jsonRes(404, {}) });
+  storage.setItem(SESSION_KEY, JSON.stringify({ locked: true }));
+  const fresh = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/session') return jsonRes(200, {});
+    if (url === '/api/catalog') return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    return jsonRes(404, {});
+  } });
+  fresh.doc.getElementById('standalone-code').value = 'individual-code';
+  fresh.view.querySelector('.standalone-login').submit();
+  await flush(16);
+  const current = storage.getItem(SESSION_KEY);
+  assert.equal(JSON.parse(current).account, 'first');
+  release(jsonRes(status, { account: 'first', catalog: workoutCatalog({ next: SAMPLE.sessions[1] }) }));
+  await flush(16);
+  assert.equal(storage.getItem(SESSION_KEY) === current, true);
+  assert.ok(old.doc.getElementById('standalone-code'));
+});
+
+for (const relogin of [false, true]) test('cold start distinguishes a catalog refresh from logout and reentry: ' + relogin, async () => {
+  const initial = { account: 'first', catalog: workoutCatalog() };
+  const storage = storageWith({ [SESSION_KEY]: initial });
+  let resolve;
+  const pending = new Promise(r => { resolve = r; });
+  const page = await bootStandalone({ storage, noFlush: true,
+    fetch: url => url === '/api/catalog' ? pending : jsonRes(404, {}) });
+  function change(snapshot) {
+    const old = storage.getItem(SESSION_KEY);
+    storage.setItem(SESSION_KEY, JSON.stringify(snapshot));
+    page.storageEvent(SESSION_KEY, old);
+  }
+  if (relogin) change({ locked: true });
+  change({ account: 'first', catalog: workoutCatalog({ today: today() }) });
+  resolve(jsonRes(relogin ? 401 : 200, initial));
+  await flush(16);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'first');
+  assert.equal(page.view.querySelectorAll('.card').length > 0, !relogin);
 });
 
 test('in-flight loadStandalone(false) does not reopen session if another tab locked sessionKey, and logout waits for DELETE', async () => {
@@ -1448,6 +1579,25 @@ test('in-flight loadStandalone(false) does not reopen session if another tab loc
   resolveDelete();
   await flush();
   assert.equal(submitBtn.disabled, false, 'login button re-enabled after DELETE /api/session settles');
+});
+
+for (const status of [200, 401]) test('late login cannot replace a newer session in another tab: ' + status, async () => {
+  const storage = storageWith({ [SESSION_KEY]: { locked: true } });
+  let release;
+  const p = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/session') return new Promise(r => { release = r; });
+    if (url === '/api/catalog') return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    return jsonRes(404, {});
+  } });
+  p.doc.getElementById('standalone-code').value = 'individual-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  storage.setItem(SESSION_KEY, JSON.stringify({ account: 'second', catalog: workoutCatalog() }));
+  release(jsonRes(status, {}));
+  await flush(12);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'second');
+  assert.ok(p.doc.getElementById('standalone-code'));
+  assert.equal(p.calls.filter(c => c.url === '/api/catalog').length, 0);
 });
 
 test('login 502 preserves offline snapshot, 429 shows rate-limit message, and #standalone-code trims with maxlength 256', async () => {
@@ -2667,6 +2817,40 @@ test('standalone nutrition 5.1: repeat keeps selected date and meal, water prese
   assert.equal(saved.args.date, daysAgo(1));
   assert.equal(saved.args.meal, 'Jantar');
   assert.deepEqual(saved.args.items, [{ ...original.args.items[0], qty: 150 }, original.args.items[1]]);
+});
+
+for (const mode of ['retry', 'quota', 'blocked']) test('offline logout with failed lock write: ' + mode, async () => {
+  const storage = storageWith(standaloneDraft('first', today(), SAMPLE.next, { cards: notedCards('preserve') }));
+  const draftKey = [...storage.map.keys()][0];
+  const p = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    throw new Error('offline');
+  } });
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'first');
+  const write = storage.setItem, remove = storage.removeItem;
+  storage.setItem = (key, value) => {
+    if (key === SESSION_KEY && (mode !== 'retry' || storage.getItem(key))) throw new Error('quota');
+    write(key, value);
+  };
+  storage.removeItem = key => {
+    if (key === SESSION_KEY && mode === 'blocked') throw new Error('blocked');
+    remove(key);
+  };
+  p.ctx.navigator.onLine = false;
+  button(p.doc.body, 'Sair').click();
+  await flush(16);
+  assert.ok(p.doc.getElementById('standalone-code'));
+  assert.match(storage.getItem(draftKey), /preserve/);
+  if (mode === 'retry') assert.deepEqual(JSON.parse(storage.getItem(SESSION_KEY)), { locked: true });
+  else {
+    assert.match(p.view.textContent, /Não foi possível confirmar a saída/);
+    assert.doesNotMatch(p.say(), /Sessão bloqueada/);
+  }
+  if (mode !== 'blocked') {
+    const reopened = await bootStandalone({ storage, online: false, fetch: async () => { throw new Error('offline'); } });
+    assert.ok(reopened.doc.getElementById('standalone-code'));
+    assert.equal(reopened.view.querySelectorAll('.card').length, 0);
+  }
 });
 
 test('logout removes only this account’s last meal shortcut, even when offline', async () => {

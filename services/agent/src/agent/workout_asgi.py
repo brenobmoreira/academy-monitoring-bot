@@ -1052,6 +1052,12 @@ async def capabilities(request: Request) -> JSONResponse:
     )
 
 
+# Mirror ShapeCore.assistedMovement, including aliases on cached and custom plans.
+_ASSISTED_MOVEMENT = re.compile(
+    r"\b(?:assistid[ao]s?|assistencia|assisted|assistance|gravitr?on|contra ?pesos?|com ajuda)\b"
+)
+
+
 def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, Any]) -> None:
     """Add `plan[].lastWork = {date, next}` where a load suggestion exists (standalone only)."""
     rows = data.get("plan")
@@ -1061,7 +1067,7 @@ def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, A
     for row in rows:
         key = _exercise_key(row["e"])
         history = inputs["history"].get(key)
-        if not history:
+        if not history or _ASSISTED_MOVEMENT.search(re.sub(r"[^a-z0-9]+", " ", key)):
             continue
         suggestion = progression.suggest(
             history,

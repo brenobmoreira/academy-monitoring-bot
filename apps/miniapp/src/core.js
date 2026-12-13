@@ -652,6 +652,66 @@
     return raw.slice();
   }
 
+  // exercise_history only supplies source for imports, whose work can omit the heaviest set.
+  // Keep the comparison to ordinary sets, with narrower bounds than the logging form.
+  function trendReference(session) {
+    var work = session.work;
+    if (session.source != null || session.supersetWith != null || session.assisted ||
+        !Array.isArray(work) || !work.length || work.length > LIMITS.FLEX_WORK_SETS) return null;
+    var top = null;
+    var ambiguous = false;
+    for (var i = 0; i < work.length; i++) {
+      var set = work[i];
+      if (!set || set.assisted || (set.type !== undefined && set.type !== 'normal') ||
+          !Number.isFinite(set.kg) || set.kg < 0 || set.kg > 500 || round(set.kg, 3) !== set.kg ||
+          !Number.isInteger(set.reps) || set.reps < 1 || set.reps > 30 ||
+          (set.rir != null && (!Number.isFinite(set.rir) || set.rir <= 0 || set.rir > 5))) return null;
+      var rir = set.rir == null ? null : set.rir;
+      if (!top || set.kg > top.kg || (set.kg === top.kg && set.reps > top.reps)) {
+        top = { kg: set.kg, reps: set.reps, rir: rir };
+        ambiguous = false;
+      } else if (set.kg === top.kg && set.reps === top.reps && rir !== top.rir) {
+        ambiguous = true;
+      }
+    }
+    return ambiguous ? null : top;
+  }
+
+  /**
+   * Compare the latest three sessions of one exercise, never skipping an inconvenient day.
+   * first/last follow metric, kg/reps describe the latest reference. No prescription involved.
+   */
+  function exerciseTrend(sessions, today) {
+    if (!isDateKey(today) || !Array.isArray(sessions) || sessions.length < 3) return null;
+    for (var i = 0; i < sessions.length; i++) {
+      if (!sessions[i] || !isDateKey(sessions[i].date) || sessions[i].date > today) return null;
+    }
+    var recent = sessions.slice().sort(function (a, b) {
+      return a.date === b.date ? 0 : a.date > b.date ? -1 : 1;
+    });
+    // Same history and freshness windows as agent.progression. A fourth row can tie the third.
+    if (recent[0].date < addDays(today, -21) || recent[2].date < addDays(today, -35) ||
+        recent[0].date === recent[1].date || recent[1].date === recent[2].date ||
+        (recent[3] && recent[2].date === recent[3].date)) return null;
+
+    var a = trendReference(recent[2]);
+    var b = trendReference(recent[1]);
+    var c = trendReference(recent[0]);
+    if (!a || !b || !c || a.rir !== b.rir || b.rir !== c.rir) return null;
+    var sameLoad = a.kg === b.kg && b.kg === c.kg;
+    if (!sameLoad && (a.reps !== b.reps || b.reps !== c.reps)) return null;
+    var key = sameLoad ? 'reps' : 'kg';
+    var first = a[key], middle = b[key], last = c[key];
+    var low = Math.min(first, last), high = Math.max(first, last);
+    // Reject reversals, large jumps and transitions between unloaded and loaded work.
+    if (middle < low || middle > high || high > 2 * low) return null;
+    return {
+      kind: first === last ? 'stable' : first < last ? 'up' : 'down',
+      metric: sameLoad ? 'reps' : 'load', first: first, last: last,
+      from: recent[2].date, to: recent[0].date, count: 3, kg: c.kg, reps: c.reps,
+    };
+  }
+
   /**
    * `plan[].lastWork` ({date, next}, standalone only) → the load suggestion, or null.
    * `kind` is 'load' (more weight), 'reps' (same weight, more reps) or '' when a cached
@@ -723,7 +783,7 @@
       return r && typeof r === 'object' && str(r.s) && str(r.e);
     }).map(function (r) {
       var row = { s: str(r.s), e: str(r.e), g: str(r.g), p: str(r.p), l: str(r.l) };
-      var next = loadSuggestion(r.lastWork);
+      var next = assistedMovement(row.e) ? null : loadSuggestion(r.lastWork);
       if (next) row.next = next;
       return row;
     }) : [];
@@ -1411,9 +1471,15 @@
     return straight[position] || (allowFallback && straight[straight.length - 1]) || null;
   }
 
+  // Counterweight is not external load. Keep in sync with the standalone API.
+  function assistedMovement(name) {
+    var key = fold(name).replace(/[^a-z0-9]+/g, ' ');
+    return /\b(?:assistid[ao]s?|assistencia|assisted|assistance|gravitr?on|contra ?pesos?|com ajuda)\b/.test(key);
+  }
+
   /** Compare the same numbered work set only (no invented reference for extra sets). */
   function pulsoGain(card, index) {
-    if (!card || !workSetDone(card.sets[index])) return null;
+    if (!card || assistedMovement(card.name) || !workSetDone(card.sets[index])) return null;
     var errors = [];
     buildSet(errors, card.sets[index], '', true);
     if (errors.length) return null;
@@ -1553,6 +1619,13 @@
   var DRAFT_PREFIX = 'shape-miniapp:v2:';
   var SENT_MAX = 5;
 
+  function validWorkoutCards(cards) {
+    return Array.isArray(cards) && cards.every(function (card) {
+      return card && typeof card.name === 'string' && Array.isArray(card.sets) &&
+        card.sets.every(function (set) { return set && typeof set === 'object' && !Array.isArray(set); });
+    });
+  }
+
   function workoutFormEmpty(form) {
     return !form || (!form.complete && (form.cards || []).every(function (card) {
       return cardIsEmpty(card) && !card.supersetWith && !card.sets.some(techniqueLabel);
@@ -1632,7 +1705,13 @@
       sentKey: sKey,
       /** form = {date, session, complete, cards}; an empty form removes its key. */
       saveWorkout: function (form) {
-        if (workoutFormEmpty(form)) { del(wKey(form.date, form.session)); return; }
+        if (workoutFormEmpty(form)) {
+          var key = wKey(form.date, form.session);
+          var saved = get(key);
+          // An untouched empty form must not erase a draft skipped during recovery.
+          if (!saved || validWorkoutCards(saved.cards)) del(key);
+          return;
+        }
         set(wKey(form.date, form.session), { v: 1, savedAt: form.savedAt || Date.now(), id: form.id, date: form.date, session: form.session, complete: !!form.complete, cards: form.cards });
       },
       /** Drafts still on an offered date (today or yesterday); stale ones are deleted. */
@@ -2561,6 +2640,7 @@
     DEFAULT_MEALS: DEFAULT_MEALS,
     DEFAULT_UNITS: DEFAULT_UNITS,
     fold: fold,
+    assistedMovement: assistedMovement,
     sameName: sameName,
     search: search,
     utf8Bytes: utf8Bytes,
@@ -2578,6 +2658,7 @@
     inflateRawBrowser: inflateRawBrowser,
     decodeCatalog: decodeCatalog,
     normalizeCatalog: normalizeCatalog,
+    exerciseTrend: exerciseTrend,
     loadSuggestion: loadSuggestion,
     suggestionText: suggestionText,
     suggestionState: suggestionState,
@@ -2615,6 +2696,7 @@
     draftUsable: draftUsable,
     formulaProblem: formulaProblem,
     workoutFormEmpty: workoutFormEmpty,
+    validWorkoutCards: validWorkoutCards,
     foodFormEmpty: foodFormEmpty,
     pushSent: pushSent,
     draftStore: draftStore,

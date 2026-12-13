@@ -1364,6 +1364,37 @@
         ' na semana de ' + date + ' do que na de ' + shortIsoDate(prev.weekStart) + '.';
     }
 
+    function weeklyInsight(weeks) {
+      // Walk back from the last complete week. Never bridge a gap or a duplicate.
+      var counts = [];
+      var total = 0;
+      for (var i = weeks.closed.length - 1; i >= 0 && counts.length < 4; i--) {
+        var count = weeks.closed[i].workouts;
+        if (!countKnown(count)) break;
+        counts.push(count);
+        total += count;
+      }
+      if (counts.length < 3 || !countKnown(total)) return null;
+
+      var active = counts.filter(function (n) { return n > 0; }).length;
+      var period = ' nas últimas ' + counts.length + ' semanas completas';
+      var title = (total ? workoutCount(total) : 'Nenhum treino registrado') + period;
+      var tip;
+      if (!active) {
+        tip = 'Se quiser, escolha um horário que caiba na sua semana.';
+      } else if (active < counts.length) {
+        tip = 'Houve registro de treino em ' + active + ' das ' + counts.length +
+          ' semanas. Se quiser, deixe um horário alternativo na agenda.';
+      } else if (counts.every(function (n) { return n === counts[0]; })) {
+        tip = workoutCount(counts[0]) + ' por semana. Se quiser, reserve horários fixos na agenda.';
+      } else {
+        tip = 'Houve treino em todas elas. Se quiser, escolha os horários no início de cada semana.';
+      }
+      return h('div', { class: 'p5-week-insight' },
+        h('strong', { text: title }),
+        h('p', { text: tip }));
+    }
+
     function weeklyFigure(weeks) {
       var rows = weeks.closed;
       var max = 0;
@@ -1408,7 +1439,7 @@
       return h('section', { class: 'p5-progress-focus', 'aria-labelledby': 'p5-progress-question' },
         h('h2', { class: 'p5-progress-question', id: 'p5-progress-question', text: 'Quantos treinos por semana?' }),
         h('p', { class: 'p5-progress-change', text: weeklyChange(weeks) }),
-        weeklyFigure(weeks), summary);
+        weeklyFigure(weeks), summary, weeklyInsight(weeks));
     }
 
     function weeklyDetails(weeks, heatmap) {
@@ -1656,6 +1687,7 @@
     /** A bodyweight record has no load, so "0 kg" and "e1RM 0" would only be noise. */
     function prSetText(pr) {
       var reps = countKnown(pr.bestReps);
+      if (pr.assisted && !reps) return 'Ver histórico';
       if (!Number.isFinite(pr.bestKg) || pr.bestKg === 0) {
         return reps ? pr.bestReps + (pr.bestReps === 1 ? ' rep' : ' reps') : 'Sem dados';
       }
@@ -1663,6 +1695,7 @@
     }
 
     function prDetailText(pr) {
+      if (pr.assisted && !pr.date) return 'Com assistência';
       var e1rm = pr.bestKg > 0 && Number.isFinite(pr.bestE1rm) ? 'e1RM ' + fmtNum(pr.bestE1rm, 1) + ' kg · ' : '';
       return e1rm + (validDay(pr.date) ? shortIsoDate(pr.date) : 'Sem data');
     }
@@ -1701,9 +1734,17 @@
       var most = recordSet(all.reps, false);
       if (most) {
         rows.push(['Mais repetições', most.reps + (most.reps === 1 ? ' rep' : ' reps') +
-          (most.kg > 0 ? ' com ' + fmtNum(most.kg) + ' kg' : '') + recordTail(most, today)]);
+          (most.kg > 0 ? ' com ' + fmtNum(most.kg) + (pr.assisted ? ' kg de assistência' : ' kg') : '') +
+          recordTail(most, today)]);
       }
       return rows.length ? rows : null;
+    }
+
+    // The legacy best set is ranked by e1RM, so even its reps/date are not a reps record.
+    function assistedPr(pr) {
+      var most = recordSet(pr.records && pr.records.reps, false);
+      return Object.assign({}, pr, { assisted: true, bestKg: null, bestE1rm: null,
+        bestReps: most && most.reps, date: most && most.date, records: { reps: most } });
     }
 
     /**
@@ -1711,6 +1752,7 @@
      * its row shows the most reps of the whole history, on the day they were done.
      */
     function listedPr(pr) {
+      if (pr.assisted || C.assistedMovement(pr.exercise)) return assistedPr(pr);
       var all = pr.records;
       if (!all || typeof all !== 'object' || pr.bestKg > 0 || all.e1rm || all.load) return pr;
       var most = recordSet(all.reps, false);
@@ -1756,7 +1798,7 @@
         };
       }
       var sorted = all.slice().sort(function (a, b) {
-        return String(b.date).localeCompare(String(a.date)) || Number(b.bestE1rm) - Number(a.bestE1rm);
+        return String(b.date || '').localeCompare(String(a.date || '')) || Number(b.bestE1rm) - Number(a.bestE1rm);
       });
       var groups = [];
       sorted.forEach(function (pr) {
@@ -1851,34 +1893,78 @@
     }
 
     /** Best estimated 1RM (Epley, as the server computes it) and best reps of one session. */
-    function sessionBest(session) {
+    function sessionBest(session, assistedExercise) {
       if (!validDay(session.date)) return null;
-      var best = { date: session.date, e1rm: 0, reps: null };
+      var sessionAssisted = !!(assistedExercise || session.assisted);
+      var best = { date: session.date, e1rm: 0, reps: null, assisted: sessionAssisted };
+      var hasAssistedSet = false;
       (Array.isArray(session.work) ? session.work : []).forEach(function (set) {
         if (!set || set.type === 'dropset' || !countKnown(set.reps)) return;
         var kg = set.kg;
         var reps = set.reps;
         best.reps = best.reps === null ? reps : Math.max(best.reps, reps);
-        if (!Number.isFinite(kg)) return;
+        if (sessionAssisted || set.assisted || set.type === 'assisted') {
+          hasAssistedSet = true;
+          return;
+        }
+        if (!Number.isFinite(kg) || kg <= 0) return;
         best.e1rm = Math.max(best.e1rm, reps <= 1 ? kg : Math.round(kg * (1 + reps / 30) * 100) / 100);
       });
-      return best.reps === null ? null : best;
+      if (best.reps === null) return null;
+      if (hasAssistedSet && best.e1rm <= 0) best.assisted = true;
+      return best;
     }
 
-    function evolutionContent(sessions) {
+    function exerciseInsight(trend) {
+      if (!trend) return null;
+      var load = trend.metric === 'load';
+      var title = trend.kind === 'up' ? 'Mais ' : 'Menos ';
+      var comparison;
+      function reps(n) { return n + (n === 1 ? ' repetição' : ' repetições'); }
+      if (trend.kind === 'stable') {
+        title = 'Mesma marca';
+        var kg = load ? trend.last : trend.kg;
+        var count = load ? trend.reps : trend.last;
+        comparison = (kg ? fmtNum(kg) + ' kg × ' + count : reps(count)) +
+          '. Se esperava avançar, confira se a meta da ficha ainda faz sentido.';
+      } else if (load) {
+        title += 'carga';
+        comparison = 'De ' + fmtNum(trend.first) + ' kg para ' + fmtNum(trend.last) +
+          ' kg com ' + reps(trend.reps) + '.';
+      } else {
+        title += 'repetições';
+        comparison = 'De ' + trend.first + ' para ' + reps(trend.last) +
+          (trend.kg ? ' com ' + fmtNum(trend.kg) + ' kg' : '') + '.';
+      }
+      return h('div', { class: 'p5-evo-insight' },
+        h('strong', { text: title + ' em ' + trend.count + ' sessões' }),
+        h('p', { text: comparison }),
+        h('small', { text: (trend.kg ? 'Maior carga de cada sessão' : 'Mais repetições por sessão') +
+          ' · ' + shortIsoDate(trend.from) + ' a ' + shortIsoDate(trend.to) }));
+    }
+
+    function evolutionContent(history, today, assisted) {
+      var sessions = history.sessions;
+      var trend = assisted ? null : C.exerciseTrend(sessions, today);
       sessions = sessions.filter(Boolean);
       if (!sessions.length) {
         return [h('p', { class: 'p5-muted', role: 'status', text: 'Nenhuma sessão registrada para este exercício.' })];
       }
-      var bests = sessions.map(sessionBest).filter(Boolean).reverse(); // the API sends newest first
-      // Bodyweight moves have no load to estimate from, so they chart repetitions.
+      var bests = sessions.map(function (session) {
+        return sessionBest(session, assisted);
+      }).filter(Boolean).reverse(); // the API sends newest first
+      // Bodyweight and assisted moves have no external load to estimate from, so they chart repetitions.
       var byReps = bests.every(function (b) { return b.e1rm <= 0; });
-      // In a mixed history, an unloaded session is not a drop to 0 kg: it stays off the curve.
+      // In a mixed history, an unloaded or assisted session is not a drop to 0 kg: it stays off the curve.
       var plotted = byReps ? bests : bests.filter(function (b) { return b.e1rm > 0; });
-      var omitted = bests.length - plotted.length;
+      var omitted = bests.filter(function (b) { return !byReps && b.e1rm <= 0; });
+      var omittedAssisted = omitted.filter(function (b) { return b.assisted; }).length;
+      var omittedUnloaded = omitted.length - omittedAssisted;
       var caption = (sessions.length === 1 ? 'Última sessão' : 'Últimas ' + sessions.length + ' sessões') +
-        (omitted ? ' · sem carga fora da curva: ' + omitted : '');
+        (omittedUnloaded ? ' · sem carga fora da curva: ' + omittedUnloaded : '') +
+        (omittedAssisted ? ' · com assistência fora da curva: ' + omittedAssisted : '');
       return [
+        exerciseInsight(trend),
         plotted.length ? buildLineChartCard({
           title: byReps ? 'Repetições por sessão' : 'Evolução do e1RM',
           unit: byReps ? 'reps' : 'kg',
@@ -1895,27 +1981,31 @@
             h('span', { text: (session.supersetWith ? 'Supersérie com ' + session.supersetWith + ' · ' : '') +
               (work.map(workSetText).join(' · ') || 'Sem séries registradas') }));
         })),
-      ];
+      ].filter(Boolean);
     }
 
     function openPrEvolution(pr, today) {
       var owner = ctx.getAccount();
       if (!owner) return;
       var gen = currentGen();
+      // The cached catalog date is suitable for record labels, not for aging recent sessions.
+      var trendToday = progressState.data && progressState.data.today;
       var close = h('button', { type: 'button', class: 'btn-text p5-evo-close', text: 'Fechar', onclick: ctx.closeSheet });
       var body = h('div', { class: 'p5-evo-body', 'aria-live': 'polite' });
-      var rows = prRecordRows(pr, today);
+      var title = h('p', { class: 'p5-evo-best' });
+      var scroll = h('div', { class: 'p5-evo-scroll' });
       var sheet = h('div', { class: 'sheet-col p5-evo' },
-        h('div', { class: 'p5-evo-toolbar' },
-          h('p', { class: 'p5-evo-best', text: rows
-            ? 'Recordes de todo o histórico'
-            : 'Melhor: ' + prSetText(pr) + ' · ' + prDetailText(pr) }),
-          close),
-        h('div', { class: 'p5-evo-scroll' },
-          rows ? h('dl', { class: 'p5-evo-records' }, rows.map(function (row) {
-            return h('div', { class: 'p5-evo-record' }, h('dt', { text: row[0] }), h('dd', { text: row[1] }));
-          })) : null,
-          body));
+        h('div', { class: 'p5-evo-toolbar' }, title, close), scroll);
+      function showRecords(item) {
+        var rows = prRecordRows(item, today);
+        title.textContent = rows ? 'Recordes de todo o histórico' : item.assisted
+          ? 'Exercício com assistência' : 'Melhor: ' + prSetText(item) + ' · ' + prDetailText(item);
+        if (!rows) return scroll.replaceChildren(body);
+        scroll.replaceChildren(h('dl', { class: 'p5-evo-records' }, rows.map(function (row) {
+          return h('div', { class: 'p5-evo-record' }, h('dt', { text: row[0] }), h('dd', { text: row[1] }));
+        })), body);
+      }
+      showRecords(pr);
 
       function load() {
         var reqId = ++prReqSeq;
@@ -1927,7 +2017,9 @@
           if (res.stale || res.handledAuth || reqId !== prReqSeq || !S.sheetOpen || sheet.parentNode !== els.sheet) return;
           body.removeAttribute('aria-busy');
           if (res.ok && res.data && Array.isArray(res.data.sessions)) {
-            body.replaceChildren.apply(body, evolutionContent(res.data.sessions));
+            var assisted = pr.assisted || res.data.assisted || C.assistedMovement(res.data.name);
+            if (assisted && !pr.assisted) showRecords(assistedPr(pr));
+            body.replaceChildren.apply(body, evolutionContent(res.data, trendToday, assisted));
             return;
           }
           var missing = !!(res.err && res.err.status === 404);

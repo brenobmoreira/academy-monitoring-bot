@@ -2458,7 +2458,13 @@
     var header = h('div', { class: 'focus-header' },
       h('span', {}, pause ? null : f.face, pause ? 'Descanso' : atLimit ? 'Limite de séries' : step,
         h('span', { class: 'focus-date' })), exit);
-    f.panel.replaceChildren(header, title, meta);
+    var finished = atLimit || action.kind === 'finish' || action.kind === 'rest_only';
+    var content = f.panel;
+    if (!pause && !finished) {
+      content = h('div', { class: 'focus-fields' });
+      f.panel.replaceChildren(content);
+    }
+    content.replaceChildren(header, title, meta);
     syncFocusDate(f);
     clearTimeout(f.reaction);
     if (f.orb) { f.orb.look(0, 0); f.orb.mood(pause && !arrival ? 'rest' : 'idle'); }
@@ -2474,7 +2480,7 @@
       if (idx >= 0 && !atLimit) f.panel.appendChild(h('div', { class: 'focus-next' },
         h('span', { text: 'A seguir' }), h('b', { text: step + (reference(set) || reference(hint) ? ' · ' + (reference(set) || reference(hint)) : '') })));
       syncFocusDial(rest.endAt - nowMs());
-    } else if (atLimit || action.kind === 'finish' || action.kind === 'rest_only') {
+    } else if (finished) {
       meta.textContent = atLimit ? 'Você chegou ao limite de ' + C.maxWorkSets(S.catalog) + ' séries por exercício.' : 'Confira as séries na ficha para continuar.';
       f.panel.appendChild(h('button', { type: 'button', class: 'focus-confirm', text: 'Ver ficha',
         onclick: function () { leaveTrainingFocus(true); } }));
@@ -2566,8 +2572,8 @@
             drawTrainingFocus();
           } }));
       }
-      if (suggestion) f.panel.appendChild(suggestion);
-      f.panel.appendChild(controls);
+      if (suggestion) content.appendChild(suggestion);
+      content.appendChild(controls);
       f.panel.appendChild(error);
       f.panel.appendChild(h('div', { class: 'focus-footer' }, h('p', { text: note }), btn));
     }
@@ -5727,19 +5733,23 @@
             rir: fmtVoiceNum(item.rir),
           };
         });
-        var existingFilled = (card.sets || []).filter(function (row) {
-          return isVoiceSetFilled(row) || !!row.type;
+        // A planned drop belongs to the preceding set, even before that set has values.
+        var merged = [];
+        var used = 0;
+        card.sets.forEach(function (row, index, sets) {
+          if (isVoiceSetFilled(row) || row.type) merged.push(row);
+          else if (sets[index + 1] && sets[index + 1].type === 'dropset') {
+            merged.push(used < incomingSets.length ? incomingSets[used++] : row);
+          }
         });
-        var freeSlots = Math.max(0, maxSets - existingFilled.length);
-        var toAdd = incomingSets.slice(0, freeSlots);
-        var dropped = incomingSets.length - toAdd.length;
-        if (toAdd.length > 0) {
-          card.sets = existingFilled.concat(toAdd);
-        }
+        var kept = merged.length - used;
+        while (used < incomingSets.length && merged.length < maxSets) merged.push(incomingSets[used++]);
+        if (used) card.sets = merged;
+        var dropped = incomingSets.length - used;
         if (dropped > 0) {
-          if (existingFilled.length > 0) {
+          if (kept > 0) {
             warnings.push(
-              card.name + ': mantive ' + existingFilled.length + ' série(s) já preenchida(s); ' +
+              card.name + ': mantive ' + kept + ' série(s) da ficha; ' +
               dropped + ' série(s) da voz ficaram de fora (limite de ' + maxSets + ').'
             );
           } else {
@@ -6768,6 +6778,21 @@
   /* standalone pilot ------------------------------------------------------------------------ */
 
   var sessionKey = 'shape-standalone:session:v1';
+  var startupSessionChange = 0;
+  // Local generation only, never a credential. Legacy snapshots have no loginId.
+  var activeLoginId;
+  var missingInitialSnapshot = false;
+  function sameSessionOwner(a, b) {
+    return (a && a.account) === (b && b.account) && (a && a.loginId) === (b && b.loginId) &&
+      !!(a && a.locked) === !!(b && b.locked);
+  }
+  function ownsSnapshot(snapshot) {
+    return snapshot && !snapshot.locked && snapshot.account === account && snapshot.loginId === activeLoginId;
+  }
+  function persistRefreshedCatalog(snapshot) {
+    if (activeLoginId) snapshot.loginId = activeLoginId;
+    if (localWrite(sessionKey, snapshot)) missingInitialSnapshot = false;
+  }
   var lastUserKey = 'shape.lastUser';
   var standaloneCapabilities = null;
   function usesAccountHistory() {
@@ -9600,6 +9625,16 @@
     window.scrollTo(0, 0);
   }
 
+  // A response can arrive before the storage event from another tab. Check the
+  // shared owner before using the response, including on an authentication error.
+  function currentCatalogOwner(owner, gen) {
+    if (!owner || owner !== account || gen !== sessionGen) return false;
+    var shared = localRead(sessionKey);
+    if (ownsSnapshot(shared) || (!shared && missingInitialSnapshot)) return true;
+    lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+    return false;
+  }
+
   function reloadCatalogAfterPlanSave(owner, gen) {
     var expectedGen = typeof gen === 'number' ? gen : sessionGen;
     if (!owner || owner !== account || expectedGen !== sessionGen) {
@@ -9608,7 +9643,7 @@
     var includeNut = nutritionState === 'ready' || (nutritionCache.owner === owner && !!nutritionCache.raw);
     var path = includeNut ? 'catalog?include=nutrition' : 'catalog';
     return standaloneRequest(path, 'GET', undefined, owner).then(function (response) {
-      if (owner !== account || expectedGen !== sessionGen) {
+      if (!currentCatalogOwner(owner, expectedGen)) {
         return { ok: false, stale: true };
       }
       if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
@@ -9618,14 +9653,14 @@
         return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
       }
       var snapshot = { account: response.account || owner, catalog: standCatalog(response.catalog) };
-      localWrite(sessionKey, snapshot);
+      var normalized = C.normalizeCatalog(snapshot.catalog, true);
+      persistRefreshedCatalog(snapshot);
       if (includeNut) {
         nutritionCache.owner = owner;
         nutritionCache.raw = response.catalog;
         applyNutritionCatalog(response.catalog);
         nutritionState = 'ready';
       } else {
-        var normalized = C.normalizeCatalog(snapshot.catalog, true);
         normalized.view = '';
         S.catalog = normalized;
         syncCatalogGoalFromProfile();
@@ -9637,7 +9672,7 @@
       S.view = 'workout';
       return { ok: true, stale: false };
     }).catch(function (err) {
-      if (owner !== account || expectedGen !== sessionGen) {
+      if (!currentCatalogOwner(owner, expectedGen)) {
         return { ok: false, stale: true };
       }
       return {
@@ -10310,14 +10345,16 @@
         confirmInput.value = '';
         syncPasswordRules();
 
+        var staleSignup = startupGuard(localRead(sessionKey));
         standaloneRequest('signup', 'POST', payload).then(function () {
+          if (staleSignup()) return;
           writeLastUser(userSlug);
           pendingInviteCode = '';
           submitBtn.classList.add('is-ok');
           submitBtn.textContent = '✓ Conta criada';
           if (ui && ui.celebrate) ui.celebrate();
           return loadStandalone(true).then(function () {
-            motion('toast', 'Conta criada! Bem-vindo ao Shape.');
+            if (account) motion('toast', 'Conta criada! Bem-vindo ao Shape.');
           }, function () {
             // The account exists (201); only loading the ficha failed. Never report a failed
             // signup here: send the person to "Entrar" with the user pre-filled.
@@ -10390,6 +10427,18 @@
     };
   }
 
+  function persistSessionLock() {
+    var shared = localRead(sessionKey);
+    if (shared && shared.locked) return true;
+    if (account && shared && !ownsSnapshot(shared)) return false;
+    if (localWrite(sessionKey, { locked: true })) return true;
+    // Quota can prevent even a smaller replacement. Evict only our own cached
+    // catalog and retry the lock. Drafts and pending submissions use other keys.
+    if (!shared || !sameSessionOwner(shared, localRead(sessionKey))) return false;
+    if (!localWrite(sessionKey, null) || localRead(sessionKey)) return false;
+    return localWrite(sessionKey, { locked: true });
+  }
+
   function lockStandalone(message, writeLock) {
     closeExerciseGuide();
     leaveTrainingFocus(false);
@@ -10403,7 +10452,10 @@
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
     if (store) store.clearLastMeal();
-    if (writeLock) localWrite(sessionKey, { locked: true });
+    var locked = writeLock && persistSessionLock();
+    if (writeLock && !locked) {
+      message = 'Não foi possível confirmar a saída neste dispositivo. Feche as abas do Shape e confira o acesso com conexão.';
+    }
     cancelReview();
     stopRest(true);
     resetExerciseHistoryState();
@@ -10966,7 +11018,9 @@
             var body = isMulti
               ? JSON.stringify({ user: userSlug, code: code })
               : JSON.stringify({ code: code });
+            var staleLogin = startupGuard(localRead(sessionKey));
             standaloneRequest('session', 'POST', body).then(function () {
+              if (staleLogin()) return;
               if (userSlug) writeLastUser(userSlug);
               button.classList.add('is-ok');
               button.textContent = '✓ Bem-vindo';
@@ -10974,6 +11028,7 @@
               hopMascot();
               return loadStandalone(true);
             }).catch(function (err) {
+              if (staleLogin()) return;
               var isAuth = standAuthFailure(err);
               var msg = isAuth
                 ? (isMulti
@@ -11130,6 +11185,7 @@
         announceAuth('idle', message || DEFAULT_AUTH_PROMPT);
       }
     });
+    return locked;
   }
 
   function logoutStandalone() {
@@ -11140,13 +11196,15 @@
     clearPendingDismissLocal();
     // A received plan link belongs to the visit that opened it, not to whoever signs in next.
     if (window.ShapePlanShare) window.ShapePlanShare.clearPending(window);
-    lockStandalone('Sessão encerrada neste dispositivo.', true);
+    var locked = lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
     var loginBtns = els.view.querySelectorAll('.standalone-login button');
     for (var bi = 0; bi < loginBtns.length; bi++) loginBtns[bi].disabled = true;
     standaloneRequest('session', 'DELETE').catch(function () {
       if (!account) {
-        var offlineLogoutMsg = 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.';
+        var offlineLogoutMsg = locked
+          ? 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.'
+          : 'Não foi possível confirmar a saída. Feche as abas do Shape e confira o acesso com conexão.';
         say('idle', offlineLogoutMsg);
         var live = els.view.querySelector('#auth-v4-live');
         if (live) live.textContent = offlineLogoutMsg;
@@ -11166,15 +11224,14 @@
 
   function refreshStandaloneCatalog(owner) {
     if (!owner) return;
+    var gen = sessionGen;
     standaloneRequest('catalog', 'GET', undefined, owner).then(function (response) {
-      if (owner !== account) return;
-      var cached = localRead(sessionKey);
-      if (cached && cached.locked) return;
+      if (!currentCatalogOwner(owner, gen)) return;
       if (!response || response.account !== owner || !response.catalog) return;
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
       var normalized = C.normalizeCatalog(snapshot.catalog, true);
       normalized.view = '';
-      localWrite(sessionKey, snapshot);
+      persistRefreshedCatalog(snapshot);
       if (nutritionCache.owner === owner && nutritionCache.raw) {
         var combined = Object.assign({}, nutritionCache.raw, snapshot.catalog);
         nutritionCache.raw = combined;
@@ -11226,6 +11283,8 @@
       lastSaved = null;
     }
     account = snapshot.account;
+    activeLoginId = snapshot.loginId;
+    if (offline) missingInitialSnapshot = false;
     restoreReceipts(catalog);
     pending = readPending();
     standaloneBootAt = nowMs();
@@ -11269,8 +11328,22 @@
     }
   }
 
+  function startupGuard(cached) {
+    var gen = sessionGen;
+    var change = startupSessionChange;
+    return function () {
+      if (gen !== sessionGen) return true;
+      // An HTTP result can beat the storage event. Check the shared owner as well.
+      var latest = localRead(sessionKey);
+      if (change === startupSessionChange && sameSessionOwner(cached, latest)) return false;
+      lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+      return true;
+    };
+  }
+
   function loadStandalone(signingIn) {
     var cached = localRead(sessionKey);
+    var staleStartup = startupGuard(cached);
     // Before openStandalone there may be no active store. Scope cleanup to the
     // previous snapshot, never to the incoming account or its drafts.
     function clearCachedMeal() {
@@ -11283,22 +11356,21 @@
       return Promise.resolve();
     }
     return standaloneRequest('catalog', 'GET').then(function (response) {
-      if (!signingIn) {
-        var latest = localRead(sessionKey);
-        if (latest && latest.locked) {
-          lockStandalone('Use seu código individual para abrir a ficha.', false);
-          return;
-        }
-      }
+      if (staleStartup()) return;
       if (!response || typeof response.account !== 'string' || !response.account || !response.catalog) {
         throw new Error('invalid catalog response');
       }
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
       C.normalizeCatalog(snapshot.catalog, true);
       if (cached && cached.account !== snapshot.account) clearCachedMeal();
-      localWrite(sessionKey, snapshot);
-      openStandalone(snapshot, false);
+      if (signingIn) snapshot.loginId = C.newSubmissionId();
+      else if (cached && cached.account === snapshot.account && cached.loginId) snapshot.loginId = cached.loginId;
+      missingInitialSnapshot = !localWrite(sessionKey, snapshot) && !cached;
+      // Activation itself advances sessionGen. Its failures are not stale requests.
+      try { openStandalone(snapshot, false); }
+      catch (e) { lockStandalone('Não foi possível abrir a ficha. Entre novamente para tentar de novo.', false); }
     }).catch(function (err) {
+      if (staleStartup()) return;
       if (signingIn) throw err;
       if (standAuthFailure(err)) {
         if (!store) clearCachedMeal();
@@ -11311,7 +11383,8 @@
         try { openStandalone(cached, true); return; }
         catch (e) {
           clearCachedMeal();
-          localWrite(sessionKey, { locked: true });
+          lockStandalone('A ficha está indisponível. Conecte-se à internet para acessar.', true);
+          return;
         }
       }
       lockStandalone('A ficha está indisponível. Conecte-se à internet para acessar.', false);
@@ -11344,10 +11417,19 @@
         maybeOpenPlanShare();
       });
       window.addEventListener('storage', function (event) {
-        if (!account) return;
+        if (!account) {
+          // Remember logout/reentry even if the final account id is unchanged.
+          if (event.key === null) startupSessionChange++;
+          if (event.key === sessionKey) {
+            try {
+              if (!sameSessionOwner(JSON.parse(event.oldValue), JSON.parse(event.newValue))) startupSessionChange++;
+            } catch (e) { startupSessionChange++; }
+          }
+          return;
+        }
         if (event.key === sessionKey || event.key === null) {
           var snapshot = localRead(sessionKey);
-          if (!snapshot || snapshot.account !== account) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+          if (!ownsSnapshot(snapshot)) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
         } else if ((event.key === pendingKey() || event.key.indexOf(queuePrefix()) === 0) && !standaloneBusy) {
           if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
           if (!event.newValue && pending && event.key === pendingStorageKey(pending)) {
@@ -11439,9 +11521,7 @@
     var editable = !!draft && draft.id === entry.id;
     var persisted = localRead(draftKey);
     if (persisted && (persisted.date !== args.date || persisted.session !== args.session ||
-        !Array.isArray(persisted.cards) || persisted.cards.some(function (card) {
-          return !card || !Array.isArray(card.sets) || typeof card.name !== 'string';
-        }))) persisted = null;
+        !C.validWorkoutCards(persisted.cards))) persisted = null;
     if (persisted && saved && draftSends(persisted, entry)) {
       store.clearWorkout(args.date, args.session);
       persisted = null;
@@ -11957,7 +12037,7 @@
         restPageSuspended = false;
         if (!account) return;
         var cached = localRead(sessionKey);
-        if (cached ? (cached.locked || cached.account !== account) : restCachedAccount) {
+        if (cached ? !ownsSnapshot(cached) : restCachedAccount) {
           lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
           return;
         }
@@ -12020,7 +12100,13 @@
       if (!standalone) {
         try { if (storage) storage.removeItem(LEGACY_DRAFT_KEY); } catch (e) { /* ignore */ }
       }
-      var drafts = store.loadWorkouts(S.today).filter(function (d) { return catalog.sessions.indexOf(d.session) >= 0; });
+      var invalidDraft = false;
+      var drafts = store.loadWorkouts(S.today).filter(function (d) {
+        if (catalog.sessions.indexOf(d.session) < 0) return false;
+        if (C.validWorkoutCards(d.cards)) return true;
+        invalidDraft = true;
+        return false;
+      });
       drafts.forEach(function (d) {
         d.cards.forEach(function (card) {
           var row = planRowFor(card.name, d.session);
@@ -12062,7 +12148,8 @@
       if (catalog.prefillFood) {
         say('idle', 'Rascunho carregado! Ajuste as gramas ou troque itens antes de enviar.');
         choreograph('notice');
-      } else if (draft) say('idle', 'Rascunho recuperado. Continue de onde parou.');
+      } else if (invalidDraft) say('alert', 'Um rascunho inválido não pôde ser aberto. Confira a ficha antes de registrar.');
+      else if (draft) say('idle', 'Rascunho recuperado. Continue de onde parou.');
       if (!standalone || hasFeature('voice')) initVoice();
       if (catalog.ft) {
         var timeout = new Promise(function (resolve) {

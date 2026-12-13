@@ -379,12 +379,93 @@ function trainingDay() {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo' }).format(new Date());
 }
 
-async function progression(page, env) {
+async function checkConfirmButton(focus, stage) {
+  const box = await focus.locator('.focus-confirm').evaluate(button => {
+    const { top, bottom, height, left, right, width } = button.getBoundingClientRect();
+    const panel = button.closest('.focus-panel');
+    const style = getComputedStyle(panel);
+    const gutters = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    // Also measure the panel, since the footer and button can shrink together.
+    const expectedWidth = Math.max(button.parentElement.clientWidth, panel.clientWidth - gutters);
+    const midX = (left + right) / 2;
+    const midY = (top + bottom) / 2;
+    // Probe the straight edges closely and keep corner probes inside the 16px radius.
+    const points = [
+      ['centro', midX, midY], ['esquerda', left + 2, midY], ['direita', right - 2, midY],
+      ['topo', midX, top + 2], ['base', midX, bottom - 2],
+      ['superior esquerdo', left + 7, top + 7], ['superior direito', right - 7, top + 7],
+      ['inferior esquerdo', left + 7, bottom - 7], ['inferior direito', right - 7, bottom - 7],
+    ];
+    const blocked = points.filter(([, x, y]) => !button.contains(document.elementFromPoint(x, y)))
+      .map(([name]) => name);
+    return { top, bottom, height, left, right, width, expectedWidth,
+      screenWidth: innerWidth, screenHeight: innerHeight, blocked };
+  });
+  const issues = [];
+  if (box.top < 0 || box.bottom > box.screenHeight || box.left < 0 || box.right > box.screenWidth) {
+    issues.push('cortado na tela');
+  }
+  if (box.height < 58) issues.push('altura insuficiente');
+  if (box.width < box.expectedWidth - 2) issues.push('largura reduzida');
+  if (box.blocked.length) issues.push(`coberto em ${box.blocked.join(', ')}`);
+  assert.equal(issues.length, 0, `${stage}: botão de confirmação inválido (${issues.join('; ')}) ${JSON.stringify(box)}`);
+}
+
+async function confirmButtonGuards(page) {
+  await boot(page);
+  await page.locator('.card.is-open .focus-enter').first().click();
+  const focus = page.locator('dialog.training-focus');
+  await focus.locator('.focus-confirm').waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  await checkConfirmButton(focus, 'botão real');
+
+  for (const [side, reason] of [['left', /\(coberto em esquerda\b/], ['right', /\(coberto em direita\b/]]) {
+    // The overlay must be in the modal's top layer to intercept a tap.
+    await focus.evaluate((dialog, which) => {
+      const rect = dialog.querySelector('.focus-confirm').getBoundingClientRect();
+      const cover = document.createElement('div');
+      cover.dataset.testCover = which;
+      Object.assign(cover.style, {
+        position: 'fixed', zIndex: '9999', width: '8px', height: `${rect.height}px`,
+        left: `${which === 'left' ? rect.left : rect.right - 8}px`, top: `${rect.top}px`,
+      });
+      dialog.appendChild(cover);
+    }, side);
+    try {
+      await assert.rejects(() => checkConfirmButton(focus, side), reason);
+    } finally {
+      await focus.locator('[data-test-cover]').evaluate(el => el.remove());
+    }
+  }
+
+  const shrink = await page.addStyleTag({ content:
+    '.training-focus .focus-footer, .training-focus .focus-confirm { width:160px !important; max-width:160px !important; }'
+  });
+  try {
+    const widths = await focus.locator('.focus-confirm').evaluate(button =>
+      [button.parentElement.offsetWidth, button.offsetWidth]);
+    assert.deepEqual(widths, [160, 160]);
+    await assert.rejects(() => checkConfirmButton(focus, '160px'), /\(largura reduzida\)/);
+  } finally {
+    await shrink.evaluate(el => el.remove());
+  }
+
+  await checkConfirmButton(focus, 'após restaurar');
+}
+
+async function progressionWithTechniques(page, env) {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await progression(page, env, true);
+}
+
+async function progression(page, env, techniques = false) {
   const today = trainingDay();
   const date = new Date(Date.parse(today) - 3 * 86400000).toISOString().slice(0, 10);
   const next = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas últimas sessões' };
   const plan = sample.plan.map((row, i) => i ? row : { ...row, lastWork: { date, next } });
-  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today, plan, view: 'workout' } };
+  const catalog = { ...sample, today, plan, view: 'workout' };
+  if (techniques) catalog.workoutLimits = { sets: 20, exercises: 30, bytes: 65536, techniques: true };
+  env.api['/api/catalog'] = { account: 'demo', catalog };
   await boot(page);
   const card = page.locator('.card.is-open').first();
   await card.locator('.suggest[data-state="ready"]').waitFor();
@@ -394,26 +475,88 @@ async function progression(page, env) {
   const chip = focus.locator('.suggest-chip');
   assert.match(await chip.textContent(), /Subir carga/);
   assert.ok((await chip.textContent()).includes(next.why));
-  assert.ok(await chip.locator('.suggest-why').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-  assert.ok(await focus.locator('.focus-confirm').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+  await page.evaluate(() => document.fonts.ready);
+  await checkConfirmButton(focus, 'abertura');
   await env.shot('sugestao');
   const viewport = page.viewportSize();
-  await page.setViewportSize({ width: 360, height: 640 });
-  assert.ok(await focus.locator('.focus-confirm').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
-  await page.setViewportSize(viewport);
+  for (const [width, height] of [[360, 640], [320, 568]]) {
+    await page.setViewportSize({ width, height });
+    await checkConfirmButton(focus, `${width}×${height}`);
+    assert.ok(await chip.locator('.suggest-why').evaluate(el =>
+      el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1));
+  }
   await chip.click();
   await focus.locator('.suggest[data-state="applied"]').waitFor();
+  await checkConfirmButton(focus, '320×568 após aplicar');
   const inputs = focus.locator('.focus-set .step-input');
   assert.equal(await inputs.nth(0).inputValue(), '62,5');
   assert.equal(await inputs.nth(1).inputValue(), '8');
   assert.equal(await page.locator('#app[data-focus-rest]').count(), 0);
   assert.ok(await focus.locator('.focus-confirm').isVisible());
   await checkWidth(page, 'sugestão no foco');
+  if (techniques) {
+    await focus.locator('.focus-rir summary').click();
+    await inputs.nth(2).fill('2');
+    const drop = focus.locator('.focus-drop');
+    await drop.scrollIntoViewIfNeeded();
+    await drop.click({ trial: true });
+    const confirm = await focus.locator('.focus-confirm').boundingBox();
+    const last = await drop.boundingBox();
+    assert.ok(last.y + last.height <= confirm.y, 'o último controle não fica atrás da confirmação');
+    await checkConfirmButton(focus, 'com RIR expandido e drop set visível');
+    await checkWidth(page, 'técnicas em tela curta');
+  }
+  await page.setViewportSize(viewport);
   await inputs.nth(1).fill('7');
   await focus.locator('.focus-exit').click();
   await focus.waitFor({ state: 'detached' });
   assert.equal(await card.locator('.step-input').nth(1).inputValue(), '7');
   assert.equal(await card.locator('.suggest[data-state="ready"]').count(), 0);
+}
+
+async function progressInsights(page, env) {
+  const today = trainingDay();
+  const ago = n => new Date(Date.parse(today) - n * 86400000).toISOString().slice(0, 10);
+  const monday = (new Date(today).getUTCDay() + 6) % 7;
+  const exercise = sample.plan[0].e;
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today, view: '' } };
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { progress: true } };
+  env.api['/api/progress'] = {
+    today,
+    weeklyConsistency: [3, 2, 0, 3, 1].map((workouts, i) => ({
+      weekStart: ago(monday + 7 * (4 - i)), workouts, strengthTarget: 4,
+    })),
+    prs: [{ exercise, muscleGroup: 'Peito', bestKg: 62.5, bestReps: 8, bestE1rm: 79.17, date: ago(1) }],
+  };
+  const history = env.api['/api/exercises/history'] = {
+    name: exercise,
+    sessions: [1, 8, 15].map(n => ({ date: ago(n), work: [{ kg: 62.5, reps: 8, rir: 2 }] })),
+  };
+  await boot(page);
+  await page.locator('#btn-progress').click();
+  const weekly = page.locator('.p5-week-insight');
+  await weekly.waitFor();
+  assert.match(await weekly.innerText(), /8 treinos nas últimas 4 semanas completas/);
+  assert.match(await weekly.innerText(), /3 das 4 semanas/);
+  await checkWidth(page, 'frequência semanal');
+  await weekly.scrollIntoViewIfNeeded();
+  await env.shot('frequencia');
+  const opener = page.locator('.p5-pr-btn');
+  await opener.click();
+  const detail = page.locator('.p5-evo');
+  const trend = detail.locator('.p5-evo-insight');
+  await trend.waitFor();
+  assert.match(await trend.innerText(), /Mesma marca em 3 sessões/);
+  assert.match(await trend.innerText(), /62,5 kg × 8/);
+  assert.ok(await detail.locator('.p5-evo-scroll').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await env.shot('evolucao');
+  await detail.locator('.p5-evo-close').click();
+  await assertFocus(page, opener, 'Saída da evolução');
+  history.sessions[0].source = 'import_hevy';
+  await opener.click();
+  await detail.locator('.p5-evo-list').waitFor();
+  assert.equal(await trend.count(), 0, 'não reutilizar uma comparação com histórico incomparável');
+  assert.equal(await detail.locator('.p5-evo-list li').count(), 3);
 }
 
 async function personalRecords(page, env) {
@@ -513,7 +656,7 @@ function serve(route, env) {
 
 async function main() {
   if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
-  const scenarios = [progression, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
+  const scenarios = [progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
     guideVariants, lateWorkoutCatalog, latePlanCatalog]
     .filter(s => !only || s.name === only);
   assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);

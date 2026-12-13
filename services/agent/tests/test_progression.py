@@ -278,6 +278,11 @@ def test_catalog_equipment_sets_the_step_and_bodyweight_only_adds_reps(tmp_path)
         "Supino Reto Halter": (24, (26, 8, "load")),
         "supino neutro": (30, (32, 8, "load")),  # catalog alias of a dumbbell exercise
         "Supino Máquina": (60, (65, 8, "load")),
+        "Barra Fixa Assistida": (50, None),
+        "Mergulho Assistido": (50, None),
+        "Gravitron": (50, None),
+        "Paralela com contra-peso": (50, None),
+        "Assisted chin up": (50, None),
         "Crossover": (60, (65, 8, "load")),  # cable
         "Mergulho nas Paralelas": (10, (10, 13, "reps")),  # bodyweight, even with a belt
         "Exercício Inventado": (60, (62.5, 8, "load")),  # not in the catalog
@@ -311,6 +316,8 @@ def test_catalog_equipment_sets_the_step_and_bodyweight_only_adds_reps(tmp_path)
             row["lastWork"]["next"]["reps"],
             row["lastWork"]["next"]["kind"],
         )
+        if "lastWork" in row
+        else None
         for row in data["plan"]
     }
     assert got == {name: expected for name, (_, expected) in cases.items()}

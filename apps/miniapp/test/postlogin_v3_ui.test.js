@@ -123,9 +123,9 @@ test('V3 Workout: .confirm-set-btn starts auto-rest, updates .rest-progress-fill
   const midWidth = parseFloat(fill.style.width);
   assert.ok(midWidth > 40 && midWidth < 60, `expected mid-rest progress width near 50%, got ${fill.style.width}`);
 
-  // Confirm final planned set (set 2) -> button says "Concluir exercício" and fires Shaping stroll
+  // One tap repeats S1, so the final action must disclose the values before saving.
   const btn2 = cardEls(app)[0].querySelector('.confirm-set-btn');
-  assert.equal(btn2.textContent, 'Concluir exercício');
+  assert.equal(btn2.textContent, 'Repetir 60 kg × 8 · concluir');
   btn2.click();
   assert.equal(app.ctx.ShapeStroll.active(), true, 'expected Shaping stroll to fire when final planned set is confirmed');
 });
@@ -284,6 +284,28 @@ test('V3 Telegram compatibility: tg.MainButton stays intact on workout and food 
   assert.equal(app.tg.MainButton.params.text, 'Revisar refeição');
 });
 
+test('Workout: confirmed rows reopen and editing a decimal load updates the next empty set', async () => {
+  const app = await boot({ telegram: null, fetch: previewFetch(SAMPLE) });
+  const card = () => cardEls(app)[0];
+  const fields = () => card().querySelectorAll('.step-input');
+  if (!card().classList.contains('is-open')) card().querySelector('.card-head').click();
+  app.input(fields()[0], '62,5');
+  app.input(fields()[1], '9');
+  card().querySelector('.confirm-set-btn').click();
+  assert.equal(card().querySelector('.confirm-set-btn').textContent, 'Repetir 62,5 kg × 9 · concluir');
+  assert.equal(card().getAttribute('data-incomplete'), 'true');
+  card().querySelectorAll('.set-pill')[1].click();
+  assert.equal(fields()[3].getAttribute('placeholder'), '62,5');
+  assert.equal(fields()[4].getAttribute('placeholder'), '9');
+  assert.ok(card().querySelector('.set').hasAttribute('hidden'));
+  card().querySelectorAll('.set-pill')[0].click();
+  assert.equal(card().querySelector('.set').hidden, false);
+  assert.equal(app.doc.activeElement, fields()[0]);
+  app.input(fields()[0], '65');
+  assert.equal(fields()[3].getAttribute('placeholder'), '65');
+  assert.equal(fields()[3].value, '');
+});
+
 test('R1 [C1 & B2]: prescription without rest seconds uses suggested 1:30 (90s) and finishing exercise clears its rest timer', async () => {
   const app = await boot({ telegram: null, fetch: previewFetch(SAMPLE), loadStroll: true, loadAvatar: true });
   if (!cardEls(app)[0].classList.contains('is-open')) cardEls(app)[0].querySelector('.card-head').click();
@@ -297,7 +319,7 @@ test('R1 [C1 & B2]: prescription without rest seconds uses suggested 1:30 (90s) 
 
   // Finishing exercise via button must stop the finished exercise's active rest timer (B2)
   const btn2 = cardEls(app)[0].querySelector('.confirm-set-btn');
-  assert.equal(btn2.textContent, 'Concluir exercício');
+  assert.equal(btn2.textContent, 'Repetir 60 kg × 8 · concluir');
   btn2.click();
   assert.equal(restBar.hidden, true, 'active rest belonging to finished exercise must be cleared on completion');
   assert.equal(app.ctx.ShapeStroll.active(), true);

@@ -1,11 +1,11 @@
 'use strict';
 /**
  * Optional real-browser check of Ember's stroll (src/stroll.js), with an ALREADY installed
- * Playwright (no project dependency). Serve the repo root on 127.0.0.1:8795, then:
+ * Playwright (no project dependency). Files and API calls are handled locally:
  *   node apps/miniapp/dev/check-stroll.cjs <absolute path to an existing playwright module>
  * Drives the whole workout at 390x844 in three launch modes: preview (no Telegram), Telegram (the
  * SDK is stubbed, nothing reaches a bot) and the standalone /shape/ pilot (its API is mocked).
- * Fails on any console error. Screenshots go to dev/stroll-shots/.
+ * Fails on any console error. Screenshots go to a fresh temporary directory.
  */
 const { chromium } = require(process.argv[2] || 'playwright');
 const fs = require('node:fs');
@@ -13,8 +13,9 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const assert = require('node:assert/strict');
 
-const shots = path.join(__dirname, 'stroll-shots');
-const base = 'http://127.0.0.1:8795/apps/miniapp/';
+const shots = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'shape-stroll-'));
+const base = 'https://shape.test/apps/miniapp/';
+const root = path.resolve(__dirname, '..');
 const SAMPLE = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample-catalog.json'), 'utf8'));
 const blob = zlib.deflateRawSync(Buffer.from(JSON.stringify(SAMPLE), 'utf8'), { level: 9 }).toString('base64url');
 
@@ -52,7 +53,7 @@ async function finishCard(page, i) {
     return m ? Number(m[1]) : 1;
   }, i);
   for (let j = 0; j < n; j++) {
-    if (j > 0) await card().locator('button.extra').filter({ hasText: new RegExp('^Série ' + (j + 1) + '$') }).click();
+    if (j > 0) await card().getByRole('button', { name: 'Adicionar série ' + (j + 1), exact: true }).click();
     const f = card().locator('.step-input');
     await f.nth(j * 3).fill('40');
     await f.nth(j * 3 + 1).fill('10');
@@ -62,6 +63,7 @@ async function finishCard(page, i) {
 
 async function run(browser, mode, opts = {}) {
   const context = await browser.newContext({
+    serviceWorkers: 'block',
     viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true,
     colorScheme: opts.scheme || 'light', reducedMotion: opts.reduced ? 'reduce' : 'no-preference',
   });
@@ -69,6 +71,17 @@ async function run(browser, mode, opts = {}) {
   const errors = [];
   page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+  await context.routeWebSocket(/.*/, ws => ws.close());
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (!url.href.startsWith(base) || route.request().method() !== 'GET') return route.abort();
+    const relative = decodeURIComponent(url.pathname.slice(new URL(base).pathname.length));
+    const file = path.resolve(root, relative || 'index.html');
+    if (!file.startsWith(root + path.sep) || !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+      return route.fulfill({ status: 404, body: '' });
+    }
+    return route.fulfill({ path: file });
+  });
   await page.route('https://telegram.org/**', (route) => route.fulfill({ body: '', contentType: 'text/javascript' }));
   let url = base;
   if (mode === 'telegram') {
@@ -76,6 +89,8 @@ async function run(browser, mode, opts = {}) {
     url = base + '#v=workout&c=' + blob;
   } else if (mode === 'standalone') {
     const posts = [];
+    await page.route('**/api/profile*', route => route.fulfill({ json: { onboarding: { completed: true, needsOnboarding: false } } }));
+    await page.route('**/api/capabilities*', route => route.fulfill({ json: { authMode: 'multi', features: {} } }));
     page.__posts = posts;
     await page.route('**/api/catalog', (route) => route.fulfill({ json: { account: 'luan', catalog: Object.assign({}, SAMPLE, { view: 'workout' }) } }));
     await page.route('**/api/workouts', (route) => { posts.push(route.request().postData()); route.fulfill({ json: { status: 'saved' } }); });
@@ -88,6 +103,7 @@ async function run(browser, mode, opts = {}) {
 
   // Exercise 1 -> 2, watched frame by frame.
   await finishCard(page, 0);
+  if (mode === 'standalone') await page.locator('#view .card').first().locator('.confirm-set-btn').click();
   await page.locator('.stroll-skip').waitFor({ timeout: 4000 });
   const t0 = Date.now();
   const borrowed = await page.evaluate(() => document.querySelectorAll('.orb-glider').length);
@@ -119,6 +135,7 @@ async function run(browser, mode, opts = {}) {
   const count = await page.locator('#view .card').count();
   for (let i = 1; i < count; i++) {
     await finishCard(page, i);
+    if (mode === 'standalone') await page.locator('#view .card').nth(i).locator('.confirm-set-btn').click();
     if (i < count - 1) {
       if (!opts.reduced) { // the reduced beat is a 180ms fade: nothing to skip
         await page.locator('.stroll-skip').waitFor({ timeout: 4000 });
@@ -152,7 +169,7 @@ async function run(browser, mode, opts = {}) {
 
 (async () => {
   fs.mkdirSync(shots, { recursive: true });
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, channel: process.env.SHAPE_CHROME_CHANNEL || undefined });
   try {
     const done = [];
     done.push(await run(browser, 'preview', { frames: true }));

@@ -1317,6 +1317,42 @@
     return [entry].concat(Array.isArray(list) ? list : []).slice(0, max || SENT_MAX);
   }
 
+  // Persist only buildFood fields. Recheck the entire plate against the current catalog on read.
+  function lastMealRecord(args, catalog) {
+    if (!args || !isDateKey(args.date) || !str(args.meal) || args.meal.length > LIMITS.MEAL_MAX ||
+        formulaProblem(args.meal) || !Array.isArray(args.items) || !args.items.length ||
+        args.items.length > LIMITS.MAX_FOOD_ITEMS) return null;
+    if (catalog && (!Array.isArray(catalog.meals) || catalog.meals.indexOf(args.meal) < 0)) return null;
+    var items = [];
+    for (var i = 0; i < args.items.length; i++) {
+      var it = args.items[i];
+      if (!it || typeof it !== 'object' || Array.isArray(it)) return null;
+      var kinds = ['food', 'favorite', 'description'].filter(function (k) { return it[k] !== undefined; });
+      var kind = kinds[0];
+      if (kinds.length !== 1 || !str(it[kind])) return null;
+      if (it.qty !== undefined && (kind === 'favorite' || !Number.isFinite(it.qty))) return null;
+      if (it.portions !== undefined && (kind !== 'favorite' || !Number.isFinite(it.portions))) return null;
+      if (it.unit !== undefined && (kind === 'favorite' || !str(it.unit))) return null;
+      if (it.measure !== undefined && (kind !== 'food' || MEASURES.indexOf(it.measure) < 0)) return null;
+      if (catalog && kind === 'favorite' && !Array.isArray(catalog.fav)) return null;
+      if (catalog && it.unit && (!Array.isArray(catalog.units) || catalog.units.indexOf(it.unit) < 0)) return null;
+      if (catalog && kind === 'food') {
+        if (catalog.freeFoods !== undefined && typeof catalog.freeFoods !== 'boolean') return null;
+        if (!Array.isArray(catalog.foods) && !(catalog.foods == null && catalog.freeFoods === true)) return null;
+      }
+      // At save time the caller already checked membership. Reuse the form's limits and whitelist.
+      var item = buildFoodItem(Object.assign(Object.create(null), it, { kind: kind }), catalog || { fav: [it.favorite] }).value;
+      if (!item) return null;
+      if (catalog) {
+        item.kind = kind;
+        if (item.qty !== undefined) item.qty = formatBR(item.qty);
+        if (kind === 'favorite') item.portions = formatBR(item.portions === undefined ? 1 : item.portions);
+      }
+      items.push(item);
+    }
+    return { date: args.date, meal: args.meal, items: items };
+  }
+
   /**
    * Drafts kept per form, so sending one never wipes another:
    *   workout: one key per (date, session); food: one key; sent: the last 5 payloads sent.
@@ -1327,6 +1363,7 @@
     var c = encodeURIComponent(client || '');
     var wPrefix = DRAFT_PREFIX + 'w:' + c + ':';
     var fKey = DRAFT_PREFIX + 'f:' + c;
+    var lastMealKey = DRAFT_PREFIX + 'last-meal:' + c;
     var sKey = DRAFT_PREFIX + 'sent:' + c;
     var wKey = function (date, session) { return wPrefix + date + ':' + encodeURIComponent(session); };
     function get(k) { try { return storage ? JSON.parse(storage.getItem(k) || 'null') : null; } catch (e) { return null; } }
@@ -1370,6 +1407,22 @@
         return null;
       },
       clearFood: function () { del(fKey); },
+      saveLastMeal: function (args) {
+        if (!storage || !str(client)) return false;
+        var record = lastMealRecord(args);
+        if (!record) return false;
+        if (set(lastMealKey, record)) return true;
+        // A failed replacement must not offer an older plate as the latest one.
+        del(lastMealKey);
+        return false;
+      },
+      loadLastMeal: function (today, catalog) {
+        if (!str(client) || !isDateKey(today) || !catalog) return null;
+        var record = get(lastMealKey);
+        if (!record) return null;
+        if (!fresh(record.date, today)) { del(lastMealKey); return null; }
+        return lastMealRecord(record, catalog);
+      },
       /** entry = {t, label, json, form}; stamped with `at`. Returns the new list (newest first). */
       recordSent: function (entry, now) {
         var list = pushSent(get(sKey), Object.assign({ at: now || Date.now() }, entry), SENT_MAX);

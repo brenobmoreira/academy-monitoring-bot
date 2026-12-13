@@ -345,6 +345,7 @@ async function bootPhase6(opts = {}) {
   };
   doc.defaultView = ctx;
   ctx.window = ctx;
+  if (opts.shareCard) ctx.ShapeShareCard = opts.shareCard;
   vm.createContext(ctx);
   vm.runInContext(SLIDE, ctx, { filename: 'slide-confirm.js' });
   vm.runInContext(SEGPILL, ctx, { filename: 'seg-pill.js' });
@@ -566,7 +567,8 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   // 1. Open Leagues -> empty state
   p.doc.getElementById('btn-leagues').click();
   await flush();
-  assert.match(p.view.textContent, /Compita com amigos/);
+  assert.match(p.view.textContent, /Você ainda não participa de nenhuma liga/);
+  assert.doesNotMatch(p.view.textContent, /48\s*h|PRs/);
   assert.ok(p.doc.getElementById('p6-open-create'));
   assert.ok(p.doc.getElementById('p6-open-join'));
 
@@ -591,8 +593,10 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.view.querySelector('.p6-inline-form').submit();
   await flush();
   assert.match(p.view.textContent, /Você já faz parte desta liga\./);
-  assert.match(p.view.textContent, /50 pts à frente de Breno/);
-  assert.match(p.view.textContent, /Apenas disciplina e PRs próprios/);
+  assert.equal(p.view.querySelector('.p6-hero-rank').textContent, '1º');
+  assert.equal(p.view.querySelector('.p6-hero-pts').textContent, '385 pts');
+  assert.equal(p.view.querySelector('.p6-hero-context').textContent, '50 pts à frente de Breno.');
+  assert.match(p.view.textContent, /Peso, calorias e cargas ficam privados/);
 
   // 3. Copy invite code
   p.doc.getElementById('p6-copy-code').click();
@@ -604,13 +608,14 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   const lbRows = p.view.querySelectorAll('.p6-lb-row');
   assert.equal(lbRows.length, 2);
   lbRows[0].click();
-  assert.match(p.view.textContent, /8 treinos \(\+200\) · dieta \(\+80\) · água \(\+45\) · streak \(\+40\) · 1 PR \(\+20\)/);
+  assert.equal(p.view.querySelector('.p6-lb-breakdown').textContent,
+    '8 treinos (+200) · Alimentação (+80) · Água (+45) · Sequências (+40) · 1 recorde (+20) · 15 dias ativos');
 
   // 5. Switch to previous month (?month=2026-03) and back
   p.doc.getElementById('p6-month-prev').click();
   await flush();
   assert.ok(p.calls.some((c) => c.url === '/api/leagues/lg-1?month=2026-03'));
-  assert.match(p.view.textContent, /MARÇO 2026 · ENCERRADA/);
+  assert.match(p.view.textContent, /1 a 31 de março de 2026 · ENCERRADA/);
 
   p.doc.getElementById('p6-month-current').click();
   await flush();
@@ -641,7 +646,8 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.doc.getElementById('p6-create-name').input('Turma Shape');
   p.view.querySelector('.p6-inline-form').submit();
   await flush();
-  assert.match(p.view.textContent, /Você · #7/);
+  assert.equal(p.view.querySelector('.p6-hero-rank').textContent, '7º');
+  assert.match(p.view.querySelector('.p6-me-strip').textContent, /Você · 7º/);
   assert.match(p.view.textContent, /300 pts/);
 
   // Delete league (owner, open Opções -> 2-step inline confirm)
@@ -649,10 +655,175 @@ test('3. Monthly Leagues full flow: empty-state, create, copy code, join errors,
   p.doc.getElementById('p6-league-options').click();
   p.doc.getElementById('p6-delete-league').click();
   assert.equal(p.confirmCalled(), false);
+  assert.equal(p.doc.activeElement, p.doc.getElementById('p6-confirm-delete'));
+  findBtn(p.view.querySelector('.p6-inline-confirm'), 'Cancelar').click();
+  assert.equal(p.doc.activeElement, p.doc.getElementById('p6-delete-league'));
+  assert.equal(p.doc.getElementById('p6-confirm-delete'), null);
+  assert.ok(!p.calls.some(c => c.method === 'DELETE' && c.url === '/api/leagues/lg-1'));
+  p.doc.getElementById('p6-delete-league').click();
   slide(p.doc.getElementById('p6-confirm-delete'));
   await flush();
   assert.match(p.view.textContent, /Liga excluída\./);
   assert.equal(joinAttempt, 4);
+});
+
+async function openMonthlyGroups({ groups, detail, previous, cards = [] }) {
+  const p = await bootPhase6({
+    shareCard: {
+      buildStreakCardModel(input) { return input; },
+      openShareModal(model) { cards.push(model); },
+    },
+    fetch: async (url) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog({ today: '2027-01-10' }) });
+      if (url === '/api/leagues') return jsonRes(200, { leagues: groups });
+      if (url === '/api/leagues/turma' || url === '/api/leagues/turma?month=2027-01') return jsonRes(200, detail);
+      if (url === '/api/leagues/turma?month=2026-12') return jsonRes(200, previous);
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.doc.getElementById('btn-leagues').click();
+  await flush();
+  return p;
+}
+
+test('Ligas: posição informada em empate, período da API e virada de ano', async () => {
+  const league = { id: 'turma', name: 'Turma das sete', memberCount: 3, role: 'member' };
+  const leaderboard = [
+    { rank: 1, displayName: 'Lia', slug: 'lia', isMe: false, totalPoints: 70 },
+    { rank: 1, displayName: 'Rui', slug: 'rui', isMe: true, totalPoints: 70, workoutsCount: 2 },
+    { rank: 3, displayName: 'Bia', slug: 'bia', isMe: false, totalPoints: 70 },
+  ];
+  const p = await openMonthlyGroups({
+    groups: [{ ...league, month: '2027-01', myRank: 1, myPoints: 70 }],
+    detail: { league, season: { month: '2027-01', startDate: '2027-01-01', endDate: '2027-01-31' }, leaderboard },
+    previous: {
+      league, season: { month: '2026-12', startDate: '2026-12-01', endDate: '2026-12-31' },
+      leaderboard: leaderboard.map(m => ({ ...m, rank: 1, totalPoints: 0, workoutsCount: 0 })),
+    },
+  });
+  assert.equal(p.view.querySelector('.p6-league-sub').textContent, 'JANEIRO 2027 · 3 membros');
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.equal(p.view.querySelector('h1').textContent, league.name);
+  assert.equal(p.view.querySelector('.p6-season-window').textContent, '1 a 31 de janeiro de 2027 · FALTAM 21 DIAS');
+  assert.match(p.view.textContent, /Turma das sete.*janeiro de 2027.*Sua posição1º70 pts.*Classificação/);
+  assert.deepEqual(p.view.querySelectorAll('.p6-lb-rank').map(el => el.textContent), ['1º', '1º', '3º']);
+  assert.match(p.view.querySelector('.p6-lb-row.is-me').textContent, /RuiVocê/);
+  assert.equal(p.view.querySelector('.p6-hero-context').textContent, 'Mesma pontuação de Lia.');
+  assert.equal(p.say(), 'Empate em 1º lugar com 70 pts.');
+  assert.doesNotMatch(p.view.textContent + p.say(), /48\s*h|atrás|à frente|pra passar/);
+  p.view.querySelectorAll('.p6-lb-row')[1].click();
+  assert.equal(p.doc.activeElement.getAttribute('aria-expanded'), 'true');
+  assert.equal(p.doc.getElementById(p.doc.activeElement.getAttribute('aria-controls')).textContent, '2 treinos');
+
+  p.doc.getElementById('p6-month-prev').click();
+  assert.equal(p.view.querySelector('.p6-hero'), null);
+  assert.equal(p.view.querySelector('.p6-season-window'), null);
+  await flush();
+  assert.equal(p.doc.activeElement, p.doc.getElementById('p6-month-prev'));
+  assert.equal(p.doc.activeElement.getAttribute('aria-pressed'), 'true');
+  assert.match(p.view.textContent, /1 a 31 de dezembro de 2026 · ENCERRADA/);
+  assert.equal(p.view.querySelector('.p6-hero-pts').textContent, '0 pts');
+  assert.equal(p.doc.getElementById('p6-go-workout'), null);
+  assert.equal(p.view.querySelector('.p6-lb-breakdown'), null);
+  p.doc.getElementById('p6-month-current').click();
+  await flush();
+  assert.equal(p.view.querySelector('.p6-hero-pts').textContent, '70 pts');
+  assert.equal(p.doc.getElementById('p6-month-current').getAttribute('aria-pressed'), 'true');
+});
+
+test('Ligas: sem posição, mês ou placar, nenhum zero, convite ou cartão inventado', async () => {
+  const league = { id: 'turma', name: 'Turma' };
+  for (const leaderboard of [
+    undefined, [],
+    [{ rank: 1, displayName: 'Lia', slug: 'luan', isMe: false, totalPoints: 85 }],
+    [{ rank: null, displayName: 'Lia', isMe: true, totalPoints: null, breakdown: { nutrition: 5 } }],
+  ]) {
+    const p = await openMonthlyGroups({ groups: [{ ...league, myRank: null, myPoints: 0 }], detail: { league, leaderboard } });
+    assert.match(p.view.textContent, /Período indisponível/);
+    assert.doesNotMatch(p.view.textContent, /0 membros|0 pts/);
+    p.view.querySelector('.p6-league-row-btn').click();
+    await flush();
+    assert.equal(p.view.querySelector('.p6-season-window').textContent, 'Período indisponível');
+    assert.equal(p.view.querySelector('.p6-hero-rank').textContent, '—');
+    assert.match(p.view.textContent, /Sua posição está indisponível/);
+    assert.doesNotMatch(p.view.textContent + p.say(), /0 pts|Nenhum ponto|undefined|null|NaN|EM ANDAMENTO|2027/);
+    for (const id of ['p6-share-league-card', 'p6-copy-code', 'p6-go-workout', 'p6-month-prev']) {
+      assert.equal(p.doc.getElementById(id), null);
+    }
+    if (!leaderboard?.length) assert.match(p.view.textContent, /Classificação indisponível/);
+    if (leaderboard?.[0]?.breakdown) {
+      p.view.querySelector('.p6-lb-row').click();
+      assert.equal(p.view.querySelector('.p6-lb-breakdown').textContent, 'Alimentação (+5)');
+    }
+  }
+  const failed = await openMonthlyGroups({ groups: null });
+  assert.match(failed.view.textContent, /Não foi possível carregar/);
+  assert.equal(failed.view.querySelector('.p6-empty'), null);
+
+  const partial = await openMonthlyGroups({
+    groups: [league],
+    detail: {
+      league, season: { month: '2027-02', startDate: '2027-02-01', endDate: '2027-02-30' },
+      leaderboard: [{ isMe: true, rank: 4, totalPoints: null, workoutsCount: 2 }],
+    },
+  });
+  partial.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.equal(partial.view.querySelector('.p6-season-window').textContent, 'FEVEREIRO 2027');
+  assert.equal(partial.view.querySelector('.p6-hero-rank').textContent, '4º');
+  assert.match(partial.view.textContent, /Sua pontuação está indisponível/);
+  assert.equal(partial.doc.getElementById('p6-share-league-card'), null);
+  assert.doesNotMatch(partial.view.textContent, /0 pts|FALTAM|Nenhum ponto/);
+});
+
+test('Ligas: privacidade antes de participar, copiar convite ou abrir o cartão', async () => {
+  const cards = [];
+  const league = { id: 'turma', name: 'Turma', inviteCode: 'TURM1234', role: 'member' };
+  const p = await openMonthlyGroups({
+    cards, groups: [{ ...league, month: '2027-01', myRank: 2, myPoints: 1 }],
+    detail: {
+      league, season: { month: '2027-01' },
+      leaderboard: [
+        { rank: 1, displayName: 'Lia', slug: 'lia', isMe: false, totalPoints: 25 },
+        { rank: 2, displayName: 'Rui', slug: 'rui', isMe: true, totalPoints: 1, workoutsCount: 0 },
+      ],
+    },
+  });
+  assert.doesNotMatch(p.view.textContent, /TURM1234/);
+  for (const mode of ['join', 'create']) {
+    p.doc.getElementById('p6-open-' + mode).click();
+    const form = p.view.querySelector('.p6-inline-form');
+    const submit = p.doc.getElementById('p6-submit-' + mode);
+    const privacy = p.doc.getElementById(submit.getAttribute('aria-describedby'));
+    assert.match(privacy.textContent, /nome, usuário, posição, pontos por categoria/);
+    assert.match(privacy.textContent, /Peso, calorias e cargas ficam privados/);
+    assert.ok(form.textContent.indexOf(privacy.textContent) < form.textContent.indexOf(submit.textContent));
+    assert.equal(p.doc.activeElement, form.querySelector('input'));
+    findBtn(form, 'Cancelar').click();
+    assert.equal(p.doc.activeElement, p.doc.getElementById('p6-open-' + mode));
+  }
+  p.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.equal(p.view.querySelector('.p6-season-window').textContent, 'JANEIRO 2027');
+  const copy = p.doc.getElementById('p6-copy-code');
+  const share = p.doc.getElementById('p6-share-league-card');
+  assert.match(p.doc.getElementById(copy.getAttribute('aria-describedby')).textContent, /Quem tiver o código pode entrar/);
+  assert.match(p.doc.getElementById(share.getAttribute('aria-describedby')).textContent, /usuário, a liga, o mês, sua posição, pontos e treinos/);
+  assert.match(p.view.textContent, /O que o grupo vê\?.*Quem tiver o código.*O cartão mostra.*Copiar convite.*Ver cartão/);
+  assert.deepEqual(p.copiedTexts, []);
+  assert.deepEqual(cards, []);
+  assert.ok(p.calls.filter(c => c.url.startsWith('/api/leagues')).every(c => c.method === 'GET'));
+  share.click();
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].rank, 2);
+  assert.equal(cards[0].month, '2027-01');
+  assert.equal(cards[0].points, 1);
+  assert.equal(cards[0].workoutsCount, 0);
+  assert.doesNotMatch(JSON.stringify(cards), /TURM1234|Lia|pódio/);
+  assert.deepEqual(p.copiedTexts, []);
 });
 
 test('4. Session races (sessionGen), logout isolation & XSS safety', async () => {
@@ -989,7 +1160,7 @@ test('8. Season countdown uses account timezone / S.catalog.today instead of fix
   await flush();
   pTz.view.querySelector('.p6-league-row-btn').click();
   await flush();
-  assert.match(pTz.view.textContent, /DEZEMBRO 2026 · ÚLTIMO DIA/);
+  assert.match(pTz.view.textContent, /1 a 31 de dezembro de 2026 · ÚLTIMO DIA/);
   assert.doesNotMatch(pTz.view.textContent, /FALTA 1 DIA/);
 
   // Case B: explicit S.catalog.today = '2026-12-31'
@@ -1001,8 +1172,19 @@ test('8. Season countdown uses account timezone / S.catalog.today instead of fix
   await flush();
   pToday.view.querySelector('.p6-league-row-btn').click();
   await flush();
-  assert.match(pToday.view.textContent, /DEZEMBRO 2026 · ÚLTIMO DIA/);
+  assert.match(pToday.view.textContent, /1 a 31 de dezembro de 2026 · ÚLTIMO DIA/);
   assert.doesNotMatch(pToday.view.textContent, /FALTA 1 DIA/);
+
+  const overnight = await bootPhase6({
+    now: Date.parse('2026-12-31T02:58:00Z'),
+    fetch: makeFetch({ tz: 'America/Sao_Paulo', today: '2026-12-30' }),
+  });
+  overnight.runTimers(3 * 60 * 1000);
+  overnight.doc.getElementById('btn-leagues').click();
+  await flush();
+  overnight.view.querySelector('.p6-league-row-btn').click();
+  await flush();
+  assert.match(overnight.view.textContent, /ÚLTIMO DIA/);
 });
 
 test('9. 404 on leave, rotate-code, and DELETE clears stale detail, reloads list, and shows notice', async () => {
@@ -1173,7 +1355,7 @@ test('10. Reopening league A while rotate-code or 404/delete is in flight update
   assert.match(pGone.view.textContent, /Esta liga não está mais disponível\./);
 });
 
-test('11. Footer Opções menu, light hub header actions, and Shaping mascot contextual lines', async () => {
+test('11. Footer Opções menu, secondary league actions and Shaping contextual lines', async () => {
   const details = {
     'lg-lead': {
       '2026-04': {
@@ -1251,20 +1433,21 @@ test('11. Footer Opções menu, light hub header actions, and Shaping mascot con
     },
   });
 
-  // Hub header with 1+ leagues uses light text/ghost buttons
+  // Existing groups come before both secondary actions.
   p.doc.getElementById('btn-leagues').click();
   await flush();
   const createBtn = p.doc.getElementById('p6-open-create');
   const joinBtn = p.doc.getElementById('p6-open-join');
-  assert.ok(createBtn.classList.contains('btn-text'), '+ Criar uses light btn-text');
-  assert.ok(createBtn.classList.contains('p6-head-action'), '+ Criar has p6-head-action');
-  assert.ok(joinBtn.classList.contains('btn-text'), 'Entrar uses light btn-text');
-  assert.equal(createBtn.classList.contains('btn-soft'), false, '+ Criar is no longer heavy btn-soft');
+  assert.ok(createBtn.classList.contains('btn-text'));
+  assert.ok(joinBtn.classList.contains('btn-text'));
+  assert.ok(p.view.textContent.indexOf('Liga Zerada') < p.view.textContent.indexOf('Entrar com código'));
+  assert.ok(p.view.textContent.indexOf('Liga Zerada') < p.view.textContent.indexOf('Criar liga'));
+  assert.equal(p.view.querySelectorAll('.p6-league-rank')[1].textContent, 'Você · 3º · 300 pts');
 
   // 1. Current season, 1st place -> Shaping proud line + Opções toggles owner actions
   p.view.querySelectorAll('.p6-league-row-btn')[0].click();
   await flush();
-  assert.equal(p.say(), 'Você está liderando! Mantém a constância que ninguém encosta.');
+  assert.equal(p.say(), 'Você está em 1º lugar com 240 pts!');
   assert.ok(p.doc.getElementById('p6-copy-code'), 'Convidar visible');
   assert.equal(p.doc.getElementById('p6-leave-league'), null, 'Sair hidden by default');
   assert.equal(p.doc.getElementById('p6-rotate-code'), null, 'Novo código hidden by default');
@@ -1295,14 +1478,14 @@ test('11. Footer Opções menu, light hub header actions, and Shaping mascot con
   // Closed season in 1st place
   p.doc.getElementById('p6-month-prev').click();
   await flush();
-  assert.equal(p.say(), 'Campeão da temporada! Bora defender o título neste mês.');
+  assert.equal(p.say(), 'Você terminou o mês em 1º lugar, com 300 pts.');
 
   // 2. Behind leader (member role) -> Shaping encouraging line + Opções resets & shows only Sair
   findBtn(p.view, 'Voltar').click();
   await flush();
   p.view.querySelectorAll('.p6-league-row-btn')[1].click();
   await flush();
-  assert.equal(p.say(), 'Faltam 30 pts pra passar Fabi. Um treino hoje já aproxima!');
+  assert.equal(p.say(), 'Você está em 3º lugar com 300 pts.');
   assert.equal(p.doc.getElementById('p6-leave-league'), null, 'optionsOpen reset on switching league');
   p.doc.getElementById('p6-league-options').click();
   assert.ok(p.doc.getElementById('p6-leave-league'), 'Sair visible for member');
@@ -1312,14 +1495,15 @@ test('11. Footer Opções menu, light hub header actions, and Shaping mascot con
   // Closed season not in 1st place
   p.doc.getElementById('p6-month-prev').click();
   await flush();
-  assert.equal(p.say(), 'Temporada encerrada em #2. Mês novo, placar zerado!');
+  assert.equal(p.say(), 'Você terminou o mês em 2º lugar, com 280 pts.');
 
   // 3. Current season all-zero -> Shaping opening line
   findBtn(p.view, 'Voltar').click();
   await flush();
   p.view.querySelectorAll('.p6-league-row-btn')[2].click();
   await flush();
-  assert.equal(p.say(), 'Placar zerado! Um treino hoje já te coloca na liderança.');
+  assert.equal(p.say(), 'Você está em 1º lugar com 0 pts.');
+  assert.ok(p.doc.getElementById('p6-go-workout'));
 
   // 4. Applying a 1-tap plan template -> Shaping announces template loaded
   findBtn(p.view, 'Voltar').click();

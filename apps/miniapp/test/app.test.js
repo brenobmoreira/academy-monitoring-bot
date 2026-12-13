@@ -807,7 +807,8 @@ test('rest timer runs in the Shaping ring from prescribed chip, supports +15s/-1
   assert.equal(restBar.querySelector('.rest-label').textContent, SAMPLE.plan[0].e);
   assert.equal(shape.getAttribute('data-form'), 'descanso');
   assert.equal(p.ctx.ShapeAvatar.progress(), 1);
-  assert.match(p.say(), /^Descanso 2:30/);
+  assert.equal(p.say(), 'Descanso · ' + SAMPLE.plan[0].e);
+  assert.equal(restBar.querySelector('.rest-time').textContent, '2:30');
 
   // Advance 50s -> remaining 1:40, ring = 100 / 150
   p.timers.run(50000);
@@ -983,7 +984,7 @@ test('stale catalog link (c.today !== S.today) hides stale day snapshot from Hoj
   const box = p.doc.getElementById('daily-balance');
   assert.equal(box.querySelector('.balance-title').textContent, 'Nesta refeição');
   assert.equal(box.querySelector('.balance-kcal').textContent, '0 / 2400 kcal');
-  assert.equal(box.querySelector('.balance-rem').textContent, 'Faltam 2400 kcal');
+  assert.equal(box.querySelector('.balance-rem').textContent, 'Referência diária');
   assert.deepEqual(box.querySelectorAll('.macro-val').map((el) => el.textContent), ['0 / 160 g', '0 / 260 g', '0 / 70 g']);
   assert.match(box.querySelector('.water-val').textContent, /^0 L \/ 2,5 L/);
 

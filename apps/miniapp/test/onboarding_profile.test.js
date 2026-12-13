@@ -399,7 +399,7 @@ test('GET /api/profile network/500 failure never blocks workout or food tabs', a
   assert.match(p.view.textContent, /Superior A/);
 });
 
-test('new user (needsOnboarding: true): full 4-step Ember onboarding with validation, skip measures, editable suggestions, PUT /api/profile and goal sync', async () => {
+test('new user: Shaping reacts to validation, reviews suggestions and celebrates only after the profile is saved', async () => {
   let savedPayload = null;
   const p = await bootStandalone({
     loadAvatar: true,
@@ -428,31 +428,48 @@ test('new user (needsOnboarding: true): full 4-step Ember onboarding with valida
     },
   });
 
-  // Automatically opened onboarding step 1 with Ember prompt.
+  // Shaping can explain a question without advancing the conversation.
+  const guideMood = () => p.view.querySelector('.guide-face .shape').getAttribute('data-state');
+  assert.equal(guideMood(), 'idle');
   assert.ok(p.doc.querySelector('.onboarding-panel'));
+  const help = p.doc.getElementById('guide-help');
+  help.click();
+  assert.equal(help.getAttribute('aria-expanded'), 'true');
+  help.click();
+  assert.equal(help.getAttribute('aria-expanded'), 'false');
   assert.match(p.view.textContent, /Passo 1 de 4/);
-  assert.match(p.say(), /Ember/);
+  assert.match(p.say(), /Shaping/);
   assert.equal(p.doc.querySelector('.tabs').hidden, true);
 
   // Step 1 validation: cannot continue without choosing objective.
   button(p.view, 'Continuar').click();
   assert.match(p.view.textContent, /Passo 1 de 4/);
   assert.match(p.view.textContent, /Escolha um objetivo/);
+  assert.equal(guideMood(), 'alert');
 
   // Pick Recomposição and continue to Step 2.
   const recompBtn = p.view.querySelector('[data-objective="recomposicao"]');
   assert.ok(recompBtn);
   recompBtn.click();
+  assert.equal(guideMood(), 'focused');
   assert.equal(p.view.querySelector('[data-objective="recomposicao"]').getAttribute('aria-pressed'), 'true');
   button(p.view, 'Continuar').click();
   assert.match(p.view.textContent, /Passo 2 de 4/);
+
+  // Revisit the previous chat reply and preserve the selected objective.
+  p.view.querySelector('.guide-reply').click();
+  assert.match(p.view.textContent, /Passo 1 de 4/);
+  assert.equal(p.view.querySelector('[data-objective="recomposicao"]').getAttribute('aria-pressed'), 'true');
+  button(p.view, 'Continuar').click();
 
   // Step 2 validation: weight and height required.
   button(p.view, 'Continuar').click();
   assert.match(p.view.textContent, /Passo 2 de 4/);
   assert.match(p.view.textContent, /peso atual/i);
+  assert.equal(guideMood(), 'alert');
 
   p.input(p.doc.getElementById('ob-weight'), '80');
+  assert.equal(guideMood(), 'focused');
   p.input(p.doc.getElementById('ob-height'), '178');
   // Skip optional measures directly via "Pular medidas".
   button(p.view, 'Pular medidas').click();
@@ -472,12 +489,14 @@ test('new user (needsOnboarding: true): full 4-step Ember onboarding with valida
   assert.match(p.view.textContent, /Passo 4 de 4/);
 
   // Step 4: editable suggestions pre-filled from weight (80 kg) + objective (recomposicao).
+  assert.equal(guideMood(), 'focused');
   assert.equal(p.doc.getElementById('ob-kcal').value, '2300');
   assert.equal(p.doc.getElementById('ob-protein').value, '160');
   assert.equal(p.doc.getElementById('ob-water').value, '2,8');
   // User edits water to 3,5 L and leaves carbs/fat blank.
   p.input(p.doc.getElementById('ob-water'), '3,5');
   button(p.view, 'Concluir e salvar').click();
+  assert.equal(guideMood(), 'thinking');
   await flush();
 
   assert.ok(savedPayload);
@@ -494,7 +513,9 @@ test('new user (needsOnboarding: true): full 4-step Ember onboarding with valida
   assert.equal('carbs' in savedPayload.goals, false, 'empty carbs omitted in onboarding');
   assert.equal('fat' in savedPayload.goals, false, 'empty fat omitted in onboarding');
 
-  // Draft cleared, returned to main app with Ember celebration.
+  // Draft cleared, returned to the main app with Shaping's celebration.
+  assert.equal(p.view.querySelector('.guide-face'), null);
+  assert.equal(p.doc.getElementById('shape').getAttribute('data-state'), 'happy');
   assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:novato:onboarding'), null);
   assert.equal(p.doc.querySelector('.tabs').hidden, false);
   assert.match(p.say(), /Tudo pronto/);
@@ -620,7 +641,7 @@ test('Meu perfil preserves custom sheet analysisType (adaptacao) and allows redo
   assert.equal(savedPayload.objective.name, 'Adaptação articular');
 
   // Clicking "Refazer guia com o Ember" opens onboarding prefilled at step 1 with adaptacao preserved.
-  button(p.view, 'Refazer guia com o Ember').click();
+  button(p.view, 'Refazer guia com o Shaping').click();
   assert.ok(p.doc.querySelector('.onboarding-panel'));
   assert.match(p.view.textContent, /Passo 1 de 4/);
   assert.equal(p.view.querySelector('[data-objective="adaptacao"]').getAttribute('aria-pressed'), 'true');
@@ -738,7 +759,7 @@ test('Finding 2 (MEDIUM): profile drafts are scoped by mode, expire after 24h, a
   assert.equal(p.doc.getElementById('pf-weight').value, '80,5');
 
   // Opening onboarding also discards the >24h expired onboarding draft.
-  button(p.view, 'Refazer guia com o Ember').click();
+  button(p.view, 'Refazer guia com o Shaping').click();
   assert.equal(p.storage.getItem('shape-standalone:profile-draft:v1:luan:onboarding'), null);
 });
 
@@ -924,7 +945,7 @@ test('Re-check 2: background flushPendingOnboardingDismiss preserves new onboard
   });
 
   button(pA.doc.querySelector('.standalone-controls'), 'Meu perfil').click();
-  button(pA.view, 'Refazer guia com o Ember').click();
+  button(pA.view, 'Refazer guia com o Shaping').click();
   pA.view.querySelector('[data-objective="performance"]').click();
   assert.ok(storageA.getItem('shape-standalone:profile-draft:v1:luan:onboarding'));
 

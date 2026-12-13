@@ -12,9 +12,9 @@
   var CUSTOM_FOOD_UNITS = ['g', 'ml', 'kg', 'l', 'un'];
   var REST_PRESETS = [60, 90, 120, 180];
   var PERIOD_OPTIONS = [
-    { weeks: 4, label: '4s' },
-    { weeks: 8, label: '8s' },
-    { weeks: 12, label: '12s' },
+    { weeks: 4, label: '4 semanas' },
+    { weeks: 8, label: '8 semanas' },
+    { weeks: 12, label: '12 semanas' },
   ];
   var HEATMAP_LEVEL_LABELS = [
     'Sem registros',
@@ -1076,12 +1076,12 @@
       apiRequest('checkins', 'POST', JSON.stringify(body), owner, gen).then(function (res) {
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         progressState.checkinBusy = false;
-        if (!res.ok) {
+        if (!res.ok || !res.data || res.data.status !== 'saved') {
           if (res.err && res.err.status === 409 && res.err.code === 'submission_conflict') {
             progressState.checkinSubmitId = '';
           }
           forget('checkinError');
-          progressState.checkinError = formatApiError(res.err, 'Não foi possível registrar o check-in.');
+          progressState.checkinError = formatApiError(res.err, 'Não foi possível confirmar o check-in. Tente novamente com as mesmas medidas.');
           if (S.screen === 'progress') renderProgress();
           return;
         }
@@ -1089,7 +1089,12 @@
         progressState.checkinWeight = '';
         progressState.checkinWaist = '';
         forget('checkinNotice');
-        progressState.checkinNotice = 'Check-in registrado!';
+        var saved = res.data.checkin || {};
+        var measures = [];
+        if (!weightRes.empty && Number.isFinite(saved.weightKg)) measures.push(fmtNum(saved.weightKg) + ' kg');
+        if (!waistRes.empty && Number.isFinite(saved.waistCm)) measures.push(fmtNum(saved.waistCm) + ' cm');
+        progressState.checkinNotice = 'Check-in registrado' + (validDay(saved.date) ? ' em ' + shortIsoDate(saved.date) : '') +
+          (measures.length ? ' · ' + measures.join(' · ') : '') + '.';
         if (root.ShapeProgressPhotos) root.ShapeProgressPhotos.invalidate();
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
           root.ShapeMotion.toast('Check-in registrado!');
@@ -1104,15 +1109,17 @@
       var unit = opts.unit;
       var emptyText = opts.emptyText;
       var digits = typeof opts.digits === 'number' ? opts.digits : 1;
+      if (opts.reference && points.some(function (p) { return Number(p.value.toFixed(1)) !== p.value; })) digits = 2;
 
       if (points.length < 2) {
         var latestOne = points.length === 1
-          ? h('p', { class: 'p5-chart-single', text: 'Último registro: ' + fmtNum(points[0].value, digits) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
+          ? h('p', { class: 'p5-chart-single', text: (opts.reference ? 'Referência · ' : 'Último registro: ') +
+            fmtNum(points[0].value, digits) + ' ' + unit + ' (' + shortIsoDate(points[0].date) + ')' })
           : null;
         return h('section', { class: 'p5-card p5-flat-section' },
           h('h2', { class: 'p5-section-title', text: title }),
           latestOne,
-          h('p', { class: 'p5-muted', text: emptyText }));
+          h('p', { class: 'p5-muted', text: latestOne && opts.reference ? 'A próxima medida em outro dia inicia a curva.' : emptyText }));
       }
 
       var vals = points.map(function (p) { return p.value; });
@@ -1133,7 +1140,7 @@
 
       var first = points[0];
       var last = points[points.length - 1];
-      var delta = Math.round((last.value - first.value) * 10) / 10;
+      var delta = Number((last.value - first.value).toFixed(digits));
       var deltaText = (delta > 0 ? '+' : '') + fmtNum(delta, digits) + ' ' + unit;
 
       var svg = svgEl('svg', {
@@ -1196,7 +1203,7 @@
         prs: safeData.prs,
         handle: ctx.getAccount(),
         displayName: typeof ctx.getDisplayName === 'function' ? ctx.getDisplayName() : '',
-        date: (S.catalog && S.catalog.today) || '',
+        date: validDay(safeData.today) ? safeData.today : (S.catalog && S.catalog.today) || '',
       });
       ctx.openShareCard(model, triggerEl);
     }
@@ -1231,6 +1238,177 @@
       });
     }
 
+    function validDay(iso) {
+      return typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso) &&
+        Number.isFinite(Date.parse(iso)) && new Date(iso).toISOString().slice(0, 10) === iso;
+    }
+
+    function countKnown(n) {
+      return Number.isSafeInteger(n) && n >= 0;
+    }
+
+    function workoutCount(n) {
+      return countKnown(n) ? n + (n === 1 ? ' treino' : ' treinos') : 'Sem dados';
+    }
+
+    // get_progress returns ISO weeks (Monday through Sunday), including today.
+    // Use the account's calendar date, never the device clock or the array position.
+    function progressWeeks(data) {
+      var today = validDay(data.today) ? Date.parse(data.today) : NaN;
+      var monday = today - ((new Date(today).getUTCDay() + 6) % 7) * 86400000;
+      var weekMs = 7 * 86400000;
+      var byStart = new Map();
+      var rows = Array.isArray(data.weeklyConsistency) ? data.weeklyConsistency : [];
+      rows.forEach(function (row) {
+        if (!row || !validDay(row.weekStart)) return;
+        var start = Date.parse(row.weekStart);
+        if (new Date(start).getUTCDay() !== 1 || start > monday) return;
+        // Conflicting duplicates cannot establish a total.
+        byStart.set(start, byStart.has(start) ? { weekStart: row.weekStart } : row);
+      });
+      var starts = Array.from(byStart.keys()).sort(function (a, b) { return a - b; });
+      // The API pads the range with zeroes, even before an account existed.
+      // Without a first-activity date, start the comparison at the first
+      // observed week. Keep real zeroes *after* that baseline, including gaps.
+      var observed = starts.find(function (start) {
+        var row = byStart.get(start);
+        return (countKnown(row.workouts) && row.workouts > 0) ||
+          (countKnown(row.activeDays) && row.activeDays > 0) ||
+          [row.kcalAvg, row.proteinAvg, row.waterAvgL].some(function (v) { return Number.isFinite(v) && v > 0; });
+      });
+      var baseline = observed === undefined ? monday : observed;
+      // Keep gaps in the plot so that separated weeks never look consecutive.
+      var closed = [];
+      var first = Math.max(baseline, monday - (progressState.weeks - 1) * weekMs);
+      for (var cursor = first; cursor < monday; cursor += weekMs) {
+        closed.push(byStart.get(cursor) || {});
+      }
+      return {
+        all: starts.filter(function (start) { return !Number.isFinite(first) || start >= first; })
+          .map(function (start) { return byStart.get(start); }),
+        closed: closed,
+        dated: Number.isFinite(today),
+        current: byStart.get(monday),
+        last: first <= monday - weekMs ? byStart.get(monday - weekMs) : null,
+        previous: first <= monday - 2 * weekMs ? byStart.get(monday - 2 * weekMs) : null,
+        firstWeek: baseline === monday,
+      };
+    }
+
+    function weeklyChange(weeks) {
+      if (!weeks.dated && weeks.all.length) return 'Falta a data de referência para comparar as semanas.';
+      if (weeks.firstWeek && weeks.current && countKnown(weeks.current.workouts)) {
+        return weeks.current.workouts > 0
+          ? 'Esta semana é sua referência. Ainda não há duas semanas completas para comparar.'
+          : 'Com o primeiro treino, você começa a acompanhar sua semana.';
+      }
+      var last = weeks.last;
+      var prev = weeks.previous;
+      if (!last || !countKnown(last.workouts)) {
+        return weeks.all.length ? 'Sem dados da última semana completa.' : 'Ainda sem dados semanais.';
+      }
+      var date = shortIsoDate(last.weekStart);
+      if (!prev || !countKnown(prev.workouts)) {
+        return 'Semana de ' + date + ' · ' + workoutCount(last.workouts) + '. Sem dados da semana anterior.';
+      }
+      var diff = last.workouts - prev.workouts;
+      if (!diff) return workoutCount(last.workouts) + ' em cada uma das duas últimas semanas completas.';
+      return workoutCount(Math.abs(diff)) + (diff > 0 ? ' a mais' : ' a menos') +
+        ' na semana de ' + date + ' do que na de ' + shortIsoDate(prev.weekStart) + '.';
+    }
+
+    function weeklyFigure(weeks) {
+      var rows = weeks.closed;
+      var max = 0;
+      var hasCounts = false;
+      var labels = rows.map(function (row) {
+        if (countKnown(row.workouts)) {
+          hasCounts = true;
+          max = Math.max(max, row.workouts);
+        }
+        return row.weekStart ? shortIsoDate(row.weekStart) + ' · ' + workoutCount(row.workouts) : 'Semana sem dados';
+      });
+      if (!hasCounts) return null;
+      var columns = rows.map(function (row, i) {
+        var known = countKnown(row.workouts);
+        var bar = h('i', { class: 'p5-progress-bar' });
+        bar.style.height = (known && max ? 96 * row.workouts / max : 0) + 'px';
+        var dated = rows.length <= 4 || i === 0 || i === Math.floor(rows.length / 2) || i === rows.length - 1;
+        return h('span', {
+          class: 'p5-progress-column' + (known && row === weeks.last ? ' is-latest' : ''),
+          title: labels[i],
+        },
+        h('b', { text: known ? String(row.workouts) : '—' }),
+        bar,
+        h('small', { text: dated && row.weekStart ? shortIsoDate(row.weekStart) : '\u00a0' }));
+      });
+      return h('figure', { class: 'p5-progress-figure' },
+        h('div', { class: 'p5-progress-bars', role: 'img', 'aria-label': 'Treinos por semana completa. ' + labels.join('. ') }, columns),
+        h('figcaption', { class: 'p5-muted', text: 'Semanas completas · início na segunda-feira' +
+          (rows.some(function (row) { return !countKnown(row.workouts); }) ? ' · — sem dados' : '') }));
+    }
+
+    function progressFocus(weeks, today) {
+      var current = weeks.current;
+      var summary = null;
+      if (current) {
+        var goal = current.strengthTarget;
+        var count = countKnown(current.workouts) && countKnown(goal) && goal > 0
+          ? current.workouts + ' de ' + workoutCount(goal) : workoutCount(current.workouts);
+        var period = current.weekStart === today ? shortIsoDate(today) : shortIsoDate(current.weekStart) + ' a ' + shortIsoDate(today);
+        summary = h('p', { id: 'progress-week', class: 'progress-week', text: 'Semana em curso · ' + period + ' · ' + count });
+      }
+      return h('section', { class: 'p5-progress-focus', 'aria-labelledby': 'p5-progress-question' },
+        h('h2', { class: 'p5-progress-question', id: 'p5-progress-question', text: 'Quantos treinos por semana?' }),
+        h('p', { class: 'p5-progress-change', text: weeklyChange(weeks) }),
+        weeklyFigure(weeks), summary);
+    }
+
+    function weeklyDetails(weeks, heatmap) {
+      if (!weeks.all.length) return null;
+      return h('details', { class: 'p5-flat-section p5-week-details' },
+        h('summary', { class: 'p5-section-title', text: 'Constância semanal' }),
+        h('p', { class: 'p5-muted', text: 'Médias dos dias com registro. O traço indica que não foi possível confirmar a média. Sem treino registrado, a contagem é zero.' }),
+        h('ul', { class: 'p5-weekly-list' }, weeks.all.slice().reverse().map(function (wk) {
+          var goal = countKnown(wk.strengthTarget) && wk.strengthTarget > 0 && countKnown(wk.workouts);
+          var bar = null;
+          if (goal) {
+            var fill = h('span', { class: 'p5-week-bar-fill' });
+            fill.style.width = Math.min(100, 100 * wk.workouts / wk.strengthTarget) + '%';
+            bar = h('div', { class: 'p5-week-bar', 'aria-hidden': 'true' }, fill);
+          }
+          // The API also sends zero averages for empty denominators. Food metrics
+          // share a denominator, water has its own and activeDays includes workouts.
+          var start = Date.parse(wk.weekStart);
+          var days = heatmap.filter(function (cell) {
+            var elapsed = Date.parse(cell.date) - start;
+            return elapsed >= 0 && elapsed < 7 * 86400000;
+          });
+          var meals = (Number.isFinite(wk.kcalAvg) && wk.kcalAvg > 0) || (Number.isFinite(wk.proteinAvg) && wk.proteinAvg > 0) ||
+            (wk.workouts === 0 && days.some(function (cell) { return cell.level === 2; }));
+          var water = days.some(function (cell) { return cell.level === 1; });
+          function metric(value, unit, recorded) {
+            var known = Number.isFinite(value) && (value > 0 || (value === 0 && recorded));
+            return h('span', { text: (known ? fmtNum(value) : '—') + ' ' + unit });
+          }
+          return h('li', { class: 'p5-week-item' },
+            h('div', { class: 'p5-week-top' },
+              h('strong', { text: (wk === weeks.current ? 'Em curso · ' : 'Sem. ') + shortIsoDate(wk.weekStart) }),
+              h('span', { class: 'p5-week-workouts', text: goal ? wk.workouts + '/' + workoutCount(wk.strengthTarget) : workoutCount(wk.workouts) })),
+            bar,
+            h('div', { class: 'p5-week-metrics' },
+              metric(wk.kcalAvg, 'kcal/d', meals),
+              metric(wk.proteinAvg, 'g de proteína/d', meals),
+              metric(wk.waterAvgL, 'L de água/d', water)));
+        })));
+    }
+
+    function measurePoints(series, key) {
+      return (Array.isArray(series) ? series : []).filter(function (point) {
+        return point && validDay(point.date) && Number.isFinite(point[key]) && point[key] > 0;
+      }).map(function (point) { return { date: point.date, value: point[key] }; });
+    }
+
     function renderProgress() {
       if (S.screen !== 'progress') return;
       var canShareCard = progressState.status === 'ready'
@@ -1248,9 +1426,7 @@
         : null;
       var showBack = !els.tabBar || els.tabBar.hidden;
       var header = h('div', { class: 'p5-head view-head-compact' },
-        h('div', {},
-          h('h1', { class: 'view-title', text: 'Progresso' }),
-          h('p', { class: 'view-sub', text: 'Constância, medidas e recordes pessoais.' })),
+        h('h1', { class: 'view-title', text: 'Progresso' }),
         h('div', { class: 'p5-head-actions' },
           shareBtn,
           showBack ? h('button', {
@@ -1270,6 +1446,16 @@
             },
           });
         }));
+
+      function showProgress(content) {
+        var focused = document.activeElement;
+        var periodFocused = focused && focused.classList && focused.classList.contains('p5-period-chip');
+        els.view.replaceChildren.apply(els.view, [header, periodBar].concat(content).filter(Boolean));
+        if (periodFocused) {
+          var selected = periodBar.querySelector('[aria-pressed="true"]');
+          if (selected && selected.focus) selected.focus();
+        }
+      }
 
       // Quick Check-in card
       var checkinCard = null;
@@ -1321,107 +1507,92 @@
 
       announce('progressError', progressState.status === 'error' ? progressState.error : '');
       if (progressState.status === 'loading') {
-        els.view.replaceChildren.apply(els.view, [
-          header, periodBar, checkinCard,
+        showProgress([
           h('section', { class: 'p5-card p5-state', role: 'status', 'aria-busy': 'true' },
             h('p', { class: 'p5-muted', text: 'Carregando dados de progresso…' })),
-        ].filter(Boolean));
+          checkinCard,
+        ]);
         return;
       }
 
       if (progressState.status === 'error') {
-        els.view.replaceChildren.apply(els.view, [
-          header, periodBar, checkinCard,
+        showProgress([
           h('section', { class: 'p5-card p5-state is-error' },
             h('p', { class: 'p5-error-text', text: progressState.error }),
             h('button', {
               type: 'button', class: 'btn-soft mt-8', text: 'Tentar novamente',
               onclick: function () { loadProgress(progressState.weeks); },
             })),
-          photosCard(),
-        ].filter(Boolean));
+          checkinCard, photosCard(),
+        ]);
         return;
       }
 
       var data = progressState.data || {};
-      var streak = data.streak || { currentDays: 0, bestDays: 0, activeToday: false };
+      var weeks = progressWeeks(data);
+      var streak = data.streak || {};
+      function streakValue(days) {
+        return countKnown(days) ? days + (days === 1 ? ' dia' : ' dias') : 'Sem dados';
+      }
       var streakSection = h('section', { class: 'p5-streak-grid', 'aria-label': 'Sequência de constância' },
         h('div', { class: 'p5-kpi' },
           h('span', { class: 'p5-kpi-label', text: 'Sequência atual' }),
-          h('strong', { class: 'p5-kpi-value', text: streak.currentDays + (streak.currentDays === 1 ? ' dia' : ' dias') })),
+          h('strong', { class: 'p5-kpi-value', text: streakValue(streak.currentDays) })),
         h('div', { class: 'p5-kpi' },
           h('span', { class: 'p5-kpi-label', text: 'Melhor sequência' }),
-          h('strong', { class: 'p5-kpi-value', text: streak.bestDays + (streak.bestDays === 1 ? ' dia' : ' dias') })),
-        h('div', { class: 'p5-streak-badge' + (streak.activeToday ? ' is-active' : ''), role: 'status',
-          text: streak.activeToday ? 'Hoje ativo' : 'Falta registrar hoje' }));
+          h('strong', { class: 'p5-kpi-value', text: streakValue(streak.bestDays) })),
+        typeof streak.activeToday === 'boolean' ? h('div', {
+          class: 'p5-streak-badge' + (streak.activeToday ? ' is-active' : ''), role: 'status',
+          text: streak.activeToday ? 'Hoje ativo' : 'Falta registrar hoje',
+        }) : null);
 
-      // Heatmap
-      var heatmapItems = Array.isArray(data.heatmap) ? data.heatmap : [];
-      var hmGrid = h('div', { class: 'p5-heatmap', role: 'grid', 'aria-label': 'Mapa de constância' },
+      var heatmapItems = (Array.isArray(data.heatmap) ? data.heatmap : []).filter(function (cell) {
+        return cell && validDay(cell.date);
+      });
+      var hmGrid = h('div', { class: 'p5-heatmap', role: 'list', 'aria-label': 'Mapa de constância' },
         heatmapItems.map(function (cell) {
-          var lv = Math.max(0, Math.min(3, Number(cell.level) || 0));
-          var label = shortIsoDate(cell.date) + ' · ' + (HEATMAP_LEVEL_LABELS[lv] || '');
+          var known = countKnown(cell.level) && cell.level < HEATMAP_LEVEL_LABELS.length;
+          var label = shortIsoDate(cell.date) + ' · ' + (known ? HEATMAP_LEVEL_LABELS[cell.level] : 'Sem dados');
           return h('span', {
-            class: 'p5-hm-cell lv-' + lv,
+            class: 'p5-hm-cell' + (known ? ' lv-' + cell.level : ' is-missing'),
             title: label,
             'aria-label': label,
-            role: 'gridcell',
+            role: 'listitem',
+            text: known ? '' : '–',
           });
         }));
       var heatmapCard = h('section', { class: 'p5-card p5-flat-section' },
-        h('h2', { class: 'p5-section-title', text: 'Heatmap de constância' }),
-        heatmapItems.length ? hmGrid : h('p', { class: 'p5-muted', text: 'Nenhum dia no período.' }));
+        h('h2', { class: 'p5-section-title', text: 'Dias com registros' }),
+        heatmapItems.length ? hmGrid : h('p', { class: 'p5-muted', text: 'Sem dados diários no período.' }));
 
-      // Weight & Waist charts
-      var weightPoints = Array.isArray(data.weightSeries)
-        ? data.weightSeries.filter(function (p) { return p && Number.isFinite(Number(p.weightKg)); })
-          .map(function (p) { return { date: p.date, value: Number(p.weightKg) }; })
-        : [];
       var weightChart = buildLineChartCard({
         title: 'Evolução de peso',
         unit: 'kg',
-        points: weightPoints,
-        emptyText: 'Registre pelo menos 2 pesos no check-in para ver a curva de evolução.',
+        points: measurePoints(data.weightSeries, 'weightKg'),
+        reference: true,
+        emptyText: 'Registre pelo menos 2 pesos em dias diferentes para ver a curva.',
       });
-
-      var waistPoints = Array.isArray(data.measuresSeries)
-        ? data.measuresSeries.filter(function (p) { return p && p.waistCm !== null && p.waistCm !== undefined && Number.isFinite(Number(p.waistCm)); })
-          .map(function (p) { return { date: p.date, value: Number(p.waistCm) }; })
-        : [];
-      var waistChart = waistPoints.length >= 2 ? buildLineChartCard({
+      var waistPoints = measurePoints(data.measuresSeries, 'waistCm');
+      var waistChart = waistPoints.length ? buildLineChartCard({
         title: 'Evolução de cintura',
         unit: 'cm',
         points: waistPoints,
-        emptyText: '',
+        reference: true,
       }) : null;
 
-      // Weekly consistency
-      var weekly = Array.isArray(data.weeklyConsistency) ? data.weeklyConsistency.slice().reverse() : [];
-      var weeklyCard = h('section', { class: 'p5-card p5-flat-section' },
-        h('h2', { class: 'p5-section-title', text: 'Constância semanal' }),
-        weekly.length ? h('ul', { class: 'p5-weekly-list' }, weekly.map(function (wk) {
-          var target = Number(wk.strengthTarget) > 0 ? Number(wk.strengthTarget) : null;
-          var ratio = target ? Math.min(100, Math.round((Number(wk.workouts) / target) * 100)) : (Number(wk.workouts) > 0 ? 100 : 0);
-          var wLabel = target ? (wk.workouts + '/' + target + ' treinos') : (wk.workouts + (wk.workouts === 1 ? ' treino' : ' treinos'));
-          var barFill = h('span', { class: 'p5-week-bar-fill' });
-          barFill.style.width = ratio + '%';
-          return h('li', { class: 'p5-week-item' },
-            h('div', { class: 'p5-week-top' },
-              h('strong', { text: 'Sem. ' + shortIsoDate(wk.weekStart) }),
-              h('span', { class: 'p5-week-workouts', text: wLabel })),
-            h('div', { class: 'p5-week-bar', 'aria-hidden': 'true' }, barFill),
-            h('div', { class: 'p5-week-metrics' },
-              h('span', { text: Math.round(Number(wk.kcalAvg) || 0) + ' kcal/d' }),
-              h('span', { text: fmtNum(Number(wk.proteinAvg) || 0, 0) + 'g prot/d' }),
-              h('span', { text: fmtNum(Number(wk.waterAvgL) || 0, 1) + 'L água/d' })));
-        })) : h('p', { class: 'p5-muted', text: 'Ainda sem semanas registradas.' }));
-
       // PRs
-      var prsCard = buildPrCard(Array.isArray(data.prs) ? data.prs : [], data.today || (S.catalog && S.catalog.today) || '');
+      var records = (Array.isArray(data.prs) ? data.prs : []).filter(function (pr) { return pr && pr.exercise; });
+      var prsCard = buildPrCard(records, data.today || (S.catalog && S.catalog.today) || '');
 
-      els.view.replaceChildren.apply(els.view, [
-        header, streakSection, periodBar, checkinCard, heatmapCard, weightChart, waistChart, photosCard(), weeklyCard, prsCard.el,
-      ].filter(Boolean));
+      prsCard.el.setAttribute('id', 'progress-records');
+      prsCard.el.setAttribute('tabindex', '-1');
+      showProgress([
+        progressFocus(weeks, data.today), streakSection, checkinCard,
+        heatmapCard, weeklyDetails(weeks, heatmapItems),
+        h('h2', { class: 'section-title', text: 'Medidas e recordes' }),
+        h('p', { class: 'p5-muted', text: 'Todo o histórico disponível, independentemente do período acima.' }),
+        weightChart, waistChart, prsCard.el, photosCard(),
+      ]);
       prsCard.align(); // needs layout, so only once the chips are on screen
     }
 
@@ -1435,13 +1606,16 @@
 
     /** A bodyweight record has no load, so "0 kg" and "e1RM 0" would only be noise. */
     function prSetText(pr) {
-      if (Number(pr.bestKg) === 0) return pr.bestReps + (Number(pr.bestReps) === 1 ? ' rep' : ' reps');
-      return fmtNum(Number(pr.bestKg)) + ' kg × ' + pr.bestReps;
+      var reps = countKnown(pr.bestReps);
+      if (!Number.isFinite(pr.bestKg) || pr.bestKg === 0) {
+        return reps ? pr.bestReps + (pr.bestReps === 1 ? ' rep' : ' reps') : 'Sem dados';
+      }
+      return fmtNum(pr.bestKg) + ' kg' + (reps ? ' × ' + pr.bestReps : '');
     }
 
     function prDetailText(pr) {
-      var e1rm = Number(pr.bestKg) === 0 ? '' : 'e1RM ' + fmtNum(Number(pr.bestE1rm), 1) + ' kg · ';
-      return e1rm + shortIsoDate(pr.date);
+      var e1rm = pr.bestKg > 0 && Number.isFinite(pr.bestE1rm) ? 'e1RM ' + fmtNum(pr.bestE1rm, 1) + ' kg · ' : '';
+      return e1rm + (validDay(pr.date) ? shortIsoDate(pr.date) : 'Sem data');
     }
 
     function prRow(pr, today) {
@@ -1565,8 +1739,8 @@
     }
 
     function workSetText(set) {
-      var kg = set && typeof set.kg === 'number' ? set.kg : null;
-      var reps = set && typeof set.reps === 'number' ? set.reps : null;
+      var kg = set && Number.isFinite(set.kg) ? set.kg : null;
+      var reps = set && countKnown(set.reps) ? set.reps : null;
       if (kg !== null && reps !== null) return fmtNum(kg) + ' kg × ' + reps;
       if (kg !== null) return fmtNum(kg) + ' kg';
       return reps !== null ? reps + ' reps' : '—';
@@ -1574,21 +1748,25 @@
 
     /** Best estimated 1RM (Epley, as the server computes it) and best reps of one session. */
     function sessionBest(session) {
-      var best = { date: session.date, e1rm: 0, reps: 0 };
+      if (!validDay(session.date)) return null;
+      var best = { date: session.date, e1rm: 0, reps: null };
       (Array.isArray(session.work) ? session.work : []).forEach(function (set) {
-        var kg = Number(set && set.kg) || 0;
-        var reps = Number(set && set.reps) || 0;
+        if (!set || !countKnown(set.reps)) return;
+        var kg = set.kg;
+        var reps = set.reps;
+        best.reps = best.reps === null ? reps : Math.max(best.reps, reps);
+        if (!Number.isFinite(kg)) return;
         best.e1rm = Math.max(best.e1rm, reps <= 1 ? kg : Math.round(kg * (1 + reps / 30) * 100) / 100);
-        best.reps = Math.max(best.reps, reps);
       });
-      return best;
+      return best.reps === null ? null : best;
     }
 
     function evolutionContent(sessions) {
+      sessions = sessions.filter(Boolean);
       if (!sessions.length) {
         return [h('p', { class: 'p5-muted', role: 'status', text: 'Nenhuma sessão registrada para este exercício.' })];
       }
-      var bests = sessions.map(sessionBest).reverse(); // the API sends newest first
+      var bests = sessions.map(sessionBest).filter(Boolean).reverse(); // the API sends newest first
       // Bodyweight moves have no load to estimate from, so they chart repetitions.
       var byReps = bests.every(function (b) { return b.e1rm <= 0; });
       // In a mixed history, an unloaded session is not a drop to 0 kg: it stays off the curve.
@@ -1597,19 +1775,19 @@
       var caption = (sessions.length === 1 ? 'Última sessão' : 'Últimas ' + sessions.length + ' sessões') +
         (omitted ? ' · sem carga fora da curva: ' + omitted : '');
       return [
-        buildLineChartCard({
+        plotted.length ? buildLineChartCard({
           title: byReps ? 'Repetições por sessão' : 'Evolução do e1RM',
           unit: byReps ? 'reps' : 'kg',
           digits: byReps ? 0 : 1,
           points: plotted.map(function (b) { return { date: b.date, value: byReps ? b.reps : b.e1rm }; }),
           emptyText: 'Registre mais uma sessão para ver a curva de evolução.',
-        }),
+        }) : h('p', { class: 'p5-muted', text: 'Sem dados suficientes para traçar a curva.' }),
         h('p', { class: 'p5-evo-caption', text: caption }),
         h('h3', { class: 'p5-evo-heading', text: 'Últimas sessões' }),
         h('ol', { class: 'p5-evo-list' }, sessions.map(function (session) {
           var work = Array.isArray(session.work) ? session.work : [];
           return h('li', {},
-            h('strong', { text: shortIsoDate(session.date) }),
+            h('strong', { text: validDay(session.date) ? shortIsoDate(session.date) : 'Sem data' }),
             h('span', { text: work.map(workSetText).join(' · ') || 'Sem séries registradas' }));
         })),
       ];

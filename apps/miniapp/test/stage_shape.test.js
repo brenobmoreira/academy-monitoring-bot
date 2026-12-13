@@ -21,6 +21,23 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
 
   try {
     const release = await stageShape(dest);
+    for (const [scene, count] of [['hello', 30], ['cheer', 36]]) {
+      const file = join(dest, 'assets', 'shaping-' + scene);
+      const still = await readFile(file + '.webp');
+      const animation = await readFile(file + '-motion.webp');
+      assert.equal(still.toString('ascii', 8, 12), 'WEBP');
+      assert.equal(still.indexOf('ANIM'), -1, 'reduced-motion poster is still');
+      const anim = animation.indexOf('ANIM');
+      assert.ok(anim > 0);
+      assert.equal(animation.readUInt16LE(anim + 12), 1, 'plays once');
+      let frames = 0;
+      for (let pos = 12; pos + 8 <= animation.length;) {
+        const size = animation.readUInt32LE(pos + 4);
+        if (animation.toString('ascii', pos, pos + 4) === 'ANMF') frames++;
+        pos += 8 + size + (size % 2);
+      }
+      assert.equal(frames, count);
+    }
     assert.match(release, /^[0-9a-f]{64}$/);
 
     const html = await readFile(join(dest, 'index.html'), 'utf8');
@@ -48,6 +65,8 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
       'assets/icon-192.png',
       'assets/icon-512.png',
       'assets/plus-jakarta-sans-latin.woff2',
+      'assets/shaping-hello.webp', 'assets/shaping-hello-motion.webp',
+      'assets/shaping-cheer.webp', 'assets/shaping-cheer-motion.webp',
     ]) {
       assert.equal(await exists(join(dest, required)), true, `arquivo esperado ausente: ${required}`);
     }

@@ -689,6 +689,27 @@
     };
   }
 
+  /** The body lives in a fixed layer, so it does not move with the finale's layout by itself: `fn` runs
+   *  whenever its slot may have moved. Event driven (no frame loop). Returns a remover. */
+  function watchLayout(els, fn) {
+    var ro = null;
+    if (root.addEventListener) {
+      root.addEventListener('resize', fn);
+      root.addEventListener('scroll', fn, true);
+    }
+    if (typeof root.ResizeObserver === 'function') {
+      ro = new root.ResizeObserver(function () { fn(); });
+      els.forEach(function (el) { ro.observe(el); });
+    }
+    return function remove() {
+      if (root.removeEventListener) {
+        root.removeEventListener('resize', fn);
+        root.removeEventListener('scroll', fn, true);
+      }
+      if (ro) ro.disconnect();
+    };
+  }
+
   function finaleUnsafe(spec) {
     if (typeof document === 'undefined' || !document.body || !spec) return false;
     settle('cancel');
@@ -699,8 +720,9 @@
     var still = reduced(host);
 
     var el = make('section', 'stroll-finale', document.body);
+    if (spec.studio) el.setAttribute('data-shaping', 'studio');
     // Registered at once, so closeFinale() can undo everything even if building it fails below.
-    fin = { el: el, body: null, avatar: avatar, spec: spec, closed: false, onKey: null, focusTimer: null, heroAt: null, uninert: null };
+    fin = { el: el, body: null, avatar: avatar, spec: spec, closed: false, onKey: null, focusTimer: null, heroAt: null, uninert: null, follow: null, unfollow: null };
     fin.uninert = inertBackground(el);
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-modal', 'true');
@@ -791,17 +813,37 @@
       body.el.classList.add('is-celebrating');
     }
 
+    /** Puts the body on its slot as laid out now. During the intro the baked route keeps playing and
+     *  the `translate` property (it composes with the animated transform) adds what the slot moved. */
+    function follow() {
+      if (!body || !body.el || !body.el.style || !fin || fin.el !== el) return;
+      var h = rect(hero), stage = rect(el);
+      // The stage scales in during the intro: undo that to get the slot's final place.
+      var k = !r.done && el.offsetWidth && stage.width ? stage.width / el.offsetWidth : 1;
+      var to = { x: stage.cx + (h.cx - stage.cx) / k, y: stage.cy + (h.cy - stage.cy) / k, size: h.width / k || 96 };
+      fin.heroAt = to;
+      body.el.style.translate = r.done ? '' : px(to.x - heroR.cx) + ' ' + px(to.y - heroR.cy);
+      if (r.done) body.el.style.transform = 'translate3d(' + (to.x - BODY / 2).toFixed(2) + 'px,' + (to.y - BODY / 2).toFixed(2) + 'px,0) scale(' + (to.size / BODY).toFixed(4) + ')';
+    }
+    if (body) {
+      fin.follow = follow;
+      fin.unfollow = watchLayout([el, content], follow);
+    }
+
+    function showCheer(staticPose) {
+      if (!fin || fin.el !== el || !spec.studio || !avatar || !avatar.studio) return;
+      if (fin.clearCheer) fin.clearCheer();
+      fin.clearCheer = avatar.studio(body ? body.el : orb, 'cheer', staticPose);
+    }
     function end(how) {
       if (r.done) return;
       r.done = true;
       cancelAll(r);
+      if (how === 'skip') showCheer(true);
       if (removeSkip) removeSkip();
       removeSkip = null;
       restore.forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
-      if (body && body.el && body.el.style) {
-        var at0 = fin && fin.heroAt;
-        if (at0) body.el.style.transform = 'translate3d(' + (at0.x - BODY / 2).toFixed(2) + 'px,' + (at0.y - BODY / 2).toFixed(2) + 'px,0) scale(' + (at0.size / BODY).toFixed(4) + ')';
-      }
+      follow();
       if (run === r) run = null;
       if (how !== 'cancel') focusPrimary();
     }
@@ -809,6 +851,7 @@
     fin.end = end;
 
     if (still) {
+      showCheer(true);
       anim(r, el, [{ opacity: 0 }, { opacity: 1 }], 0, ms('--dur-reduced', 180), { easing: 'ease-out' });
       at(r, clock, ms('--dur-reduced', 180), function () { end('end'); });
       return true;
@@ -823,6 +866,7 @@
     }
     var tA = ms('--dur-anticipate', 100) + 10;
     var tHero = tA + ms('--dur-finale-leap', 470);
+    at(r, clock, tHero, function () { showCheer(false); });
     var zero = { x: 0, y: 0, s: 0 };
     var motion = buildMotion({
       wps: [
@@ -871,6 +915,9 @@
     if (f.end) { try { f.end('cancel'); } catch (e) { /* ignore */ } }
     else if (run && !run.done && run.finish) { try { run.finish('cancel'); } catch (e) { /* ignore */ } }
     if (f.onKey) document.removeEventListener('keydown', f.onKey);
+    if (f.unfollow) f.unfollow();
+    if (f.clearCheer) f.clearCheer();
+    if (f.follow) f.follow(); // leave from where the slot is now
     detach(f.el);
     if (f.uninert) f.uninert();
     if (f.body && f.avatar && f.avatar.releaseBody) {

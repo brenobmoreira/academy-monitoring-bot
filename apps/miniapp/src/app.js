@@ -716,7 +716,66 @@
     }
   }
 
+  function supportsRestNotice() {
+    return standalone && !!window.Notification && typeof window.Notification.requestPermission === 'function' &&
+      navigator.serviceWorker && typeof navigator.serviceWorker.getRegistration === 'function';
+  }
+
+  function restNoticeEnabled() {
+    return supportsRestNotice() && window.Notification.permission === 'granted' &&
+      readRestPref('shape:rest-notice:' + account, false);
+  }
+
+  async function toggleRestNotice() {
+    var owner = account, generation = sessionGen;
+    var key = 'shape:rest-notice:' + owner;
+    rest.noticeBtn.disabled = true;
+    try {
+      if (restNoticeEnabled()) {
+        writeRestPref(key, false);
+        return;
+      }
+      var permission = window.Notification.permission;
+      if (permission === 'default') permission = await window.Notification.requestPermission();
+      if (!owner || owner !== account || generation !== sessionGen) return;
+      if (permission !== 'granted') {
+        rest.noticeStatus.textContent = 'Avisos sem permissão. Confira os ajustes do aparelho.';
+        return;
+      }
+      var registration = await navigator.serviceWorker.getRegistration();
+      if (generation !== sessionGen) return;
+      if (!registration || !registration.active || !registration.showNotification) throw new Error();
+      writeRestPref(key, true);
+      if (!restNoticeEnabled()) throw new Error();
+    } catch (e) {
+      if (generation === sessionGen) rest.noticeStatus.textContent = 'Avisos indisponíveis neste navegador.';
+    } finally {
+      rest.noticeBtn.disabled = false;
+      syncRestToggleButtons();
+    }
+  }
+
+  async function notifyRestEnd() {
+    if (!restNoticeEnabled()) return;
+    var generation = sessionGen, deadline = rest.endAt;
+    try {
+      var registration = await navigator.serviceWorker.getRegistration();
+      if (!registration || !registration.active || !rest.completed || !rest.alertActive ||
+          generation !== sessionGen || !ownsSnapshot(localRead(sessionKey)) || !restNoticeEnabled() ||
+          rest.endAt !== deadline || nowMs() - deadline > REST_STALE_ALERT_MS) return;
+      await registration.showNotification('Shape', {
+        body: 'Descanso concluído. Hora da próxima série!', tag: 'shape-rest', silent: !restSoundEnabled,
+      });
+    } catch (e) { /* The in-app alert remains available without system notifications. */ }
+  }
+
   function syncRestToggleButtons() {
+    if (rest.noticeBtn) {
+      var on = restNoticeEnabled();
+      rest.noticeBtn.setAttribute('aria-pressed', String(on));
+      rest.noticeBtn.textContent = on ? 'Avisos ✓' : 'Avisos';
+      if (on) rest.noticeStatus.textContent = 'Com o app suspenso, o aviso pode atrasar.';
+    }
     if (rest.soundBtn) {
       rest.soundBtn.setAttribute('aria-pressed', restSoundEnabled ? 'true' : 'false');
       rest.soundBtn.setAttribute('aria-label', restSoundEnabled ? 'Som do descanso: ligado' : 'Som do descanso: desligado');
@@ -854,6 +913,16 @@
         onclick: toggleRestSound,
       });
       var controls = [rest.soundBtn];
+      if (supportsRestNotice()) {
+        rest.noticeStatus = h('small', { class: 'rest-notice-status', role: 'status' });
+        rest.noticeBtn = h('button', { type: 'button', class: 'rest-btn rest-toggle rest-notice',
+          'aria-label': 'Notificações de descanso neste aparelho',
+          onclick: function () {
+            rest.noticeStatus.textContent = '';
+            toggleRestNotice();
+          } });
+        controls.push(rest.noticeBtn);
+      }
       if (supportsWakeLock()) {
         rest.wakeBtn = h('button', {
           type: 'button',
@@ -870,7 +939,7 @@
           h('button', { type: 'button', class: 'rest-btn rest-minus', 'aria-label': 'Tirar 15 segundos de descanso', text: '−15s', onclick: function () { adjustRest(-C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-plus', 'aria-label': 'Somar 15 segundos de descanso', text: '+15s', onclick: function () { adjustRest(C.REST_LIMITS.STEP); } }),
           h('button', { type: 'button', class: 'rest-btn rest-skip', text: 'Pular', onclick: function () { stopRest(false); } })),
-        h('div', { class: 'rest-controls' }, controls),
+        h('div', { class: 'rest-controls' }, controls, rest.noticeStatus),
         progressBar);
     }
     syncRestToggleButtons();
@@ -911,6 +980,7 @@
     }
     say('happy', 'Descanso acabou! Próxima série' + (label ? ' de ' + label : '') + '.');
     showRestAlert(label);
+    if (lateMs <= REST_STALE_ALERT_MS) notifyRestEnd();
     refreshWorkoutDay();
     if (trainingFocus && trainingFocus.pause) drawTrainingFocus();
     if (Avatar && Avatar.pulse) Avatar.pulse('full');
@@ -1641,8 +1711,12 @@
     if (saved && !rest.active && !filledCount()) step = 'Treino já salvo · ' + step;
     if (S.workout.date !== C.todayIn(S.catalog.tz)) label += ' · ' + C.shortDate(S.workout.date);
     entry.querySelector('.daily-step').textContent = step + ' · ' + detail;
-    entry.querySelector('h2').textContent = card.name;
-    entry.querySelector('button').textContent = label;
+    var heading = entry.querySelector('h2');
+    heading.textContent = card.name;
+    heading.hidden = i === 0 && card.open && !rest.active;
+    var primary = entry.querySelector('button');
+    primary.textContent = label;
+    primary.setAttribute('aria-label', label + ' · ' + card.name);
   }
 
   function refreshWorkoutDay() {
@@ -2129,6 +2203,7 @@
     var inputs = row ? row.querySelectorAll('.step-input') : [];
     var target = inputs[fieldOffset || 0] || inputs[0] || null;
     if (target) {
+      if (fieldOffset === 2 && row.querySelector('.series-extra')) row.querySelector('.series-extra').open = true;
       if (typeof target.focus === 'function') target.focus();
       scrollInto(target);
     }
@@ -2167,12 +2242,59 @@
         changed(true);
         saveDraft();
         var picker = cardEls[i].querySelector('.pair-picker');
-        if (picker) picker.focus({ preventScroll: true });
+        if (picker) {
+          cardEls[i].querySelector('.work-extras').open = true;
+          picker.focus({ preventScroll: true });
+        }
       } },
       h('option', { value: '', text: 'Sem dupla' }),
       choices.map(function (c) { return h('option', { value: c.name, text: c.name }); }));
     select.value = card.supersetWith || '';
     return h('label', { class: 'pair-row' }, h('span', { text: 'Supersérie' }), select);
+  }
+
+  function dropCountPicker(card, idx, set, i, focus) {
+    if (!C.techniquesEnabled(S.catalog) || set.type === 'dropset') return null;
+    var sets = card.sets[idx] ? card.sets : card.sets.concat(set);
+    var total = 0;
+    while (sets[idx + total + 1] && sets[idx + total + 1].type === 'dropset') total++;
+    var max = total + C.maxWorkSets(S.catalog) - sets.length;
+    if (max < 1) return null;
+    var picker = h('select', { class: focus ? 'focus-drop' : 'drop-count',
+      'aria-label': 'Drops após a série ' + (idx + 1) + ' de ' + card.name,
+      onchange: function () {
+        if (cards()[i] !== card || (focus && (!validFocus(focus) || focus.pause))) return;
+        var next = C.planDrops(sets, idx, Number(picker.value), S.catalog);
+        if (!next || sets.some(function (row) { return isSetConfirmed(row) && !next.includes(row); })) {
+          picker.value = String(total);
+          return;
+        }
+        if (rest.active && rest.label === card.name && next.length > sets.length &&
+            idx + total === sets.length - 1 && isSetConfirmed(sets[idx + total])) stopRest(true);
+        card.sets = next;
+        strollDisarm();
+        replaceCard(i, null, true);
+        changed(true);
+        saveDraft();
+        if (focus) {
+          drawTrainingFocus();
+          var control = focus.panel.querySelector('.focus-drop');
+          if (control) control.focus({ preventScroll: true });
+        } else {
+          var row = cardEls[i].querySelectorAll('.series-extra')[idx];
+          if (row) {
+            row.open = true;
+            row.querySelector('.drop-count').focus({ preventScroll: true });
+          }
+        }
+      } });
+    for (var n = 0; n <= max; n++) {
+      picker.appendChild(h('option', { value: String(n),
+        disabled: n < total && !C.planDrops(sets, idx, n, S.catalog),
+        text: n === 0 ? (total ? 'Sem drops' : '+ Drop set') : n + (n === 1 ? ' drop' : ' drops') + ' a seguir' }));
+    }
+    picker.value = String(total);
+    return picker;
   }
 
   function techniquePicker(card, idx, set, i, focus) {
@@ -2523,7 +2645,7 @@
       extra.open = !isBlank(set.rir);
       var controls = h('div', { class: 'focus-set' },
         techniquePicker(card, idx, set, f.i, f),
-        h('span', { class: 'focus-label', text: 'Carga' }), kg, focusRuler(kg.querySelector('input')),
+        h('span', { class: 'focus-label', text: card.supersetWith ? 'Carga · ' + card.name : 'Carga' }), kg, focusRuler(kg.querySelector('input')),
         h('span', { class: 'focus-label', text: 'Repetições' }), reps,
         set.type === 'failure' ? h('p', { class: 'focus-meta', text: 'Até a falha · RIR 0' }) : extra);
       var btn = h('button', { type: 'button', class: 'focus-confirm', text: 'Confirmar série ' + (idx + 1),
@@ -2547,31 +2669,12 @@
       var note = count && idx + 1 >= count ? 'Última série planejada' : idx + 1 >= C.maxWorkSets(S.catalog) ? 'Última série disponível' : 'Descanso de ' + C.formatRestClock(info.suggested) + ' após confirmar';
       var nextDrop = card.sets[idx + 1] && card.sets[idx + 1].type === 'dropset';
       var paired = pairIndex(card);
-      if (paired >= 0) note = 'Supersérie com ' + cards()[paired].name;
+      if (paired >= 0) note = 'Supersérie com ' + cards()[paired].name + ' · cargas separadas';
       if (nextDrop) note = 'A seguir · drop set sem descanso';
-      if (C.techniquesEnabled(S.catalog) && idx + 1 < C.maxWorkSets(S.catalog) && !card.sets[idx + 1]) {
-        controls.appendChild(h('button', { class: 'focus-drop', type: 'button', text: '+ Drop set a seguir',
-          onclick: function () {
-            if (!validFocus(f) || f.pause || card.sets[idx + 1]) return;
-            if (!card.sets[idx]) card.sets.push(set);
-            card.sets.push(Object.assign(C.newSet(), { type: 'dropset' }));
-            replaceCard(f.i, null, true);
-            changed(true);
-            saveDraft();
-            drawTrainingFocus();
-          } }));
+      if (rest.alertActive) {
+        meta.insertBefore(h('strong', { class: 'focus-rest-done', role: 'status', text: 'Descanso concluído' }), meta.firstChild);
       }
-      if (nextDrop && C.setBlank(card.sets[idx + 1]) && card.sets.length === idx + 2) {
-        controls.appendChild(h('button', { class: 'focus-drop', type: 'button', text: 'Remover próximo drop set',
-          onclick: function () {
-            if (!validFocus(f) || f.pause || !C.setBlank(card.sets[idx + 1])) return;
-            card.sets.pop();
-            replaceCard(f.i, null, true);
-            changed(true);
-            saveDraft();
-            drawTrainingFocus();
-          } }));
-      }
+      append(controls, dropCountPicker(card, idx, set, f.i, f));
       if (suggestion) content.appendChild(suggestion);
       content.appendChild(controls);
       f.panel.appendChild(error);
@@ -2952,7 +3055,8 @@
     var body = h('div', { class: 'card-body', id: bodyId });
     var last = C.parseLastWork(card.l) || [];
     var refs = h('div', { class: 'ref' },
-      h('div', { class: 'ref-box' + (card.p ? '' : ' empty') }, h('small', { text: 'Plano' }), h('b', { text: card.p || 'sem prescrição' })));
+      h('div', { class: 'ref-box' + (card.p ? '' : ' empty') },
+        card.p ? h('b', { text: card.p, 'aria-label': 'Plano · ' + card.p }) : null));
     body.appendChild(refs);
     append(refs.firstChild, exerciseGuideButton(card));
 
@@ -2988,9 +3092,23 @@
         h('div', { class: 'ref-box' }, h('small', { text: 'Última sessão' }), h('b', { text: card.l || 'Sem registro' })),
         h('div', { class: 'ref-actions' }, refActions)));
     }
-    if (C.techniquesEnabled(S.catalog)) {
-      var pair = pairPicker(card, i);
-      if (pair) body.appendChild(pair);
+    var pair = C.techniquesEnabled(S.catalog) ? pairPicker(card, i) : null;
+    var options = h('details', { class: 'work-extras' },
+      h('summary', { text: pair ? 'Supersérie, descanso e mais' : 'Descanso e mais' }), pair);
+    if (pair && card.supersetWith) {
+      body.appendChild(h('button', { type: 'button', class: 'pair-link',
+        text: 'Editar carga de ' + card.supersetWith + ' ↗',
+        onclick: function () {
+          var k = pairIndex(card);
+          if (k < 0) return;
+          if (!cards()[k].open) cardEls[k].querySelector('.card-head').click();
+          else {
+            focusedCard = k;
+            syncDailyEntry();
+            scheduleSave();
+          }
+          scrollInto(cardEls[k], 'start');
+        } }));
     }
     var suggestion = loadSuggestionRow(card, i);
     if (suggestion) body.appendChild(suggestion);
@@ -3013,9 +3131,9 @@
           techniquePicker(card, j, s, i),
           card.sets.length > 1 ? h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover série ' + (j + 1), text: '×',
             onclick: function (e) {
-              if (j === 0 && card.sets[1].type === 'dropset') {
-                focusCardSetInput(i, 'work', 1);
-                say('alert', 'Antes de remover a primeira série, altere ou remova o drop set seguinte.');
+              if (s.type !== 'dropset' && card.sets[j + 1] && card.sets[j + 1].type === 'dropset') {
+                focusCardSetInput(i, 'work', j + 1);
+                say('alert', 'Antes de remover a série, altere ou remova os drops seguintes.');
                 return;
               }
               card.sets.splice(j, 1);
@@ -3027,8 +3145,11 @@
         h('div', { class: 'pair' },
           stepper({ value: s.reps, step: 1, min: C.LIMITS.REPS_MIN, max: C.LIMITS.REPS_MAX, start: hint ? hint.reps : null, label: 'reps da série ' + (j + 1), integer: true, caption: 'reps',
             path: 'work[' + j + '].reps', say: 'Reps de trabalho, sem contar aquecimento.', onChange: function (v) { s.reps = v; liveCard(i, j); } }),
-          stepper({ value: s.rir, fixed: s.type === 'failure', step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint ? C.parseDecimal(hint.rir) : null, label: 'RIR da série ' + (j + 1), caption: s.type === 'failure' ? 'RIR na falha' : 'RIR (opcional)',
-            path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', help: j === 0 ? guideHelp('rir') : null, onChange: function (v) { s.rir = v; liveCard(i, j); } }))));
+          h('details', { class: 'series-extra', open: !isBlank(s.rir) || !!errs.length },
+            h('summary', { text: s.type !== 'dropset' && C.techniquesEnabled(S.catalog) ? 'RIR e drops' : 'RIR' }),
+            stepper({ value: s.rir, fixed: s.type === 'failure', step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint ? C.parseDecimal(hint.rir) : null, label: 'RIR da série ' + (j + 1), caption: s.type === 'failure' ? 'RIR na falha' : 'RIR (opcional)',
+              path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', help: j === 0 ? guideHelp('rir') : null, onChange: function (v) { s.rir = v; liveCard(i, j); } }),
+            dropCountPicker(card, j, s, i)))));
     });
 
     var confirmBtn = h('button', {
@@ -3041,7 +3162,7 @@
     body.appendChild(confirmBtn);
 
     var restInfo = C.restPresetsFor(card.p);
-    body.appendChild(h('div', { class: 'rest-row' },
+    options.appendChild(h('div', { class: 'rest-row' },
       h('span', { class: 'rest-row-label' }, icon('clock'), 'Descanso'),
       h('div', { class: 'rest-chips' }, restInfo.presets.map(function (sec) {
         var chipLabel = C.formatRestChip(sec);
@@ -3098,12 +3219,11 @@
     if (!card.showPain && isBlank(card.pain)) extras.push(['Dor', function () { card.showPain = true; }]);
     if (!card.showNote && isBlank(card.note)) extras.push(['Nota', function () { card.showNote = true; }]);
     if (extras.length) {
-      body.appendChild(h('details', { class: 'work-extras' },
-        h('summary', { text: 'Mais opções' }),
-        h('div', { class: 'extras' }, extras.map(function (x) {
+      options.appendChild(h('div', { class: 'extras' }, extras.map(function (x) {
         return h('button', { type: 'button', class: 'extra', text: x[0], onclick: function () { x[1](); haptic('light'); replaceCard(i); changed(true); } });
-      }))));
+      })));
     }
+    body.appendChild(options);
 
     var ul = h('ul', { class: 'errors' });
     errs.forEach(function (e) { ul.appendChild(h('li', { text: capFirst(e.message.replace(card.name + ': ', '')) })); });
@@ -9577,7 +9697,7 @@
       standaloneCapabilities.features[name] !== true) {
       return false;
     }
-    if (name === 'signup' || name === 'foodPortions') return true;
+    if (name === 'signup' || name === 'foodPortions' || name === 'rememberLogin') return true;
     if (name === 'voice') return !!V;
     if (name === 'photoMeal') return !!Photo;
     if (name === 'workoutImport') return !!importUI;
@@ -10959,7 +11079,11 @@
         bindLoginUserInput(uf.input);
         formChildren.push(uf.wrap);
       }
-      formChildren.push(codeFieldWrap, button);
+      var remember = h('input', { type: 'checkbox', autocomplete: 'off' });
+      var rememberField = h('label', { class: 'remember-login',
+        hidden: !isMultiInitial || !hasFeature('rememberLogin') },
+        remember, 'Manter conectado por 7 dias neste aparelho');
+      formChildren.push(codeFieldWrap, rememberField, button);
 
       var login = h('form', {
         class: 'standalone-login',
@@ -11015,9 +11139,11 @@
               h('span', { class: 'auth-v4-spinner', 'aria-hidden': 'true' }),
               'Entrando…');
             announceAuth('thinking', 'Conectando à sua ficha…');
-            var body = isMulti
-              ? JSON.stringify({ user: userSlug, code: code })
-              : JSON.stringify({ code: code });
+            var credentials = isMulti ? { user: userSlug, code: code } : { code: code };
+            if (isMulti && caps.features && caps.features.rememberLogin === true && remember.checked) {
+              credentials.remember = true;
+            }
+            var body = JSON.stringify(credentials);
             var staleLogin = startupGuard(localRead(sessionKey));
             standaloneRequest('session', 'POST', body).then(function () {
               if (staleLogin()) return;
@@ -11172,6 +11298,8 @@
       if (activeLoginForm && activeCodeFieldWrap && activeCodeLabel) {
         activeCodeLabel.textContent = nextMode === 'multi' ? 'Senha' : 'Código de acesso';
         syncLoginUserField(activeLoginForm, activeCodeFieldWrap, nextMode, bindLoginUserInput);
+        var rememberField = activeLoginForm.querySelector('.remember-login');
+        if (rememberField) rememberField.hidden = nextMode !== 'multi' || !hasFeature('rememberLogin');
         switchBtn.hidden = !canSignup;
         if (!hasStatusNotice && canSignup) subEl.hidden = true;
       }

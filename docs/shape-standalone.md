@@ -10,7 +10,7 @@ O diretório pai precisa existir. O comando exige um diretório de destino novo 
 
 O empacotamento lê também `services/agent/src/agent/data/exercises.shape-br.json`. Mantenha esse arquivo na árvore de origem. O pacote individual inclui os nomes, apelidos, grupos musculares e equipamentos públicos em `exercise-guides.js`, com verificação de integridade pelo service worker. Os exercícios pessoais continuam na conta. Os guias usam o nome completo ou um apelido exato e não alteram o nome salvo no histórico.
 
-Para testar os guias, use o pacote gerado. O HTML de desenvolvimento e o Telegram não carregam esse módulo. A opção **Ver músculos** abre o mapa muscular. Quando existe um esquema de execução, **Ver execução** abre duas posições ilustradas e três passos, com o mapa em **Músculos trabalhados**. As figuras são esquemas originais. As referências de movimento incluem a [coleção da Mayo Clinic](https://www.mayoclinic.org/healthy-lifestyle/fitness/in-depth/strength-training/art-20046031) e a [biblioteca da ACE](https://www.acefitness.org/resources/everyone/exercise-library/317/romanian-deadlift/).
+Para testar os guias, use o pacote gerado. O HTML de desenvolvimento e o Telegram não carregam esse módulo. **Ver músculos** e **Ver execução** abrem o mapa de frente e costas. O laranja forte indica o grupo principal e o claro indica os auxiliares. A legenda identifica cada grupo por nome. Quando há ilustração, duas posições em tons neutros e três passos explicam a execução. As figuras são esquemas originais. As referências de movimento incluem a [coleção da Mayo Clinic](https://www.mayoclinic.org/healthy-lifestyle/fitness/in-depth/strength-training/art-20046031) e a [biblioteca da ACE](https://www.acefitness.org/resources/everyone/exercise-library/317/romanian-deadlift/).
 
 No bloco HTTPS do **mesmo hostname da API**, adicione os handlers a seguir antes do handler genérico:
 
@@ -43,15 +43,23 @@ Abra `https://<hostname-da-api>/shape/` (ou `/shape/?mode=standalone`) para inst
 
 Uma atualização aguarda o fechamento de todas as abas e janelas controladas pelo service worker anterior para ativar. Feche essas janelas do Shape e abra o app novamente para usar a nova versão.
 
+## Acesso e avisos no aparelho
+
+O login SQLite mantém o padrão de 8 horas. Em aparelho pessoal, marque **Manter conectado por 7 dias neste aparelho** para uma sessão de 7 dias corridos. O prazo vale para o cookie e o token no servidor, sem renovação automática. A senha não fica armazenada pelo Shape. Sair com internet revoga a sessão. Sair sem internet bloqueia o acesso local enquanto a sessão no servidor pode continuar válida. Trocar a senha revoga as sessões anteriores e inicia uma sessão de 8 horas.
+
+A opção depende de `features.rememberLogin` em `GET /api/capabilities`. Apenas o login SQLite aceita o booleano opcional `remember` em `POST /api/session`. Atualize a API antes da PWA. Ocultar a opção em uma versão anterior não encurta tokens já emitidos.
+
+Durante o descanso, toque em **Avisos** para solicitar notificações em um navegador compatível. A escolha vale por conta nesse navegador. No iPhone, use o Shape instalado na Tela de Início. O aviso não inclui conta, exercício ou carga. Toque nele para voltar ao Shape. Sem permissão, o aviso interno continua disponível. O temporizador é local, sem envio pelo servidor. Se o sistema suspender ou encerrar o app, a notificação pode atrasar ou não chegar. Use **Tela** quando disponível para manter a tela acesa durante o descanso.
+
 ## Séries flexíveis no treino individual
 
 A API SQLite envia `workoutLimits` no catálogo inicial e no catálogo com nutrição. O app guarda esses limites junto com a ficha para poder reabrir o treino sem conexão. Cada sessão aceita até 30 exercícios, cada exercício aceita até 20 séries de trabalho e o envio do treino aceita até 64 KiB. O aquecimento e a série de preparação continuam separados. O Telegram e a planilha conservam os limites anteriores de 15 exercícios, duas séries de trabalho e 4 KiB.
 
 Quando o catálogo informa `workoutLimits.techniques: true`, a ficha oferece três opções durante o registro.
 
-- **Supersérie** vincula dois exercícios da sessão. O modo foco alterna entre eles e inicia o descanso entre rodadas. A dupla fica no rascunho e no histórico daquela sessão. Para desfazer o vínculo, escolha **Sem dupla**.
+- Em **Supersérie, descanso e mais**, vincule dois exercícios. Cada um mantém carga e repetições próprias. O atalho **Editar carga** abre o parceiro. O modo foco alterna entre eles e inicia o descanso entre rodadas. A dupla fica no rascunho e no histórico daquela sessão. Para desfazer o vínculo, escolha **Sem dupla**.
 - **Até a falha** fixa o RIR em zero. Voltar para **Normal** restaura o RIR que estava preenchido antes da escolha.
-- **Drop set** continua a série anterior sem descanso. Conta no volume e no limite de 20 séries, sem substituir uma série prescrita. A comparação de cargas, a progressão e os recordes de força desconsideram os drops.
+- Em **RIR e drops** ou no modo foco, escolha quantos drops fazer após a série. A redução pelo seletor preserva drops preenchidos. Cada drop continua a série anterior sem descanso e conta no volume e no limite de 20 séries, sem substituir uma série prescrita. A comparação de cargas, a progressão e os recordes de força desconsideram os drops.
 
 A sugestão de progressão usa a primeira série de trabalho registrada no Shape. Nos treinos importados, usa a série de trabalho mais pesada do dia, com preferência pela primeira em caso de empate. Essa série pode ficar fora do resumo de duas séries por força estimada que aparece em **Repetir última**. Desfazer a importação retira as séries do cálculo. Se o treino mais recente registrou dor, o Shape não sugere progressão. Um treino anterior com dor também não conta como confirmação para subir a carga em duas sessões consecutivas.
 

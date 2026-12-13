@@ -1200,6 +1200,46 @@
     return card.sets.filter(function (s) { return !setBlank(s); });
   }
 
+  /**
+   * Adjust the consecutive drop-set chain right after `baseIndex` to hold `count` drops.
+   * Returns a new sets array preserving object identity for every kept set, or null when the
+   * operation is invalid (techniques disabled, non-base index, non-integer/negative count,
+   * catalog set limit exceeded, or a removed trailing drop is not blank).
+   */
+  function planDrops(sets, baseIndex, count, catalog) {
+    if (!techniquesEnabled(catalog) || !Array.isArray(sets)) return null;
+    if (!Number.isInteger(baseIndex) || baseIndex < 0 || baseIndex >= sets.length) return null;
+    if (!Number.isInteger(count) || count < 0) return null;
+    var limit = maxWorkSets(catalog);
+    if (!Number.isInteger(limit) || limit < 1) return null;
+    var base = sets[baseIndex];
+    if (!base || typeof base !== 'object' || Array.isArray(base) || base.type === 'dropset') return null;
+
+    var end = baseIndex + 1;
+    while (end < sets.length && sets[end] && typeof sets[end] === 'object' && !Array.isArray(sets[end]) && sets[end].type === 'dropset') {
+      end++;
+    }
+    var current = end - baseIndex - 1;
+    var nextLength = sets.length + (count - current);
+    if (nextLength > limit) return null;
+
+    if (count === current) return sets.slice();
+
+    if (count > current) {
+      var added = [];
+      for (var i = 0; i < count - current; i++) {
+        added.push({ kg: '', reps: '', rir: '', type: 'dropset' });
+      }
+      return sets.slice(0, end).concat(added, sets.slice(end));
+    }
+
+    var keepEnd = baseIndex + 1 + count;
+    for (var j = keepEnd; j < end; j++) {
+      if (!setBlank(sets[j])) return null;
+    }
+    return sets.slice(0, keepEnd).concat(sets.slice(end));
+  }
+
   function exerciseNames(catalog) {
     return catalog.ex.map(function (e) { return e.name; });
   }
@@ -2687,6 +2727,7 @@
     setBlank: setBlank,
     cardIsEmpty: cardIsEmpty,
     filledSets: filledSets,
+    planDrops: planDrops,
     buildWorkout: buildWorkout,
     buildFoodItem: buildFoodItem,
     buildFood: buildFood,

@@ -77,6 +77,7 @@ from agent.storage.sqlite_store import (
     PASSWORD_CHANGE_RATE_LIMIT,
     PASSWORD_CHANGE_RATE_WINDOW,
     PASSWORD_WHITESPACE_MESSAGE,
+    REMEMBERED_SESSION_SECONDS,
     SIGNUP_RATE_LIMIT,
     SIGNUP_RATE_WINDOW,
     ApiTokenLimitError,
@@ -785,7 +786,10 @@ async def sign_in(request: Request) -> JSONResponse:
 
     if config.backend == "sqlite":
         store: SqliteShapeStore = request.app.state.store
-        keys = set(data)
+        remember = data.get("remember", False)
+        if not isinstance(remember, bool):
+            return _reject(401, "code")
+        keys = set(data) - {"remember"}
         raw_slug: Any = None
         if keys == {"user", "code"}:
             raw_slug = data.get("user")
@@ -806,6 +810,7 @@ async def sign_in(request: Request) -> JSONResponse:
             code,
             _client_ip(request, trust_proxy_headers=config.trust_proxy_headers),
             now=int(time.time()),
+            remember=remember,
         )
         if result.rate_limited:
             response = _reject(429, "attempt_limit")
@@ -817,7 +822,7 @@ async def sign_in(request: Request) -> JSONResponse:
         response.set_cookie(
             COOKIE_NAME,
             result.token,
-            max_age=SESSION_SECONDS,
+            max_age=REMEMBERED_SESSION_SECONDS if remember else store.session_seconds,
             secure=True,
             httponly=True,
             samesite="strict",
@@ -1029,6 +1034,7 @@ async def capabilities(request: Request) -> JSONResponse:
         {
             "authMode": "multi" if is_sqlite else "single",
             "features": {
+                "rememberLogin": is_sqlite,
                 "plan": is_sqlite,
                 "progress": is_sqlite,
                 "checkins": is_sqlite,

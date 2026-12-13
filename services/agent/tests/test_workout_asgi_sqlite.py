@@ -112,6 +112,29 @@ def test_sqlite_startup_validation(monkeypatch, tmp_path):
         pass
 
 
+@pytest.mark.parametrize("remember, lifetime", [(False, 8 * 3600), (True, 7 * 86400)])
+def test_optional_remembered_session(sqlite_env, remember, lifetime):
+    store = SqliteShapeStore(sqlite_env["db"], PEPPER)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert client.get("/api/capabilities").json()["features"]["rememberLogin"]
+        credentials = {"user": "luan", "code": LUAN_CODE}
+        assert _login(client, {**credentials, "remember": "true"}).status_code == 401
+        response = _login(client, {**credentials, "remember": remember})
+        assert response.status_code == 200
+        cookie = response.headers["set-cookie"].lower()
+        for attribute in (f"max-age={lifetime}", "secure", "httponly", "samesite=strict", "path=/api"):
+            assert attribute in cookie
+        token = response.cookies[workout_asgi.COOKIE_NAME]
+        with store.connect() as db:
+            created = db.execute(
+                "SELECT created_at FROM sessions WHERE token_hash = ?", (store.session_token_hash(token),)
+            ).fetchone()[0]
+        assert store.active_session(token, now=created + lifetime - 1)
+        assert store.active_session(token, now=created + lifetime) is None
+        assert client.delete("/api/session", headers={"Origin": ORIGIN}).is_success
+        assert store.active_session(token, now=created + 1) is None
+
+
 def test_workout_techniques_and_history(sqlite_env):
     uid = sqlite_env["luan"].id
     store = SqliteShapeStore(sqlite_env["db"], PEPPER)

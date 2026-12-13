@@ -2242,7 +2242,7 @@
         if (typeof ctx.toast === 'function') {
           ctx.toast('Senha atualizada. Outras sessões foram desconectadas.');
         }
-        speakMascot('happy', 'Senha atualizada! Suas outras sessões foram desconectadas.', 'profile');
+        speakMascot('happy', 'Senha atualizada! Esta sessão vale por 8 horas. As outras foram desconectadas.', 'profile');
         settle(function () { passwordState.pendingFocusId = 'p6-pw-open-btn'; });
       }).catch(function (err) {
         if (!isCurrentSession(gen, owner)) { notifyBusyChange(); return; }

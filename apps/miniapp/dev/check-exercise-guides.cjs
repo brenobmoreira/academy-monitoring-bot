@@ -1,0 +1,435 @@
+'use strict';
+
+// node apps/miniapp/dev/check-exercise-guides.cjs [playwright] [existing screenshot directory] [scenario]
+// Builds the Shape PWA with stageShape into a new temporary directory and opens it in local Chrome.
+// Files and API are answered in memory: no account, real network, service worker or server write.
+// Each scenario runs on its own context and reports alone, so a missing piece does not hide the rest.
+const { chromium } = require(process.argv[2] || 'playwright');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const repo = path.resolve(__dirname, '..', '..', '..');
+const out = process.argv[3];
+const only = process.argv[4];
+const origin = 'https://shape.test';
+const base = '/shape/';
+const query = 'rosca martelo halter';
+const sample = require('./sample-catalog.json');
+const { exercises } = require(path.join(repo, 'services/agent/src/agent/data/exercises.shape-br.json'));
+// The same public dictionary stageShape embeds and the server lists. Never an account's catalog.
+const dictionary = exercises.map(({ slug, name, group, secondary, equipment, aliasesPt, aliasesEn }) =>
+  ({ slug, name, group, secondary, equipment, aliases: [...aliasesPt, ...aliasesEn] }));
+const superiorA = sample.plan.filter(row => row.s === sample.plan[0].s);
+const api = {
+  '/api/catalog': { account: 'demo', catalog: { ...sample, view: 'workout' } },
+  '/api/profile': {
+    name: 'Demo', supportsProfileWrite: true, goals: {},
+    onboarding: { needsOnboarding: false, completed: true },
+  },
+  '/api/capabilities': { authMode: 'multi', storage: 'sqlite', features: { plan: true } },
+  '/api/exercises/catalog': { exercises: dictionary },
+  '/api/plan': {
+    plan: { name: 'Minha Ficha', sessions: [{ name: superiorA[0].s, exercises: superiorA.map(row => ({
+      name: row.e, muscleGroup: row.g, setsTarget: 2, repsMin: 8, repsMax: 10, rirTarget: 1, restSeconds: 90,
+    })) }] },
+    exercisesCatalog: sample.ex.map(([name, muscleGroup]) => ({ name, muscleGroup })),
+    muscleGroups: [...new Set(sample.ex.map(([, group]) => group))],
+  },
+};
+const screens = [
+  { width: 320, height: 680, colorScheme: 'dark', reducedMotion: 'reduce' },
+  { width: 390, height: 844, colorScheme: 'light', reducedMotion: 'no-preference' },
+];
+
+function checkPackage(root) {
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const core = html.indexOf('<script src="src/core.js"');
+  const guides = html.indexOf('<script src="exercise-guides.js"');
+  assert.ok(guides > core && core >= 0, 'index.html deve carregar exercise-guides.js depois de src/core.js');
+  assert.ok(!html.includes('dev/voice-stub.js'), 'O pacote não deve carregar dev/voice-stub.js');
+  const source = fs.readFileSync(path.join(root, 'exercise-guides.js'));
+  assert.ok(!source.includes('/* CATALOG */'), 'stageShape deve trocar /* CATALOG */[] pelo dicionário');
+  assert.ok(source.includes(JSON.stringify(dictionary)), 'exercise-guides.js deve embutir exatamente o dicionário público');
+  const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+  const files = JSON.parse(sw.match(/^const FILES = (.+);$/m)[1]);
+  const entry = files.find(([name]) => name === 'exercise-guides.js');
+  assert.ok(entry, 'exercise-guides.js deve entrar no precache offline');
+  assert.equal(entry[1], 'sha256-' + createHash('sha256').update(source).digest('base64'), 'Integridade do guia no sw.js');
+}
+
+async function checkWidth(page, stage) {
+  const overflow = await page.evaluate(() => {
+    const doc = document.documentElement;
+    return Math.max(doc.scrollWidth, document.body.scrollWidth) - doc.clientWidth;
+  });
+  assert.ok(overflow <= 1, `${stage}: overflow horizontal de ${overflow}px`);
+}
+
+function literal(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** The guide button of `name` inside `scope`: the class the spec names and an accessible name for it. */
+function guideButton(scope, name) {
+  return scope.locator('.exercise-guide-btn')
+    .and(scope.getByRole('button', { name: new RegExp('^Ver (execução|músculos) de ' + literal(name) + '$') }));
+}
+
+async function boot(page) {
+  await page.goto(origin + base + '?mode=standalone');
+  await page.locator('#daily-entry button').waitFor();
+  await page.locator('.pl-intro').waitFor({ state: 'detached' });
+  const size = await page.evaluate(() => window.ShapeExerciseGuides && window.ShapeExerciseGuides.library.length);
+  assert.equal(size, dictionary.length, 'exercise-guides.js do pacote deve carregar o dicionário inteiro');
+}
+
+function catalogResponse(page) {
+  return page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/api/exercises/catalog'))
+    .then(response => response.finished());
+}
+
+async function inspectGuide(page, title, stage) {
+  const dialog = page.locator('dialog.exercise-guide[open]');
+  await dialog.waitFor();
+  assert.equal(await dialog.count(), 1, `${stage}: um único guia aberto`);
+  const state = await dialog.evaluate(el => ({ modal: el.matches(':modal'), inside: el.contains(document.activeElement) }));
+  assert.ok(state.modal, `${stage}: o guia deve abrir como modal`);
+  assert.ok(state.inside, `${stage}: o foco deve entrar no guia`);
+  await page.getByRole('dialog', { name: title, exact: true }).waitFor();
+  await dialog.getByRole('button', { name: 'Fechar', exact: true }).waitFor();
+  const poses = dialog.locator('.exercise-poses svg');
+  assert.equal(await poses.count(), 2, `${stage}: duas ilustrações em .exercise-poses`);
+  for (const i of [0, 1]) {
+    const box = await poses.nth(i).boundingBox();
+    assert.ok(box && box.width >= 48 && box.height >= 48, `${stage}: ilustração ${i + 1} sem tamanho visível`);
+  }
+  await checkWidth(page, stage + ' com guia');
+  const outside = await dialog.evaluate(el => {
+    const frame = el.getBoundingClientRect();
+    const found = [];
+    if (frame.left < -1 || frame.right > innerWidth + 1) found.push(`guia em ${Math.round(frame.left)}..${Math.round(frame.right)}px`);
+    for (const node of [el, ...el.querySelectorAll('*')]) {
+      const r = node.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const name = node.tagName.toLowerCase() + (node.getAttribute('class') ? '.' + node.getAttribute('class').trim().split(/\s+/).join('.') : '');
+      if (r.left < frame.left - 1 || r.right > frame.right + 1) found.push(name + ' passa da borda do guia');
+      if (/auto|scroll/.test(getComputedStyle(node).overflowX) && node.scrollWidth > node.clientWidth + 1) found.push(name + ' rola na horizontal');
+    }
+    return found;
+  });
+  assert.deepEqual(outside, [], `${stage}: conteúdo do guia estoura a largura`);
+  await checkContrast(dialog, stage);
+}
+
+/** Text against the first opaque background up to the dialog; any CSS color goes through a 1px canvas. */
+async function checkContrast(dialog, stage) {
+  const ratios = await dialog.evaluate(el => {
+    const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+    if (!ctx) return [];
+    const rgba = color => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data];
+    };
+    const lum = c => {
+      const f = v => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+    };
+    return [['h2', 3], ['ol li', 4.5]].map(([selector, min]) => {
+      const node = el.querySelector(selector);
+      let bg = null;
+      for (let n = node; n && !bg; n = n === el ? null : n.parentElement) {
+        const c = rgba(getComputedStyle(n).backgroundColor);
+        if (c[3] >= 250) bg = c;
+      }
+      if (!node || !bg) return { selector, min, ratio: null };
+      const fg = rgba(getComputedStyle(node).color);
+      const mixed = fg.slice(0, 3).map((v, i) => v * fg[3] / 255 + bg[i] * (1 - fg[3] / 255));
+      const [a, b] = [lum(mixed), lum(bg)].sort((x, y) => y - x);
+      return { selector, min, ratio: Math.round((a + 0.05) / (b + 0.05) * 100) / 100 };
+    });
+  });
+  for (const { selector, min, ratio } of ratios) {
+    if (ratio === null) console.warn(`  aviso: ${stage}: contraste de ${selector} não medido (sem fundo opaco)`);
+    else assert.ok(ratio >= min, `${stage}: contraste de ${selector} ${ratio}:1, mínimo ${min}:1`);
+  }
+}
+
+async function assertFocus(page, locator, stage) {
+  const handle = await locator.elementHandle();
+  const back = await page.waitForFunction(el => el === document.activeElement, handle, { timeout: 2000 })
+    .then(() => true, () => false);
+  if (back) return;
+  const active = await page.evaluate(() => document.activeElement ? document.activeElement.outerHTML.slice(0, 160) : 'nenhum');
+  assert.fail(`${stage}: o foco devia voltar ao botão do guia, está em ${active}`);
+}
+
+/** Opens the guide twice from `opener`, closing once by "Fechar" and once by Escape. */
+async function openAndClose(page, env, opener, title, stage, preserved) {
+  for (const how of ['Fechar', 'Escape']) {
+    const step = `${stage} (${how})`;
+    await opener.click();
+    await inspectGuide(page, title, step);
+    if (how === 'Fechar') await env.shot(stage);
+    if (how === 'Escape') await page.keyboard.press('Escape');
+    else await page.locator('dialog.exercise-guide[open]').getByRole('button', { name: 'Fechar', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('dialog.exercise-guide[open]'));
+    await assertFocus(page, opener, step);
+    await preserved(step);
+    assert.deepEqual(env.writes, [], `${step}: abrir o guia não grava nada`);
+  }
+}
+
+async function openCard(page, env) {
+  await boot(page);
+  const card = page.locator('.card.is-open', { has: page.locator('.card-name', { hasText: /^Supino reto com barra$/ }) });
+  const inputs = card.locator('.step-input');
+  await inputs.nth(0).fill('47,5');
+  await inputs.nth(1).fill('9');
+  await checkWidth(page, 'cartão');
+  await openAndClose(page, env, guideButton(card, 'Supino reto com barra'), 'Supino Reto Barra', 'cartão', async step => {
+    assert.equal(await card.count(), 1, `${step}: o cartão continua aberto`);
+    assert.equal(await inputs.nth(0).inputValue(), '47,5', `${step}: carga preservada`);
+    assert.equal(await inputs.nth(1).inputValue(), '9', `${step}: repetições preservadas`);
+  });
+}
+
+async function trainingFocus(page, env) {
+  await boot(page);
+  await page.locator('.card.is-open .focus-enter').first().click();
+  const focus = page.locator('dialog.training-focus');
+  await focus.locator('.focus-title', { hasText: /^Supino reto com barra$/ }).waitFor();
+  const inputs = focus.locator('.focus-set .step-input');
+  await inputs.nth(0).fill('43');
+  await inputs.nth(1).fill('11');
+  await checkWidth(page, 'foco');
+  await openAndClose(page, env, guideButton(focus, 'Supino reto com barra'), 'Supino Reto Barra', 'foco', async step => {
+    assert.equal(await page.locator('#app[data-training-focus] dialog.training-focus[open]').count(), 1, `${step}: o modo foco continua aberto`);
+    assert.equal(await inputs.nth(0).inputValue(), '43', `${step}: carga preservada`);
+    assert.equal(await inputs.nth(1).inputValue(), '11', `${step}: repetições preservadas`);
+  });
+  // The kept values are the ones the set records.
+  await focus.locator('.focus-confirm').click();
+  const rest = page.locator('#app[data-focus-rest]');
+  await rest.locator('.focus-clock').waitFor();
+  await rest.locator('.rest-skip:visible').click();
+  await rest.waitFor({ state: 'detached' });
+  await focus.locator('.focus-exit').click();
+  await focus.waitFor({ state: 'detached' });
+  const card = page.locator('.card.is-open').first().locator('.step-input');
+  assert.equal(await card.nth(0).inputValue(), '43', 'Carga confirmada no foco');
+  assert.equal(await card.nth(1).inputValue(), '11', 'Repetições confirmadas no foco');
+}
+
+async function workoutPicker(page, env) {
+  await boot(page);
+  const cards = page.locator('#view .card');
+  const total = await cards.count();
+  const loaded = catalogResponse(page);
+  await page.locator('.add-ex').click();
+  const sheet = page.locator('#sheet');
+  await sheet.waitFor();
+  await loaded;
+  assert.ok(env.catalogHits > 0, 'Adicionar exercício deve consultar /api/exercises/catalog');
+  const search = sheet.locator('input[type="search"]');
+  await search.fill(query);
+  const names = sheet.locator('.result > span:first-child');
+  const result = sheet.locator('.result', { has: page.locator('span', { hasText: /^Rosca Martelo Halter$/ }) });
+  await result.waitFor();
+  const listed = await names.allInnerTexts();
+  const scroll = await sheet.evaluate(el => el.scrollTop);
+  await checkWidth(page, 'busca');
+  await openAndClose(page, env, guideButton(sheet, 'Rosca Martelo Halter'), 'Rosca Martelo Halter', 'busca', async step => {
+    assert.ok(await sheet.isVisible(), `${step}: a folha Adicionar exercício continua aberta`);
+    assert.equal(await sheet.locator('#sheet-title').innerText(), 'Adicionar exercício');
+    assert.equal(await search.inputValue(), query, `${step}: busca preservada`);
+    assert.deepEqual(await names.allInnerTexts(), listed, `${step}: resultados preservados`);
+    assert.equal(await sheet.evaluate(el => el.scrollTop), scroll, `${step}: rolagem preservada`);
+    assert.equal(await cards.count(), total, `${step}: ver o guia não adiciona o exercício`);
+  });
+  await result.click();
+  await sheet.waitFor({ state: 'hidden' });
+  assert.equal(await cards.count(), total + 1, 'O toque no resultado adiciona um exercício');
+  const added = page.locator('.card.is-open', { has: page.locator('.card-name', { hasText: /^Rosca Martelo Halter$/ }) });
+  assert.equal(await added.count(), 1, 'Rosca Martelo Halter entra aberta na ficha');
+  assert.equal(await guideButton(added, 'Rosca Martelo Halter').count(), 1, 'O exercício adicionado também tem guia');
+  await checkWidth(page, 'exercício adicionado');
+}
+
+async function planEditor(page, env) {
+  await boot(page);
+  await page.locator('#btn-edit-plan').click();
+  const session = page.locator('.p5-session-card').first();
+  await session.waitFor();
+  const rows = session.locator('.p5-ex-name');
+  const before = await rows.allInnerTexts();
+  assert.deepEqual(before, superiorA.map(row => row.e), 'Ficha simulada carregada no editor');
+  const loaded = catalogResponse(page);
+  await session.getByRole('button', { name: '+ Adicionar exercício', exact: true }).click();
+  await loaded;
+  const search = session.locator('.p5-picker-search');
+  await search.fill(query);
+  const list = session.locator('.p5-picker-list');
+  const item = list.locator('.p5-picker-item', { has: page.locator('.p5-picker-name', { hasText: /^Rosca Martelo Halter$/ }) });
+  await item.waitFor();
+  const listed = await list.locator('.p5-picker-name').allInnerTexts();
+  await checkWidth(page, 'editor de plano');
+  await openAndClose(page, env, guideButton(list, 'Rosca Martelo Halter'), 'Rosca Martelo Halter', 'editor de plano', async step => {
+    assert.ok(await search.isVisible(), `${step}: a busca do editor continua aberta`);
+    assert.equal(await search.inputValue(), query, `${step}: busca preservada`);
+    assert.deepEqual(await list.locator('.p5-picker-name').allInnerTexts(), listed, `${step}: resultados preservados`);
+    assert.deepEqual(await rows.allInnerTexts(), before, `${step}: ver o guia não adiciona o exercício`);
+  });
+  await item.click();
+  await search.waitFor({ state: 'detached' });
+  assert.deepEqual(await rows.allInnerTexts(), [...before, 'Rosca Martelo Halter'], 'O toque no item adiciona à sessão');
+}
+
+async function lateCatalog(page, editor) {
+  await boot(page);
+  if (editor) await page.locator('#btn-edit-plan').click();
+  const host = page.locator(editor ? '.p5-session-card' : '#sheet').first();
+  const add = editor ? host.getByRole('button', { name: '+ Adicionar exercício', exact: true }) : page.locator('.add-ex');
+  const search = host.locator('input[type="search"]');
+  const extra = { name: 'Rosca Martelo Halter Especial', group: 'Bíceps', equipment: 'halter', aliases: [] };
+  // Hold the response until the offline result has opened its modal. Observe parsing
+  // independently of network completion, since fetch can finish before the app reads JSON.
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/exercises/catalog', async route => {
+    await gate;
+    await route.fulfill({ json: { exercises: [...dictionary, extra] } });
+  }, { times: 1 });
+  await page.evaluate(() => {
+    const parse = window.ShapeCore.exerciseLibrary;
+    window.ShapeCore.exerciseLibrary = function (data) {
+      const result = parse(data);
+      window.ShapeCore.exerciseLibrary = parse;
+      window.catalogParsed = result.length;
+      return result;
+    };
+  });
+  const opener = guideButton(host, 'Rosca Martelo Halter');
+  try {
+    await add.click();
+    await search.fill(query);
+    await opener.click();
+    await page.locator('dialog.exercise-guide[open]').waitFor();
+  } finally {
+    release();
+  }
+  await page.waitForFunction(size => window.catalogParsed === size, dictionary.length + 1);
+  await page.keyboard.press('Escape');
+  await assertFocus(page, opener, 'Resposta durante o guia');
+  assert.equal(await search.inputValue(), query);
+  assert.equal(await host.getByText(extra.name, { exact: true }).count(), 0);
+  // The response must still be available on the next opening, even before another fetch.
+  await page.route('**/api/exercises/catalog', route => route.fulfill({ json: {} }));
+  if (editor) await host.locator('.p5-picker-head button').click();
+  else await page.keyboard.press('Escape');
+  await add.click();
+  await search.fill(query);
+  await host.getByText(extra.name, { exact: true }).waitFor();
+}
+
+async function lateWorkoutCatalog(page) { await lateCatalog(page, false); }
+async function latePlanCatalog(page) { await lateCatalog(page, true); }
+
+async function run(browser, screen, scenario) {
+  const { width, height, colorScheme, reducedMotion } = screen;
+  const tag = `${width}-${colorScheme}`;
+  const context = await browser.newContext({
+    viewport: { width, height }, colorScheme, reducedMotion, isMobile: true, hasTouch: true,
+    serviceWorkers: 'block', locale: 'pt-BR',
+  });
+  const env = { writes: [], errors: [], missing: [], catalogHits: 0, shot: async () => {} };
+  const page = await context.newPage();
+  try {
+    if (context.routeWebSocket) await context.routeWebSocket(/.*/, socket => socket.close());
+    await context.route('**/*', route => serve(route, env));
+    page.setDefaultTimeout(12000);
+    page.on('pageerror', error => env.errors.push(error.stack || error.message));
+    page.on('console', message => { if (message.type() === 'error') env.errors.push(message.text()); });
+    if (out) env.shot = name => page.screenshot({ path: path.join(out, `${tag}-${scenario.name}-${name.replace(/\s+/g, '-')}.png`) });
+    await scenario(page, env);
+    assert.deepEqual(env.missing, [], 'Arquivos ausentes no pacote');
+    assert.deepEqual(env.writes, [], 'Nenhuma gravação no servidor');
+    assert.deepEqual(env.errors, [], 'Erros no navegador');
+  } catch (error) {
+    if (out) await page.screenshot({ path: path.join(out, `${tag}-${scenario.name}-erro.png`) }).catch(() => {});
+    error.message += [env.errors, env.missing, env.writes].some(list => list.length)
+      ? '\n  ' + JSON.stringify({ erros: env.errors, ausentes: env.missing, gravações: env.writes }) : '';
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+let staged;
+function serve(route, env) {
+  const request = route.request();
+  const url = new URL(request.url());
+  if (url.origin !== origin) return route.abort();
+  const p = url.pathname.startsWith(base) ? url.pathname.slice(base.length - 1) : url.pathname;
+  if (p.startsWith('/api/')) {
+    if (request.method() !== 'GET') {
+      env.writes.push(request.method() + ' ' + p);
+      return route.fulfill({ json: {} });
+    }
+    if (p === '/api/exercises/catalog') env.catalogHits++;
+    return route.fulfill({ json: api[p] || {} });
+  }
+  const file = path.resolve(staged, p === '/' ? 'index.html' : decodeURIComponent(p.slice(1)));
+  if (!url.pathname.startsWith(base) || !file.startsWith(staged + path.sep) ||
+      !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    if (url.pathname !== '/favicon.ico') env.missing.push(url.pathname);
+    return route.fulfill({ status: 404, body: '' });
+  }
+  return route.fulfill({ path: file });
+}
+
+async function main() {
+  if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
+  const scenarios = [openCard, trainingFocus, workoutPicker, planEditor, lateWorkoutCatalog, latePlanCatalog]
+    .filter(s => !only || s.name === only);
+  assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));
+  staged = path.join(temp, 'shape');
+  const failures = [];
+  let browser;
+  try {
+    const { stageShape } = await import(pathToFileURL(path.join(repo, 'scripts', 'stage-shape.mjs')).href);
+    const release = await stageShape(staged);
+    checkPackage(staged);
+    console.log('PWA', release.slice(0, 12), 'com guias e dicionário de', dictionary.length, 'exercícios');
+    browser = await chromium.launch({ channel: 'chrome' });
+    for (const screen of screens) {
+      for (const scenario of scenarios) {
+        const label = `${scenario.name} ${screen.width}x${screen.height} ${screen.colorScheme}`;
+        try {
+          await run(browser, screen, scenario);
+          console.log('OK', label);
+        } catch (error) {
+          failures.push(label);
+          console.error('FALHOU', label + '\n ', error.message);
+        }
+      }
+    }
+  } finally {
+    if (browser) await browser.close();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+  const total = screens.length * scenarios.length;
+  console.log(`${total - failures.length}/${total} cenários OK`);
+  if (failures.length) process.exitCode = 1;
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

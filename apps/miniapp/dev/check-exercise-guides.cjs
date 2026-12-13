@@ -375,6 +375,89 @@ async function lateCatalog(page, editor) {
 async function lateWorkoutCatalog(page) { await lateCatalog(page, false); }
 async function latePlanCatalog(page) { await lateCatalog(page, true); }
 
+function trainingDay() {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+}
+
+async function progression(page, env) {
+  const today = trainingDay();
+  const date = new Date(Date.parse(today) - 3 * 86400000).toISOString().slice(0, 10);
+  const next = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas últimas sessões' };
+  const plan = sample.plan.map((row, i) => i ? row : { ...row, lastWork: { date, next } });
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today, plan, view: 'workout' } };
+  await boot(page);
+  const card = page.locator('.card.is-open').first();
+  await card.locator('.suggest[data-state="ready"]').waitFor();
+  assert.equal(await card.locator('.suggest-target').textContent(), '62,5 kg × 8');
+  await card.locator('.focus-enter').click();
+  const focus = page.locator('dialog.training-focus');
+  const chip = focus.locator('.suggest-chip');
+  assert.match(await chip.textContent(), /Subir carga/);
+  assert.ok((await chip.textContent()).includes(next.why));
+  assert.ok(await chip.locator('.suggest-why').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  assert.ok(await focus.locator('.focus-confirm').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+  await env.shot('sugestao');
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 360, height: 640 });
+  assert.ok(await focus.locator('.focus-confirm').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+  await page.setViewportSize(viewport);
+  await chip.click();
+  await focus.locator('.suggest[data-state="applied"]').waitFor();
+  const inputs = focus.locator('.focus-set .step-input');
+  assert.equal(await inputs.nth(0).inputValue(), '62,5');
+  assert.equal(await inputs.nth(1).inputValue(), '8');
+  assert.equal(await page.locator('#app[data-focus-rest]').count(), 0);
+  assert.ok(await focus.locator('.focus-confirm').isVisible());
+  await checkWidth(page, 'sugestão no foco');
+  await inputs.nth(1).fill('7');
+  await focus.locator('.focus-exit').click();
+  await focus.waitFor({ state: 'detached' });
+  assert.equal(await card.locator('.step-input').nth(1).inputValue(), '7');
+  assert.equal(await card.locator('.suggest[data-state="ready"]').count(), 0);
+}
+
+async function personalRecords(page, env) {
+  const today = trainingDay();
+  const ago = n => new Date(Date.parse(today) - n * 86400000).toISOString().slice(0, 10);
+  const exercise = sample.plan[0].e;
+  const records = {
+    e1rm: { kg: 80, reps: 8, e1rm: 101.33, date: ago(2) },
+    load: { kg: 90, reps: 1, date: ago(400) },
+    reps: { kg: 50, reps: 15, date: ago(20), source: 'import_hevy' },
+  };
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today, view: '' } };
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { progress: true } };
+  env.api['/api/progress'] = { today, prs: [
+    { exercise, muscleGroup: 'Peito', bestKg: 80, bestReps: 8, bestE1rm: 101.33, date: ago(2), records },
+  ] };
+  env.api['/api/exercises/history'] = { name: exercise, sessions: [
+    { date: ago(2), work: [{ kg: 80, reps: 8 }] },
+    { date: ago(20), work: [{ kg: 50, reps: 15 }] },
+    { date: ago(400), work: [{ kg: 90, reps: 1 }] },
+  ] };
+  await boot(page);
+  await page.locator('#btn-progress').click();
+  const opener = page.locator('.p5-pr-btn');
+  await opener.click();
+  const detail = page.locator('.p5-evo');
+  await detail.locator('.p5-evo-list').waitFor();
+  const values = await detail.locator('.p5-evo-record dd').allTextContents();
+  assert.equal(values.length, 3);
+  assert.match(values[0], /101,3 kg · 80 kg × 8/);
+  assert.ok(values[1].startsWith('90 kg × 1') && values[1].endsWith(ago(400).slice(0, 4)));
+  assert.match(values[2], /15 reps com 50 kg .*Hevy/);
+  await checkWidth(page, 'recordes');
+  assert.ok(await detail.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await env.shot('recordes');
+  await page.setViewportSize({ width: 568, height: 320 });
+  const last = detail.locator('.p5-evo-list li').last();
+  await last.scrollIntoViewIfNeeded();
+  assert.ok(await last.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1));
+  assert.ok(await detail.locator('.p5-evo-close').evaluate(el => el.getBoundingClientRect().top >= 0));
+  await detail.locator('.p5-evo-close').click();
+  await assertFocus(page, opener, 'Saída dos recordes');
+}
+
 async function run(browser, screen, scenario) {
   const { width, height, colorScheme, reducedMotion } = screen;
   const tag = `${width}-${colorScheme}`;
@@ -382,7 +465,7 @@ async function run(browser, screen, scenario) {
     viewport: { width, height }, colorScheme, reducedMotion, isMobile: true, hasTouch: true,
     serviceWorkers: 'block', locale: 'pt-BR',
   });
-  const env = { writes: [], errors: [], missing: [], catalogHits: 0, shot: async () => {} };
+  const env = { api: { ...api }, writes: [], errors: [], missing: [], catalogHits: 0, shot: async () => {} };
   const page = await context.newPage();
   try {
     if (context.routeWebSocket) await context.routeWebSocket(/.*/, socket => socket.close());
@@ -417,7 +500,7 @@ function serve(route, env) {
       return route.fulfill({ json: {} });
     }
     if (p === '/api/exercises/catalog') env.catalogHits++;
-    return route.fulfill({ json: api[p] || {} });
+    return route.fulfill({ json: env.api[p] || {} });
   }
   const file = path.resolve(staged, p === '/' ? 'index.html' : decodeURIComponent(p.slice(1)));
   if (!url.pathname.startsWith(base) || !file.startsWith(staged + path.sep) ||
@@ -430,7 +513,8 @@ function serve(route, env) {
 
 async function main() {
   if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
-  const scenarios = [openCard, trainingFocus, workoutPicker, planEditor, guideVariants, lateWorkoutCatalog, latePlanCatalog]
+  const scenarios = [progression, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
+    guideVariants, lateWorkoutCatalog, latePlanCatalog]
     .filter(s => !only || s.name === only);
   assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));

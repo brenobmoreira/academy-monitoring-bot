@@ -29,6 +29,7 @@
   var PR_PAGE_SIZE = 5;
   var PR_RECENT_DAYS = 30;
   var PR_HISTORY_LIMIT = 10; // the most GET /api/exercises/history accepts
+  var PR_SOURCE_LABELS = { import_hevy: 'Hevy', import_strong: 'Strong' };
 
   function create(ctx) {
     var h = ctx.h;
@@ -1627,7 +1628,9 @@
       }) : null;
 
       // PRs
-      var records = (Array.isArray(data.prs) ? data.prs : []).filter(function (pr) { return pr && pr.exercise; });
+      var records = (Array.isArray(data.prs) ? data.prs : [])
+        .filter(function (pr) { return pr && pr.exercise; })
+        .map(listedPr);
       var prsCard = buildPrCard(records, data.today || (S.catalog && S.catalog.today) || '');
 
       prsCard.el.setAttribute('id', 'progress-records');
@@ -1664,6 +1667,61 @@
       return e1rm + (validDay(pr.date) ? shortIsoDate(pr.date) : 'Sem data');
     }
 
+    /** One real set of `pr.records` (load, reps and day), or null; `loaded` refuses a 0 kg set. */
+    function recordSet(rec, loaded) {
+      if (!rec || typeof rec !== 'object' || !validDay(rec.date) || !countKnown(rec.reps) ||
+        rec.reps < C.LIMITS.REPS_MIN || rec.reps > C.LIMITS.REPS_MAX || !Number.isFinite(rec.kg) ||
+        rec.kg < C.LIMITS.KG_MIN || rec.kg > C.LIMITS.KG_MAX || (loaded && rec.kg === 0)) return null;
+      return rec;
+    }
+
+    /** Records span the whole history, so a day from another year shows its year. */
+    function recordTail(rec, today) {
+      var year = rec.date.slice(0, 4);
+      var imported = Object.prototype.hasOwnProperty.call(PR_SOURCE_LABELS, rec.source);
+      return ' · ' + shortIsoDate(rec.date) + (validDay(today) && year !== today.slice(0, 4) ? '/' + year : '') +
+        (imported ? ' · ' + PR_SOURCE_LABELS[rec.source] : '');
+    }
+
+    /**
+     * [label, text] of each record sent by a newer API, every one from a single set; null for an
+     * older API. A loadless exercise only has the reps record: no "0 kg" load and no e1RM.
+     */
+    function prRecordRows(pr, today) {
+      var all = pr.records;
+      if (!all || typeof all !== 'object' || Array.isArray(all)) return null;
+      var rows = [];
+      var top = recordSet(all.e1rm, true);
+      if (top && Number.isFinite(top.e1rm) && top.e1rm > 0) {
+        rows.push(['Força estimada (e1RM)',
+          fmtNum(top.e1rm, 1) + ' kg · ' + fmtNum(top.kg) + ' kg × ' + top.reps + recordTail(top, today)]);
+      }
+      var load = recordSet(all.load, true);
+      if (load) rows.push(['Maior carga', fmtNum(load.kg) + ' kg × ' + load.reps + recordTail(load, today)]);
+      var most = recordSet(all.reps, false);
+      if (most) {
+        rows.push(['Mais repetições', most.reps + (most.reps === 1 ? ' rep' : ' reps') +
+          (most.kg > 0 ? ' com ' + fmtNum(most.kg) + ' kg' : '') + recordTail(most, today)]);
+      }
+      return rows.length ? rows : null;
+    }
+
+    /**
+     * A loadless exercise has no e1RM to rank by, and the older fields hold its latest session:
+     * its row shows the most reps of the whole history, on the day they were done.
+     */
+    function listedPr(pr) {
+      var all = pr.records;
+      if (!all || typeof all !== 'object' || pr.bestKg > 0 || all.e1rm || all.load) return pr;
+      var most = recordSet(all.reps, false);
+      if (!most || most.kg > 0) return pr;
+      var out = {};
+      Object.keys(pr).forEach(function (key) { out[key] = pr[key]; });
+      out.bestReps = most.reps;
+      out.date = most.date;
+      return out;
+    }
+
     function prRow(pr, today) {
       var btn = h('button', {
         type: 'button',
@@ -1672,7 +1730,7 @@
         onclick: function () {
           // iOS does not focus a tapped button; the sheet returns focus to whatever has it now.
           if (btn.focus) btn.focus();
-          openPrEvolution(pr);
+          openPrEvolution(pr, today);
         },
       },
       h('span', { class: 'p5-pr-main' },
@@ -1840,17 +1898,24 @@
       ];
     }
 
-    function openPrEvolution(pr) {
+    function openPrEvolution(pr, today) {
       var owner = ctx.getAccount();
       if (!owner) return;
       var gen = currentGen();
       var close = h('button', { type: 'button', class: 'btn-text p5-evo-close', text: 'Fechar', onclick: ctx.closeSheet });
       var body = h('div', { class: 'p5-evo-body', 'aria-live': 'polite' });
+      var rows = prRecordRows(pr, today);
       var sheet = h('div', { class: 'sheet-col p5-evo' },
         h('div', { class: 'p5-evo-toolbar' },
-          h('p', { class: 'p5-evo-best', text: 'Melhor: ' + prSetText(pr) + ' · ' + prDetailText(pr) }),
+          h('p', { class: 'p5-evo-best', text: rows
+            ? 'Recordes de todo o histórico'
+            : 'Melhor: ' + prSetText(pr) + ' · ' + prDetailText(pr) }),
           close),
-        body);
+        h('div', { class: 'p5-evo-scroll' },
+          rows ? h('dl', { class: 'p5-evo-records' }, rows.map(function (row) {
+            return h('div', { class: 'p5-evo-record' }, h('dt', { text: row[0] }), h('dd', { text: row[1] }));
+          })) : null,
+          body));
 
       function load() {
         var reqId = ++prReqSeq;

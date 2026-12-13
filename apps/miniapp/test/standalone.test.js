@@ -3591,9 +3591,10 @@ const NEXT = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas
 
 test('the suggestion chip fills series 1 on tap and never sends anything', async () => {
   const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
-  const chip = button(p.view, 'Sugestão: 62,5 kg × 8');
+  const chip = button(p.view, 'Subir carga62,5 kg × 8');
   assert.ok(chip, p.view.textContent);
-  assert.equal(p.view.querySelector('.suggest-why').textContent, NEXT.why);
+  assert.equal(p.view.querySelector('.suggest-why').textContent,
+    'Treino de ' + C.shortDate(daysAgo(3)) + ' · ' + NEXT.why);
   const field = (label) => p.view.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === label);
   assert.equal(field('kg da série 1').getAttribute('value') || field('kg da série 1').value, '');
 
@@ -3654,4 +3655,216 @@ test('no chip while logging a past date; it comes back on today', async () => {
   chips()[0].click();
   openFirstCard();
   assert.ok(p.view.querySelector('.suggest'));
+});
+
+// Progression in the card and in the focus view ----------------------------------------------------
+
+const inputOf = (root, label) => root.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === label);
+const typeInto = (input, value) => {
+  input.value = value;
+  input.dispatchEvent({ type: 'input', bubbles: false, target: input });
+};
+const suggestBox = (root) => root.querySelector('.suggest');
+const chipText = (root) => suggestBox(root).querySelector('.suggest-chip').textContent;
+/** Collapse and reopen the first card: a fresh render of it. */
+const rerenderFirstCard = (p) => {
+  p.view.querySelector('.card-head').click();
+  p.view.querySelector('.card-head').click();
+  assert.ok(p.view.querySelector('.card.is-open'), 'the first card is open again');
+};
+
+// The fake DOM has no dialog, layout or comment nodes; just enough of them to open the focus view.
+const FOCUS_PRELUDE = ['focus-prelude.js', `
+  (function () {
+    var proto = Element.prototype;
+    proto.getBoundingClientRect = function () { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; };
+    proto.before = function (node) { this.parentNode.insertBefore(node, this); };
+    proto.replaceWith = function (node) { this.parentNode.replaceChild(node, this); };
+    proto.remove = function () { if (this.parentNode) this.parentNode.removeChild(this); };
+    proto.toggleAttribute = function (k, force) {
+      var on = force === undefined ? !this.hasAttribute(k) : !!force;
+      if (on) this.setAttribute(k, ''); else this.removeAttribute(k);
+      return on;
+    };
+    proto.showModal = function () { this.open = true; };
+    proto.close = function () { this.open = false; };
+    document.createComment = function () { return document.createElement('x-comment'); };
+    var app = document.createElement('div');
+    app.setAttribute('id', 'app');
+    document.body.appendChild(app);
+  })();
+`];
+const focusPilot = (last, opts = {}) => suggestionPilot(last, { ...opts, dialogs: true, prelude: [FOCUS_PRELUDE] });
+const openFocus = (p) => {
+  p.view.querySelector('.focus-enter').click();
+  const dialog = p.doc.querySelector('dialog');
+  assert.ok(dialog && dialog.open, 'the focus view is open');
+  return dialog;
+};
+
+test('core: kind, bodyweight target and where series 1 stands', () => {
+  const last = (next) => ({ date: '2026-12-10', next });
+  assert.equal(C.loadSuggestion(last({ kg: 62.5, reps: 8, kind: 'load' })).kind, 'load');
+  assert.equal(C.loadSuggestion(last({ kg: 60, reps: 9, kind: 'reps' })).kind, 'reps');
+  assert.equal(C.loadSuggestion(last({ kg: 60, reps: 9 })).kind, '', 'a cache without kind makes no claim');
+  assert.equal(C.loadSuggestion(last({ kg: 60, reps: 9, kind: 'deload' })).kind, '');
+  assert.equal(C.loadSuggestion(last({ kg: 0, reps: 9, kind: 'load' })), null, 'more weight to 0 kg is contradictory');
+
+  const text = (next) => C.suggestionText(C.loadSuggestion(last(next)));
+  assert.deepEqual(text({ kg: 62.5, reps: 8, kind: 'load', why: ' 10 reps ' }),
+    { action: 'Subir carga', target: '62,5 kg × 8', date: 'Treino de 10/12', why: '10 reps' });
+  assert.equal(text({ kg: 60, reps: 9, kind: 'reps' }).action, 'Mesma carga, +reps');
+  assert.deepEqual(text({ kg: 0, reps: 9, kind: 'reps' }),
+    { action: 'Mais repetições', target: '9 reps', date: 'Treino de 10/12', why: '' });
+  assert.equal(text({ kg: 0, reps: 1 }).target, '1 rep');
+  assert.equal(text({ kg: 60, reps: 9 }).action, 'Sugestão');
+
+  const next = C.loadSuggestion(last({ kg: 62.5, reps: 8, kind: 'load' }));
+  const state = (sets, pain, confirmed) => C.suggestionState({ sets, pain }, next, confirmed);
+  const blankSet = { kg: '', reps: '', rir: '' };
+  assert.equal(state([]), 'ready');
+  assert.equal(state([{ kg: '', reps: '', rir: '2' }]), 'ready', 'an RIR alone stays and takes the fill');
+  assert.equal(state([{ kg: '62,5', reps: '8', rir: '' }]), 'applied');
+  assert.equal(state([{ kg: '60', reps: '', rir: '' }]), 'filled');
+  assert.equal(state([{ kg: '', reps: '8', rir: '' }]), 'filled');
+  assert.equal(state([{ kg: '62,5', reps: '8', rir: '' }], '', true), 'confirmed');
+  assert.equal(state([blankSet], '3'), 'pain');
+  assert.equal(state([blankSet], 'x'), 'pain', 'an unreadable pain value still suppresses');
+  assert.equal(state([blankSet], '0'), 'ready', 'pain 0 is no pain');
+  assert.equal(state([{ ...blankSet, type: 'dropset' }]), 'filled');
+});
+
+test('a tap fills series 1 only: no confirmation, rest or request, and a second tap changes nothing', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const name = SAMPLE.plan[0].e;
+  assert.equal(suggestBox(p.view).querySelector('.suggest-chip').getAttribute('aria-label'),
+    `Subir carga 62,5 kg × 8. Toque para preencher a série 1 de ${name}, sem confirmar.`);
+  const before = p.calls.length;
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+
+  const box = suggestBox(p.view);
+  const chip = box.querySelector('.suggest-chip');
+  assert.equal(box.getAttribute('data-state'), 'applied');
+  assert.equal(chip.getAttribute('aria-label'), `Falta confirmar 62,5 kg × 8 na série 1 de ${name}.`);
+  assert.equal(chip.textContent, 'Falta confirmar62,5 kg × 8');
+  assert.equal(chip.getAttribute('aria-disabled'), 'true');
+  assert.equal(p.doc.activeElement, chip, 'focus lands on the new state');
+  assert.match(p.view.querySelector('.confirm-set-btn').textContent, /^Confirmar série 1 · inicia/);
+  const bar = p.doc.getElementById('rest-bar');
+  assert.ok(!bar || bar.hidden, 'no rest starts');
+
+  typeInto(inputOf(p.view, 'kg da série 1'), '62,5'); // same value: still applied
+  chip.click();
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '62,5');
+  assert.equal(inputOf(p.view, 'reps da série 1').value, '8');
+  assert.equal(p.calls.length, before, 'nothing is sent');
+});
+
+test('manual values in series 1 are never overwritten: the chip turns inert at once and leaves on the next render', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const box = suggestBox(p.view);
+  typeInto(inputOf(p.view, 'kg da série 1'), '70');
+  assert.equal(box.getAttribute('data-state'), 'filled');
+  assert.equal(chipText(p.view), 'Sugestão pausadaJá preenchida');
+  box.querySelector('.suggest-chip').click();
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '70');
+  assert.equal(inputOf(p.view, 'reps da série 1').value, '');
+
+  typeInto(inputOf(p.view, 'kg da série 1'), '');
+  assert.equal(box.getAttribute('data-state'), 'ready', 'cleared again: offered again in place');
+  typeInto(inputOf(p.view, 'reps da série 1'), '6');
+  rerenderFirstCard(p);
+  assert.equal(suggestBox(p.view), null);
+});
+
+test('pain on the card suppresses the suggestion in the card and in the focus view', async () => {
+  const p = await focusPilot({ date: daysAgo(3), next: NEXT });
+  button(p.view, 'Dor').click();
+  typeInto(inputOf(p.view, 'dor de 0 a 10'), '0');
+  assert.equal(suggestBox(p.view).getAttribute('data-state'), 'ready', 'pain 0 is no pain');
+  typeInto(inputOf(p.view, 'dor de 0 a 10'), '2');
+  assert.equal(suggestBox(p.view).getAttribute('data-state'), 'pain');
+  assert.equal(chipText(p.view), 'Sugestão pausadaDor registrada');
+  rerenderFirstCard(p);
+  assert.equal(suggestBox(p.view), null);
+  assert.equal(suggestBox(openFocus(p)), null);
+});
+
+test('confirming the filled series 1 retires the chip; it does not come back', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+  p.view.querySelector('.confirm-set-btn').click();
+  assert.equal(suggestBox(p.view).getAttribute('data-state'), 'confirmed');
+  assert.equal(chipText(p.view), 'Sugestão pausadaJá confirmada');
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '62,5');
+  rerenderFirstCard(p);
+  assert.equal(suggestBox(p.view), null);
+});
+
+test('same load with more reps, bodyweight and an old cache each say only what the server sent', async () => {
+  const reps = await suggestionPilot({ date: daysAgo(2), next: { kg: 60, reps: 9, kind: 'reps', why: '8 reps na última sessão; a faixa vai até 10' } });
+  assert.equal(chipText(reps.view), 'Mesma carga, +reps60 kg × 9');
+
+  const bodyweight = await suggestionPilot({ date: daysAgo(2), next: { kg: 0, reps: 9, kind: 'reps', why: '8 reps na última sessão; tente mais uma' } });
+  assert.equal(chipText(bodyweight.view), 'Mais repetições9 reps');
+  assert.doesNotMatch(suggestBox(bodyweight.view).textContent, /\b0 ?kg/);
+  suggestBox(bodyweight.view).querySelector('.suggest-chip').click();
+  assert.equal(inputOf(bodyweight.view, 'kg da série 1').value, '0', 'the set still records its 0 kg');
+  assert.equal(inputOf(bodyweight.view, 'reps da série 1').value, '9');
+  assert.equal(chipText(bodyweight.view), 'Falta confirmar9 reps');
+
+  const old = await suggestionPilot({ date: daysAgo(2), next: { kg: 62.5, reps: 8 } });
+  assert.equal(chipText(old.view), 'Sugestão62,5 kg × 8');
+  assert.equal(old.view.querySelector('.suggest-why').textContent, 'Treino de ' + C.shortDate(daysAgo(2)));
+});
+
+test('a running rest keeps going when the suggestion fills series 1', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  p.view.querySelector('.rest-chip').click();
+  const bar = p.doc.getElementById('rest-bar');
+  assert.equal(bar.hidden, false);
+  const clock = bar.textContent;
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+  assert.equal(p.doc.getElementById('rest-bar').hidden, false);
+  assert.equal(p.doc.getElementById('rest-bar').textContent, clock);
+});
+
+test('focus view: series 1 shows the suggestion; a tap fills both views and confirms nothing', async () => {
+  const p = await focusPilot({ date: daysAgo(3), next: NEXT });
+  const dialog = openFocus(p);
+  const box = () => suggestBox(dialog);
+  const basis = 'Treino de ' + C.shortDate(daysAgo(3)) + ' · ' + NEXT.why;
+  assert.equal(chipText(dialog), 'Subir carga62,5 kg × 8' + basis, 'date and reason inside the chip');
+  assert.equal(box().querySelector('.suggest-chip').getAttribute('aria-label'),
+    `Subir carga 62,5 kg × 8. Toque para preencher a série 1 de ${SAMPLE.plan[0].e}, sem confirmar. ${basis}.`);
+  assert.equal(box().querySelector('.btn-x'), null, 'hiding stays in the card');
+
+  const before = p.calls.length;
+  box().querySelector('.suggest-chip').click();
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '62,5');
+  assert.equal(inputOf(dialog, 'Repetições da série 1').value, '8');
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '62,5', 'the card follows');
+  assert.equal(box().getAttribute('data-state'), 'applied');
+  assert.equal(p.doc.activeElement, box().querySelector('.suggest-chip'));
+  assert.equal(dialog.querySelector('.focus-confirm').textContent, 'Confirmar série 1');
+  assert.equal(dialog.querySelector('.focus-break'), null, 'no rest');
+  assert.equal(p.calls.length, before);
+
+  const plus = dialog.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === 'Mais 2,5 em Carga da série 1');
+  plus.click();
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '65');
+  assert.equal(box().getAttribute('data-state'), 'filled', 'inert in place while adjusting');
+  box().querySelector('.suggest-chip').click();
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '65');
+});
+
+test('focus view: no suggestion for a dismissed one or past series 1', async () => {
+  const p = await focusPilot({ date: daysAgo(3), next: NEXT });
+  p.view.querySelector('.repeat').click(); // series 1 and 2 from the last session (manual values)
+  assert.equal(suggestBox(openFocus(p)), null);
+
+  const q = await focusPilot({ date: daysAgo(3), next: NEXT });
+  suggestBox(q.view).querySelector('.btn-x').click();
+  assert.equal(suggestBox(openFocus(q)), null);
 });

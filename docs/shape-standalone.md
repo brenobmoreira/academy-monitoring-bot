@@ -55,6 +55,10 @@ Quando o catálogo informa `workoutLimits.techniques: true`, a ficha oferece tr�
 
 A sugestão de progressão usa a primeira série de trabalho registrada no Shape. Nos treinos importados, usa a série de trabalho mais pesada do dia, com preferência pela primeira em caso de empate. Essa série pode ficar fora do resumo de duas séries por força estimada que aparece em **Repetir última**. Desfazer a importação retira as séries do cálculo. Se o treino mais recente registrou dor, o Shape não sugere progressão. Um treino anterior com dor também não conta como confirmação para subir a carga em duas sessões consecutivas.
 
+Na ficha e no modo foco, tocar na sugestão preenche a primeira série se a carga e as repetições ainda estiverem em branco. A confirmação fica com quem treina. O toque preserva o RIR preenchido e não inicia o descanso.
+
+Em **Progresso**, toque no exercício para ver os recordes de todo o histórico. Força estimada (e1RM), maior carga e mais repetições mostram a série e a data de cada marca, com indicação de Hevy ou Strong quando importada. Séries sem carga concorrem apenas em repetições. Aquecimentos, drops e treinos desfeitos ficam de fora. Em caso de empate na carga, vence a série com mais repetições. Se as repetições empatarem, vence a maior carga. Séries idênticas mostram a data mais recente.
+
 Antes de atualizar a API, confira um backup do banco. A inicialização migra o SQLite para a versão 13 e acrescenta a coluna opcional `workout_exercises.superset_with`. As técnicas de cada série ficam em `work_json`. Os treinos anteriores continuam sem vínculo de supersérie.
 
 Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o módulo `agent/workout_limits.py`. Verifique os limites e a opção `techniques` nos dois catálogos com uma conta de teste antes de publicar a PWA. Sem os novos limites, o app assume os valores anteriores. Após atualizar, abra a ficha com conexão uma vez para renovar o catálogo local.

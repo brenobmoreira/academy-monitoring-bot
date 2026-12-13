@@ -652,13 +652,54 @@
     return raw.slice();
   }
 
-  /** `plan[].lastWork` ({date, next}, standalone only) → the load suggestion, or null. */
+  /**
+   * `plan[].lastWork` ({date, next}, standalone only) → the load suggestion, or null.
+   * `kind` is 'load' (more weight), 'reps' (same weight, more reps) or '' when a cached
+   * catalog predates it or sends something else: the page then makes no claim about it.
+   */
   function loadSuggestion(last) {
     var next = last && last.next;
     if (!next || !isDateKey(last.date)) return null;
     if (typeof next.kg !== 'number' || !(next.kg >= LIMITS.KG_MIN && next.kg <= LIMITS.KG_MAX)) return null;
     if (!Number.isInteger(next.reps) || next.reps < LIMITS.REPS_MIN || next.reps > LIMITS.REPS_MAX) return null;
-    return { date: last.date, kg: next.kg, reps: next.reps, why: str(next.why) };
+    var kind = next.kind === 'load' || next.kind === 'reps' ? next.kind : '';
+    if (kind === 'load' && next.kg === 0) return null; // "more weight" to 0 kg contradicts itself
+    return { date: last.date, kg: next.kg, reps: next.reps, kind: kind, why: str(next.why) };
+  }
+
+  /**
+   * Short texts for a load suggestion. A bodyweight target (0 kg) names the reps only.
+   * `basis` is the session it comes from and, when the server sent one, its reason.
+   */
+  function suggestionText(next) {
+    var bodyweight = next.kg === 0;
+    var reps = next.reps === 1 ? '1 rep' : next.reps + ' reps';
+    // Short enough for one line on a 320px card.
+    var action = next.kind === 'load' ? 'Subir carga'
+      : next.kind === 'reps' ? (bodyweight ? 'Mais repetições' : 'Mesma carga, +reps')
+        : 'Sugestão';
+    return {
+      action: action,
+      target: bodyweight ? reps : formatBR(next.kg) + ' kg × ' + next.reps,
+      date: 'Treino de ' + shortDate(next.date),
+      why: next.why || '',
+    };
+  }
+
+  /**
+   * Where a suggestion stands against series 1 of the card (the set the server measured):
+   * 'ready' (no kg nor reps yet), 'applied' (it holds exactly the suggestion, unconfirmed),
+   * or why it is off: 'pain' (pain above 0 on the card), 'confirmed', 'filled' (other values).
+   */
+  function suggestionState(card, next, confirmed) {
+    if (!card || !next) return 'filled';
+    if (!blank(card.pain) && parseDecimal(card.pain) !== 0) return 'pain';
+    var set = card.sets && card.sets[0];
+    if (set && set.type === 'dropset') return 'filled';
+    if (confirmed) return 'confirmed';
+    if (!set || (blank(set.kg) && blank(set.reps))) return 'ready';
+    if (parseDecimal(set.kg) === next.kg && parseDecimal(set.reps) === next.reps) return 'applied';
+    return 'filled';
   }
 
   // Only the standalone API can opt into larger workouts. Old snapshots and Telegram
@@ -2537,6 +2578,9 @@
     inflateRawBrowser: inflateRawBrowser,
     decodeCatalog: decodeCatalog,
     normalizeCatalog: normalizeCatalog,
+    loadSuggestion: loadSuggestion,
+    suggestionText: suggestionText,
+    suggestionState: suggestionState,
     foodKey: foodKey,
     canonicalFood: canonicalFood,
     normalizeUnit: normalizeUnit,

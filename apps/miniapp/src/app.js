@@ -2481,6 +2481,7 @@
     } else {
       meta.textContent = reference(hint) ? (idx ? 'Referência · ' : 'Última sessão · ') + reference(hint) : card.p || 'Preencha a carga e as repetições.';
       append(meta, exerciseGuideButton(card));
+      var suggestion = idx === 0 ? focusSuggestionBox(f, card, set) : null;
       var error = h('p', { class: 'focus-error', role: 'alert' });
       function control(key, label, stepSize, min, max, unit) {
         var start = hint && !isBlank(hint[key]) ? C.parseDecimal(hint[key]) : null;
@@ -2497,6 +2498,7 @@
             var source = cardEls[f.i].querySelector('[data-error-path="work[' + idx + '].' + key + '"]');
             if (source) source.value = v;
             liveCard(f.i, idx);
+            if (suggestion) suggestion._sync();
           }
         });
       }
@@ -2564,6 +2566,7 @@
             drawTrainingFocus();
           } }));
       }
+      if (suggestion) f.panel.appendChild(suggestion);
       f.panel.appendChild(controls);
       f.panel.appendChild(error);
       f.panel.appendChild(h('div', { class: 'focus-footer' }, h('p', { text: note }), btn));
@@ -2632,6 +2635,7 @@
       var el1 = cardEls[i];
       if (el1 && el1._trail) renderSetTrail(el1._trail, card, i);
       if (el1 && el1._confirmBtn) syncConfirmSetBtn(el1._confirmBtn, card);
+      if (el1 && el1._suggest) el1._suggest._sync();
       if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       syncProgress();
       updateMainForForm();
@@ -2782,45 +2786,129 @@
     localWrite(suggestionHiddenKey(), saved);
   }
 
-  /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
-  function loadSuggestionRow(card, i) {
-    if (!standalone || !account) return null;
+  /** The server's suggestion for this card today, or null (Telegram, another day, stale cache, hidden). */
+  function suggestionFor(card) {
+    if (!standalone || !account || !card || !S.workout.session) return null;
     // Logging a past date: the suggestion may come from a session that happened after it.
     if (S.workout.date !== S.today) return null;
-    var row = planRowFor(card.name);
+    // This session's row only: the same exercise in another session follows another prescription.
+    var row = S.catalog.plan.filter(function (r) {
+      return r.s === S.workout.session && C.sameName(r.e, card.name);
+    })[0];
     var next = row && row.next;
     if (!next || suggestionDismissed(card.name, next.date)) return null;
     // A cached catalog can be old: same limits as the server (not logged today, 21 days at most).
     var age = (Date.parse(S.today) - Date.parse(next.date)) / 86400000;
     if (!(age >= 1 && age <= 21)) return null;
-    if (card.sets[0] && isSetConfirmed(card.sets[0])) return null;
-    var label = 'Sugestão: ' + C.formatBR(next.kg) + ' kg × ' + next.reps;
-    var help = guideHelp('progression');
-    var box = h('div', { class: 'suggest' + (help ? ' has-help' : '') },
-      h('button', {
-        type: 'button', class: 'suggest-chip', text: label,
-        'aria-label': label + '. Preencher a série 1 de ' + card.name,
-        onclick: function () {
-          if (!card.sets[0]) card.sets.push(C.newSet());
-          card.sets[0].kg = C.formatBR(next.kg);
-          card.sets[0].reps = String(next.reps);
-          haptic('light');
-          replaceCard(i);
-          motion('fill', cardEls[i]);
-          // Quiet: filled is not lifted, so no celebration yet.
-          changed(true, { quiet: true });
-        },
-      }),
-      help,
-      h('button', {
-        type: 'button', class: 'btn-x', text: '×', 'aria-label': 'Esconder sugestão de ' + card.name,
-        onclick: function () {
-          dismissSuggestion(card.name, next.date);
-          replaceCard(i);
-        },
-      }),
-      next.why ? h('p', { class: 'suggest-why', text: next.why }) : null);
+    return next;
+  }
+
+  /** Shown only while series 1 can take it or already holds it; pain or other values drop it. */
+  function suggestionShown(card, next) {
+    var state = next ? C.suggestionState(card, next, isSetConfirmed(card.sets[0])) : '';
+    return state === 'ready' || state === 'applied';
+  }
+
+  /** Series 1 gets the suggested kg and reps. RIR, type and confirmation stay as they were. */
+  function applySuggestion(card, next, blankSet) {
+    if (!card.sets[0]) card.sets.push(blankSet || C.newSet());
+    card.sets[0].kg = C.formatBR(next.kg);
+    card.sets[0].reps = String(next.reps);
+  }
+
+  function focusSuggestionChip(root) {
+    var chip = root && root.querySelector('.suggest-chip');
+    if (chip) chip.focus({ preventScroll: true });
+  }
+
+  // Why a suggestion no longer takes the fill: [short line on the chip, what a reader hears].
+  var SUGGESTION_OFF = {
+    pain: ['Dor registrada', 'dor registrada no exercício'],
+    confirmed: ['Já confirmada', 'série 1 já confirmada'],
+    filled: ['Já preenchida', 'série 1 já preenchida'],
+  };
+
+  /**
+   * The suggestion block, in the card or in the focus view. A tap fills series 1 only while it
+   * has no kg nor reps; it never confirms, sends or starts a rest. While the user types, the
+   * block keeps its place and height (no jump under a finger on a stepper): a state that no
+   * longer takes the fill turns the chip inert and says why; the card's next render drops it.
+   * In the focus view the date and reason sit inside the chip, to keep "Confirmar" on screen.
+   */
+  function suggestionBox(card, next, opts) {
+    var text = C.suggestionText(next);
+    var basisText = text.date + (text.why ? ' · ' + text.why : '');
+    var kind = h('span', { class: 'suggest-kind' });
+    var target = h('b', { class: 'suggest-target' });
+    var basis = h(opts.focus ? 'span' : 'p', { class: 'suggest-why' },
+      h('span', { class: 'suggest-date', text: text.date }), text.why ? ' · ' + text.why : null);
+    var chip = h('button', { type: 'button', class: 'suggest-chip',
+      onclick: function () { if (box._sync() === 'ready') opts.apply(); } }, kind, target, opts.focus ? basis : null);
+    var help = opts.focus ? null : guideHelp('progression');
+    var hide = opts.dismiss ? h('button', { type: 'button', class: 'btn-x', text: '×',
+      'aria-label': 'Esconder sugestão de ' + card.name, onclick: opts.dismiss }) : null;
+    var box = h('div', { class: 'suggest' + (help ? ' has-help' : '') + (hide ? '' : ' is-bare') },
+      chip, help, hide, opts.focus ? null : basis);
+    // In the focus view the date and reason are inside the button, so its name carries them too.
+    var tail = opts.focus ? ' ' + basisText + '.' : '';
+    box._sync = function () {
+      var state = C.suggestionState(card, next, isSetConfirmed(card.sets[0]));
+      var off = SUGGESTION_OFF[state];
+      box.setAttribute('data-state', state);
+      kind.textContent = state === 'ready' ? text.action : state === 'applied' ? 'Falta confirmar' : 'Sugestão pausada';
+      target.textContent = off ? off[0] : text.target;
+      chip.setAttribute('aria-label', (state === 'ready'
+        ? text.action + ' ' + text.target + '. Toque para preencher a série 1 de ' + card.name + ', sem confirmar.'
+        : state === 'applied' ? 'Falta confirmar ' + text.target + ' na série 1 de ' + card.name + '.'
+          : 'Sugestão pausada: ' + off[1] + '.') + tail);
+      // Inert but still focusable, so a reader hears the new state after the tap.
+      if (state === 'ready') chip.removeAttribute('aria-disabled');
+      else chip.setAttribute('aria-disabled', 'true');
+      return state;
+    };
+    box._sync();
     return box;
+  }
+
+  /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
+  function loadSuggestionRow(card, i) {
+    var next = suggestionFor(card);
+    if (!suggestionShown(card, next)) return null;
+    return suggestionBox(card, next, {
+      apply: function () {
+        applySuggestion(card, next);
+        haptic('light');
+        replaceCard(i);
+        motion('fill', cardEls[i]);
+        // Quiet: filled is not lifted, so no celebration yet.
+        changed(true, { quiet: true });
+        focusSuggestionChip(cardEls[i]);
+      },
+      dismiss: function () {
+        dismissSuggestion(card.name, next.date);
+        replaceCard(i);
+        var head = cardEls[i] && cardEls[i].querySelector('.card-head');
+        if (head) head.focus({ preventScroll: true });
+      },
+    });
+  }
+
+  /** Series 1 in the focus view: the same block, without ×; hiding stays a choice made in the card. */
+  function focusSuggestionBox(f, card, blankSet) {
+    var next = suggestionFor(card);
+    if (!suggestionShown(card, next)) return null;
+    return suggestionBox(card, next, { focus: true,
+      apply: function () {
+        if (!validFocus(f) || f.pause) return;
+        applySuggestion(card, next, blankSet);
+        haptic('light');
+        replaceCard(f.i, null, true);
+        changed(true, { quiet: true });
+        if (trainingFocus !== f) return;
+        drawTrainingFocus();
+        focusSuggestionChip(f.panel);
+      },
+    });
   }
 
   function renderCard(card, i, errors) {
@@ -2900,6 +2988,7 @@
     }
     var suggestion = loadSuggestionRow(card, i);
     if (suggestion) body.appendChild(suggestion);
+    el._suggest = suggestion;
 
     var trail = h('div', { class: 'set-trail', role: 'group', 'aria-label': 'Séries de ' + card.name });
     renderSetTrail(trail, card, i);
@@ -3079,6 +3168,7 @@
       }
       if (el._trail) renderSetTrail(el._trail, card, i);
       if (el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
+      if (el._suggest) el._suggest._sync();
       if (!trainingFocus) strollWatch(i, card, el._done, done, j);
       var planned = C.plannedRows(card);
       if (planned && done < planned) el.setAttribute('data-incomplete', 'true');

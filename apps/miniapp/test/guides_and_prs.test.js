@@ -291,6 +291,76 @@ test('PRs: unloaded sessions of a mixed exercise stay off the e1RM curve', async
   assert.equal(p.sheet.querySelectorAll('.p5-evo-list li').length, 3, 'the list keeps every session');
 });
 
+// dd/mm, plus the year when it is not this year's: records span the whole history.
+const recordDay = (iso) => iso.slice(8, 10) + '/' + iso.slice(5, 7) + (iso.slice(0, 4) === today().slice(0, 4) ? '' : '/' + iso.slice(0, 4));
+const recordRows = (sheet) => sheet.querySelectorAll('.p5-evo-record')
+  .map((row) => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]);
+
+test('PRs: the evolution sheet names the e1RM, load and reps records, each from its own set', async () => {
+  const records = {
+    e1rm: { kg: 80, reps: 8, e1rm: 101.33, date: daysAgo(2), source: 'constructor' },
+    load: { kg: 90, reps: 1, date: daysAgo(400) },
+    reps: { kg: 50, reps: 15, date: daysAgo(20), source: 'import_hevy' },
+  };
+  const p = await pilot({ prs: [{ ...pr('Supino inclinado', 'Peito', 2, 101.33), records }] });
+  await p.openProgress();
+  const row = p.view.querySelector('.p5-pr-btn');
+  assert.match(row.textContent, /80 kg × 8/);
+  assert.doesNotMatch(row.textContent, /carga|repetições|90 kg|15 reps/, 'the list keeps one line per exercise');
+
+  row.click();
+  await flush();
+  assert.equal(p.sheet.querySelector('.p5-evo-best').textContent, 'Recordes de todo o histórico');
+  assert.deepEqual(recordRows(p.sheet), [
+    ['Força estimada (e1RM)', '101,3 kg · 80 kg × 8 · ' + recordDay(daysAgo(2))],
+    ['Maior carga', '90 kg × 1 · ' + recordDay(daysAgo(400))],
+    ['Mais repetições', '15 reps com 50 kg · ' + recordDay(daysAgo(20)) + ' · Hevy'],
+  ]);
+  assert.match(recordDay(daysAgo(400)), /^\d{2}\/\d{2}\/\d{4}$/);
+  assert.ok(p.sheet.querySelector('.p5-chart-svg'), 'the evolution still loads below');
+});
+
+test('PRs: a loadless exercise shows its real best reps and their day, with no load or e1RM', async () => {
+  const records = { e1rm: null, load: null, reps: { kg: 0, reps: 15, date: daysAgo(45) } };
+  const p = await pilot({
+    // The older fields describe the latest session (11 reps, 2 days ago).
+    prs: [{ ...pr('Barra fixa', 'Costas', 2, 0), bestKg: 0, bestReps: 11, records }, pr('Remada curvada', 'Costas', 10, 90)],
+    history: () => jsonRes(200, { sessions: [{ date: daysAgo(2), work: [{ kg: 0, reps: 11 }] }] }),
+  });
+  await p.openProgress();
+  assert.deepEqual(p.names(), ['Remada curvada', 'Barra fixa'], 'ordered by the day of the record');
+  const row = p.view.querySelectorAll('.p5-pr-btn')[1];
+  assert.match(row.textContent, new RegExp('15 reps.*' + recordDay(daysAgo(45))));
+  assert.doesNotMatch(row.textContent, /kg|e1RM|Recente|11 reps/);
+
+  row.click();
+  await flush();
+  assert.deepEqual(recordRows(p.sheet), [['Mais repetições', '15 reps · ' + recordDay(daysAgo(45))]]);
+  assert.doesNotMatch(p.sheet.querySelector('.p5-evo-records').textContent, /kg|e1RM|carga/);
+});
+
+test('PRs: without valid records (older API) the sheet keeps its single best line', async () => {
+  const broken = {
+    e1rm: { kg: 'x', reps: 8, e1rm: 90, date: daysAgo(2) },
+    load: { kg: 0, reps: 3, date: daysAgo(2) },
+    reps: { kg: 0, reps: 0, date: 'ontem' },
+  };
+  const outsideLimits = {
+    load: { kg: 1001, reps: 1, date: daysAgo(2) },
+    reps: { kg: 0, reps: 101, date: daysAgo(2) },
+  };
+  for (const records of [undefined, null, [], 'x', broken, outsideLimits]) {
+    const p = await pilot({ prs: [{ ...pr('Barra fixa', 'Costas', 2, 0), bestKg: 0, bestReps: 12, records }] });
+    await p.openProgress();
+    const row = p.view.querySelector('.p5-pr-btn');
+    assert.match(row.textContent, /12 reps/, String(records));
+    row.click();
+    await flush();
+    assert.equal(p.sheet.querySelector('.p5-evo-records'), null, String(records));
+    assert.match(p.sheet.querySelector('.p5-evo-best').textContent, /^Melhor: 12 reps · /);
+  }
+});
+
 test('guides: the "?" also works inside Telegram', async () => {
   const app = await boot({ scripts: ['guides.js'], globals: (ctx) => ({ ShapeBody: bodyStub(ctx) }) });
   const btn = app.doc.querySelector('.guide-help-btn');

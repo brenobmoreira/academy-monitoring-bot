@@ -53,6 +53,8 @@ def run(*history: dict[str, Any], plan: Any = PLAN, equipment: str | None = None
         ([session(2, kg=60, reps=10), session(5, kg=55)], None),  # just changed load, one at rmax
         ([session(2), session(5, reps=9)], None),  # only one session reached rmax
         ([session(2), session(5, rir=1)], None),  # S2 was not comfortable
+        ([session(2), session(5, pain=2)], None),  # a painful previous session isn't confirmation
+        ([session(2, reps=9), session(5, pain=2)], (60, 10, "reps")),
     ],
 )
 def test_rules(history, expected):
@@ -173,6 +175,13 @@ def test_imported_rpe_counts_as_rir():
     easy = {"date": session(2)["date"], "work": [{"kg": 60, "reps": 9, "rpe": 7}]}
     assert run(hard) is None
     assert run(easy) == (60, 10, "reps")
+
+
+def test_imported_failure_without_rir_is_not_treated_as_unknown_effort():
+    entry = session(2, reps=12, rir=None, source="import_hevy")
+    entry["work"][0]["type"] = "failure"
+    assert run(entry) is None
+    assert run(session(1), entry) is None
 
 
 def test_float_noise_is_rounded_away():

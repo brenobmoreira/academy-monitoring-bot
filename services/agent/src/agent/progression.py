@@ -110,7 +110,16 @@ def suggest(
             return None
         return _more_reps(s1, f"{s1.reps} reps na última sessão; tente mais uma")
 
-    two_full = s2 is not None and s2.kg == weight and s1.reps >= rmax and s2.reps >= rmax and comfortable(s2)
+    # A day with pain isn't evidence for a two-session increase. It still counts as
+    # the previous day when checking whether the load has just changed.
+    two_full = (
+        s2 is not None
+        and not s2.pain
+        and s2.kg == weight
+        and s1.reps >= rmax
+        and s2.reps >= rmax
+        and comfortable(s2)
+    )
     if two_full or s1.reps >= rmax + SHORTCUT_EXTRA_REPS:
         step = step_kg(equipment, weight)
         if step / weight > LIGHT_STEP_RATIO and s1.reps < rmax + LIGHT_EXTRA_REPS:
@@ -172,7 +181,8 @@ def _top_set(entry: Mapping[str, Any]) -> tuple[float, int, float | None] | None
         reps = _number(item.get("reps"))
         if kg is None or reps is None or kg < 0 or reps < 1:
             continue
-        rir = _number(item.get("rir"))
+        # Older imports can express failure through the set type alone.
+        rir = 0.0 if item.get("type") == "failure" else _number(item.get("rir"))
         if rir is None:
             rir = rpe_to_rir(item.get("rpe"))
         sets.append((round(kg, 2), int(reps), rir))

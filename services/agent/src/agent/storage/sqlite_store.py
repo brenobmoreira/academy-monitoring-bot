@@ -2742,7 +2742,9 @@ class SqliteShapeStore:
             by_date: dict[str, dict[str, dict[str, Any]]] = {}
             for r in db.execute(
                 """
-                SELECT we.exercise_norm, we.work_json, we.pain, wl.workout_date, wl.source
+                SELECT we.exercise_norm, we.pain, wl.workout_date, wl.source,
+                       CASE WHEN wl.source LIKE 'import%' AND we.sets_json != '[]'
+                            THEN we.sets_json ELSE we.work_json END AS progression_sets
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.work_json != '[]'
@@ -2763,7 +2765,9 @@ class SqliteShapeStore:
                 # App rows come first: an imported copy of the same day adds nothing.
                 if r["source"].startswith("import") and not entry["source"].startswith("import"):
                     continue
-                entry["work"].extend(json.loads(r["work_json"]))
+                # Imported work_json is a two-set e1RM summary. The heaviest set can be
+                # absent, so let progression select it from the full import in original order.
+                entry["work"].extend(json.loads(r["progression_sets"]))
                 entry["pain"] = max(entry["pain"], r["pain"] or 0)
 
         return {

@@ -53,6 +53,8 @@ Quando o catálogo informa `workoutLimits.techniques: true`, a ficha oferece tr�
 - **Até a falha** fixa o RIR em zero. Voltar para **Normal** restaura o RIR que estava preenchido antes da escolha.
 - **Drop set** continua a série anterior sem descanso. Conta no volume e no limite de 20 séries, sem substituir uma série prescrita. A comparação de cargas, a progressão e os recordes de força desconsideram os drops.
 
+A sugestão de progressão usa a primeira série de trabalho registrada no Shape. Nos treinos importados, usa a série de trabalho mais pesada do dia, com preferência pela primeira em caso de empate. Essa série pode ficar fora do resumo de duas séries por força estimada que aparece em **Repetir última**. Desfazer a importação retira as séries do cálculo. Se o treino mais recente registrou dor, o Shape não sugere progressão. Um treino anterior com dor também não conta como confirmação para subir a carga em duas sessões consecutivas.
+
 Antes de atualizar a API, confira um backup do banco. A inicialização migra o SQLite para a versão 13 e acrescenta a coluna opcional `workout_exercises.superset_with`. As técnicas de cada série ficam em `work_json`. Os treinos anteriores continuam sem vínculo de supersérie.
 
 Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o módulo `agent/workout_limits.py`. Verifique os limites e a opção `techniques` nos dois catálogos com uma conta de teste antes de publicar a PWA. Sem os novos limites, o app assume os valores anteriores. Após atualizar, abra a ficha com conexão uma vez para renovar o catálogo local.

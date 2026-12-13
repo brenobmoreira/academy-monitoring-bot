@@ -47,7 +47,7 @@ Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o mó
 
 Para reverter, volte primeiro a PWA e mantenha a API compatível com os treinos maiores que possam estar na fila de aparelhos offline. A versão anterior da interface não consegue enviar um rascunho com mais de duas séries por exercício. Preserve esses rascunhos até a interface compatível estar disponível novamente.
 
-O atalho **Repetir refeição** usa uma cópia local da última refeição confirmada. Sair da conta ou detectar uma sessão expirada remove essa cópia. Os rascunhos e o histórico salvo permanecem disponíveis para a conta.
+O atalho **Repetir refeição** usa uma cópia local da última refeição confirmada. O app remove essa cópia ao sair da conta, inclusive offline, ou ao detectar uma sessão expirada. Ao reabrir, também remove a cópia da conta anterior se a conta mudou ou se o catálogo offline estiver corrompido e a sessão precisar ser bloqueada. Os rascunhos e o histórico salvo permanecem disponíveis para a conta.
 
 ## Operação do serviço piloto
 

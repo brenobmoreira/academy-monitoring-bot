@@ -10835,6 +10835,13 @@
 
   function loadStandalone(signingIn) {
     var cached = localRead(sessionKey);
+    // Before openStandalone there may be no active store. Scope cleanup to the
+    // previous snapshot, never to the incoming account or its drafts.
+    function clearCachedMeal() {
+      if (cached && typeof cached.account === 'string' && cached.account) {
+        C.draftStore(storage, 'standalone:' + cached.account).clearLastMeal();
+      }
+    }
     if (!signingIn && cached && cached.locked) {
       lockStandalone('Use seu código individual para abrir a ficha.', false);
       return Promise.resolve();
@@ -10852,15 +10859,13 @@
       }
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
       C.normalizeCatalog(snapshot.catalog, true);
+      if (cached && cached.account !== snapshot.account) clearCachedMeal();
       localWrite(sessionKey, snapshot);
       openStandalone(snapshot, false);
     }).catch(function (err) {
       if (signingIn) throw err;
       if (standAuthFailure(err)) {
-        // On a cold start the expired account has no active draft store yet.
-        if (!store && cached && typeof cached.account === 'string' && cached.account) {
-          C.draftStore(storage, 'standalone:' + cached.account).clearLastMeal();
-        }
+        if (!store) clearCachedMeal();
         lockStandalone(cached && cached.account ? 'A sessão expirou. Entre para recuperar seus rascunhos.' :
           'Use seu código individual para abrir a ficha.', true);
         return;
@@ -10868,7 +10873,10 @@
       var latest = localRead(sessionKey);
       if (cached && cached.account && cached.catalog && latest && latest.account === cached.account) {
         try { openStandalone(cached, true); return; }
-        catch (e) { localWrite(sessionKey, { locked: true }); }
+        catch (e) {
+          clearCachedMeal();
+          localWrite(sessionKey, { locked: true });
+        }
       }
       lockStandalone('A ficha está indisponível. Conecte-se à internet para acessar.', false);
     });

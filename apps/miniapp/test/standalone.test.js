@@ -2661,27 +2661,45 @@ test('logout removes only this account’s last meal shortcut, even when offline
   await submitTestMeal(p);
   const catalog = C.normalizeCatalog(nutritionCatalog(), true);
   assert.ok(own.loadLastMeal(today(), catalog));
+  addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '40');
   p.ctx.navigator.onLine = false;
   button(p.doc.body, 'Sair').click();
   await flush();
+  assert.equal(p.draft().meal, 'Jantar');
+  assert.equal(p.draft().items[0].food, 'Aveia em flocos');
+  assert.equal(p.draft().items[0].qty, '40');
   assert.equal(own.loadLastMeal(today(), catalog), null);
   assert.equal(other.loadLastMeal(today(), catalog).meal, 'Jantar');
   assert.equal(p.posts.length, 1);
 });
 
-test('cold startup with an expired session drops the last meal shortcut but keeps the draft', async () => {
-  const storage = storageWith({ [SESSION_KEY]: { account: 'demo', catalog: workoutCatalog() } });
-  const own = C.draftStore(storage, 'standalone:demo');
-  own.saveLastMeal({ date: today(), meal: 'Jantar', items: [{ description: 'Sopa' }] });
-  const catalog = C.normalizeCatalog(nutritionCatalog(), true);
-  assert.ok(own.loadLastMeal(today(), catalog));
-  own.saveFood({ date: today(), meal: 'Almoço', items: [{ kind: 'description', description: 'Arroz' }] });
-  const draft = storage.getItem(own.foodKey);
-  assert.ok(draft);
-  await bootStandalone({ storage, fetch: async () => jsonRes(401, { code: 'unauthorized' }) });
-  assert.equal(own.loadLastMeal(today(), catalog), null);
-  assert.equal(storage.getItem(own.foodKey), draft);
-});
+for (const scenario of ['expired', 'switched', 'corrupt offline catalog']) {
+  test('cold start clears only the previous meal shortcut and keeps the draft: ' + scenario, async () => {
+    const cached = scenario === 'corrupt offline catalog' ? { v: 999 } : workoutCatalog();
+    const storage = storageWith({ [SESSION_KEY]: { account: 'demo', catalog: cached } });
+    const own = C.draftStore(storage, 'standalone:demo');
+    const other = C.draftStore(storage, 'standalone:other');
+    other.saveLastMeal({ date: today(), meal: 'Almoço', items: [{ description: 'Macarrão' }] });
+    own.saveLastMeal({ date: today(), meal: 'Jantar', items: [{ description: 'Sopa' }] });
+    const catalog = C.normalizeCatalog(nutritionCatalog(), true);
+    assert.ok(own.loadLastMeal(today(), catalog));
+    own.saveFood({ date: today(), meal: 'Almoço', items: [{ kind: 'description', description: 'Arroz' }] });
+    const draft = storage.getItem(own.foodKey);
+    assert.ok(draft);
+    await bootStandalone({ storage, fetch: async url => {
+      if (scenario === 'expired') return jsonRes(401, { code: 'unauthorized' });
+      if (scenario === 'corrupt offline catalog') throw new Error('offline');
+      if (url === '/api/catalog') return jsonRes(200, { account: 'other', catalog: workoutCatalog() });
+      return jsonRes(404, {});
+    } });
+    const session = JSON.parse(storage.getItem(SESSION_KEY));
+    if (scenario === 'switched') assert.equal(session.account, 'other');
+    else assert.equal(session.locked, true);
+    assert.equal(own.loadLastMeal(today(), catalog), null);
+    assert.equal(other.loadLastMeal(today(), catalog).meal, 'Almoço');
+    assert.equal(storage.getItem(own.foodKey), draft);
+  });
+}
 
 test('standalone nutrition 5.1: reopening restores only the latest confirmed meal for this account today or yesterday', async () => {
   const p = await repeatMealPilot();
@@ -2690,8 +2708,6 @@ test('standalone nutrition 5.1: reopening restores only the latest confirmed mea
   addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '40');
   await submitTestMeal(p);
   assert.equal(p.posts.length, 2);
-  const other = await repeatMealPilot({ storage: p.storage, account: 'other' });
-  assert.equal(other.view.querySelector('#repeat-meal'), null);
   for (const offset of [0, 1]) {
     const resumed = await repeatMealPilot({ storage: storageWith(Object.fromEntries(p.storage.map)) });
     if (offset) resumed.doc.querySelectorAll('.date-chip')[offset].click();
@@ -2703,6 +2719,10 @@ test('standalone nutrition 5.1: reopening restores only the latest confirmed mea
     assert.deepEqual(resumed.view.querySelectorAll('.plate-name').map(el => el.textContent), ['Aveia em flocos']);
     assert.equal(resumed.posts.length, 0);
   }
+  const other = await repeatMealPilot({ storage: p.storage, account: 'other' });
+  assert.equal(other.view.querySelector('#repeat-meal'), null);
+  const back = await repeatMealPilot({ storage: p.storage });
+  assert.equal(back.view.querySelector('#repeat-meal'), null);
 });
 
 test('standalone nutrition 5.1: changed source needs a fresh tap, mixed portions can be edited before saving', async () => {

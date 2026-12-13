@@ -43,9 +43,17 @@ Uma atualização aguarda o fechamento de todas as abas e janelas controladas pe
 
 A API SQLite envia `workoutLimits` no catálogo inicial e no catálogo com nutrição. O app guarda esses limites junto com a ficha para poder reabrir o treino sem conexão. Cada sessão aceita até 30 exercícios, cada exercício aceita até 20 séries de trabalho e o envio do treino aceita até 64 KiB. O aquecimento e a série de preparação continuam separados. O Telegram e a planilha conservam os limites anteriores de 15 exercícios, duas séries de trabalho e 4 KiB.
 
-Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o módulo `agent/workout_limits.py`. Verifique os dois catálogos com uma conta de teste antes de publicar a PWA. Sem os novos limites, o app assume os valores anteriores. Após atualizar, abra a ficha com conexão uma vez para renovar o catálogo local.
+Quando o catálogo informa `workoutLimits.techniques: true`, a ficha oferece três opções durante o registro.
 
-Para reverter, volte primeiro a PWA e mantenha a API compatível com os treinos maiores que possam estar na fila de aparelhos offline. A versão anterior da interface não consegue enviar um rascunho com mais de duas séries por exercício. Preserve esses rascunhos até a interface compatível estar disponível novamente.
+- **Supersérie** vincula dois exercícios da sessão. O modo foco alterna entre eles e inicia o descanso entre rodadas. A dupla fica no rascunho e no histórico daquela sessão. Para desfazer o vínculo, escolha **Sem dupla**.
+- **Até a falha** fixa o RIR em zero. Voltar para **Normal** restaura o RIR que estava preenchido antes da escolha.
+- **Drop set** continua a série anterior sem descanso. Conta no volume e no limite de 20 séries, sem substituir uma série prescrita. A comparação de cargas, a progressão e os recordes de força desconsideram os drops.
+
+Antes de atualizar a API, confira um backup do banco. A inicialização migra o SQLite para a versão 13 e acrescenta a coluna opcional `workout_exercises.superset_with`. As técnicas de cada série ficam em `work_json`. Os treinos anteriores continuam sem vínculo de supersérie.
+
+Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o módulo `agent/workout_limits.py`. Verifique os limites e a opção `techniques` nos dois catálogos com uma conta de teste antes de publicar a PWA. Sem os novos limites, o app assume os valores anteriores. Após atualizar, abra a ficha com conexão uma vez para renovar o catálogo local.
+
+Para reverter, volte primeiro a PWA e mantenha a API compatível com os treinos maiores e as técnicas que possam estar na fila de aparelhos offline. A versão anterior da interface não consegue enviar um rascunho com mais de duas séries por exercício e pode omitir as técnicas ao editar uma sessão. Preserve esses rascunhos sem editar até a interface compatível estar disponível novamente.
 
 O atalho **Repetir refeição** usa uma cópia local da última refeição confirmada. O app remove essa cópia ao sair da conta, inclusive offline, ou ao detectar uma sessão expirada. Ao reabrir, também remove a cópia da conta anterior se a conta mudou ou se o catálogo offline estiver corrompido e a sessão precisar ser bloqueada. Os rascunhos e o histórico salvo permanecem disponíveis para a conta.
 

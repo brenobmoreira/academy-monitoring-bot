@@ -1083,6 +1083,7 @@ async def catalog(request: Request) -> JSONResponse:
             "sets": MAX_WORK_SETS,
             "exercises": MAX_EXERCISES,
             "bytes": MAX_WORKOUT_BYTES,
+            "techniques": True,
         }
         await run_in_threadpool(_attach_progression, store, user.user_id, data)
         return _json({"catalog": data, "account": user.user_id})

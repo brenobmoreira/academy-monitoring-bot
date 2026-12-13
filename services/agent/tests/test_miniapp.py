@@ -140,6 +140,24 @@ def test_integers_must_be_whole_numbers_but_rir_may_be_fractional():
     assert parse_payload(whole_float, TODAY)[1] == []  # JSON has one number type (Number.isInteger)
 
 
+def test_sheet_rejects_standalone_techniques():
+    assert errors_of(
+        mutated(
+            WORKOUT, ["args", "exercises", 0, "work"], [{"kg": 60, "reps": 8, "type": "failure", "rir": 0}]
+        )
+    )
+    assert errors_of(
+        mutated(
+            WORKOUT,
+            ["args", "exercises"],
+            [
+                {"name": "A", "supersetWith": "B", "work": [{"kg": 10, "reps": 10}]},
+                {"name": "B", "supersetWith": "A", "work": [{"kg": 10, "reps": 10}]},
+            ],
+        )
+    )
+
+
 def test_a_third_work_set_is_refused():
     sets = [{"kg": 80, "reps": 8}] * 3
     errors = errors_of(mutated(WORKOUT, ["args", "exercises", 0, "work"], sets))

@@ -424,6 +424,63 @@ test('only an opted-in standalone workout can use plan-sized sets and a larger r
   assert.equal(C.serializePayload('workout', { note: 'á'.repeat(32768) }, 'id', cat).ok, false);
 });
 
+const techniquesCatalog = C.normalizeCatalog({
+  ...SPEC_CATALOG, ex: [['Supino reto', 'Peito'], ['Remada', 'Costas']],
+  workoutLimits: { sets: 20, exercises: 30, bytes: 65536, techniques: true },
+}, true);
+
+test('work techniques round trip through history, including decimal loads and zero RIR', () => {
+  const text = '62,5 kg × 8 (RIR 0) (falha) · 45 kg × 12 (drop set)';
+  assert.equal(C.repeatSets(text, CAT), null);
+  const sets = C.repeatSets(text, techniquesCatalog);
+  assert.deepEqual(sets.map(s => s.type), ['failure', 'dropset']);
+  const c = card('Supino reto', sets, { l: text, p: '2×8', fromPlan: true });
+  const state = { date: TODAY, session: 'Push A', cards: [c] };
+  const built = C.buildWorkout(state, techniquesCatalog);
+  assert.deepEqual(built.args.exercises[0].work, [
+    { kg: 62.5, reps: 8, rir: 0, type: 'failure' }, { kg: 45, reps: 12, type: 'dropset' },
+  ]);
+  assert.equal(C.plannedRows(c), 3);
+  assert.equal(C.pulsoPlan([c]).remaining, 1);
+  sets[1].reps = '15';
+  assert.equal(C.pulsoGain(c, 1), null);
+  assert.equal(C.buildWorkout(state, CAT).args, null);
+  sets[0].rir = '1';
+  assert.match(C.buildWorkout(state, techniquesCatalog).errors[0].message, /RIR 0/);
+  sets.shift();
+  assert.match(C.buildWorkout(state, techniquesCatalog).errors[0].message, /série anterior/);
+});
+
+test('drop sets never shift the numbered references for gains or suggested loads', () => {
+  const a = { kg: '60', reps: '8' }, b = { kg: '55', reps: '8' };
+  const drop = { kg: '40', reps: '12', type: 'dropset' };
+  const c = card('Supino reto', [a, drop, b], { l: '60×8 · 52,5×8 · 40×8' });
+  assert.equal(C.pulsoGain(c, 2).value, 2.5);
+  c.sets = [a, b];
+  c.l = '60×8 · 40×12 (drop set) · 55×7';
+  assert.equal(C.pulsoGain(c, 1).value, 1);
+  assert.equal(C.workReference(c, 1, C.parseLastWork(c.l), true).kg, 55);
+  c.l = '60×8 · 40×12 (drop set)';
+  assert.equal(C.pulsoGain(c, 1), null);
+  assert.equal(C.workReference(c, 1, C.parseLastWork(c.l), true).kg, 60);
+});
+
+test('pairs keep their draft, reject incomplete links and are scoped to supported workouts', () => {
+  const a = card('Supino reto', [C.newSet()], { supersetWith: 'Remada' });
+  const b = card('Remada', [C.newSet()], { supersetWith: a.name });
+  const state = { date: TODAY, session: 'Push A', cards: [a, b] };
+  assert.equal(C.workoutFormEmpty(state), false);
+  a.sets = [{ kg: '50', reps: '8' }];
+  assert.match(C.buildWorkout(state, techniquesCatalog).errors[0].message, /desfaça/);
+  b.sets = [{ kg: '40', reps: '8' }];
+  assert.deepEqual(C.buildWorkout(state, techniquesCatalog).args.exercises.map(e => e.supersetWith), [b.name, a.name]);
+  assert.equal(C.buildWorkout(state, { ...techniquesCatalog, workoutLimits: null }).args, null);
+  delete b.supersetWith;
+  assert.equal(C.buildWorkout(state, techniquesCatalog).args, null);
+  a.supersetWith = a.name;
+  assert.equal(C.buildWorkout(state, techniquesCatalog).args, null);
+});
+
 test('buildWorkout mirrors the sheet limits', () => {
   const bad = card('Supino reto', [{ kg: '1001', reps: '8,5', rir: '11' }, { kg: '', reps: '101', rir: '' }], {
     feeder: { kg: '50', reps: '' }, pain: '11', note: 'x'.repeat(201),

@@ -766,7 +766,26 @@ body:has(.training-focus[open]) { overflow:hidden; }
 .focus-exit { min-height:44px; color:var(--fire); font:inherit; background:none; padding:0; }
 .focus-title { font:800 clamp(29px,8vw,37px)/1.13 var(--font-display); letter-spacing:-.052em; margin:26px 0 9px; overflow-wrap:anywhere; outline:none; }
 .focus-meta { margin:0; color:var(--sub); font-size:15px; }
+.pair-row { display:flex; align-items:center; gap:10px; color:var(--hint); font-size:13px; font-weight:650; }
+.pair-picker,.set-technique {
+  min-width:0; min-height:44px; max-width:100%; padding:0 8px; border:1px solid var(--line);
+  border-radius:12px; background:var(--bg); color:var(--text); font:600 14px var(--font-sans,system-ui);
+  text-overflow:ellipsis; cursor:pointer;
+}
+.pair-picker { flex:1; }
+.card-group.pair-tag { color:var(--accent-text); overflow-wrap:anywhere; }
+.set-head .set-technique { margin-left:auto; margin-right:4px; max-width:49%; }
+.fixed-rir .step-btn[hidden] { display:none; }
+.fixed-rir .stepper { display:flex; justify-content:center; }
 .focus-set { margin-top:clamp(24px,5vh,52px); }
+.focus-set:has(.set-technique) { margin-top:12px; }
+.focus-set .set-technique,.focus-drop {
+  min-height:44px; width:100%; background:var(--paper); border:1px solid var(--rule);
+  color:var(--ink); font-size:16px; font-weight:650; border-radius:12px; padding:0 12px;
+}
+.focus-set .set-technique { margin-bottom:14px; }
+.focus-drop { font-size:14px; margin-top:10px; cursor:pointer; }
+.focus-drop:active { background:var(--fill-strong); }
 .focus-label,.focus-next span { display:block; font-size:11px; font-weight:800; letter-spacing:.11em; text-transform:uppercase; color:var(--sub); }
 .focus-set .stepper {
   grid-template-columns:56px minmax(0,1fr) 56px;

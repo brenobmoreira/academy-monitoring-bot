@@ -525,7 +525,7 @@
     if (!raw || !Number.isInteger(raw.sets) || raw.sets < LIMITS.MAX_WORK_SETS || raw.sets > LIMITS.FLEX_WORK_SETS ||
         !Number.isInteger(raw.exercises) || raw.exercises < LIMITS.MAX_EXERCISES || raw.exercises > 30 ||
         !Number.isInteger(raw.bytes) || raw.bytes < LIMITS.PAYLOAD_BYTES || raw.bytes > 65536) return null;
-    return { sets: raw.sets, exercises: raw.exercises, bytes: raw.bytes };
+    return { sets: raw.sets, exercises: raw.exercises, bytes: raw.bytes, techniques: raw.techniques === true };
   }
 
   /**
@@ -867,11 +867,13 @@
     if (!parts.length) return null;
     var sets = [];
     for (var i = 0; i < parts.length; i++) {
-      var m = SET_RE.exec(parts[i]);
+      var label = / \((falha|drop set)\)$/.exec(parts[i]);
+      var m = SET_RE.exec(label ? parts[i].slice(0, label.index) : parts[i]);
       if (!m) return null;
       var kg = parseDecimal(m[1]);
       var reps = Number(m[2]);
       var set = { kg: kg, reps: reps };
+      if (label) set.type = label[1] === 'falha' ? 'failure' : 'dropset';
       if (m[3] !== undefined) {
         var rir = parseDecimal(m[3]);
         if (rir >= LIMITS.RIR_MIN && rir <= LIMITS.RIR_MAX) set.rir = rir;
@@ -882,9 +884,18 @@
     return sets.length <= LIMITS.FLEX_WORK_SETS ? sets : null;
   }
 
+  function techniqueLabel(set) {
+    return set && set.type === 'dropset' ? 'Drop set' : set && set.type === 'failure' ? 'Até a falha' : '';
+  }
+
+  function techniquesEnabled(catalog) {
+    return !!(catalog && catalog.workoutLimits && catalog.workoutLimits.techniques);
+  }
+
   /** {kg, reps, rir?} → "80 kg × 8, RIR 1". */
   function describeSet(set) {
     var s = formatBR(set.kg) + ' kg × ' + set.reps;
+    if (techniqueLabel(set)) s += ' · ' + techniqueLabel(set);
     if (set.rir !== undefined && set.rir !== null) s += ', RIR ' + formatBR(set.rir);
     return s;
   }
@@ -924,8 +935,11 @@
   function repeatSets(lastText, catalog) {
     var sets = parseLastWork(lastText);
     if (!sets || sets.length > maxWorkSets(catalog)) return null;
+    if (sets.some(techniqueLabel) && !techniquesEnabled(catalog)) return null;
     return sets.map(function (s) {
-      return { kg: formatBR(s.kg), reps: String(s.reps), rir: s.rir === undefined ? '' : formatBR(s.rir) };
+      var row = { kg: formatBR(s.kg), reps: String(s.reps), rir: s.rir === undefined ? '' : formatBR(s.rir) };
+      if (s.type) row.type = s.type;
+      return row;
     });
   }
 
@@ -1041,6 +1055,14 @@
       if (seen.some(function (s) { return sameName(s, card.name); })) e.push({ path: 'name', message: 'repetido; junte as séries num só card' });
       seen.push(card.name);
       var ex = { name: card.name, work: [] };
+      if (card.supersetWith) {
+        var partner = state.cards.find(function (other) { return other.name === card.supersetWith; });
+        if (!techniquesEnabled(catalog) || !partner || card === partner || partner.supersetWith !== card.name) {
+          e.push({ path: 'supersetWith', message: 'confira a dupla da supersérie' });
+        } else if (cardIsEmpty(partner)) {
+          e.push({ path: 'supersetWith', message: 'registre uma série de ' + partner.name + ' ou desfaça a supersérie' });
+        } else ex.supersetWith = partner.name;
+      }
       var sets = filledSets(card);
       if (!sets.length) e.push({ path: 'work', message: 'registre ao menos uma série de trabalho' });
       if (sets.length > maxWorkSets(catalog)) e.push({ path: 'work', message: 'no máximo ' + maxWorkSets(catalog) + ' séries de trabalho' });
@@ -1048,6 +1070,13 @@
         if (setBlank(s)) return;
         var se = [];
         var built = buildSet(se, s, 'work[' + j + ']', true);
+        if (s.type) {
+          var issue = !techniquesEnabled(catalog) || !techniqueLabel(s) ? 'tipo de série indisponível' :
+            s.type === 'dropset' && !ex.work.length ? 'o drop set precisa de uma série anterior' :
+            s.type === 'failure' && built.rir !== 0 ? 'até a falha exige RIR 0' : '';
+          if (issue) se.push({ path: 'work[' + j + '].type', message: issue });
+          else built.type = s.type;
+        }
         se.forEach(function (x) { x.message = 'série ' + (j + 1) + ', ' + x.message; e.push(x); });
         ex.work.push(built);
       });
@@ -1168,6 +1197,14 @@
     return m && Number(m[1]) > 0 ? Number(m[1]) : null;
   }
 
+  // A drop contributes to volume but does not replace a prescribed straight set.
+  function plannedRows(card) {
+    var planned = plannedSets(card.p);
+    return planned === null ? null : planned + card.sets.filter(function (s) { return s.type === 'dropset'; }).length;
+  }
+
+  function prescribedDone(s) { return s.type !== 'dropset' && workSetDone(s); }
+
   function pulsoPlan(list, rows) {
     var plan = Array.isArray(rows) ? rows.map(function (row) {
       var card = (list || []).filter(function (c) { return sameName(c.name, row.e); })[0];
@@ -1178,9 +1215,17 @@
       var n = plannedSets(card.p);
       if (n === null) { known = false; return; }
       total += n;
-      done += Math.min(n, card.sets.filter(workSetDone).length);
+      done += Math.min(n, card.sets.filter(prescribedDone).length);
     });
     return { known: known, total: total, done: done, remaining: total - done, complete: known && done === total };
+  }
+
+  // Drops can occur at different positions in two sessions. Match by straight-set number.
+  function workReference(card, index, last, allowFallback) {
+    if (!last || (card.sets[index] && card.sets[index].type === 'dropset')) return null;
+    var straight = last.filter(function (s) { return s.type !== 'dropset'; });
+    var position = card.sets.slice(0, index).filter(function (s) { return s.type !== 'dropset'; }).length;
+    return straight[position] || (allowFallback && straight[straight.length - 1]) || null;
   }
 
   /** Compare the same numbered work set only (no invented reference for extra sets). */
@@ -1189,7 +1234,7 @@
     var errors = [];
     buildSet(errors, card.sets[index], '', true);
     if (errors.length) return null;
-    var last = parseLastWork(card.l), ref = last && last[index];
+    var ref = workReference(card, index, parseLastWork(card.l), false);
     if (!ref) return null;
     var kg = parseDecimal(card.sets[index].kg), reps = parseDecimal(card.sets[index].reps);
     var delta = kg > ref.kg ? kg - ref.kg : kg === ref.kg && reps > ref.reps ? reps - ref.reps : 0;
@@ -1216,7 +1261,7 @@
         index = -1;
         list.forEach(function (c, i) {
           var n = plannedSets(c.p);
-          if (index < 0 && (n === null || c.sets.filter(workSetDone).length < n)) index = i;
+          if (index < 0 && (n === null || c.sets.filter(prescribedDone).length < n)) index = i;
         });
         if (index < 0) index = 0;
       }
@@ -1224,7 +1269,8 @@
       if (last) tips.push(card.name + ', última vez: ' + last.map(describeSet).join(' · ') + '.');
       var plan = pulsoPlan(list, context.plan);
       if (plan.known) tips.push(plan.remaining ? 'Faltam ' + plan.remaining + (plan.remaining === 1 ? ' série planejada.' : ' séries planejadas.') : 'Todas as séries planejadas estão preenchidas.');
-      if (card && list[index + 1]) tips.push('Depois de ' + card.name + ': ' + list[index + 1].name + '.');
+      if (card && card.supersetWith) tips.push('Supersérie: ' + card.name + ' e ' + card.supersetWith + '.');
+      else if (card && list[index + 1]) tips.push('Depois de ' + card.name + ': ' + list[index + 1].name + '.');
     }
     return tips.length ? tips : ['Tô por aqui. Um registro de cada vez.'];
   }
@@ -1325,7 +1371,9 @@
   var SENT_MAX = 5;
 
   function workoutFormEmpty(form) {
-    return !form || (!form.complete && (form.cards || []).every(cardIsEmpty));
+    return !form || (!form.complete && (form.cards || []).every(function (card) {
+      return cardIsEmpty(card) && !card.supersetWith && !card.sets.some(techniqueLabel);
+    }));
   }
   function foodFormEmpty(form) {
     return !form || (!(form.items && form.items.length) && !form.meal);
@@ -2323,6 +2371,8 @@
     apiErrorText: apiErrorText,
     LIMITS: LIMITS,
     maxWorkSets: maxWorkSets,
+    techniquesEnabled: techniquesEnabled,
+    techniqueLabel: techniqueLabel,
     payloadLimit: payloadLimit,
     MEASURES: MEASURES,
     DEFAULT_MEALS: DEFAULT_MEALS,
@@ -2382,6 +2432,8 @@
     SENT_MAX: SENT_MAX,
     PULSO_IDLE_MS: PULSO_IDLE_MS,
     workSetDone: workSetDone,
+    workReference: workReference,
+    plannedRows: plannedRows,
     plannedSets: plannedSets,
     pulsoPlan: pulsoPlan,
     pulsoGain: pulsoGain,

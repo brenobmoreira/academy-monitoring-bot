@@ -43,7 +43,7 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 PLAN_SHARE_CODE_LEN = 12
 PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
 PLAN_SHARE_MAX_ACTIVE = 5
@@ -652,14 +652,20 @@ def format_sets_text(work: list[dict[str, Any]]) -> str:
         reps = s["reps"]
         rir = s.get("rir")
         suffix = "" if rir is None else f" (RIR {_fmt_num(rir)})"
+        if s.get("type") == "dropset":
+            suffix += " (drop set)"
+        elif s.get("type") == "failure":
+            suffix += " (falha)"
         out.append(f"{kg} kg × {reps}{suffix}")
     return " · ".join(out)
 
 
 def compute_work_metrics(work: list[dict[str, Any]]) -> tuple[float | None, float | None, int]:
     """Compute (best_kg, best_e1rm, work_sets_count) from work sets."""
+    count = len(work)
+    work = [row for row in work if row.get("type") != "dropset"]
     if not work:
-        return None, None, 0
+        return None, None, count
     best_kg = max(float(s["kg"]) for s in work)
     e1rms: list[float] = []
     for s in work:
@@ -667,7 +673,7 @@ def compute_work_metrics(work: list[dict[str, Any]]) -> tuple[float | None, floa
         reps = int(s["reps"])
         e1rm = kg if reps <= 1 else round(kg * (1.0 + reps / 30.0), 2)
         e1rms.append(e1rm)
-    return round(best_kg, 2), max(e1rms), len(work)
+    return round(best_kg, 2), max(e1rms), count
 
 
 _UNIT_ALIASES: dict[str, str] = {
@@ -1532,6 +1538,10 @@ class SqliteShapeStore:
                     db.execute("ALTER TABLE league_challenge_participants ADD COLUMN water_goal_l REAL")
                 if "left_at" not in lcp_cols:
                     db.execute("ALTER TABLE league_challenge_participants ADD COLUMN left_at INTEGER")
+            if version < 13:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(workout_exercises)")}
+                if "superset_with" not in columns:
+                    db.execute("ALTER TABLE workout_exercises ADD COLUMN superset_with TEXT")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
@@ -2641,7 +2651,7 @@ class SqliteShapeStore:
 
             hist_rows = db.execute(
                 """
-                SELECT wl.workout_date, wl.source, we.exercise_name, we.work_json
+                SELECT wl.workout_date, wl.source, we.exercise_name, we.work_json, we.superset_with
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.exercise_norm = ?
@@ -2660,8 +2670,18 @@ class SqliteShapeStore:
             sessions: list[dict[str, Any]] = []
             for r in hist_rows:
                 raw_work = json.loads(r["work_json"])
-                work = [{"kg": w.get("kg"), "reps": w.get("reps"), "rir": w.get("rir")} for w in raw_work]
+                work = [
+                    {
+                        "kg": w.get("kg"),
+                        "reps": w.get("reps"),
+                        "rir": w.get("rir"),
+                        **({"type": w["type"]} if "type" in w else {}),
+                    }
+                    for w in raw_work
+                ]
                 session: dict[str, Any] = {"date": r["workout_date"], "work": work}
+                if r["superset_with"]:
+                    session["supersetWith"] = r["superset_with"]
                 if r["source"].startswith("import"):
                     session["source"] = r["source"]
                 sessions.append(session)
@@ -2808,8 +2828,8 @@ class SqliteShapeStore:
                     INSERT INTO workout_exercises (
                         workout_log_id, position, exercise_name, exercise_norm, muscle_group,
                         warmup_json, feeder_json, work_json,
-                        best_kg, best_e1rm, work_sets_count, pain, note, equipment
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        best_kg, best_e1rm, work_sets_count, pain, note, equipment, superset_with
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         log_id,
@@ -2830,6 +2850,7 @@ class SqliteShapeStore:
                         ex.get("pain"),
                         ex.get("note"),
                         ex.get("equipment"),
+                        ex.get("supersetWith"),
                     ),
                 )
 
@@ -4621,6 +4642,8 @@ class SqliteShapeStore:
                 best_set_reps = 0
                 best_set_e1rm = -1.0
                 for s in work:
+                    if s.get("type") == "dropset":
+                        continue
                     kg = float(s.get("kg") or 0)
                     reps = int(s.get("reps") or 0)
                     e1rm = kg if reps <= 1 else round(kg * (1.0 + reps / 30.0), 2)
@@ -6818,11 +6841,13 @@ class SqliteShapeStore:
                         "note": r["note"],
                         "equipment": r["equipment"],
                         "sets": json.loads(r["sets_json"]),
+                        **({"superset_with": r["superset_with"]} if r["superset_with"] else {}),
                     }
                     for r in db.execute(
                         """
                         SELECT exercise_name, muscle_group, warmup_json, feeder_json, work_json,
-                               best_kg, best_e1rm, work_sets_count, pain, note, equipment, sets_json
+                               best_kg, best_e1rm, work_sets_count, pain, note, equipment,
+                               sets_json, superset_with
                         FROM workout_exercises WHERE workout_log_id = ? ORDER BY position ASC, id ASC
                         """,
                         (wl["id"],),

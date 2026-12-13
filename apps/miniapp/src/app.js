@@ -404,7 +404,7 @@
       var i = nextExerciseIndex(list);
       var card = list[i];
       if (card) {
-        var count = doneSets(card), planned = C.plannedSets(card.p);
+        var count = doneSets(card), planned = C.plannedRows(card);
         line(card.name + ' · ' + (planned ? count + ' de ' + planned + ' séries' : plural(count, 'série', 'séries')));
         var next = nextWorkSetIndex(card);
         if (next >= 0) {
@@ -1487,6 +1487,11 @@
     var plus = h('button', { type: 'button', class: 'step-btn', 'aria-label': 'Mais ' + stepText + ' em ' + opts.label, onclick: function () { step(1); } }, opts.big ? '+' + stepText : '+');
     var field = h('label', { class: 'step-field' }, input, opts.unit ? h('span', { class: 'step-unit', text: opts.unit }) : null);
     var wrap = h('div', {}, h('div', { class: 'stepper' + (opts.big ? ' big' : '') }, minus, field, plus));
+    if (opts.fixed) {
+      input.readOnly = true;
+      minus.hidden = plus.hidden = true;
+      wrap.className = 'fixed-rir';
+    }
     if (opts.caption) wrap.appendChild(h('span', { class: 'step-label' + (opts.help ? ' has-help' : ''), text: opts.caption }, opts.help));
     return wrap;
   }
@@ -2007,7 +2012,7 @@
     for (var j = 0; j < card.sets.length; j++) {
       if (!C.workSetDone(card.sets[j])) return j;
     }
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     if (planned !== null && card.sets.length < planned) return card.sets.length;
     return -1;
   }
@@ -2027,7 +2032,7 @@
         onclick: function () { focusCardSetInput(i, k, 0); },
       }));
     });
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     var total = Math.max(card.sets.length, Math.min(planned || 0, C.maxWorkSets(S.catalog)));
     var curIdx = nextWorkSetIndex(card);
     for (var j = 0; j < total; j++) {
@@ -2037,11 +2042,13 @@
         var isCur = idx === curIdx;
         var val = done ? formatSetPillValue(set) : '';
         var label = val ? 'S' + (idx + 1) + ' ' + val : 'S' + (idx + 1);
+        if (C.techniqueLabel(set)) label += ' · ' + C.techniqueLabel(set);
         var pending = isCur && !set && idx > 0 && isSetConfirmed(card.sets[idx - 1]);
         pills.push(h('button', {
           type: 'button',
           class: 'set-pill' + (done ? ' is-done' : isCur ? ' is-current' : ''),
-          'aria-label': (pending ? 'Ajustar série ' : set ? 'Editar série ' : 'Adicionar série ') + (idx + 1) + (val ? ', ' + val : ''),
+          'aria-label': (pending ? 'Ajustar série ' : set ? 'Editar série ' : 'Adicionar série ') + (idx + 1) +
+            (val ? ', ' + val : '') + (C.techniqueLabel(set) ? ', ' + C.techniqueLabel(set) : ''),
           text: pending ? 'Ajustar série ' + (idx + 1) : label,
           onclick: function () {
             if (idx >= card.sets.length) {
@@ -2127,8 +2134,83 @@
     }
   }
 
+  function pairIndex(card) {
+    if (!C.techniquesEnabled(S.catalog) || !card.supersetWith) return -1;
+    return cards().findIndex(function (c) {
+      return c !== card && c.name === card.supersetWith && c.supersetWith === card.name;
+    });
+  }
+
+  function unlinkPair(card) {
+    var other = cards().find(function (c) { return c.name === card.supersetWith; });
+    if (other && other.supersetWith === card.name) delete other.supersetWith;
+    delete card.supersetWith;
+  }
+
+  function pairPicker(card, i) {
+    var choices = cards().filter(function (c) {
+      return c !== card && (!c.supersetWith || c.supersetWith === card.name);
+    });
+    if (!choices.length && !card.supersetWith) return null;
+    var select = h('select', { class: 'pair-picker', 'aria-label': 'Supersérie com ' + card.name,
+      onchange: function () {
+        var partner = choices.find(function (c) { return c.name === select.value; });
+        if (cards()[i] !== card || (partner && (cards().indexOf(partner) < 0 ||
+            (partner.supersetWith && partner.supersetWith !== card.name)))) return;
+        strollStop();
+        unlinkPair(card);
+        if (partner) {
+          card.supersetWith = partner.name;
+          partner.supersetWith = card.name;
+        }
+        renderWorkout();
+        changed(true);
+        saveDraft();
+        var picker = cardEls[i].querySelector('.pair-picker');
+        if (picker) picker.focus({ preventScroll: true });
+      } },
+      h('option', { value: '', text: 'Sem dupla' }),
+      choices.map(function (c) { return h('option', { value: c.name, text: c.name }); }));
+    select.value = card.supersetWith || '';
+    return h('label', { class: 'pair-row' }, h('span', { text: 'Supersérie' }), select);
+  }
+
+  function techniquePicker(card, idx, set, i, focus) {
+    if (!C.techniquesEnabled(S.catalog)) return null;
+    var select = h('select', { class: 'set-technique', 'aria-label': 'Tipo da série ' + (idx + 1),
+      onchange: function () {
+        if (cards()[i] !== card || (focus && !validFocus(focus))) return;
+        if (!card.sets[idx]) card.sets.push(set);
+        if (set.type === 'failure') {
+          set.rir = set._rirBeforeFailure || '';
+          delete set._rirBeforeFailure;
+        }
+        if (select.value) set.type = select.value;
+        else delete set.type;
+        if (set.type === 'failure') {
+          set._rirBeforeFailure = set.rir;
+          set.rir = '0';
+        }
+        markSetConfirmed(set, false);
+        strollDisarm();
+        replaceCard(i, null, true);
+        changed(true);
+        saveDraft();
+        if (focus) drawTrainingFocus();
+        else {
+          var row = cardEls[i].querySelectorAll('.set-technique')[idx];
+          if (row) row.focus({ preventScroll: true });
+        }
+      } },
+      h('option', { value: '', text: 'Normal' }),
+      h('option', { value: 'failure', text: 'Até a falha' }),
+      idx > 0 || set.type === 'dropset' ? h('option', { value: 'dropset', text: 'Drop set' }) : null);
+    select.value = set.type || '';
+    return select;
+  }
+
   function analyzeConfirmAction(card) {
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     var doneCount = card.sets.filter(C.workSetDone).length;
     var unconfirmedDoneIdx = -1;
     var firstUndoneIdx = -1;
@@ -2136,6 +2218,11 @@
       var done = C.workSetDone(card.sets[j]);
       if (done && !isSetConfirmed(card.sets[j]) && unconfirmedDoneIdx < 0) unconfirmedDoneIdx = j;
       if (!done && firstUndoneIdx < 0) firstUndoneIdx = j;
+    }
+    // Keep the base set and its drops in order even when later rows were prefilled.
+    if (firstUndoneIdx >= 0 && firstUndoneIdx < unconfirmedDoneIdx &&
+        (card.sets[firstUndoneIdx].type === 'dropset' || card.sets[unconfirmedDoneIdx].type === 'dropset')) {
+      return { kind: 'fill_and_confirm', idx: firstUndoneIdx, completes: false, planned: planned, doneCount: doneCount };
     }
     if (unconfirmedDoneIdx >= 0) {
       return {
@@ -2182,6 +2269,11 @@
     var restInfo = C.restPresetsFor(card.p);
     var restClock = C.formatRestClock(restInfo.suggested);
     var action = analyzeConfirmAction(card);
+    if (action.idx >= 0 && (action.kind === 'fill_and_confirm' || action.kind === 'confirm_filled') &&
+        (pairIndex(card) >= 0 || card.sets.some(C.techniqueLabel))) {
+      btn.textContent = 'Confirmar série ' + (action.idx + 1);
+      return;
+    }
     if (action.kind === 'fill_and_confirm' && action.idx === card.sets.length && action.idx > 0) {
       var previous = card.sets[action.idx - 1];
       if (C.workSetDone(previous)) {
@@ -2217,11 +2309,14 @@
   }
 
   function workHint(card, idx, last) {
-    if (idx > 0 && C.workSetDone(card.sets[idx - 1])) {
+    if (idx < 0 || (card.sets[idx] && card.sets[idx].type === 'dropset')) return null;
+    if (idx > 0 && C.workSetDone(card.sets[idx - 1]) && card.sets[idx - 1].type !== 'dropset') {
       var prev = card.sets[idx - 1];
-      return { kg: C.parseDecimal(prev.kg), reps: C.parseDecimal(prev.reps), rir: prev.rir };
+      return { kg: C.parseDecimal(prev.kg), reps: C.parseDecimal(prev.reps), rir: prev.type === 'failure' ? '' : prev.rir };
     }
-    return last[idx] || last[last.length - 1] || null;
+    var hint = C.workReference(card, idx, last, true);
+    if (hint && hint.type === 'failure') return { kg: hint.kg, reps: hint.reps };
+    return hint;
   }
 
   // The focus view edits the same set as the open exercise. Opening it is read-only:
@@ -2417,8 +2512,10 @@
       rir.addEventListener('input', syncRir);
       extra.open = !isBlank(set.rir);
       var controls = h('div', { class: 'focus-set' },
+        techniquePicker(card, idx, set, f.i, f),
         h('span', { class: 'focus-label', text: 'Carga' }), kg, focusRuler(kg.querySelector('input')),
-        h('span', { class: 'focus-label', text: 'Repetições' }), reps, extra);
+        h('span', { class: 'focus-label', text: 'Repetições' }), reps,
+        set.type === 'failure' ? h('p', { class: 'focus-meta', text: 'Até a falha · RIR 0' }) : extra);
       var btn = h('button', { type: 'button', class: 'focus-confirm', text: 'Confirmar série ' + (idx + 1),
         onclick: function () {
           if (!validFocus(f) || f.pause) return;
@@ -2438,6 +2535,33 @@
         } });
       var info = C.restPresetsFor(card.p);
       var note = count && idx + 1 >= count ? 'Última série planejada' : idx + 1 >= C.maxWorkSets(S.catalog) ? 'Última série disponível' : 'Descanso de ' + C.formatRestClock(info.suggested) + ' após confirmar';
+      var nextDrop = card.sets[idx + 1] && card.sets[idx + 1].type === 'dropset';
+      var paired = pairIndex(card);
+      if (paired >= 0) note = 'Supersérie com ' + cards()[paired].name;
+      if (nextDrop) note = 'A seguir · drop set sem descanso';
+      if (C.techniquesEnabled(S.catalog) && idx + 1 < C.maxWorkSets(S.catalog) && !card.sets[idx + 1]) {
+        controls.appendChild(h('button', { class: 'focus-drop', type: 'button', text: '+ Drop set a seguir',
+          onclick: function () {
+            if (!validFocus(f) || f.pause || card.sets[idx + 1]) return;
+            if (!card.sets[idx]) card.sets.push(set);
+            card.sets.push(Object.assign(C.newSet(), { type: 'dropset' }));
+            replaceCard(f.i, null, true);
+            changed(true);
+            saveDraft();
+            drawTrainingFocus();
+          } }));
+      }
+      if (nextDrop && C.setBlank(card.sets[idx + 1]) && card.sets.length === idx + 2) {
+        controls.appendChild(h('button', { class: 'focus-drop', type: 'button', text: 'Remover próximo drop set',
+          onclick: function () {
+            if (!validFocus(f) || f.pause || !C.setBlank(card.sets[idx + 1])) return;
+            card.sets.pop();
+            replaceCard(f.i, null, true);
+            changed(true);
+            saveDraft();
+            drawTrainingFocus();
+          } }));
+      }
       f.panel.appendChild(controls);
       f.panel.appendChild(error);
       f.panel.appendChild(h('div', { class: 'focus-footer' }, h('p', { text: note }), btn));
@@ -2496,7 +2620,7 @@
           return;
         }
       }
-      if (standalone && action.completes) {
+      if (standalone && action.completes && pairIndex(card) < 0 && !card.sets.some(C.techniqueLabel)) {
         // "Concluir exercício" applies to the whole card, unlike the focus dialog.
         card.sets.forEach(function (set) {
           if (C.workSetDone(set) && !hasInvalidSetField(set)) markSetConfirmed(set, true);
@@ -2509,7 +2633,8 @@
       if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       syncProgress();
       updateMainForForm();
-      if (action.completes) {
+      if (advanceTechnique(i, action.idx)) return;
+      if (action.completes && analyzeConfirmAction(card).kind === 'finish') {
         finishExerciseFromButton(card);
       } else {
         startRest(restInfo.suggested, card.name);
@@ -2565,12 +2690,54 @@
     changed(false, { cardIndex: i, setIndex: targetIdx });
     if (standalone) saveDraft();
 
+    if (advanceTechnique(i, targetIdx)) return;
     var next = focusTarget && analyzeConfirmAction(card);
     if (focusTarget ? next.kind === 'finish' : plannedDone(card)) {
       finishExerciseFromButton(card);
     } else if (!focusTarget || next.kind !== 'rest_only') {
       startRest(restInfo.suggested, card.name);
     }
+  }
+
+  // A drop continues the current exercise. In a pair the side with fewer
+  // confirmed rounds goes next; rest starts only after both sides finished.
+  function advanceTechnique(i, idx) {
+    var list = cards(), card = list[i];
+    if (!C.techniquesEnabled(S.catalog)) return false;
+    var following = card.sets[idx + 1];
+    if (following && following.type === 'dropset' && !isSetConfirmed(following)) {
+      if (rest.active) stopRest(true);
+      if (!trainingFocus) focusCardSetInput(i, 'work', idx + 1);
+      return true;
+    }
+    var k = pairIndex(card);
+    if (k < 0) return false;
+    var other = list[k], next = analyzeConfirmAction(other);
+    if (next.kind === 'finish' || next.kind === 'rest_only') return false;
+    function rounds(c) {
+      return c.sets.filter(function (s) { return isSetConfirmed(s) && s.type !== 'dropset'; }).length;
+    }
+    var pause = rounds(card) <= rounds(other);
+    if (rest.active) stopRest(true);
+    strollStop();
+    card.open = false;
+    other.open = true;
+    focusedCard = k;
+    replaceCard(i, null, true);
+    replaceCard(k, null, true);
+    var f = trainingFocus;
+    if (f) {
+      f.card = other;
+      f.i = k;
+      f.dialog.setAttribute('aria-label', 'Modo foco · ' + other.name);
+    }
+    saveDraft();
+    if (pause) startRest(C.restPresetsFor(card.p).suggested, other.name);
+    else say('focused', 'Supersérie · ' + other.name);
+    syncDailyEntry();
+    if (f) drawTrainingFocus(pause);
+    else scrollInto(cardEls[k], 'start');
+    return true;
   }
 
   function workCandidate(existing, hint) {
@@ -2675,11 +2842,12 @@
       },
     },
     h('span', { class: 'dot', 'aria-hidden': 'true' }),
-    h('span', {}, h('span', { class: 'card-name', text: card.name }), card.group ? h('span', { class: 'card-group', text: card.group }) : null),
+    h('span', {}, h('span', { class: 'card-name', text: card.name }),
+      card.supersetWith ? h('span', { class: 'card-group pair-tag', text: 'Supersérie · ' + card.supersetWith }) : card.group ? h('span', { class: 'card-group', text: card.group }) : null),
     h('span', {}, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron'))));
 
     var el = h('article', { class: 'card' + (card.open ? ' is-open' : ''), 'data-status': status, 'data-card-index': i }, headBtn);
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     if (planned && doneSets(card) < planned) el.setAttribute('data-incomplete', 'true');
     el._summary = summary;
     el._done = doneSets(card);
@@ -2723,6 +2891,10 @@
         h('div', { class: 'ref-box' }, h('small', { text: 'Última sessão' }), h('b', { text: card.l || 'Sem registro' })),
         h('div', { class: 'ref-actions' }, refActions)));
     }
+    if (C.techniquesEnabled(S.catalog)) {
+      var pair = pairPicker(card, i);
+      if (pair) body.appendChild(pair);
+    }
     var suggestion = loadSuggestionRow(card, i);
     if (suggestion) body.appendChild(suggestion);
 
@@ -2740,13 +2912,24 @@
       body.appendChild(h('div', { class: 'set', hidden: j < card.sets.length - 1 && isSetConfirmed(s) && C.workSetDone(s) && !hasInvalidSetField(s) && !errs.length },
         h('div', { class: 'set-head' },
           h('span', { class: 'set-label' }, 'Série ' + (j + 1) + (planned && j < planned ? ' de ' + planned : '')),
-          card.sets.length > 1 ? h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover série ' + (j + 1), text: '×', onclick: function (e) { card.sets.splice(j, 1); replaceCard(i, e.currentTarget.closest('.set')); changed(true); } }) : null),
+          techniquePicker(card, j, s, i),
+          card.sets.length > 1 ? h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover série ' + (j + 1), text: '×',
+            onclick: function (e) {
+              if (j === 0 && card.sets[1].type === 'dropset') {
+                focusCardSetInput(i, 'work', 1);
+                say('alert', 'Antes de remover a primeira série, altere ou remova o drop set seguinte.');
+                return;
+              }
+              card.sets.splice(j, 1);
+              replaceCard(i, e.currentTarget.closest('.set'));
+              changed(true);
+            } }) : null),
         stepper({ value: s.kg, step: 2.5, min: C.LIMITS.KG_MIN, max: C.LIMITS.KG_MAX, start: hint ? hint.kg : null, unit: 'kg', label: 'kg da série ' + (j + 1), big: true,
           path: 'work[' + j + '].kg', say: 'Os botões andam 2,5 kg. Vírgula vale: 82,5.', onChange: function (v) { s.kg = v; liveCard(i, j); } }),
         h('div', { class: 'pair' },
           stepper({ value: s.reps, step: 1, min: C.LIMITS.REPS_MIN, max: C.LIMITS.REPS_MAX, start: hint ? hint.reps : null, label: 'reps da série ' + (j + 1), integer: true, caption: 'reps',
             path: 'work[' + j + '].reps', say: 'Reps de trabalho, sem contar aquecimento.', onChange: function (v) { s.reps = v; liveCard(i, j); } }),
-          stepper({ value: s.rir, step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint ? C.parseDecimal(hint.rir) : null, label: 'RIR da série ' + (j + 1), caption: 'RIR (opcional)',
+          stepper({ value: s.rir, fixed: s.type === 'failure', step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint ? C.parseDecimal(hint.rir) : null, label: 'RIR da série ' + (j + 1), caption: s.type === 'failure' ? 'RIR na falha' : 'RIR (opcional)',
             path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', help: j === 0 ? guideHelp('rir') : null, onChange: function (v) { s.rir = v; liveCard(i, j); } }))));
     });
 
@@ -2833,7 +3016,7 @@
     if (!card.fromPlan) {
       body.appendChild(h('div', { class: 'card-foot' }, h('button', {
         type: 'button', class: 'btn-text danger', text: 'Remover exercício',
-        onclick: function () { dropping(el, function () { cards().splice(i, 1); renderWorkout(); changed(true); }); },
+        onclick: function () { dropping(el, function () { unlinkPair(card); cards().splice(i, 1); renderWorkout(); changed(true); }); },
       })));
     }
     el.appendChild(body);
@@ -2894,7 +3077,7 @@
       if (el._trail) renderSetTrail(el._trail, card, i);
       if (el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
       if (!trainingFocus) strollWatch(i, card, el._done, done, j);
-      var planned = C.plannedSets(card.p);
+      var planned = C.plannedRows(card);
       if (planned && done < planned) el.setAttribute('data-incomplete', 'true');
       else el.removeAttribute('data-incomplete');
       el._done = done;
@@ -2912,11 +3095,11 @@
 
   /** An explicit NxReps prescription whose sets are all filled (prose prescriptions never are). */
   function plannedDone(card) {
-    var n = C.plannedSets(card.p);
+    var n = C.plannedRows(card);
     return n !== null && card.sets.filter(C.workSetDone).length >= n;
   }
   function cardUnfinished(card) {
-    var n = C.plannedSets(card.p);
+    var n = C.plannedRows(card);
     return n !== null ? card.sets.filter(C.workSetDone).length < n : C.cardIsEmpty(card);
   }
   /** The next exercise to open: the first unfinished card after `i`, then from the top. */
@@ -2947,7 +3130,7 @@
   }
   /** Called by liveCard after every work-set edit (`j` = the set typed in). */
   function strollWatch(i, card, before, now, j) {
-    var n = C.plannedSets(card.p);
+    var n = C.plannedRows(card);
     if (n === null) return;
     var mine = strollPending && strollPending.card === card;
     if (now >= n && before < n && j !== undefined && card.open) {
@@ -2982,7 +3165,9 @@
     strollDisarm();
     if (standalone && analyzeConfirmAction(p.card).kind === 'confirm_filled') {
       syncDailyEntry();
-      say('focused', 'Toque em Concluir exercício para confirmar as séries de ' + p.card.name + '.');
+      say('focused', pairIndex(p.card) >= 0 || p.card.sets.some(C.techniqueLabel) ?
+        'Confirme cada série de ' + p.card.name + ' para continuar.' :
+        'Toque em Concluir exercício para confirmar as séries de ' + p.card.name + '.');
       return;
     }
     var k = nextUnfinished(i);
@@ -3046,6 +3231,7 @@
       commit();
       f.card = next;
       f.i = k;
+      f.dialog.setAttribute('aria-label', 'Modo foco · ' + next.name);
       drawTrainingFocus();
       if (f.orb && trainingFocus === f) {
         f.orb.mood('happy');
@@ -4447,6 +4633,7 @@
       }
       list = args.exercises.length ? h('ul', { class: 'review-list' }, args.exercises.map(function (ex) {
         var lines = ex.work.map(function (s, j) { return 'Série ' + (j + 1) + ': ' + C.describeSet(s); });
+        if (ex.supersetWith) lines.unshift('Supersérie com ' + ex.supersetWith);
         if (ex.warmup) lines.push('Aquecimento: ' + C.describeSet(ex.warmup));
         if (ex.feeder) lines.push('Feeder: ' + C.describeSet(ex.feeder));
         if (ex.pain !== undefined) lines.push('Dor: ' + ex.pain);
@@ -5296,7 +5483,9 @@
             rir: fmtVoiceNum(item.rir),
           };
         });
-        var existingFilled = (card.sets || []).filter(isVoiceSetFilled);
+        var existingFilled = (card.sets || []).filter(function (row) {
+          return isVoiceSetFilled(row) || !!row.type;
+        });
         var freeSlots = Math.max(0, maxSets - existingFilled.length);
         var toAdd = incomingSets.slice(0, freeSlots);
         var dropped = incomingSets.length - toAdd.length;
@@ -8552,7 +8741,7 @@
   function topSetSummary(work) {
     var best = null;
     work.forEach(function (row) {
-      if (!row || typeof row.kg !== 'number' || !Number.isFinite(row.kg)) return;
+      if (!row || row.type === 'dropset' || typeof row.kg !== 'number' || !Number.isFinite(row.kg)) return;
       var reps = typeof row.reps === 'number' && Number.isFinite(row.reps) ? row.reps : -1;
       if (!best || row.kg > best.kg || (row.kg === best.kg && reps > best.reps)) {
         best = { kg: row.kg, reps: reps };
@@ -8572,7 +8761,7 @@
     sessions.forEach(function (session) {
       var work = Array.isArray(session.work) ? session.work : [];
       work.forEach(function (row) {
-        if (row && typeof row.kg === 'number' && Number.isFinite(row.kg)) {
+        if (row && row.type !== 'dropset' && typeof row.kg === 'number' && Number.isFinite(row.kg)) {
           if (maxKg === null || row.kg > maxKg) maxKg = row.kg;
         }
       });
@@ -8627,7 +8816,7 @@
           var hasRir = typeof row.rir === 'number' && Number.isFinite(row.rir);
           return h('li', { class: 'history-set' },
             h('span', { class: 'history-set-index', text: 'S' + (idx + 1) }),
-            h('span', { class: 'history-set-value', text: formatHistoryWorkSet(row) }),
+            h('span', { class: 'history-set-value', text: formatHistoryWorkSet(row) + (C.techniqueLabel(row) ? ' · ' + C.techniqueLabel(row) : '') }),
             hasRir ? h('span', { class: 'history-set-rir', text: 'RIR ' + C.formatBR(row.rir) }) : null);
         }))
         : h('p', { class: 'history-empty-sets', text: 'Sem séries registradas' });
@@ -8636,6 +8825,7 @@
           h('strong', { class: 'history-date', text: formatHistoryDate(session.date) }),
           importBadge(session.source),
           h('span', { class: 'history-session-meta', text: meta })),
+        session.supersetWith ? h('small', { text: 'Supersérie com ' + session.supersetWith }) : null,
         setsEl);
     }));
     bodyEl.replaceChildren(

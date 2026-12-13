@@ -693,13 +693,16 @@ test('Progress V2: incomplete sets remain in the history list without inventing 
     prs: [{ exercise: 'Supino', muscleGroup: 'Peito', bestKg: 60, bestReps: 5, bestE1rm: 70, date: '2025-12-22' }],
   }, { sessions: [
     { date: '2025-12-30', work: [{ kg: 80, reps: null }] },
-    { date: '2025-12-22', work: [{ kg: 60, reps: 5 }] },
+    { date: '2025-12-22', supersetWith: 'Remada', work: [
+      { kg: 60, reps: 5, type: 'failure', rir: 0 }, { kg: 50, reps: 20, type: 'dropset' },
+    ] },
     { date: '2025-12-15', work: [] },
   ] });
   p.view.querySelector('.p5-pr-btn').click();
   await flush();
   const sheet = p.doc.getElementById('sheet');
   assert.equal(sheet.querySelectorAll('.p5-evo-list li').length, 3);
+  assert.match(sheet.querySelector('.p5-evo-list').textContent, /Supersérie com Remada.*Até a falha.*Drop set/);
   assert.equal(sheet.querySelector('.p5-chart-svg'), null);
   assert.match(sheet.querySelector('.p5-chart-single').textContent, /70,0 kg \(22\/12\)/);
 });

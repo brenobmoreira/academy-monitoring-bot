@@ -1741,7 +1741,7 @@
     function workSetText(set) {
       var kg = set && Number.isFinite(set.kg) ? set.kg : null;
       var reps = set && countKnown(set.reps) ? set.reps : null;
-      if (kg !== null && reps !== null) return fmtNum(kg) + ' kg × ' + reps;
+      if (kg !== null && reps !== null) return fmtNum(kg) + ' kg × ' + reps + (C.techniqueLabel(set) ? ' · ' + C.techniqueLabel(set) : '');
       if (kg !== null) return fmtNum(kg) + ' kg';
       return reps !== null ? reps + ' reps' : '—';
     }
@@ -1751,7 +1751,7 @@
       if (!validDay(session.date)) return null;
       var best = { date: session.date, e1rm: 0, reps: null };
       (Array.isArray(session.work) ? session.work : []).forEach(function (set) {
-        if (!set || !countKnown(set.reps)) return;
+        if (!set || set.type === 'dropset' || !countKnown(set.reps)) return;
         var kg = set.kg;
         var reps = set.reps;
         best.reps = best.reps === null ? reps : Math.max(best.reps, reps);
@@ -1788,7 +1788,8 @@
           var work = Array.isArray(session.work) ? session.work : [];
           return h('li', {},
             h('strong', { text: validDay(session.date) ? shortIsoDate(session.date) : 'Sem data' }),
-            h('span', { text: work.map(workSetText).join(' · ') || 'Sem séries registradas' }));
+            h('span', { text: (session.supersetWith ? 'Supersérie com ' + session.supersetWith + ' · ' : '') +
+              (work.map(workSetText).join(' · ') || 'Sem séries registradas') }));
         })),
       ];
     }

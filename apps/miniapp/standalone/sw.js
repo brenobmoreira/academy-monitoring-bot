@@ -37,6 +37,17 @@ self.addEventListener('activate', (event) => {
     .map((key) => caches.delete(key)))));
 });
 
+self.addEventListener('notificationclick', (event) => {
+  if (event.notification.tag !== 'shape-rest') return;
+  event.notification.close();
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window' });
+    const app = windows.find(client => HOME_URLS.has(client.url.split('#')[0]));
+    if (app) await app.focus();
+    else await self.clients.openWindow(new URL('?mode=standalone', SCOPE).href);
+  })());
+});
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || !PUBLIC_URLS.has(request.url) ||

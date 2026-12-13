@@ -4052,3 +4052,289 @@ test('focus view: no suggestion for a dismissed one or past series 1', async () 
   suggestBox(q.view).querySelector('.btn-x').click();
   assert.equal(suggestBox(openFocus(q)), null);
 });
+
+// Superset loads in focus mode ---------------------------------------------------------------------
+
+test('remember login is opt-in and only offered by a compatible multi-account server', async () => {
+  for (const [supported, checked] of [[true, true], [true, false], [false, true]]) {
+    const p = await bootStandalone({
+      fetch: async url => url === '/api/capabilities'
+        ? jsonRes(200, { authMode: 'multi', features: { rememberLogin: supported } })
+        : jsonRes(401, { code: 'session' }),
+    });
+    const label = p.view.querySelector('.remember-login');
+    assert.equal(!!label.hidden, !supported);
+    const input = label.querySelector('input');
+    assert.ok(!input.checked);
+    input.checked = checked;
+    p.doc.getElementById('standalone-user').value = 'demo';
+    p.doc.getElementById('standalone-code').value = 'example';
+    p.view.querySelector('.standalone-login').submit();
+    await flush();
+    const request = p.calls.find(c => c.method === 'POST' && c.url === '/api/session');
+    assert.equal(JSON.parse(request.body).remember, supported && checked ? true : undefined);
+  }
+});
+
+test('rest notices require a tap and permission, respect skip and never disclose the exercise', async () => {
+  const p = await restPilot();
+  const notifications = [];
+  let prompts = 0;
+  p.ctx.Notification = { permission: 'default', async requestPermission() {
+    prompts++;
+    return this.permission = 'granted';
+  } };
+  p.ctx.navigator.serviceWorker = { async getRegistration() {
+    return { active: {}, showNotification: (title, opts) => notifications.push({ title, opts }) };
+  } };
+  startMinuteRest(p);
+  const toggle = restBar(p).querySelector('.rest-notice');
+  assert.equal(prompts, 0);
+  toggle.click();
+  await flush();
+  assert.equal(prompts, 1);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  restBar(p).querySelector('.rest-skip').click();
+  p.timers.run(61000);
+  await flush();
+  assert.equal(notifications.length, 0);
+  startMinuteRest(p);
+  p.timers.run(61000);
+  await flush();
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].opts.body, 'Descanso concluído. Hora da próxima série!');
+  startMinuteRest(p);
+  toggle.click();
+  p.timers.run(61000);
+  await flush();
+  assert.equal(notifications.length, 1);
+});
+
+test('denied notification permission leaves the in-app rest alert working', async () => {
+  const p = await restPilot();
+  let requests = 0;
+  p.ctx.Notification = { permission: 'denied', requestPermission() { requests++; } };
+  p.ctx.navigator.serviceWorker = { getRegistration() { requests++; } };
+  startMinuteRest(p);
+  restBar(p).querySelector('.rest-notice').click();
+  await flush();
+  assert.match(restBar(p).querySelector('.rest-notice-status').textContent, /sem permissão/);
+  p.timers.run(61000);
+  assert.equal(requests, 0);
+  assert.equal(p.doc.getElementById('rest-alert').hidden, false);
+});
+
+test('drop count picker keeps two drops after the final planned set and preserves entered values', async () => {
+  const catalog = workoutCatalog({ today: today(), next: 'A', sessions: ['A'],
+    workoutLimits: { sets: 8, exercises: 20, bytes: 16384, techniques: true },
+    plan: [{ s: 'A', e: 'Supino', g: 'Peito', p: '1×8', l: '' }] });
+  const p = await bootStandalone({ dialogs: true, prelude: [FOCUS_PRELUDE],
+    fetch: async url => url === '/api/catalog' ? jsonRes(200, { account: 'demo', catalog }) : jsonRes(404, {}) });
+  const select = (picker, n) => {
+    picker.value = String(n);
+    picker.dispatchEvent({ type: 'change', target: picker });
+  };
+  select(p.view.querySelector('.drop-count'), 1);
+  assert.equal(p.view.querySelector('.drop-count').value, '1');
+  const dialog = openFocus(p);
+  typeInto(inputOf(dialog, 'Carga da série 1'), '40');
+  select(dialog.querySelector('.focus-drop'), 2);
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '40');
+  for (let n = 1; n <= 3; n++) {
+    assert.equal(dialog.querySelector('.focus-break'), null);
+    typeInto(inputOf(dialog, 'Carga da série ' + n), String(50 - n * 10));
+    typeInto(inputOf(dialog, 'Repetições da série ' + n), '8');
+    dialog.querySelector('.focus-confirm').click();
+  }
+  const raw = p.storage.getItem('shape-miniapp:v2:w:standalone%3Ademo:' + today() + ':A');
+  const sets = JSON.parse(raw).cards[0].sets;
+  assert.deepEqual(sets.map(s => [s.kg, s.type]), [['40', undefined], ['30', 'dropset'], ['20', 'dropset']]);
+});
+
+test('superset focus loads: pairing via .pair-picker keeps distinct weights independent across alternation, reload and payload', async () => {
+  const acct = 'demo';
+  const firstName = 'Supino reto com barra';
+  const secondName = 'Remada curvada';
+  const catalog = workoutCatalog({
+    today: today(),
+    next: 'Superior A',
+    sessions: ['Superior A'],
+    workoutLimits: { sets: 8, exercises: 20, bytes: 16384, techniques: true },
+    plan: [
+      {
+        s: 'Superior A',
+        e: firstName,
+        g: 'Peito',
+        p: '2×8 RIR 1',
+        l: '40 kg × 8 · 40 kg × 8',
+        lastWork: { date: daysAgo(3), next: { kg: 42.5, reps: 8, kind: 'load', why: '8 reps com RIR 1 na última sessão' } },
+      },
+      {
+        s: 'Superior A',
+        e: secondName,
+        g: 'Costas',
+        p: '2×10 RIR 1',
+        l: '',
+      },
+    ],
+  });
+  const posted = [];
+  const storage = storageWith();
+  const bootPair = (opts = {}) => bootStandalone({
+    dialogs: true,
+    prelude: [FOCUS_PRELUDE],
+    storage,
+    ...opts,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account: acct, catalog });
+      if (url === '/api/workouts' && init && init.method === 'POST') {
+        posted.push(JSON.parse(init.body));
+        return jsonRes(200, { status: 'saved' });
+      }
+      return jsonRes(404, { error: 'not_found' });
+    },
+  });
+
+  const p = await bootPair();
+  const picker = p.view.querySelectorAll('.card')[0].querySelector('.pair-picker');
+  assert.ok(picker, '.pair-picker rendered on the open card');
+  picker.value = secondName;
+  picker.dispatchEvent({ type: 'change', bubbles: true, target: picker });
+
+  const pairedCards = p.view.querySelectorAll('.card');
+  assert.ok(pairedCards[0].querySelector('.work-extras').open);
+  assert.match(pairedCards[0].querySelector('.pair-link').textContent, /Editar carga de Remada curvada/);
+  assert.equal(pairedCards[0].querySelector('.pair-tag').textContent, `Supersérie · ${secondName}`);
+  assert.equal(pairedCards[1].querySelector('.pair-tag').textContent, `Supersérie · ${firstName}`);
+
+  // Round 1: exercise 1 with 40 kg × 8
+  const dialog = openFocus(p);
+  assert.equal(dialog.querySelector('.focus-title').textContent, firstName);
+  typeInto(inputOf(dialog, 'Carga da série 1'), '40');
+  typeInto(inputOf(dialog, 'Repetições da série 1'), '8');
+  dialog.querySelector('.focus-confirm').click();
+
+  // Alternation switches immediately to exercise 2 without rest or contamination from 40 / 42,5 kg
+  assert.equal(dialog.querySelector('.focus-break'), null);
+  assert.equal(dialog.querySelector('.focus-title').textContent, secondName);
+  assert.equal(dialog.getAttribute('aria-label'), `Modo foco · ${secondName}`);
+  assert.equal(suggestBox(dialog), null, 'exercise 1 suggestion must not appear on exercise 2');
+  const secondKg1 = inputOf(dialog, 'Carga da série 1');
+  const secondReps1 = inputOf(dialog, 'Repetições da série 1');
+  assert.equal(secondKg1.value, '', 'exercise 2 starts with empty load');
+  assert.equal(secondKg1.getAttribute('placeholder'), '–', 'exercise 1 load does not leak into exercise 2 placeholder');
+  assert.equal(secondReps1.value, '');
+  assert.equal(secondReps1.getAttribute('placeholder'), '–');
+
+  // Confirming blank exercise 2 must fail instead of adopting exercise 1's 40 kg
+  dialog.querySelector('.focus-confirm').click();
+  assert.equal(dialog.querySelector('.focus-error').textContent, 'Confira a carga em kg.');
+  assert.equal(dialog.querySelector('.focus-title').textContent, secondName);
+
+  // Fill exercise 2 with 12 kg × 10 and confirm -> triggers rest before round 2 on exercise 1
+  typeInto(secondKg1, '12');
+  typeInto(secondReps1, '10');
+  dialog.querySelector('.focus-confirm').click();
+
+  assert.ok(dialog.querySelector('.focus-break'), 'rest starts only after both exercises finish round 1');
+  assert.equal(dialog.querySelector('.focus-title').textContent, firstName);
+  assert.match(dialog.querySelector('.focus-next').textContent, /Série 2 de 2 · 40 kg × 8/);
+
+  // Skip rest -> round 2 on exercise 1 keeps its own 40 kg × 8 reference
+  restBar(p).querySelector('.rest-skip').click();
+  assert.equal(dialog.querySelector('.focus-title').textContent, firstName);
+  assert.equal(inputOf(dialog, 'Carga da série 2').value, '');
+  assert.equal(inputOf(dialog, 'Carga da série 2').getAttribute('placeholder'), '40');
+  assert.equal(inputOf(dialog, 'Repetições da série 2').getAttribute('placeholder'), '8');
+  dialog.querySelector('.focus-confirm').click();
+
+  // Alternation to round 2 on exercise 2 keeps its own 12 kg × 10 reference (not 40 kg)
+  assert.equal(dialog.querySelector('.focus-break'), null);
+  assert.equal(dialog.querySelector('.focus-title').textContent, secondName);
+  const secondKg2 = inputOf(dialog, 'Carga da série 2');
+  const secondReps2 = inputOf(dialog, 'Repetições da série 2');
+  assert.equal(secondKg2.value, '');
+  assert.equal(secondKg2.getAttribute('placeholder'), '12');
+  assert.equal(secondReps2.getAttribute('placeholder'), '10');
+  dialog.querySelector('.focus-confirm').click();
+  dialog.querySelector('.focus-exit').click();
+
+  // Draft persistence in localStorage
+  const draftKey = Object.keys(standaloneDraft(acct, today(), 'Superior A'))[0];
+  const savedDraft = JSON.parse(storage.getItem(draftKey));
+  assert.ok(savedDraft, 'superset draft persisted');
+  assert.equal(savedDraft.cards[0].supersetWith, secondName);
+  assert.equal(savedDraft.cards[1].supersetWith, firstName);
+  assert.deepEqual(savedDraft.cards[0].sets.map((s) => ({ kg: s.kg, reps: s.reps })), [
+    { kg: '40', reps: '8' },
+    { kg: '40', reps: '8' },
+  ]);
+  assert.deepEqual(savedDraft.cards[1].sets.map((s) => ({ kg: s.kg, reps: s.reps })), [
+    { kg: '12', reps: '10' },
+    { kg: '12', reps: '10' },
+  ]);
+
+  // Reload from persisted storage preserves pairing and independent loads
+  const reloaded = await bootPair();
+  const reloadedCards = reloaded.view.querySelectorAll('.card');
+  assert.equal(reloadedCards[0].querySelector('.pair-tag').textContent, `Supersérie · ${secondName}`);
+  assert.equal(reloadedCards[1].querySelector('.pair-tag').textContent, `Supersérie · ${firstName}`);
+  assert.equal(reloadedCards[0].querySelector('.card-summary').textContent, '40×8  40×8');
+  assert.equal(reloadedCards[1].querySelector('.card-summary').textContent, '12×10  12×10');
+  if (!reloadedCards[0].classList.contains('is-open')) reloadedCards[0].querySelector('.card-head').click();
+  assert.equal(reloaded.view.querySelectorAll('.card')[0].querySelector('.pair-picker').value, secondName);
+
+  // Submitted payload keeps independent loads and bidirectional supersetWith
+  submitWorkout(reloaded);
+  await flush(8);
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0].args.exercises, [
+    { name: firstName, supersetWith: secondName, work: [{ kg: 40, reps: 8 }, { kg: 40, reps: 8 }] },
+    { name: secondName, supersetWith: firstName, work: [{ kg: 12, reps: 10 }, { kg: 12, reps: 10 }] },
+  ]);
+});
+
+test('superset focus loads: own history reference on the second exercise is never overwritten by typing on the first', async () => {
+  const acct = 'demo';
+  const firstName = 'Supino reto com barra';
+  const secondName = 'Remada curvada';
+  const catalog = workoutCatalog({
+    today: today(),
+    next: 'Superior A',
+    sessions: ['Superior A'],
+    workoutLimits: { sets: 8, exercises: 20, bytes: 16384, techniques: true },
+    plan: [
+      { s: 'Superior A', e: firstName, g: 'Peito', p: '2×8 RIR 1', l: '40 kg × 8 · 40 kg × 8' },
+      { s: 'Superior A', e: secondName, g: 'Costas', p: '2×10 RIR 1', l: '12 kg × 10 · 12 kg × 10' },
+    ],
+  });
+  const p = await bootStandalone({
+    dialogs: true,
+    prelude: [FOCUS_PRELUDE],
+    fetch: async (url) => (url === '/api/catalog'
+      ? jsonRes(200, { account: acct, catalog })
+      : jsonRes(404, { error: 'not_found' })),
+  });
+
+  const picker = p.view.querySelectorAll('.card')[0].querySelector('.pair-picker');
+  picker.value = secondName;
+  picker.dispatchEvent({ type: 'change', bubbles: true, target: picker });
+
+  const dialog = openFocus(p);
+  typeInto(inputOf(dialog, 'Carga da série 1'), '45');
+  typeInto(inputOf(dialog, 'Repetições da série 1'), '8');
+  dialog.querySelector('.focus-confirm').click();
+
+  // Exercise 2 keeps its own 12 kg × 10 reference, unaffected by the 45 kg typed on exercise 1
+  assert.equal(dialog.querySelector('.focus-title').textContent, secondName);
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '');
+  assert.equal(inputOf(dialog, 'Carga da série 1').getAttribute('placeholder'), '12');
+  assert.equal(inputOf(dialog, 'Repetições da série 1').getAttribute('placeholder'), '10');
+  // Confirming from hint uses exercise 2's own 12 kg × 10
+  dialog.querySelector('.focus-confirm').click();
+
+  const draftKey = Object.keys(standaloneDraft(acct, today(), 'Superior A'))[0];
+  const savedDraft = JSON.parse(p.storage.getItem(draftKey));
+  assert.deepEqual(savedDraft.cards[0].sets.map((s) => ({ kg: s.kg, reps: s.reps })), [{ kg: '45', reps: '8' }]);
+  assert.deepEqual(savedDraft.cards[1].sets.map((s) => ({ kg: s.kg, reps: s.reps })), [{ kg: '12', reps: '10' }]);
+});

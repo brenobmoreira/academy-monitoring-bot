@@ -340,6 +340,26 @@ test('não altera o DOM fora do standalone /shape/ (modo Telegram preservado)', 
   assert.equal(env.banner, null);
 });
 
+test('rest notification focuses Shape or opens its home without embedding workout details', async () => {
+  const scope = 'https://shape.example/shape/';
+  const listeners = new Map();
+  const actions = [];
+  const windows = [{ url: scope + '?mode=standalone#today', focus: () => actions.push('focus') }];
+  const self = {
+    registration: { scope },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    clients: { matchAll: async () => windows, openWindow: url => actions.push(url) },
+  };
+  runInNewContext(swScript.replace('__SHAPE_RELEASE__', '"test"').replace('__SHAPE_PUBLIC_FILES__', '[]'), { self, URL });
+  const click = tag => new Promise(resolve => listeners.get('notificationclick')({
+    notification: { tag, close: () => actions.push('close') }, waitUntil: resolve,
+  }));
+  await click('shape-rest');
+  windows.length = 0;
+  await click('shape-rest');
+  assert.deepEqual(actions, ['close', 'focus', 'close', scope + '?mode=standalone']);
+});
+
 test('sw.js responde a message SKIP_WAITING chamando self.skipWaiting() e ignora outras mensagens', () => {
   const listeners = new Map();
   let skipWaitingCalls = 0;

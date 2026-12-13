@@ -465,6 +465,115 @@ test('drop sets never shift the numbered references for gains or suggested loads
   assert.equal(C.workReference(c, 1, C.parseLastWork(c.l), true).kg, 60);
 });
 
+test('planDrops inserts empty drops after an intermediate chain without shifting other bases or mutating input', () => {
+  const base1 = { kg: '60', reps: '8', rir: '0', type: 'failure' };
+  const d1 = { kg: '45', reps: '10', rir: '', type: 'dropset' };
+  const base2 = { kg: '55', reps: '8', rir: '1' };
+  const d2 = { kg: '40', reps: '12', rir: '', type: 'dropset' };
+  const sets = [base1, d1, base2, d2];
+
+  const expanded = C.planDrops(sets, 0, 3, techniquesCatalog);
+  assert.equal(sets.length, 4, 'input array is not mutated');
+  assert.equal(expanded.length, 6);
+  assert.equal(expanded[0], base1);
+  assert.equal(expanded[1], d1);
+  assert.deepEqual(expanded[2], { kg: '', reps: '', rir: '', type: 'dropset' });
+  assert.deepEqual(expanded[3], { kg: '', reps: '', rir: '', type: 'dropset' });
+  assert.notEqual(expanded[2], expanded[3], 'each inserted drop is a distinct object');
+  assert.equal(expanded[4], base2);
+  assert.equal(expanded[5], d2);
+
+  const same = C.planDrops(sets, 0, 1, techniquesCatalog);
+  assert.notEqual(same, sets, 'no-op still returns a new array');
+  assert.deepEqual(same, sets);
+  same.forEach((s, i) => assert.equal(s, sets[i]));
+});
+
+test('planDrops reduces only blank trailing drops and never erases filled work (including rir and 0)', () => {
+  const base1 = { kg: '60', reps: '8', rir: '' };
+  const filledDrop = { kg: '45', reps: '10', rir: '', type: 'dropset' };
+  const blankDrop = { kg: '  ', reps: '', rir: '', type: 'dropset' };
+  const bareDrop = { type: 'dropset' };
+  const base2 = { kg: '55', reps: '8', rir: '' };
+  const otherDrop = { kg: '40', reps: '12', rir: '', type: 'dropset' };
+
+  const trimmed = C.planDrops([base1, filledDrop, blankDrop, bareDrop, base2, otherDrop], 0, 1, techniquesCatalog);
+  assert.equal(trimmed.length, 4);
+  assert.equal(trimmed[0], base1);
+  assert.equal(trimmed[1], filledDrop);
+  assert.equal(trimmed[2], base2);
+  assert.equal(trimmed[3], otherDrop);
+
+  const cleared = C.planDrops([base1, blankDrop, base2, otherDrop], 0, 0, techniquesCatalog);
+  assert.equal(cleared.length, 3);
+  assert.equal(cleared[0], base1);
+  assert.equal(cleared[1], base2);
+  assert.equal(cleared[2], otherDrop);
+
+  // Never skips a filled trailing drop to remove an earlier blank drop.
+  assert.equal(C.planDrops([base1, blankDrop, filledDrop], 0, 1, techniquesCatalog), null);
+
+  for (const nonEmpty of [
+    { kg: '40', reps: '', rir: '', type: 'dropset' },
+    { kg: '', reps: '12', rir: '', type: 'dropset' },
+    { kg: '', reps: '', rir: '1', type: 'dropset' },
+    { kg: '0', reps: '', rir: '', type: 'dropset' },
+    { kg: 0, reps: '', rir: '', type: 'dropset' },
+    { kg: '', reps: '', rir: '0', type: 'dropset' },
+    { kg: '', reps: '', rir: 0, type: 'dropset' },
+    { kg: 'abc', reps: '', rir: '', type: 'dropset' },
+  ]) {
+    assert.equal(C.planDrops([base1, nonEmpty], 0, 0, techniquesCatalog), null, JSON.stringify(nonEmpty));
+  }
+});
+
+test('planDrops validates catalog limits, base index, count and legacy contexts', () => {
+  const smallCat = C.normalizeCatalog({
+    ...SPEC_CATALOG,
+    workoutLimits: { sets: 4, exercises: 15, bytes: 4096, techniques: true },
+  }, true);
+  const base1 = C.newSet(), base2 = C.newSet();
+  const emptyDrop = { kg: '', reps: '', rir: '', type: 'dropset' };
+
+  // Exact limit allowed; exceeding limit refused.
+  assert.equal(C.planDrops([base1, base2], 0, 2, smallCat).length, 4);
+  assert.equal(C.planDrops([base1, base2], 0, 3, smallCat), null);
+
+  // Already-over-limit draft refuses staying over limit, allows trimming back within limit.
+  const over = [base1, emptyDrop, emptyDrop, emptyDrop, base2];
+  assert.equal(C.planDrops(over, 0, 3, smallCat), null);
+  assert.equal(C.planDrops(over, 0, 2, smallCat).length, 4);
+
+  // Invalid baseIndex, sets, or count.
+  assert.equal(C.planDrops([base1, emptyDrop], 1, 1, techniquesCatalog), null, 'base cannot be a drop');
+  for (const badIdx of [-1, 2, 0.5, NaN, '0', null, undefined]) {
+    assert.equal(C.planDrops([base1, base2], badIdx, 1, techniquesCatalog), null, String(badIdx));
+  }
+  for (const badCount of [-1, 1.5, NaN, Infinity, '1', null, undefined, true]) {
+    assert.equal(C.planDrops([base1], 0, badCount, techniquesCatalog), null, String(badCount));
+  }
+  assert.equal(C.planDrops(null, 0, 1, techniquesCatalog), null);
+  assert.equal(C.planDrops([null], 0, 1, techniquesCatalog), null);
+
+  // Legacy catalogs (Telegram/sheet, standalone without techniques, missing catalog).
+  const noTechStandalone = C.normalizeCatalog({
+    ...SPEC_CATALOG,
+    workoutLimits: { sets: 20, exercises: 30, bytes: 65536, techniques: false },
+  }, true);
+  for (const legacy of [CAT, noTechStandalone, null, undefined, { workoutLimits: { techniques: true } }]) {
+    assert.equal(C.planDrops([base1], 0, 1, legacy), null);
+  }
+
+  // Legacy orphan leading drop: refused as base, preserved when planning drops on a later valid base.
+  const orphan = { kg: '30', reps: '15', rir: '', type: 'dropset' };
+  assert.equal(C.planDrops([orphan, base1], 0, 1, techniquesCatalog), null);
+  const afterOrphan = C.planDrops([orphan, base1], 1, 1, techniquesCatalog);
+  assert.equal(afterOrphan.length, 3);
+  assert.equal(afterOrphan[0], orphan);
+  assert.equal(afterOrphan[1], base1);
+  assert.deepEqual(afterOrphan[2], { kg: '', reps: '', rir: '', type: 'dropset' });
+});
+
 test('pairs keep their draft, reject incomplete links and are scoped to supported workouts', () => {
   const a = card('Supino reto', [C.newSet()], { supersetWith: 'Remada' });
   const b = card('Remada', [C.newSet()], { supersetWith: a.name });

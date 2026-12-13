@@ -368,7 +368,7 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
 .view-head { margin: 16px 0 8px; }
 .view-head-compact { margin: 4px 0 2px; }
 #daily-entry {
-  padding: 22px 0 6px;
+  padding: 14px 0 2px;
 }
 .today-summary {
   display: flex; gap: 8px; align-items: center; width: 100%; margin-bottom: 12px;
@@ -395,11 +395,11 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
   margin: 0 0 7px;
 }
 #daily-entry h2 {
-  font-size: clamp(30px, 9vw, 40px);
+  font-size: clamp(22px, 6vw, 28px);
   line-height: 1.12;
   letter-spacing: -.045em;
   overflow-wrap: anywhere;
-  margin: 0 0 20px;
+  margin: 0 0 12px;
 }
 #daily-entry button {
   display: flex;
@@ -608,7 +608,10 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
   padding: 0 0 4px;
   margin-bottom: 8px;
 }
-.cards .ref > .ref-box { flex: 1 1 114px; }
+.cards .ref > .ref-box { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; }
+.cards .ref > .ref-box:empty { display: none; }
+.cards .ref > .ref-box .exercise-guide-btn { margin: 0; padding-inline: 0; }
+.cards .ref > .ref-box b { font-size: 14px; }
 .work-history { max-width: 100%; }
 .work-history[open] { flex-basis: 100%; }
 .work-extras summary, .work-history summary {
@@ -620,6 +623,28 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
 }
 .work-history .ref-actions { margin-top: 4px; }
 .work-extras summary { color: var(--hint); text-align: center; }
+.work-extras[open] summary { margin-bottom: 4px; }
+.work-extras .pair-row { margin-bottom: 14px; }
+.series-extra { min-width: 0; align-self: center; }
+.series-extra summary, .pair-link {
+  min-height: 44px; cursor: pointer; padding: 12px 0;
+  font-size: 14px; font-weight: 600; color: var(--accent-text); overflow-wrap: anywhere;
+}
+.pair-link { background: none; text-align: left; }
+.drop-count {
+  width: 100%; min-height: 44px; margin-top: 8px; padding: 0 6px;
+  border: 1px solid var(--line); border-radius: 12px;
+  color: var(--text); background: var(--bg); font-size: 16px;
+}
+.focus-label { overflow-wrap: anywhere; }
+.standalone-login .remember-login:not([hidden]) {
+  display: flex; gap: 10px; align-items: center; min-height: 44px;
+  font-size: 14px; line-height: 1.35; cursor: pointer;
+}
+.standalone-login .remember-login input[type="checkbox"] {
+  flex: none; width: 19px; height: 19px; min-height: 0; margin: 0;
+  appearance: auto; accent-color: var(--accent);
+}
 .cards .set-head .set-label { color: var(--text); font-size: 14px; }
 .cards .set-trail { margin-bottom: 6px; }
 .cards .set-pill.is-current { border-color: var(--accent); color: var(--accent-text); }
@@ -1519,7 +1544,10 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   white-space: nowrap;
 }
 .rest-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
-.rest-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.rest-controls { display: flex; flex-wrap: wrap; max-width: 100%; align-items: center; gap: 6px; flex: 0 0 auto; }
+.rest-notice-status { flex-basis: 100%; font-size: 12px; color: var(--hint); text-align: center; }
+.rest-notice-status:empty { display: none; }
+.focus-rest-done { display: block; color: var(--accent-text); margin: 0 0 4px; }
 .rest-btn {
   min-height: 36px;
   padding: 0 10px;
@@ -3302,15 +3330,27 @@ body:has(.exercise-guide[open]) { overflow: hidden; }
 .exercise-guide header small { color: var(--accent-text); font-weight: 700; }
 .exercise-guide header button { flex: none; min-height: 44px; }
 .exercise-guide h2 { margin: 2px 0 0; font-size: 20px; line-height: 1.2; }
-.exercise-poses { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.exercise-poses { --guide-motion: var(--text); display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .exercise-poses figure { margin: 0; background: var(--fill); padding: 6px; border-radius: 14px; }
 .exercise-poses svg { display: block; width: 100%; }
 .exercise-poses figcaption { font-size: 13px; text-align: center; color: var(--hint); font-weight: 650; }
 .exercise-guide ol { padding-left: 22px; }
 .exercise-guide li + li { margin-top: 10px; }
 .exercise-guide li::marker { color: var(--accent-text); font-weight: 750; }
-.exercise-guide summary { padding: 12px 0; border-top: 1px solid var(--line); font-weight: 650; }
-.exercise-info p { margin: 8px 0 0; }
+.exercise-info { margin: 0 0 18px; }
+.exercise-info .shape-body { gap: 10px; }
+.exercise-info .shape-body .shape-body-svg { height: clamp(148px, 24vh, 216px); }
+.muscle-key {
+  display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px;
+  padding-top: 12px; border-top: 1px solid var(--line);
+}
+.muscle-key p { position: relative; margin: 0; flex: 1 1 112px; padding-left: 16px; font-size: 12px; color: var(--hint); }
+.muscle-key p::before {
+  content: ""; position: absolute; top: 5px; left: 0; width: 9px; height: 9px;
+  border-radius: 50%; background: var(--accent);
+}
+.muscle-key p + p::before { opacity: .35; }
+.muscle-key strong { display: block; color: var(--text); font-size: 15px; line-height: 1.35; }
 .p5-picker-entry { display: flex; align-items: center; gap: 4px; }
 .p5-picker-entry .p5-picker-item { flex: 1; min-width: 0; flex-wrap: wrap; }
 .p5-picker-entry .p5-picker-name { flex-basis: 100%; }

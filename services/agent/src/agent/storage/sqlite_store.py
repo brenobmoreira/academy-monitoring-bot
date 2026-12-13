@@ -52,6 +52,7 @@ IMPORT_JOB_SECONDS = 24 * 60 * 60  # how long a preview waits for its commit
 IMPORT_BATCH_WORKOUTS = 200  # workouts per write transaction
 IMPORT_LIST_LIMIT = 20
 SESSION_SECONDS = 8 * 60 * 60
+REMEMBERED_SESSION_SECONDS = 7 * 24 * 60 * 60
 LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 LOGIN_SLUG_LIMIT = 16
@@ -1724,6 +1725,7 @@ class SqliteShapeStore:
         ip_key: str | None = None,
         *,
         now: int | None = None,
+        remember: bool = False,
     ) -> LoginResult:
         ts = int(time.time()) if now is None else now
         norm_slug = normalize_slug(slug) if validate_slug(slug) else None
@@ -1803,7 +1805,12 @@ class SqliteShapeStore:
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (ts,))
             db.execute(
                 "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-                (token_hash, fresh_user["id"], ts + self.session_seconds, ts),
+                (
+                    token_hash,
+                    fresh_user["id"],
+                    ts + (REMEMBERED_SESSION_SECONDS if remember else self.session_seconds),
+                    ts,
+                ),
             )
             session_user = SessionUser(
                 user_id=fresh_user["id"],

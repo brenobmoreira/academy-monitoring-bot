@@ -100,7 +100,8 @@
   // Side views overlay the far limbs. Front views mirror one arm around the spine.
   function frame(row, end) {
     var pose = movements.get(row.slug).pose;
-    var ink = 'var(--text)', active = 'var(--accent)', steel = 'var(--hint)', paper = 'var(--surface)';
+    // Orange belongs to the muscle map. Motion of a limb is not muscle activation.
+    var ink = 'var(--text)', active = 'var(--guide-motion)', steel = 'var(--hint)', paper = 'var(--surface)';
     var parts = [];
     function line(points, width, color) {
       parts.push('<polyline points="' + points.join(' ') + '" stroke="' + color + '" stroke-width="' + width + '"/>');
@@ -240,8 +241,9 @@
   function content(row, h) {
     var movement = movements.get(row.slug);
     var info = h('div', { class: 'exercise-info' },
-      h('p', {}, 'Principal · ', h('strong', { text: row.group })),
-      row.secondary.length ? h('p', { text: 'Também trabalha · ' + row.secondary.join(', ') }) : null);
+      h('div', { class: 'muscle-key' },
+        h('p', {}, 'Principal', h('strong', { text: row.group })),
+        row.secondary.length ? h('p', {}, 'Também trabalha', h('strong', { text: row.secondary.join(', ') })) : null));
     if (root.ShapeBody) {
       var entries = [{ group: row.group, sets: 3 }].concat(row.secondary.map(function (g) { return { group: g, sets: 1 }; }));
       var map = root.ShapeBody.create(root.ShapeBody.levels(entries));
@@ -274,9 +276,9 @@
       'agachamento-goblet': 'Segure o halter junto ao peito, na vertical.',
     }[row.slug];
     if (row.slug.endsWith('pegada-neutra')) grip = 'Mantenha as palmas voltadas uma para a outra.';
-    return h('div', {}, poses, h('ol', {}, movement.steps.map(function (step, i) {
+    return h('div', {}, info, poses, h('ol', {}, movement.steps.map(function (step, i) {
       return h('li', { text: !i && grip ? step + ' ' + grip : step });
-    })), h('details', {}, h('summary', { text: 'Músculos trabalhados' }), info));
+    })));
   }
 
   root.ShapeExerciseGuides = {

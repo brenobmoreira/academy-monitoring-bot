@@ -290,14 +290,15 @@ async function planEditor(page, env) {
   assert.deepEqual(await rows.allInnerTexts(), [...before, 'Rosca Martelo Halter'], 'O toque no item adiciona à sessão');
 }
 
-async function guideVariants(page) {
+async function guideVariants(page, env) {
   await boot(page);
   const loaded = catalogResponse(page);
   await page.locator('.add-ex').click();
   await loaded;
   const sheet = page.locator('#sheet');
   const search = sheet.locator('input[type="search"]');
-  for (const [term, slug] of [['chin up', 'barra-fixa-supinada'], ['glute bridge', 'ponte-de-gluteo'],
+  for (const [term, slug] of [['supino inclinado barra', 'supino-inclinado-barra'],
+    ['chin up', 'barra-fixa-supinada'], ['glute bridge', 'ponte-de-gluteo'],
     ['arnold press', 'desenvolvimento-arnold'], ['dumbbell preacher curl', 'rosca-scott-halter'],
     ['rope pushdown', 'triceps-pulley-corda'], ['side plank', 'prancha-lateral'], ['hollow hold', 'abdominal-canoa'],
     ['butterfly sit up', 'abdominal-borboleta'], ['supino reto smith', 'supino-reto-smith']]) {
@@ -315,9 +316,18 @@ async function guideVariants(page) {
       assert.deepEqual(await dialog.locator('.exercise-poses figcaption').allInnerTexts(),
         hold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'], row.name);
       if (slug === 'barra-fixa-supinada') assert.match(await dialog.innerText(), /palmas para você/);
-      await dialog.locator('summary').click();
+      assert.equal(await dialog.locator('.exercise-poses [stroke="var(--accent)"]').count(), 0);
+      assert.ok(await dialog.locator('.exercise-info').isVisible(), 'Mapa visível sem abrir outros controles');
     }
     await dialog.locator('.shape-body').waitFor();
+    if (slug === 'supino-inclinado-barra') {
+      await dialog.locator('[data-muscle="peito"][data-level="3"]').first().waitFor();
+      for (const group of ['ombros', 'triceps']) {
+        await dialog.locator(`[data-muscle="${group}"][data-level="1"]`).first().waitFor();
+      }
+      assert.equal(await dialog.locator('.muscle-key strong').first().innerText(), 'Peito');
+      await env.shot('supino');
+    }
     assert.match(await dialog.innerText(), new RegExp(literal(row.group)));
     await page.keyboard.press('Escape');
     await assertFocus(page, opener, row.name);
@@ -451,6 +461,63 @@ async function confirmButtonGuards(page) {
   }
 
   await checkConfirmButton(focus, 'após restaurar');
+}
+
+async function rememberDevice(page, env) {
+  env.signedOut = true;
+  env.api['/api/capabilities'] = { authMode: 'multi', features: { rememberLogin: true } };
+  await page.goto(origin + base + '?mode=standalone');
+  const checkbox = page.getByRole('checkbox', { name: /Manter conectado por 7 dias/ });
+  await checkbox.waitFor();
+  assert.equal(await checkbox.isChecked(), false);
+  await checkbox.check();
+  await checkWidth(page, 'lembrar acesso');
+  await env.shot('login');
+  await checkbox.uncheck();
+}
+
+async function workoutControls(page, env) {
+  const workoutLimits = { sets: 20, exercises: 30, bytes: 65536, techniques: true };
+  const plan = sample.plan.map(row => ({ ...row, l: '', p: '2×8' }));
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today: trainingDay(), workoutLimits, plan, view: 'workout' } };
+  await boot(page);
+  const card = page.locator('.card').first();
+  const options = card.locator('.work-extras');
+  await checkWidth(page, 'ficha compacta');
+  await env.shot('ficha');
+  await card.locator('.focus-tools').evaluate(el => el.scrollIntoView({ block: 'start' }));
+  await env.shot('serie');
+  assert.equal(await options.locator('.pair-picker').isVisible(), false);
+  await options.locator('summary').click();
+  await options.locator('.pair-picker').selectOption({ index: 1 });
+  await assertFocus(page, options.locator('.pair-picker'), 'dupla');
+  await options.locator('summary').click();
+  const advanced = card.locator('.series-extra').first();
+  await advanced.locator('summary').click();
+  await advanced.locator('.drop-count').selectOption('2');
+  await assertFocus(page, advanced.locator('.drop-count'), 'quantidade de drops');
+  assert.equal(await card.locator('.set-technique').count(), 3);
+  await checkWidth(page, 'dupla e drops');
+  await advanced.locator('.drop-count').selectOption('0');
+  await card.locator('.focus-enter').click();
+  const focus = page.locator('dialog.training-focus');
+  const inputs = focus.locator('.focus-set .step-input');
+  const first = await focus.locator('.focus-title').innerText();
+  await inputs.nth(0).fill('40');
+  await inputs.nth(1).fill('8');
+  await focus.locator('.focus-confirm').click();
+  const second = await focus.locator('.focus-title').innerText();
+  assert.notEqual(first, second);
+  assert.equal(await inputs.nth(0).inputValue(), '');
+  assert.ok((await focus.locator('.focus-label').first().textContent()).includes(second));
+  await inputs.nth(0).fill('12');
+  await inputs.nth(1).fill('10');
+  await checkConfirmButton(focus, 'segundo exercício da dupla');
+  await env.shot('dupla');
+  await focus.locator('.focus-confirm').click();
+  await focus.locator('.rest-skip').click();
+  assert.equal(await focus.locator('.focus-title').innerText(), first);
+  assert.equal(await inputs.nth(0).getAttribute('placeholder'), '40');
 }
 
 async function progressionWithTechniques(page, env) {
@@ -615,7 +682,12 @@ async function run(browser, screen, scenario) {
     await context.route('**/*', route => serve(route, env));
     page.setDefaultTimeout(12000);
     page.on('pageerror', error => env.errors.push(error.stack || error.message));
-    page.on('console', message => { if (message.type() === 'error') env.errors.push(message.text()); });
+    page.on('console', message => {
+      if (message.type() !== 'error') return;
+      if (env.signedOut && message.location().url === origin + '/api/catalog' &&
+          message.text().includes('401 (Unauthorized)')) return;
+      env.errors.push(message.text());
+    });
     if (out) env.shot = name => page.screenshot({ path: path.join(out, `${tag}-${scenario.name}-${name.replace(/\s+/g, '-')}.png`) });
     await scenario(page, env);
     assert.deepEqual(env.missing, [], 'Arquivos ausentes no pacote');
@@ -643,6 +715,7 @@ function serve(route, env) {
       return route.fulfill({ json: {} });
     }
     if (p === '/api/exercises/catalog') env.catalogHits++;
+    if (env.signedOut && p === '/api/catalog') return route.fulfill({ status: 401, json: { code: 'session' } });
     return route.fulfill({ json: env.api[p] || {} });
   }
   const file = path.resolve(staged, p === '/' ? 'index.html' : decodeURIComponent(p.slice(1)));
@@ -656,8 +729,8 @@ function serve(route, env) {
 
 async function main() {
   if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
-  const scenarios = [progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
-    guideVariants, lateWorkoutCatalog, latePlanCatalog]
+  const scenarios = [workoutControls, progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
+    guideVariants, lateWorkoutCatalog, latePlanCatalog, rememberDevice]
     .filter(s => !only || s.name === only);
   assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));

@@ -18,6 +18,10 @@ function avatarEnv(opts = {}) {
   const mq = {
     get matches() { return reduced; },
     addEventListener(type, fn) { if (type === 'change') mediaListeners.push(fn); },
+    removeEventListener(type, fn) {
+      const index = mediaListeners.indexOf(fn);
+      if (type === 'change' && index >= 0) mediaListeners.splice(index, 1);
+    },
   };
   let nextRaf = 1;
   const rafs = new Map();
@@ -81,6 +85,7 @@ function avatarEnv(opts = {}) {
     nameEl,
     sayEl,
     Avatar: ctx.ShapeAvatar,
+    mediaListeners,
     stepRaf(n = 1) {
       for (let i = 0; i < n; i++) {
         const batch = [...rafs.entries()];
@@ -94,6 +99,369 @@ function avatarEnv(opts = {}) {
     },
   };
 }
+
+function focusEnv(opts) {
+  const env = avatarEnv(opts);
+  const { doc, rafs } = env;
+  const win = doc.defaultView;
+  const canvas = doc.createElement('canvas');
+  canvas.clientWidth = 48;
+  win.devicePixelRatio = 4;
+  const tiles = [], frames = [], observers = new Map();
+  const create = doc.createElement.bind(doc);
+  doc.createElement = tag => {
+    const el = create(tag);
+    if (tag === 'canvas') el.getContext = () => ({
+      createImageData: (w, h) => ({ data: new Uint8ClampedArray(w*h*4) }),
+      putImageData: pixels => tiles.push(pixels.data),
+    });
+    return el;
+  };
+  canvas.getContext = () => ({
+    setTransform() {}, clearRect() {}, save() {}, restore() {}, translate() {}, scale() {},
+    createRadialGradient: () => ({ addColorStop() {} }), fillRect() {}, drawImage() {},
+    rotate() { frames.push([]); }, beginPath() {}, closePath() {}, fill() {}, stroke() {},
+    moveTo(x, y) { frames.at(-1).push(x, y); }, lineTo(x, y) { frames.at(-1).push(x, y); },
+  });
+  for (const name of ['MutationObserver', 'ResizeObserver', 'IntersectionObserver']) {
+    win[name] = class {
+      constructor(fn) { this.fn = fn; }
+      observe() { observers.set(name, this.fn); }
+      disconnect() { observers.delete(name); }
+    };
+  }
+  function step(now) {
+    assert.equal(rafs.size, 1);
+    const [id, fn] = rafs.entries().next().value;
+    rafs.delete(id);
+    fn(now);
+  }
+  // The harness has no dataset; mirror the one attribute the renderer reads.
+  function ownerOf(el) {
+    Object.defineProperty(el, 'dataset', { value: { get vacant() { return el.getAttribute('data-vacant') ?? undefined; } } });
+    return el;
+  }
+  ownerOf(env.shape);
+  return { ...env, canvas, frames, tiles, observers, step, ownerOf };
+}
+
+test('focus renderer is lazy and declines unavailable canvas without starting work', () => {
+  const { Avatar, canvas, tiles, rafs, observers } = focusEnv();
+  for (const getContext of [undefined, () => null, () => { throw Error('disabled'); }]) {
+    canvas.getContext = getContext;
+    assert.equal(Avatar.mountFocus(canvas), null);
+  }
+  assert.equal(Avatar.mountFocus(null), null);
+  assert.equal(tiles.length + rafs.size + observers.size, 0);
+});
+
+test('focus falls back to a gradient if the auxiliary canvas is blocked', () => {
+  const { Avatar, doc, canvas } = focusEnv({ reduced: true });
+  doc.createElement = () => ({ getContext() { throw Error('blocked'); } });
+  let circles = 0;
+  const context = canvas.getContext();
+  context.arc = () => { circles++; };
+  canvas.getContext = () => context;
+  const orb = Avatar.mountFocus(canvas);
+  assert.equal(circles, 1);
+  orb.destroy();
+});
+
+test('focus caches lighting, caps DPR and cadence, pauses offscreen and destroys cleanly', () => {
+  const { Avatar, doc, canvas, tiles, frames, rafs, observers, step, timers, mediaListeners } = focusEnv();
+  const orb = Avatar.mountFocus(canvas);
+  assert.equal(canvas.width, 96);
+  assert.ok(tiles[0].some(value => value > 0));
+  step(0);
+  step(16);
+  assert.equal(frames.length, 2);
+  step(33);
+  assert.equal(frames.length, 3);
+  assert.equal(tiles.length, 1);
+  doc.hidden = true;
+  doc.dispatchEvent({ type: 'visibilitychange' });
+  canvas.clientWidth = 56;
+  observers.get('ResizeObserver')();
+  orb.mood('rest');
+  assert.equal(rafs.size, 0);
+  assert.equal(tiles.length, 1);
+  doc.hidden = false;
+  doc.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(canvas.width, 112);
+  step(1000);
+  const viewport = observers.get('IntersectionObserver');
+  viewport([{ isIntersecting: false }]);
+  assert.equal(rafs.size, 0);
+  viewport([{ isIntersecting: true }]);
+  step(1100);
+  canvas.dispatchEvent({ type: 'click' });
+  orb.destroy();
+  orb.destroy();
+  orb.look(1, 1);
+  orb.mood('happy');
+  timers.run(800);
+  assert.equal(rafs.size + observers.size + mediaListeners.length, 0);
+  assert.equal(canvas.listeners.click.length + doc.listeners.visibilitychange.length, 0);
+});
+
+for (const reason of ['vacant', 'training']) {
+  for (const reduced of [false, true]) {
+    test(`focus does no canvas work while covered (${reason}, reduced motion ${reduced})`, () => {
+      const { Avatar, doc, canvas, shape, tiles, frames, rafs, observers, step } = focusEnv({ reduced });
+      const app = doc.createElement('main');
+      app.id = 'app';
+      doc.body.appendChild(app);
+      const set = {
+        vacant: on => { if (on) shape.setAttribute('data-vacant', 'true'); else shape.removeAttribute('data-vacant'); },
+        training: on => { if (on) app.setAttribute('data-training-focus', ''); else app.removeAttribute('data-training-focus'); },
+      };
+      const notify = () => observers.get('MutationObserver')();
+      const other = reason === 'vacant' ? 'training' : 'vacant';
+      const orb = Avatar.mountFocus(canvas, shape);
+      assert.equal(frames.length, 1);
+      orb.mood('focus');
+      assert.equal(rafs.size, 1);
+
+      // The queued frame runs before the observer reports the cover.
+      set[reason](true);
+      step(100);
+      assert.equal(frames.length, 1, 'queued frame');
+      assert.equal(rafs.size, 0, 'queued loop');
+      notify();
+      canvas.clientWidth = 40;
+      observers.get('ResizeObserver')();
+      orb.mood('rest');
+      orb.look(1, 0);
+      canvas.dispatchEvent({ type: 'click' });
+      orb.mood('thinking');
+      assert.deepEqual([frames.length, tiles.length, rafs.size, canvas.width], [1, 1, 0, 96]);
+
+      // Handing over to the other cover must not wake it.
+      set[other](true);
+      notify();
+      set[reason](false);
+      notify();
+      assert.deepEqual([frames.length, tiles.length, rafs.size], [1, 1, 0]);
+
+      set[other](false);
+      notify();
+      notify();
+      assert.deepEqual([canvas.width, tiles.length, rafs.size], [80, 2, 1]);
+      let now = 200;
+      step(now);
+      if (!reduced) for (let i = 0; i < 60; i++) step(now += 33);
+      assert.equal(rafs.size, reduced ? 0 : 1);
+      const fresh = focusEnv({ reduced: true });
+      fresh.canvas.clientWidth = 40;
+      const expected = fresh.Avatar.mountFocus(fresh.canvas);
+      expected.look(1, 0);
+      expected.mood('thinking');
+      fresh.step(0);
+      // Gaze drifts with motion on, so compare loosely there.
+      const want = fresh.frames.at(-1), got = frames.at(-1);
+      got.forEach((value, i) => assert.ok(Math.abs(value - want[i]) < (reduced ? 1e-9 : .12), `point ${i}`));
+
+      set[reason](true);
+      notify();
+      const before = frames.length;
+      orb.destroy();
+      set[reason](false);
+      canvas.clientWidth = 48;
+      shape.dispatchEvent({ type: 'click' });
+      orb.mood('happy');
+      assert.deepEqual([frames.length, tiles.length, rafs.size, observers.size], [before, 2, 0, 0]);
+    });
+  }
+
+  test(`focus mounted while covered (${reason}) first paints when uncovered`, () => {
+    const { Avatar, doc, canvas, shape, tiles, frames, rafs, observers } = focusEnv({ reduced: true });
+    const app = doc.createElement('main');
+    app.id = 'app';
+    doc.body.appendChild(app);
+    const [el, name] = reason === 'vacant' ? [shape, 'data-vacant'] : [app, 'data-training-focus'];
+    el.setAttribute(name, 'true');
+    const orb = Avatar.mountFocus(canvas, shape);
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [0, 0, 0]);
+    el.removeAttribute(name);
+    const uncover = observers.get('MutationObserver');
+    uncover();
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [1, 1, 1]);
+    orb.destroy();
+    uncover();
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [1, 1, 0]);
+  });
+}
+
+test('focus inside the training dialog, or without an owner, keeps drawing during training', () => {
+  for (const inDialog of [true, false]) {
+    const { Avatar, doc, canvas, tiles, frames, rafs, observers, step, ownerOf } = focusEnv();
+    const app = doc.createElement('main');
+    app.id = 'app';
+    app.setAttribute('data-training-focus', '');
+    doc.body.appendChild(app);
+    const dialog = doc.createElement('section');
+    dialog.className = 'training-focus';
+    const owner = ownerOf(doc.createElement('span'));
+    dialog.appendChild(owner);
+    doc.body.appendChild(dialog);
+    const orb = Avatar.mountFocus(canvas, inDialog ? owner : undefined);
+    step(0);
+    canvas.clientWidth = 40;
+    observers.get('ResizeObserver')();
+    orb.mood('happy');
+    step(33);
+    assert.deepEqual([frames.length, tiles.length, rafs.size, canvas.width], [4, 2, 1, 80]);
+    orb.destroy();
+  }
+});
+
+test('focus paints static expressions and bounded gaze with either motion preference', () => {
+  const { Avatar, canvas, doc, frames, observers, step, rafs, setReduced } = focusEnv({ reduced: true });
+  const orb = Avatar.mountFocus(canvas);
+  assert.equal(rafs.size, 0);
+  const poses = new Set();
+  for (const mood of ['idle', 'focus', 'rest', 'happy', 'thinking']) {
+    orb.mood(mood);
+    step(0);
+    poses.add(frames.at(-1).join());
+    assert.equal(rafs.size, 0);
+  }
+  assert.equal(poses.size, 5);
+  orb.mood('unknown');
+  assert.equal(rafs.size, 0);
+  orb.look(1, 0);
+  step(0);
+  orb.look(10, NaN);
+  step(0);
+  assert.deepEqual(frames.at(-1), frames.at(-2));
+  assert.notDeepEqual(frames.at(-1), frames.at(-3));
+  setReduced(false);
+  step(100);
+  assert.equal(rafs.size, 1);
+  doc.documentElement.setAttribute('data-motion', 'off');
+  observers.get('MutationObserver')();
+  step(116);
+  assert.equal(rafs.size, 0);
+  doc.documentElement.removeAttribute('data-motion');
+  observers.get('MutationObserver')();
+  step(200);
+  assert.equal(rafs.size, 1);
+  orb.destroy();
+});
+
+test('focus nods once on request, then rests; ticks, mood changes and reduced motion never replay it', () => {
+  // Mean eye height of each frame, against an engine that only rests.
+  const run = (after, opts) => {
+    const env = focusEnv(opts);
+    const orb = env.Avatar.mountFocus(env.canvas);
+    let now = 0;
+    const heights = [];
+    const advance = (count) => {
+      for (let i = 0; i < count; i++) {
+        env.step(now += 33);
+        const ys = env.frames.at(-1).filter((_, j) => j % 2);
+        heights.push(ys.reduce((a, b) => a + b, 0) / ys.length);
+      }
+    };
+    advance(10);
+    orb.mood('rest');
+    after(orb, advance, env);
+    advance(60);
+    return { orb, heights, env, advance };
+  };
+  // Resting alone stays near .23; a full nod dips past .26 and comes back.
+  const peaks = (ys) => ys.filter((y, i) => y > .26 && !(ys[i-1] > .26)).length;
+  const rest = run(() => {});
+  const nod = run((orb) => orb.nod());
+  const ticked = run((orb, advance) => { orb.nod(); for (let i = 0; i < 8; i++) { advance(1); orb.mood('rest'); } });
+  assert.equal(peaks(rest.heights), 0);
+  assert.equal(peaks(nod.heights), 1);
+  assert.deepEqual(ticked.heights.slice(0, 60), nod.heights.slice(0, 60), 'rest ticks neither cut nor repeat it');
+  assert.ok(Math.abs(nod.heights.at(-1) - rest.heights.at(-1)) < .03, 'settles into rest');
+  assert.equal(nod.env.timers.size ?? nod.env.timers.length, rest.env.timers.size ?? rest.env.timers.length, 'no extra timer');
+
+  // Cut on the way down, before the dip completes: it must never get there.
+  for (const mood of ['idle', 'focus', 'happy']) {
+    const cut = run((orb, advance) => { orb.nod(); advance(3); orb.mood(mood); orb.mood('rest'); });
+    assert.equal(peaks(cut.heights), 0, mood);
+  }
+  const hidden = run((orb, advance, env) => {
+    orb.nod();
+    advance(3);
+    env.observers.get('IntersectionObserver')([{ isIntersecting: false }]);
+    env.observers.get('IntersectionObserver')([{ isIntersecting: true }]);
+  });
+  assert.equal(peaks(hidden.heights), 0, 'coming back does not resume it');
+  nod.orb.destroy();
+  nod.orb.nod();
+  assert.equal(nod.env.rafs.size, 0);
+
+  const still = focusEnv({ reduced: true });
+  const orb = still.Avatar.mountFocus(still.canvas);
+  orb.mood('rest');
+  still.step(0);
+  orb.nod();
+  assert.equal(still.rafs.size, 0);
+  still.setReduced(false);
+  still.step(33);
+  assert.deepEqual(still.frames.at(-1).map((v) => v.toFixed(2)), still.frames.at(-2).map((v) => v.toFixed(2)));
+  orb.destroy();
+});
+
+test('focus expressions stay inside their final shapes through rapid mood changes', () => {
+  // Right eye: 65 contour points. Bend is corner height against the middle of the eye.
+  const measure = (frame) => {
+    const eye = frame.slice(130);
+    return {
+      width: eye[0] - eye[64],
+      bend: (eye[1] + eye[65] - eye[33] - eye[97]) / 2,
+      slant: eye[1] - eye[65],
+    };
+  };
+  const still = focusEnv({ reduced: true });
+  const fixed = still.Avatar.mountFocus(still.canvas);
+  const final = {};
+  for (const mood of ['idle', 'focus', 'rest', 'happy']) {
+    fixed.mood(mood);
+    still.step(0);
+    final[mood] = measure(still.frames.at(-1));
+  }
+  fixed.destroy();
+  const keys = ['width', 'bend', 'slant'];
+  // Pitch keeps its own spring, so allow under 1% of the range for its projection.
+  const limits = keys.map((key) => {
+    const values = Object.values(final).map((shape) => shape[key]);
+    const min = Math.min(...values), max = Math.max(...values), slack = (max - min) * 0.01;
+    return { key, min: min - slack, max: max + slack, range: max - min };
+  });
+  for (const sequence of [['focus', 'idle'], ['rest', 'happy'], ['happy', 'focus', 'rest', 'idle']]) {
+    for (const hold of [2, 4, 7, 15]) {
+      const { Avatar, canvas, frames, step } = focusEnv();
+      const orb = Avatar.mountFocus(canvas);
+      let now = 0, previous = measure(frames.at(-1));
+      const advance = (count, mood) => {
+        orb.mood(mood);
+        for (let i = 0; i < count; i++) {
+          step(now += 33);
+          const shape = measure(frames.at(-1));
+          for (const { key, min, max, range } of limits) {
+            const where = `${key} in ${sequence} every ${hold} frames: ${shape[key]}`;
+            assert.ok(shape[key] >= min && shape[key] <= max, where);
+            assert.ok(Math.abs(shape[key] - previous[key]) < range * 0.6, `jump: ${where}`);
+          }
+          previous = shape;
+        }
+      };
+      for (let i = 0; i < 6; i++) advance(hold, sequence[i % sequence.length]);
+      const last = sequence.at(-1);
+      advance(30, last);
+      for (const { key, range } of limits) {
+        assert.ok(Math.abs(previous[key] - final[last][key]) < range * 0.01, `${key} settles on ${last}`);
+      }
+      orb.destroy();
+    }
+  }
+});
 
 test('the public API keeps all ShapeAvatar members and exposes Shaping identity, forms and rich states', () => {
   assert.equal(A.NAME, 'Shaping');
@@ -618,6 +986,11 @@ test('stepFlight normalizes spring physics by dt (60Hz vs 120Hz equivalence, 32m
   for (let i = 0; i <= 12; i++) ts120.push(1000 + i * 8.3333);
   const pos60 = runFlight(ts60);
   const pos120 = runFlight(ts120);
+  const uneven = runFlight([1000, 1009, 1040, 1055, 1085, 1100]);
+  for (const axis of ['x', 'y']) {
+    assert.ok(Math.abs(pos60[axis] - uneven[axis]) < 0.05, 'jitter must not change landing path');
+    assert.ok(Math.abs(pos60[axis] - pos120[axis]) < 0.05, 'same elapsed time, same displacement');
+  }
   assert.ok(Math.abs(pos60.x - pos120.x) < 12, `60Hz x=${pos60.x} vs 120Hz x=${pos120.x}`);
   assert.ok(Math.abs(pos60.y - pos120.y) < 12, `60Hz y=${pos60.y} vs 120Hz y=${pos120.y}`);
   // Trail #0 and #1 should both be visible and temporally aligned (not half-span on 120Hz)
@@ -635,6 +1008,26 @@ test('stepFlight normalizes spring physics by dt (60Hz vs 120Hz equivalence, 32m
   const noTs = runFlight([undefined, undefined, undefined, undefined, undefined, undefined, undefined]);
   assert.equal(noTs.x, pos60.x, 'omitted ts falls back to 60Hz frame duration');
   assert.equal(noTs.y, pos60.y, 'omitted ts falls back to 60Hz frame duration');
+});
+
+test('intro lands on the onboarding guide when the header is hidden', () => {
+  const { Avatar, doc, timers, shape, sayEl } = avatarEnv();
+  Avatar.mount(shape, sayEl);
+  shape._rect = { width: 0, height: 0 };
+  Avatar.intro('Abrindo sua ficha');
+  const face = doc.createElement('button');
+  face.className = 'guide-face';
+  face._rect = { left: 20, top: 140, width: 50, height: 50 };
+  doc.body.appendChild(face);
+  const layer = doc.body.querySelector('.pl-intro');
+  const big = layer.querySelector('.shape');
+  big._rect = { left: 139, top: 300, width: 112, height: 112 };
+  Avatar.say('Pronto');
+  timers.run(750);
+  assert.equal(layer.getAttribute('data-target'), 'guide');
+  assert.equal(big._animations.length, 1);
+  big._animations[0].onfinish();
+  assert.equal(doc.body.querySelector('.pl-intro'), null);
 });
 
 test('intro finishes directly without FLIP animation when host rect is 0x0 (hidden .coach)', () => {

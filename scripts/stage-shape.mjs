@@ -31,6 +31,8 @@ export async function stageShape(destination) {
   ]);
   const sourcePaths = [
     'styles.css', 'assets/shape.svg', 'assets/plus-jakarta-sans-latin.woff2', 'src/app.js',
+    'assets/shaping-hello.webp', 'assets/shaping-hello-motion.webp',
+    'assets/shaping-cheer.webp', 'assets/shaping-cheer-motion.webp',
     'src/avatar.js', 'src/body.js', 'src/core.js', 'src/guides.js', 'src/import.js', 'src/motion.js',
     'src/league-social.js', 'src/muscle-motion.js', 'src/phase5-ui.js', 'src/photo-meal.js', 'src/league-challenges.js', 'src/phase6-ui.js', 'src/plan-share.js', 'src/progress-photos.js', 'src/seg-pill.js', 'src/share-card.js', 'src/slide-confirm.js', 'src/stroll.js', 'src/voice.js'
   ];

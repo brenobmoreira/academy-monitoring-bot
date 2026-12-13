@@ -59,7 +59,7 @@
   var IN_MS = FORM_MS - IN_DELAY;
   var TICKS = 12;
   var INTRO_HOLD = 750;
-  var INTRO_MS = 450;
+  var INTRO_MS = 620;
 
   /* ---------------- pure helpers ---------------- */
 
@@ -220,6 +220,14 @@
       '<path class="orb-kinetic" d="M87.5 61A39.5 39.5 0 0 1 81.5 73.5"/>' +
     '</g>';
 
+  function progressRing(ringId) {
+    return '<g class="orb-ring">' +
+      '<circle class="orb-ring-track" cx="50" cy="50" r="' + RING_R + '"/>' +
+      TICK_MARKS +
+      '<circle class="orb-ring-arc" cx="50" cy="50" r="' + RING_R + '" transform="rotate(-90 50 50)" stroke="url(#' + ringId + ')" stroke-dasharray="' + RING_CIRC + '" stroke-dashoffset="' + RING_CIRC + '"/>' +
+      '<g class="orb-ring-tip-wrap"><circle class="orb-ring-tip" cx="50" cy="4.5" r="2.2"/></g></g>';
+  }
+
   function svg(id) {
     var clipId = 'orb-cp-' + id;
     var baseId = 'orb-bs-' + id;
@@ -237,14 +245,14 @@
         '<radialGradient id="' + haloId + '" cx="50%" cy="50%" r="50%">' +
           '<stop offset="0%" class="orb-hl0"/><stop offset="100%" class="orb-hl1"/>' +
         '</radialGradient>' +
-        '<radialGradient id="' + baseId + '" cx="34%" cy="30%" r="74%">' +
-          '<stop offset="0%" class="orb-c0"/><stop offset="54%" class="orb-c1"/><stop offset="100%" class="orb-c2"/>' +
+        '<radialGradient id="' + baseId + '" cx="50%" cy="50%" fx="29%" fy="22%" r="52%">' +
+          '<stop offset="0%" class="orb-c0"/><stop offset="48%" class="orb-c1"/><stop offset="91%" class="orb-c2"/><stop offset="100%" class="orb-c1"/>' +
         '</radialGradient>' +
         '<radialGradient id="' + lobeId + '" cx="50%" cy="50%" r="50%">' +
           '<stop offset="0%" class="orb-lb0"/><stop offset="46%" class="orb-lb1"/><stop offset="100%" class="orb-lb2"/>' +
         '</radialGradient>' +
-        '<radialGradient id="' + dimId + '" cx="50%" cy="56%" r="52%">' +
-          '<stop offset="0%" stop-color="#0d0604" stop-opacity="0.46"/><stop offset="100%" stop-color="#0d0604" stop-opacity="0"/>' +
+        '<radialGradient id="' + dimId + '" cx="50%" cy="50%" r="50%">' +
+          '<stop offset="0%" stop-color="#0d0604" stop-opacity=".75"/><stop offset="100%" stop-color="#0d0604" stop-opacity="0"/>' +
         '</radialGradient>' +
         '<radialGradient id="' + bloomId + '" cx="50%" cy="50%" r="50%">' +
           '<stop offset="0%" stop-color="#fffaf4" stop-opacity="0.92"/><stop offset="38%" stop-color="#ffcba3" stop-opacity="0.42"/><stop offset="100%" stop-color="#ff823c" stop-opacity="0"/>' +
@@ -257,20 +265,14 @@
         '</linearGradient>' +
       '</defs>' +
       '<circle class="orb-halo" cx="50" cy="54" r="45" fill="url(#' + haloId + ')"/>' +
-      '<ellipse class="dt-ground" cx="50" cy="95.5" rx="22" ry="2.4"/>' +
-      '<g class="orb-ring">' +
-        '<circle class="orb-ring-track" cx="50" cy="50" r="' + RING_R + '"/>' +
-        TICK_MARKS +
-        '<circle class="orb-ring-arc" cx="50" cy="50" r="' + RING_R + '" transform="rotate(-90 50 50)" stroke="url(#' + ringId + ')" stroke-dasharray="' + RING_CIRC + '" stroke-dashoffset="' + RING_CIRC + '"/>' +
-        '<g class="orb-ring-tip-wrap"><circle class="orb-ring-tip" cx="50" cy="4.5" r="2.2"/></g>' +
-      '</g>' +
+      '<ellipse class="dt-ground" cx="50" cy="94" rx="31" ry="5" fill="url(#' + dimId + ')"/>' +
+      progressRing(ringId) +
       '<g class="pf-shell"><g class="dt-pose"><g class="dt-anim"><g class="dt-breath">' +
         '<g class="dt-footpose"><g class="dt-foot"><path class="orb-caustic" d="' + CAUSTIC_FOOT + '"/></g></g>' +
         '<g clip-path="url(#' + clipId + ')">' +
           '<circle class="orb-body" cx="50" cy="50" r="' + ORB_R + '" fill="url(#' + baseId + ')"/>' +
-          '<circle class="orb-lobe" cx="44" cy="44" r="26" fill="url(#' + lobeId + ')"/>' +
-          '<circle cx="50" cy="55" r="29" fill="url(#' + dimId + ')"/>' +
-          '<path class="orb-equator" d="M23 53Q50 66 77 53"/>' +
+          '<circle class="orb-lobe" cx="38" cy="35" r="25" fill="url(#' + lobeId + ')"/>' +
+          '<ellipse cx="62" cy="78" rx="24" ry="7" transform="rotate(-22 62 78)" fill="url(#' + lobeId + ')" opacity=".52"/>' +
           '<g class="pf-part pf-agua dt-waterbox"><g class="dt-wave">' +
             '<path class="dt-water2" d="M-50 61Q-37.5 56.5 -25 61T0 61T25 61T50 61T75 61T100 61T125 61T150 61V96H-50Z"/>' +
             '<path class="dt-water" d="M-50 65Q-37.5 60.5 -25 65T0 65T25 65T50 65T75 65T100 65T125 65T150 65V96H-50Z"/>' +
@@ -278,7 +280,10 @@
           '<g class="dt-scan"><g class="dt-gaze">' +
             STATES.map(function (s) { return '<g class="dt-f f-' + s + '">' + faces[s] + '</g>'; }).join('') +
           '</g></g>' +
-          '<ellipse cx="40" cy="34" rx="18" ry="9.5" transform="rotate(-26 40 34)" fill="url(#' + specId + ')"/>' +
+          '<g class="orb-sheen">' +
+            '<ellipse cx="37" cy="32" rx="16" ry="8" transform="rotate(-32 37 32)" fill="url(#' + specId + ')"/>' +
+            '<ellipse cx="33" cy="29" rx="5" ry="2.1" transform="rotate(-36 33 29)" fill="#fff" opacity=".72"/>' +
+          '</g>' +
           '<circle class="orb-rim" cx="50" cy="50" r="33.8"/>' +
         '</g>' +
         '<circle class="orb-hairline" cx="50" cy="50" r="' + ORB_R + '"/>' +
@@ -323,7 +328,7 @@
     '  --orb-core: #FF6A2B; --orb-mid: var(--dt-skin); --orb-deep: #260F09;\n' +
     '  --orb-rim: #FFDECC; --orb-halo: rgba(201, 65, 12, 0.28); --orb-hairline: rgba(28, 25, 23, 0.2);\n' +
     '  --orb-ring-track: rgba(28, 25, 23, 0.13); --orb-tick: rgba(28, 25, 23, 0.22); --orb-tick-lit: rgba(255, 255, 255, 0.9);\n' +
-    '  --pl-focused: #C9410C; --pl-happy: #15803D; --pl-alert: #D97706; --pl-bar-track: rgba(28, 25, 23, 0.1);\n' +
+    '  --pl-focused: #C9410C; --pl-happy: var(--pl-focused); --pl-alert: #D97706; --pl-bar-track: rgba(28, 25, 23, 0.1);\n' +
     '}\n' +
     ':root[data-scheme="dark"] {\n' +
     '  --dt-skin: #C43D0E; --dt-shade: #1E0B08; --dt-cheek: #FFB29F; --dt-tongue: #FF9B88;\n' +
@@ -331,7 +336,7 @@
     '  --orb-core: #FF7A3D; --orb-mid: var(--dt-skin); --orb-deep: #1E0B08;\n' +
     '  --orb-rim: #FFD6C2; --orb-halo: rgba(255, 106, 43, 0.44); --orb-hairline: rgba(255, 255, 255, 0.17);\n' +
     '  --orb-ring-track: rgba(255, 255, 255, 0.12); --orb-tick: rgba(255, 255, 255, 0.22); --orb-tick-lit: rgba(255, 255, 255, 0.78);\n' +
-    '  --pl-focused: #FF6A2B; --pl-happy: #4ADE80; --pl-alert: #FBBF24; --pl-bar-track: rgba(255, 255, 255, 0.1);\n' +
+    '  --pl-focused: #FF6A2B; --pl-happy: var(--pl-focused); --pl-alert: #FBBF24; --pl-bar-track: rgba(255, 255, 255, 0.1);\n' +
     '}\n' +
     /* context & state plasma palettes */
     '.shape[data-form="refeicao"] { --orb-core: #FBBF24; --orb-mid: #D95416; --orb-deep: #240F07; --orb-rim: #FEE6BE; --orb-halo: rgba(251, 191, 36, 0.34); }\n' +
@@ -339,7 +344,7 @@
     '.shape[data-form="revisao"] { --orb-core: #FF8A4C; --orb-mid: #C9410C; --orb-deep: #210C08; --orb-rim: #FFE4D2; }\n' +
     '.shape[data-form="descanso"], .shape[data-dozing="true"] { --orb-core: #D9693A; --orb-mid: #7C2D12; --orb-deep: #160A08; --orb-halo: rgba(217, 105, 58, 0.22); }\n' +
     '.shape[data-state="happy"], .shape[data-state="understood"], .shape[data-state="record"], .shape[data-reaction="celebrate"] {\n' +
-    '  --orb-core: #4ADE80; --orb-mid: #15803D; --orb-deep: #062013; --orb-rim: #BBF7D0; --orb-halo: rgba(74, 222, 128, 0.42);\n' +
+    '  --orb-core: #FF8A4C; --orb-mid: var(--dt-skin); --orb-deep: #260F09; --orb-rim: #FFDECC; --orb-halo: rgba(255, 106, 43, 0.42);\n' +
     '}\n' +
     '.shape[data-state="alert"], .shape[data-state="oops"] {\n' +
     '  --orb-core: #FBBF24; --orb-mid: #DC2626; --orb-deep: #2B0C08; --orb-rim: #FEF08A; --orb-halo: rgba(248, 113, 113, 0.42);\n' +
@@ -347,6 +352,10 @@
     '.shape { position: relative; }\n' +
     '.shape .dt-svg { display: block; width: 100%; height: 100%; overflow: visible; transition: opacity 160ms ease-out; }\n' +
     '.shape .dt-svg * { transform-box: view-box; }\n' +
+    'shaping-orb { position: relative; }\n' +
+    '.shape shaping-orb :is(span,canvas,svg) { position:absolute; inset:0; display:block; width:100%; height:100%; transform-origin:center; }\n' +
+    '.shape shaping-orb svg { pointer-events:none; }\n' +
+    '.shape shaping-orb .dt-anim { animation:none !important; }\n' +
     '.shape[data-vacant="true"] .dt-svg { opacity: 0; }\n' +
     '.shape[data-handoff] .dt-svg { transition: none; }\n' +
     '.shape[data-handoff]::after { display: none; }\n' +
@@ -362,8 +371,7 @@
     '.shape[data-progress="1"] .orb-rg1 { stop-color: var(--pl-happy); }\n' +
     '.orb-halo { transform-origin: 50px 54px; opacity: .88; }\n' +
     '.orb-lobe { transform-origin: 50px 50px; }\n' +
-    '.orb-equator { fill: none; stroke: rgba(255, 232, 214, 0.16); stroke-width: 1.2; stroke-linecap: round; }\n' +
-    '.orb-rim { fill: none; stroke: var(--orb-rim); stroke-width: 2.2; opacity: .48; }\n' +
+    '.orb-rim { fill: none; stroke: var(--orb-rim); stroke-width: 1.3; opacity: .36; }\n' +
     '.orb-hairline { fill: none; stroke: var(--orb-hairline); stroke-width: 1.1; }\n' +
     '.orb-caustic { fill: var(--orb-core); opacity: .28; }\n' +
     '.orb-kinetic { fill: none; stroke: var(--orb-core); stroke-width: 2.4; stroke-linecap: round; opacity: .75; }\n' +
@@ -386,7 +394,7 @@
     '.dt-water { fill: var(--dt-water); opacity: .55; } .dt-water2 { fill: var(--dt-water2); opacity: .42; }\n' +
     '.dt-bubble { fill: var(--dt-glint); opacity: .72; }\n' +
     '.dt-spark { fill: var(--dt-spark); }\n' +
-    '.dt-ground { fill: var(--dt-ground); opacity: .12; }\n' +
+    '.dt-ground { opacity: .42; }\n' +
     '.orb-wave { fill: none; stroke: var(--orb-core); stroke-width: 2.2; transform-origin: 50px 50px; }\n' +
     /* transform origins & transitions */
     '.dt-pose, .dt-anim, .dt-breath { transform-origin: 50px 50px; }\n' +
@@ -471,7 +479,11 @@
     /* animations (strictly transform + opacity only) */
     '@media (prefers-reduced-motion: no-preference) {\n' +
     '  .shape:not([data-motion="off"]) .dt-anim { animation: dt-breathe 4.2s ease-in-out infinite; }\n' +
+    '  .shape:not([data-motion="off"]) .dt-ground { animation: dt-shadow 4.2s ease-in-out infinite; }\n' +
     '  .shape:not([data-motion="off"]) .orb-lobe { animation: orb-plasma 6.4s ease-in-out infinite; }\n' +
+    '  .shape:not([data-motion="off"]) .orb-sheen { transform-origin: 50px 50px; transition: transform 340ms ease-out; }\n' +
+    '  .shape:not([data-motion="off"])[data-state="focused"] .orb-sheen { transform: rotate(-9deg) scale(.92); }\n' +
+    '  .shape:not([data-motion="off"])[data-state="happy"] .orb-sheen { transform: rotate(12deg); }\n' +
     '  .shape:not([data-motion="off"]) .dt-eyes { animation: dt-blink 5.2s linear infinite; }\n' +
     '  .shape:not([data-motion="off"])[data-state="focused"] .dt-eyes { animation-duration: 6.5s; }\n' +
     '  .shape:not([data-motion="off"])[data-state="happy"] .dt-anim { animation: dt-pop 320ms ' + EASE_POP + ' 1, dt-breathe 4.2s ease-in-out 320ms infinite; }\n' +
@@ -498,7 +510,8 @@
     '  .shape:not([data-motion="off"])[data-form="revisao"] .dt-scan { animation: dt-scan 2.4s ease-in-out infinite; }\n' +
     '  .shape:not([data-motion="off"])[data-form="descanso"] .dt-anim { animation: dt-sleep 6s ease-in-out infinite; }\n' +
     '}\n' +
-    '@keyframes dt-breathe { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-1.8px) scale(1.022); } }\n' +
+    '@keyframes dt-shadow { 50% { transform: scale(.83); opacity: .23; } }\n' +
+    '@keyframes dt-breathe { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3.2px); } }\n' +
     '@keyframes orb-plasma { 0%, 100% { transform: translate(-2px, -2px) scale(1); } 50% { transform: translate(4px, 3px) scale(1.08); } }\n' +
     '@keyframes dt-blink { 0%, 96.2%, 100% { transform: scaleY(1); } 97.9% { transform: scaleY(.08); } }\n' +
     '@keyframes dt-pop { 0% { transform: scale(1, 1); } 40% { transform: scale(1.08, .93); } 100% { transform: scale(1, 1); } }\n' +
@@ -648,12 +661,76 @@
     if (host) bar.setAttribute('data-state', host.getAttribute('data-state'));
   }
 
+  // A scene can be removed by a parent replacing its children (including onboarding).
+  // Tie animation and observers to DOM connection, without polling the document.
+  function sphere(el) {
+    const doc = docOf(el), win = winOf(doc);
+    if (!win?.customElements || !win.MutationObserver || !win.HTMLCanvasElement) return null;
+    if (!win.customElements.get('shaping-orb')) {
+      win.customElements.define('shaping-orb', class extends win.HTMLElement {
+        connectedCallback() {
+          const owner = this.parentElement;
+          const orb = this.engine = mountFocus(this.querySelector('canvas'), owner);
+          if (!orb) {
+            this.outerHTML = svg(++uid);
+            paintProgress(owner, Number(owner.getAttribute('data-progress')));
+            return;
+          }
+          const gaze = this.querySelector('.dt-gaze');
+          let lastMood;
+          const sync = () => {
+            const s = owner.dataset;
+            const mood = s.reaction === 'celebrate' ? 'happy'
+              : s.dozing === 'true' || s.state === 'dozing' ? 'rest'
+              : ['happy','understood','record'].includes(s.state) ? 'happy'
+              : ['thinking','oops'].includes(s.state) ? 'thinking'
+              : ['focused','listening','alert'].includes(s.state) ? 'focus'
+              : s.form === 'descanso' ? 'rest' : 'idle';
+            if (lastMood !== mood) { orb.mood(mood); lastMood = mood; }
+          };
+          // Existing gaze choreography uses CSS pixel offsets. Project that direction
+          // onto the curved surface instead of sliding a flat layer across the face.
+          const look = () => {
+            const m = gaze.style.transform.match(/translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/);
+            const x = m ? Number(m[1]) : 0, y = m ? Number(m[2]) : 0;
+            const scale = Math.max(4, Math.hypot(x, y));
+            orb.look(x / scale, y / scale);
+          };
+          this.expression = new win.MutationObserver(sync);
+          this.expression.observe(owner, { attributeFilter: ['data-state','data-dozing','data-form','data-reaction'] });
+          this.direction = new win.MutationObserver(look);
+          this.direction.observe(gaze, { attributeFilter: ['style'] });
+          sync();
+          look();
+        }
+        disconnectedCallback() {
+          this.expression?.disconnect();
+          this.direction?.disconnect();
+          this.engine?.destroy();
+          this.engine = null;
+        }
+      });
+    }
+    const body = doc.createElement('shaping-orb');
+    body.className = 'dt-svg';
+    body.setAttribute('aria-hidden', 'true');
+    const ring = 'orb-rg-' + ++uid;
+    body.innerHTML = '<span class="dt-pose"><span class="dt-anim"><canvas class="dt-breath"></canvas></span></span>' +
+      '<i class="dt-gaze" hidden></i>' +
+      '<svg viewBox="0 0 100 100" focusable="false"><defs><linearGradient id="' + ring + '" x2="1" y2="1">' +
+      '<stop class="orb-rg0"/><stop offset="100%" class="orb-rg1"/></linearGradient></defs>' +
+      progressRing(ring) + FRONT + '</svg>';
+    return body;
+  }
+
   function draw(el, state, progress, form) {
     el.classList.add('shape');
     el.setAttribute('data-state', STATES.indexOf(state) >= 0 ? state : 'idle');
     el.setAttribute('data-form', FORMS.indexOf(form) >= 0 ? form : 'base');
     if (el.tagName !== 'BUTTON') el.setAttribute('aria-hidden', 'true');
-    el.innerHTML = svg(++uid); // constant markup, never user text
+    var body = sphere(el);
+    if (body) el.replaceChildren(body);
+    else el.innerHTML = svg(++uid); // fallback for browsers without Canvas or custom elements
     paintProgress(el, progress);
     return el;
   }
@@ -756,22 +833,25 @@
       flight.lastTs = null;
     }
     var dtScale = dt / FRAME_MS;
-    var k = 0.14, damp = 0.75;
-    var dampFrame = Math.pow(damp, dtScale);
-    var dampSFrame = Math.pow(0.72, dtScale);
-    flight.vx = (flight.vx + (goal.x - flight.x) * k * dtScale) * dampFrame;
-    flight.vy = (flight.vy + (goal.y - flight.y) * k * dtScale) * dampFrame;
-    flight.vs = (flight.vs + (goal.size - flight.size) * 0.16 * dtScale) * dampSFrame;
-    flight.x += flight.vx * dtScale;
-    flight.y += flight.vy * dtScale;
-    flight.size += flight.vs * dtScale;
+    // Exact critically damped spring. A long frame and two half frames land at
+    // the same point. Keep velocity when the anchor moves during scrolling.
+    var omega = 0.30;
+    var decay = Math.exp(-omega * dtScale);
+    var dx = flight.x - goal.x, dy = flight.y - goal.y, ds = flight.size - goal.size;
+    var ax = flight.vx + omega * dx, ay = flight.vy + omega * dy, as = flight.vs + omega * ds;
+    flight.x = goal.x + (dx + ax * dtScale) * decay;
+    flight.y = goal.y + (dy + ay * dtScale) * decay;
+    flight.size = goal.size + (ds + as * dtScale) * decay;
+    flight.vx = (flight.vx - omega * ax * dtScale) * decay;
+    flight.vy = (flight.vy - omega * ay * dtScale) * decay;
+    flight.vs = (flight.vs - omega * as * dtScale) * decay;
 
     var speed = Math.sqrt(flight.vx * flight.vx + flight.vy * flight.vy);
     var dist = Math.sqrt((goal.x - flight.x) * (goal.x - flight.x) + (goal.y - flight.y) * (goal.y - flight.y));
     var sizeDiff = Math.abs(goal.size - flight.size);
 
     // Velocity-aligned squash & stretch
-    var stretch = Math.min(0.18, speed * 0.011);
+    var stretch = Math.min(0.045, speed * 0.003);
     var scale = flight.size / 44;
     var gx = round2(flight.x - 22), gy = round2(flight.y - 22);
     var angle = speed > 0.4 ? Math.atan2(flight.vy, flight.vx) : 0;
@@ -1106,9 +1186,48 @@
     return pulsing.length > 0;
   }
 
+  // Blender renders are a progressive enhancement at presentation size. Keep
+  // the live orb until the image is ready, and give it back before a flight.
+  var studioScenes = {
+    hello: { poster: 'assets/shaping-hello.webp', motion: 'assets/shaping-hello-motion.webp' },
+    cheer: { poster: 'assets/shaping-cheer.webp', motion: 'assets/shaping-cheer-motion.webp' },
+  };
+  function studio(el, scene, still) {
+    var doc = docOf(el), win = winOf(doc);
+    if (!el || !doc || !win || !win.HTMLPictureElement || (scene !== 'hello' && scene !== 'cheer')) return null;
+    var picture = doc.createElement('picture');
+    picture.className = 'shaping-studio';
+    picture.setAttribute('aria-hidden', 'true');
+    var files = studioScenes[scene];
+    if (!still && !reducedMotion(doc.documentElement) && !reducedMotion(el) && !win.navigator?.connection?.saveData) {
+      var source = doc.createElement('source');
+      source.media = '(prefers-reduced-motion: no-preference)';
+      source.srcset = files.motion;
+      picture.appendChild(source);
+    }
+    var img = doc.createElement('img');
+    img.alt = '';
+    img.draggable = false;
+    img.decoding = 'async';
+    function clear() {
+      img.onload = img.onerror = null;
+      if (picture.parentNode !== el) return;
+      el.removeAttribute('data-studio');
+      el.removeChild(picture);
+    }
+    img.onerror = clear;
+    img.onload = function () {
+      if (picture.parentNode === el && img.naturalWidth) el.setAttribute('data-studio', scene);
+    };
+    picture.appendChild(img);
+    el.appendChild(picture);
+    img.src = files.poster;
+    return clear;
+  }
+
   /* ---------------- intro (FLIP shared-element glide) ---------------- */
 
-  function startIntro(text) {
+  function startIntro(text, useStudio) {
     var doc = docOf(host);
     if (!host || introState || reducedMotion(host) || !doc || !doc.body) return false;
     teardownFlight();
@@ -1118,6 +1237,7 @@
     var bg = doc.createElement('div');
     bg.className = 'pl-intro-bg';
     var big = draw(doc.createElement('div'), 'thinking', hostProgress, 'base');
+    if (useStudio) studio(big, 'hello');
     var line = doc.createElement('p');
     line.className = 'pl-intro-text';
     line.textContent = text || 'Abrindo sua ficha';
@@ -1142,6 +1262,28 @@
     if (s.layer.parentNode) s.layer.parentNode.removeChild(s.layer);
   }
 
+  // A profile response can arrive while the intro is already headed for the header.
+  // Continue from the compositor's current pose, keeping the existing backdrop fade.
+  function redirectIntro(guide) {
+    var s = introState;
+    if (!guide || !s || !s.animations || s.layer.getAttribute('data-target') !== 'header') return;
+    var target = guide.getBoundingClientRect();
+    if (!target.width) return;
+    var fly = s.animations[0];
+    var start = winOf(docOf(s.big)).getComputedStyle(s.big).transform;
+    var remaining = Math.max(240, INTRO_MS - (fly.currentTime || 0));
+    fly.oncancel = fly.onfinish = null;
+    fly.cancel();
+    s.layer.setAttribute('data-target', 'guide');
+    var m = flip(s.big.getBoundingClientRect(), target);
+    var next = s.big.animate([
+      { transform: start },
+      { transform: 'translate(' + m.x + 'px, ' + m.y + 'px) scale(' + m.s + ')' }
+    ], { duration: remaining, easing: 'cubic-bezier(.2,0,.2,1)', fill: 'forwards', id: 'pl-intro' });
+    s.animations[0] = next;
+    next.onfinish = next.oncancel = function () { finishIntro(s); };
+  }
+
   function land() {
     var s = introState;
     if (!s || s.landing) return;
@@ -1152,12 +1294,14 @@
       s.big.setAttribute('data-state', host.getAttribute('data-state'));
       s.big.setAttribute('data-form', host.getAttribute('data-form') || 'base');
       paintProgress(s.big, hostProgress);
-      var hostRect = host.getBoundingClientRect();
+      var guide = s.layer.parentNode && s.layer.parentNode.querySelector('.guide-face');
+      s.layer.setAttribute('data-target', guide ? 'guide' : 'header');
+      var hostRect = (guide || host).getBoundingClientRect();
       if (!hostRect || (hostRect.width === 0 && hostRect.height === 0)) { finishIntro(s); return; }
       var m = flip(s.big.getBoundingClientRect(), hostRect);
       var done = function () { finishIntro(s); };
       if (!s.big.animate || reducedMotion(host)) { done(); return; }
-      var ease = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
+      var ease = 'cubic-bezier(0.38, 0, 0.24, 1)';
       var fly = s.big.animate(
         [{ transform: 'translate(0, 0) scale(1)' }, { transform: 'translate(' + m.x + 'px, ' + m.y + 'px) scale(' + m.s + ')' }],
         { duration: INTRO_MS, easing: ease, fill: 'forwards', id: 'pl-intro' });
@@ -1172,7 +1316,280 @@
 
   var ONE_SHOT_STATES = ['happy', 'alert', 'understood', 'oops', 'record'];
 
+  // Focus-only renderer from dev/shape-v2/orb.js. No shared state with the SVG avatar.
+  function mountFocus(canvas, owner) {
+    if (!canvas || typeof canvas.getContext !== 'function') return null;
+    const doc = docOf(canvas);
+    const win = winOf(doc);
+    if (!doc || !win.requestAnimationFrame || !win.cancelAnimationFrame) return null;
+    let g;
+    try { g = canvas.getContext('2d'); } catch (_) { return null; }
+    if (!g || !g.setTransform || !g.createRadialGradient) return null;
+    const motion = win.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const targets = [...new Set([doc.documentElement, owner || host, canvas].filter(Boolean))];
+    const app = owner && doc.getElementById('app');
+    function reduced() {
+      return motion?.matches || targets.some(el => el.getAttribute('data-motion') === 'off');
+    }
+    const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
+    const { sqrt, sin, cos, exp, PI } = Math;
+
+    // Orthographic ray/sphere intersections. Light stays in studio space as the face turns.
+    function surface(n) {
+      const tile = doc.createElement('canvas');
+      tile.width = tile.height = n;
+      let ctx, pixels;
+      try {
+        ctx = tile.getContext?.('2d');
+        if (!ctx?.createImageData || !ctx.putImageData) return null;
+        pixels = ctx.createImageData(n, n);
+      } catch (_) { return null; } // Use the radial gradient if pixel buffers are unavailable.
+      for (let row = 0; row < n; row++) {
+        const y = (row + .5) * 2 / n - 1;
+        for (let col = 0; col < n; col++) {
+          const x = (col + .5) * 2 / n - 1;
+          const z2 = 1 - x*x - y*y;
+          if (z2 <= 0) continue;
+          const z = sqrt(z2);
+          const key = Math.max(0, -.49*x - .72*y + .49*z);
+          const wrap = clamp(.48 + .52 * (-.38*x - .82*y + .42*z), 0, 1);
+          const bounce = Math.max(0, .42*x + .9*y - .25*z) ** 3;
+          const rim = (1-z) ** 2 * (.4 + .6 * Math.max(0, x - .45*y));
+          // Reflect the view vector about the normal into a softbox and a strip light.
+          const rx = 2*x*z, ry = 2*y*z, rz = 2*z2 - 1;
+          const u = .84*rx - .54*ry, v = .54*rx + .84*ry;
+          const box = exp(-((u/.56)**4) - ((rz-.39)/.17)**2) * Math.max(0,-v);
+          const strip = exp(-(((rz+.6)/.13)**2) - ((ry+.2)/.61)**4) * Math.max(0,rx);
+          const sheen = Math.max(0, -.41*x - .6*y + .686*z) ** 14;
+          const gloss = .60*box + .58*strip + .26*sheen + .54*rim;
+          const i = (row*n + col)*4;
+          pixels.data[i]   = 142 + 139*wrap + 30*key + 98*bounce + 152*gloss;
+          pixels.data[i+1] =  29 +  46*wrap + 66*key + 78*bounce + 147*gloss;
+          pixels.data[i+2] =   4 +   8*wrap + 22*key + 23*bounce + 213*gloss;
+          pixels.data[i+3] = 255 * Math.min(1, z2*n/4);
+        }
+      }
+      try { ctx.putImageData(pixels, 0, 0); } catch (_) { return null; }
+      return tile;
+    }
+
+    let n = 0, tile, frame = null, last = null, t = 0, disposed = false, visible = true;
+    let state = 'idle', aimX = 0, aimY = 0, blinkAt = 2.85, tapTimer = 0, jumpAt = -10, nodAt = -10, nod = 0;
+    const pose = { yaw:0, pitch:0, tilt:0, happy:0, rest:0, focus:0, thinking:0 };
+    const speed = { ...pose };
+    let still = reduced();
+    // An interrupted nod hands its angle to the pitch spring, so the face eases back.
+    function endNod() {
+      pose.pitch += nod;
+      nod = 0;
+      nodAt = -10;
+    }
+    function spring(key, target, dt, frequency, damping = 1.49) {
+      if (still) {
+        pose[key] = target;
+        speed[key] = 0;
+        return;
+      }
+      // Small bounded steps keep the damped spring stable on slow frames.
+      for (let left = dt; left > 0; left -= 1/120) {
+        const h = Math.min(left, 1/120);
+        speed[key] += h * (frequency**2 * (target - pose[key]) - damping*frequency*speed[key]);
+        pose[key] += h * speed[key];
+      }
+    }
+
+    function paint(dt) {
+      // One small dip with open eyes. It runs on engine time, so it needs no timer of its own.
+      const nodding = !still && t - nodAt < .36;
+      nod = nodding ? .3 * sin(PI*(t-nodAt)/.36) ** 2 : 0;
+      const active = tapTimer ? 'happy' : nodding ? 'idle' : state;
+      // Critical damping keeps expression weights within 0..1 even when moods change mid-way.
+      for (const name of ['rest','happy','thinking','focus']) spring(name, +(active === name), dt, 24, 2);
+      const { rest, happy, thinking, focus } = pose;
+      const drift = still ? 0 : sin(t*1.8);
+      const awake = 1 - rest;
+      spring('yaw', awake * (.65*aimX + thinking*(.24 + .08*drift - .21*aimX)), dt, 14);
+      spring('pitch', awake * (.48*aimY - thinking*(.32 + .18*aimY) - .08*happy) + rest*.22, dt, 14);
+      spring('tilt', .12*thinking - .09*happy + .08*rest - .08*aimX*awake, dt, 9);
+      const age = t - jumpAt;
+      const jump = still || age > .65 ? 0 : sin(PI*age/.65) ** 2;
+      const lift = .047*drift - .09*rest + .23*jump;
+      const r = n * .376;
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, n, n);
+      g.save();
+      g.translate(n*.515, n*.913);
+      g.scale(r*(.86 + lift*.38), r*.139);
+      const shadow = g.createRadialGradient(0,0,0,0,0,1);
+      shadow.addColorStop(0, 'rgba(97,39,8,.43)');
+      shadow.addColorStop(.52, 'rgba(128,56,14,.16)');
+      shadow.addColorStop(1, 'rgba(124,46,6,0)');
+      g.globalAlpha = clamp(.82 - lift*1.9, .2, 1);
+      g.fillStyle = shadow;
+      g.fillRect(-1,-1,2,2);
+      g.restore();
+
+      g.save();
+      g.translate(n*.5, n*.484 - lift*r);
+      g.scale(r, r);
+      if (tile) g.drawImage(tile, -1,-1,2,2);
+      else {
+        const fill = g.createRadialGradient(-.38,-.55,0,0,0,1);
+        fill.addColorStop(0,'#ffe0aa'); fill.addColorStop(.35,'#ff8815'); fill.addColorStop(1,'#c63c07');
+        g.fillStyle = fill;
+        g.beginPath(); g.arc(0,0,1,0,2*PI); g.fill();
+      }
+      g.rotate(pose.tilt);
+      const sy = sin(pose.yaw), cy = cos(pose.yaw);
+      const sp = sin(pose.pitch + nod), cp = cos(pose.pitch + nod);
+      if (t > blinkAt + .18) blinkAt = t + 3.3 + .9*sin(t*7);
+      const blink = still ? 0 : Math.max(0, 1 - Math.abs(t - blinkAt - .09)/.09);
+      // Project both contours in sphere-local coordinates, then pitch, yaw and roll.
+      for (const side of [-1, 1]) {
+        const curve = clamp(happy + rest, 0, 1);
+        const w = .095 + curve*.075 + focus*.017;
+        const h = (.227 - .087*focus + side*.064*thinking)*(1-curve)*(1-.89*blink) + .044*curve;
+        g.beginPath();
+        for (let j = 0; j <= 64; j++) {
+          const a = j*PI/32;
+          const u = Math.sign(cos(a)) * Math.abs(cos(a)) ** .78;
+          const v = Math.sign(sin(a)) * Math.abs(sin(a)) ** .78;
+          const x = side*.31 + w*u;
+          const y = .035 + h*v + (happy - rest)*(.129*u*u - .057) - side*.06*focus*u + side*.044*thinking;
+          const z = sqrt(1 - x*x - y*y);
+          const px = cy*x + sy*(cp*z - sp*y), py = cp*y + sp*z;
+          if (j === 0) g.moveTo(px,py);
+          else g.lineTo(px,py);
+        }
+        g.closePath();
+        g.lineJoin = 'round';
+        g.lineWidth = .065;
+        g.strokeStyle = 'rgba(134,34,0,.48)';
+        g.shadowBlur = r*.12;
+        g.shadowColor = '#a32a05';
+        g.stroke();
+        g.shadowColor = '#ffda61';
+        g.shadowBlur = r*.13;
+        g.fillStyle = '#fffef1';
+        g.fill();
+        g.shadowBlur = r*.05;
+        g.fill();
+        g.shadowBlur = 0;
+        g.strokeStyle = '#ffeda8';
+        g.lineWidth = .014;
+        g.stroke();
+      }
+      g.restore();
+    }
+
+
+    // Nothing to draw while out of view or covered; the observers call resume() afterwards.
+    function paused() {
+      return disposed || !visible || doc.hidden || owner?.dataset.vacant === 'true' || !!owner?.dataset.studio
+        || (app?.hasAttribute('data-training-focus') && !owner.closest('.training-focus'));
+    }
+    function invalidate() {
+      if (frame !== null || paused()) return;
+      frame = win.requestAnimationFrame(tick);
+    }
+    function tick(now) {
+      frame = null;
+      if (!n || paused()) return;
+      // Limit expensive shadow passes to about 30 fps even on high refresh displays.
+      still = reduced();
+      if (last !== null && now - last < 32 && !still) return invalidate();
+      const dt = last === null ? 1/60 : Math.min(.05, (now-last)/1000);
+      last = now;
+      if (!still) t += dt;
+      paint(dt);
+      if (!still) invalidate();
+    }
+    function resize() {
+      if (paused()) return;
+      const dpr = Math.min(2, win.devicePixelRatio || 1);
+      const next = Math.min(512, Math.round(canvas.clientWidth * dpr));
+      if (!next || next === n) return;
+      n = next;
+      canvas.width = canvas.height = n;
+      tile = surface(Math.ceil(n*.78));
+      still = reduced();
+      paint(0);
+      if (!still) invalidate();
+    }
+    function resume() {
+      if (disposed) return;
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      frame = last = null;
+      if (reduced()) jumpAt = -10;
+      if (reduced() || paused()) endNod();
+      resize();
+      invalidate();
+    }
+    function touch() {
+      if (disposed) return;
+      win.clearTimeout(tapTimer);
+      tapTimer = win.setTimeout(() => { tapTimer = 0; invalidate(); }, 720);
+      endNod();
+      if (!reduced()) jumpAt = t;
+      invalidate();
+    }
+    const sizeObserver = win.ResizeObserver && new win.ResizeObserver(resize);
+    const viewport = win.IntersectionObserver && new win.IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      resume();
+    });
+    const preferences = win.MutationObserver && new win.MutationObserver(resume);
+    for (const el of targets) preferences?.observe(el, { attributeFilter: el === owner ? ['data-motion','data-vacant','data-studio'] : ['data-motion'] });
+    if (app) preferences?.observe(app, { attributeFilter: ['data-training-focus'] });
+    sizeObserver?.observe(canvas);
+    viewport?.observe(canvas);
+    canvas.addEventListener('click', touch);
+    win.addEventListener?.('resize', resize);
+    motion?.addEventListener?.('change', resume);
+    doc.addEventListener('visibilitychange', resume);
+    resize();
+    return {
+      mood(name) {
+        if (disposed || !['idle','focus','rest','happy','thinking'].includes(name)) return;
+        if (name !== state) endNod(); // Repeated rest ticks keep the nod; a real change ends it.
+        state = name;
+        win.clearTimeout(tapTimer);
+        tapTimer = 0;
+        jumpAt = name === 'happy' && !reduced() ? t : -10;
+        invalidate();
+      },
+      nod() {
+        if (disposed || doc.hidden || reduced()) return;
+        nodAt = t;
+        invalidate();
+      },
+      look(x, y) {
+        if (disposed) return;
+        aimX = Number.isFinite(x) ? clamp(x,-1,1) : 0;
+        aimY = Number.isFinite(y) ? clamp(y,-1,1) : 0;
+        invalidate();
+      },
+      destroy() {
+        if (disposed) return;
+        disposed = true;
+        win.clearTimeout(tapTimer);
+        if (frame !== null) win.cancelAnimationFrame(frame);
+        preferences?.disconnect();
+        sizeObserver?.disconnect();
+        viewport?.disconnect();
+        canvas.removeEventListener('click', touch);
+        win.removeEventListener?.('resize', resize);
+        motion?.removeEventListener?.('change', resume);
+        doc.removeEventListener('visibilitychange', resume);
+        tile = null;
+        g.clearRect(0,0,n,n);
+      }
+    };
+  }
+
   var api = {
+    studio: studio,
+    mountFocus: mountFocus,
     NAME: NAME,
     MOODS: MOODS,
     STATES: STATES,
@@ -1244,7 +1661,8 @@
         return;
       }
       host.setAttribute('data-state', mood);
-      restartMotion(host);
+      // CSS starts the new state's animations. Restarting the entire SVG here
+      // forced layout and reset the idle breath on every mood change.
       paintBar();
       syncGliderFromHost();
     },
@@ -1335,6 +1753,7 @@
     },
 
     intro: startIntro,
+    redirectIntro: redirectIntro,
 
     create: function (mood, progressOrForm, maybeForm) {
       var doc = typeof document !== 'undefined' ? document : docOf(host);

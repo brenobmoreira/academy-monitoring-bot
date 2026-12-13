@@ -415,8 +415,8 @@ test('a finale that fails while being built leaves no overlay and no inert page 
 });
 
 /** Short workout with the flying body: the finale intro plays (so it has a skip layer). */
-async function finaleWithIntro() {
-  const app = await boot({ loadStroll: true, loadAvatar: true, catalog: shortCatalog(), globals: RAF });
+async function finaleWithIntro(globals) {
+  const app = await boot({ loadStroll: true, loadAvatar: true, catalog: shortCatalog(), globals: Object.assign({}, RAF, globals) });
   landIntro(app);
   giveHostSize(app);
   openCard(app, 0);
@@ -444,6 +444,66 @@ test('Escape during the finale intro only skips it; a second Escape closes the f
   assert.equal(finaleEl(app), null);
   assert.equal(St.finaleOpen(), false);
   assert.equal(app.doc.getElementById('shape').getAttribute('data-handoff'), null, 'Ember given back on close');
+});
+
+test('finale: the body follows its slot on resize/scroll (during the intro, after it, on close) and cleans up', async () => {
+  const listeners = [];
+  const observers = [];
+  const app = await finaleWithIntro({
+    addEventListener: (type, fn) => listeners.push({ type, fn }),
+    removeEventListener: (type, fn) => {
+      const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
+      if (i >= 0) listeners.splice(i, 1);
+    },
+    ResizeObserver: class {
+      constructor(fn) { this.fn = fn; this.live = true; }
+      observe(el) { if (/stroll-finale/.test(el.className) && !observers.includes(this)) observers.push(this); }
+      disconnect() { this.live = false; }
+    },
+  });
+  const St = app.ctx.ShapeStroll;
+  const fire = (type) => listeners.filter((l) => l.type === type).forEach((l) => l.fn({ type }));
+  const count = (type) => listeners.filter((l) => l.type === type).length;
+  const hero = finaleEl(app).querySelector('.stroll-finale-hero');
+  const moveHero = (left, top) => { hero._rect = { left, top, width: 96, height: 96, right: left + 96, bottom: top + 96 }; };
+  const bodies = app.doc.body.querySelectorAll('.orb-glider');
+  assert.equal(bodies.length, 1);
+  const body = bodies[0];
+  // layout box 44px: translate3d = slot centre - 22
+  const at = (x, y) => new RegExp(`^translate3d\\(${x - 22}(\\.0+)?px, ?${y - 22}(\\.0+)?px`);
+
+  moveHero(100, 200); // the slot was at 0,0 when the finale opened
+  fire('resize');
+  assert.ok(St.active(), 'a resize (keyboard closing) does not cut the celebration short');
+  assert.equal(body.style.translate, '148.0px 248.0px', 'the flight is shifted by what the slot moved');
+
+  moveHero(120, 150);
+  skipLayer(app).click();
+  assert.match(body.style.transform, at(168, 198), 'skipping lands on the current slot');
+  assert.equal(body.style.translate, '');
+
+  moveHero(300, 60);
+  fire('resize');
+  assert.match(body.style.transform, at(348, 108), 'rotation');
+  moveHero(300, 20);
+  fire('scroll');
+  assert.match(body.style.transform, at(348, 68), 'scroll');
+  moveHero(300, 40);
+  observers.filter((o) => o.live).forEach((o) => o.fn());
+  assert.match(body.style.transform, at(348, 88), 'content reflow');
+  assert.equal(app.doc.body.querySelectorAll('.orb-glider').length, 1, 'still one Ember');
+
+  let released = null;
+  const release = app.ctx.ShapeAvatar.releaseBody;
+  app.ctx.ShapeAvatar.releaseBody = (target, from) => { released = from; return release(target, from); };
+  const resizes = count('resize');
+  moveHero(10, 20);
+  escape(app);
+  assert.equal(finaleEl(app), null);
+  assert.deepEqual({ ...released }, { x: 58, y: 68, size: 96 }, 'flies home from where the slot is now');
+  assert.equal(count('resize'), resizes - 1, 'the finale resize listener is gone');
+  assert.equal(observers.length, 1);
+  assert.equal(observers[0].live, false, 'observer disconnected');
 });
 
 test('the page behind the finale is inert, and Telegram MainButton closes the finale into the review', async () => {

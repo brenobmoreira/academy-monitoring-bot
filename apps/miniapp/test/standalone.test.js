@@ -267,6 +267,7 @@ async function bootStandalone(opts = {}) {
   const ctx = {
     document: doc,
     Element: FakeElement,
+    HTMLDialogElement: opts.dialogs ? class { showModal() {} } : undefined,
     URLSearchParams,
     AbortController,
     location: { hash: '', search: opts.search !== undefined ? opts.search : (opts.meta ? '' : '?mode=standalone') },
@@ -340,6 +341,70 @@ const restPilot = (opts = {}) => bootStandalone({
 
 const restBar = (page) => page.doc.getElementById('rest-bar');
 
+test('daily entry tracks confirmed sets, a restored break and account scope', async () => {
+  const page = await restPilot({ dialogs: true });
+  const entry = p => p.doc.getElementById('daily-entry');
+  assert.match(entry(page).textContent, /Começar treino/);
+  page.view.querySelector('.confirm-set-btn').click();
+  assert.match(entry(page).textContent, /Voltar ao descanso/);
+  const resumed = await restPilot({ dialogs: true, storage: page.storage, sessionStorage: page.sessionStorage });
+  assert.match(entry(resumed).textContent, /Voltar ao descanso/);
+  restBar(resumed).querySelector('.rest-skip').click();
+  assert.match(entry(resumed).textContent, /Série 2 de 2.*Continuar treino/);
+  const other = await restPilot({ dialogs: true, storage: page.storage, account: 'other' });
+  assert.match(entry(other).textContent, /Série 1 de 2.*Começar treino/);
+  assert.deepEqual(queuedKeys(page.storage), []);
+});
+
+test('daily entry only advances repeated sets after explicit completion on the card', async () => {
+  const page = await restPilot({ dialogs: true });
+  const entry = page.doc.getElementById('daily-entry');
+  page.view.querySelector('.repeat').click();
+  assert.match(entry.textContent, /Série 1 de 2.*Supino/);
+  const finish = page.view.querySelector('.confirm-set-btn');
+  assert.equal(finish.textContent, 'Concluir exercício');
+  finish.click();
+  assert.match(entry.textContent, /Remada curvada/);
+  const resumed = await restPilot({ dialogs: true, storage: page.storage });
+  assert.match(resumed.doc.getElementById('daily-entry').textContent, /Remada curvada/);
+});
+
+test('an invalid edit to a confirmed RIR blocks the next set and remains editable', async () => {
+  const page = await restPilot({ dialogs: true });
+  const confirm = () => page.view.querySelector('.confirm-set-btn').click();
+  confirm();
+  restBar(page).querySelector('.rest-skip').click();
+  const rir = page.view.querySelectorAll('.step-input')[2];
+  typeInput(rir, '15');
+  confirm();
+  assert.match(page.say(), /Confira o RIR da série 1/);
+  assert.equal(page.doc.activeElement, rir);
+  assert.match(page.doc.getElementById('daily-entry').textContent, /Série 1 de 2.*Supino/);
+  assert.equal(page.view.querySelectorAll('.card')[0].querySelectorAll('.set').length, 1);
+  assert.equal(restBar(page).hidden, true);
+  typeInput(rir, '2');
+  confirm();
+  assert.equal(restBar(page).hidden, false);
+  assert.equal(page.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('a resumed draft uses its own prescription when two sessions share an exercise', async () => {
+  const first = { ...SAMPLE.plan[0], s: 'A', p: '1×8', l: '40 kg × 8' };
+  const other = { ...first, s: 'B', p: '2×8', l: '50 kg × 8' };
+  const catalog = workoutCatalog({ sessions: ['A', 'B'], next: 'A', plan: [first, other] });
+  const cards = C.planCards(C.normalizeCatalog(catalog), 'B');
+  cards[0].sets = [{ kg: '45', reps: '8', rir: '' }];
+  const page = await bootStandalone({
+    dialogs: true,
+    storage: storageWith(standaloneDraft('demo', today(), 'B', { cards, complete: false })),
+    fetch: async () => jsonRes(200, { account: 'demo', catalog }),
+  });
+  assert.match(page.doc.getElementById('daily-entry').textContent, /Série 1 de 2.*Supino/);
+  assert.match(page.view.querySelector('.work-history').textContent, /50 kg/);
+  page.view.querySelector('.confirm-set-btn').click();
+  assert.equal(restBar(page).hidden, false);
+});
+
 function startMinuteRest(page) {
   const chip = button(page.doc, '60s');
   assert.ok(chip, 'the open exercise offers a 60s rest');
@@ -347,6 +412,28 @@ function startMinuteRest(page) {
   assert.equal(restBar(page).hidden, false);
   assert.equal(restBar(page).querySelector('.rest-time').textContent, '1:00');
 }
+
+test('Shaping resumes a saved set without submitting it or crossing accounts', async () => {
+  const page = await restPilot();
+  page.view.querySelector('.confirm-set-btn').click();
+  page.timers.run(900);
+  const resumed = await restPilot({ storage: page.storage });
+  assert.equal(resumed.view.querySelector('.confirm-set-btn').textContent, 'Repetir 60 kg × 8 · concluir');
+  const requestsBeforeHelp = resumed.calls.length;
+  const sheet = resumed.doc.getElementById('sheet');
+  resumed.doc.getElementById('shape').click();
+  assert.match(sheet.textContent, /1 de 2 séries/);
+  assert.match(sheet.textContent, /60 kg × 8/);
+  button(sheet, 'Ir para a série 2').click();
+  assert.equal(resumed.doc.activeElement.getAttribute('aria-label'), 'kg da série 2');
+  assert.equal(resumed.doc.activeElement.value, '');
+  assert.equal(resumed.view.querySelector('.confirm-set-btn').textContent, 'Concluir exercício');
+  assert.equal(resumed.calls.length, requestsBeforeHelp);
+  assert.deepEqual(queuedKeys(resumed.storage), []);
+  const other = await restPilot({ account: 'other', storage: page.storage });
+  other.doc.getElementById('shape').click();
+  assert.match(other.doc.getElementById('sheet').textContent, /0 de 2 séries/);
+});
 
 for (const adjustment of [0, 15, -15]) {
   test(`standalone reload preserves the rest deadline with a ${adjustment}s adjustment`, async () => {
@@ -712,6 +799,85 @@ function submitWorkout(page) {
   page.press();
 }
 
+test('daily entry distinguishes a saved workout from a confirmed undo', async () => {
+  for (const undo of [false, true]) {
+    const id = 'f'.repeat(32);
+    const page = await bootStandalone({
+      dialogs: true,
+      storage: storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
+        id, cards: C.planCards(C.normalizeCatalog(workoutCatalog()), SAMPLE.next),
+      })),
+      fetch: async url => {
+        if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+        if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+        if (url === '/api/workouts/' + id + '/undo') return jsonRes(200, { status: 'undone' });
+        return jsonRes(404, {});
+      },
+    });
+    submitWorkout(page);
+    await flush();
+    if (undo) {
+      button(page.view, 'Desfazer treino').click();
+      button(page.view, 'Confirmar desfazimento').click();
+      await flush();
+    }
+    button(page.view, 'Voltar à ficha').click();
+    await flush();
+    assert.equal(page.view.querySelector('#daily-entry button').textContent,
+      undo ? 'Começar treino' : 'Registrar novamente');
+    const sameTab = { dialogs: true, storage: page.storage, sessionStorage: page.sessionStorage };
+    const reload = await restPilot(sameTab);
+    assert.equal(reload.view.querySelector('#daily-entry button').textContent,
+      undo ? 'Começar treino' : 'Registrar novamente');
+    assert.doesNotMatch(JSON.stringify([...page.sessionStorage.map]), /Supino|reps|work_json/);
+    const other = await restPilot({ ...sameTab, account: 'other' });
+    assert.equal(other.view.querySelector('#daily-entry button').textContent, 'Começar treino');
+  }
+});
+
+test('a second save explains the storage contract before confirmation, and selected volume stays local', async () => {
+  for (const authMode of ['multi', 'single']) {
+    const catalog = workoutCatalog({ view: '' });
+    const p = await bootStandalone({ dialogs: true, fetch: async url => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'demo', catalog });
+      if (url === '/api/capabilities') return jsonRes(200, { authMode, features: {} });
+      if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+      return jsonRes(404, {});
+    } });
+    const enter = () => {
+      if (!p.view.querySelector('.confirm-set-btn')) p.view.querySelector('.card-head').click();
+      p.view.querySelector('.confirm-set-btn').click();
+      restBar(p).querySelector('.rest-skip').click();
+      p.press();
+      p.timers.run(1000);
+    };
+    enter();
+    assert.equal(p.review.querySelector('.review-existing'), null);
+    const box = p.review.querySelector('.volume-review input');
+    assert.ok(box);
+    assert.match(p.review.querySelector('.volume-total').textContent, /Marque/);
+    box.checked = true;
+    box.dispatchEvent({ type: 'change', target: box });
+    assert.match(p.review.querySelector('.volume-total').textContent, /480 kg de volume externo/);
+    assert.equal(p.calls.filter(c => c.method === 'POST').length, 0);
+    p.press();
+    await flush();
+    const [post] = p.calls.filter(c => c.method === 'POST');
+    assert.doesNotMatch(post.body, /volume|checked/i);
+    button(p.view, 'Voltar à ficha').click();
+    await flush();
+    p.doc.getElementById('today-summary').click();
+    await flush();
+    const sheet = p.doc.getElementById('sheet');
+    assert.match(sheet.textContent, /Salvo neste acesso/);
+    button(sheet, 'Voltar ao treino').click();
+    enter();
+    const notice = p.review.querySelector('.review-existing').textContent;
+    assert.match(notice, authMode === 'multi' ? /cria outro registro/ : /substitui os exercícios em comum/);
+    assert.equal(p.calls.filter(c => c.method === 'POST').length, 1);
+  }
+});
+
 test('offline submission survives an offline reload and repeated online events drain it once', async () => {
   const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
   let reachable = true;
@@ -811,6 +977,47 @@ function notedCards(note) {
 }
 const noteOf = (json) => JSON.parse(json).args.exercises.find(e => e.note)?.note;
 
+test('session status in review is an explicit draft edit and follows the confirmation into the payload', async () => {
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
+    id: 'abababababababababababababababab', complete: false, cards: notedCards('sem mudança de carga'),
+  }));
+  const p = await bootStandalone({ storage, fetch: async (url) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+    return jsonRes(404, {});
+  } });
+  const posts = () => p.calls.filter(c => c.url === '/api/workouts');
+  const selection = () => p.review.querySelector('#review-complete');
+  const choose = (box, checked) => {
+    box.checked = checked;
+    box.dispatchEvent({ type: 'change', target: box });
+  };
+  p.press();
+  p.timers.run(500);
+  const first = selection();
+  assert.ok(first);
+  assert.equal(first.checked, false);
+  assert.match(p.review.textContent, /parcial/i);
+  choose(first, true);
+  assert.match(p.review.textContent, /concluída/i);
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).complete, true);
+  p.doc.getElementById('dock-secondary').click();
+  assert.equal(p.view.querySelector('.switch-row input').checked, true);
+  p.press();
+  p.timers.run(500);
+  choose(first, false);
+  assert.equal(selection().checked, true, 'a detached control cannot change another review');
+  choose(selection(), false);
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).complete, false);
+  assert.equal(posts().length, 0);
+  choose(selection(), true);
+  p.press();
+  await flush();
+  assert.equal(posts().length, 1);
+  assert.equal(JSON.parse(posts()[0].body).args.complete, true);
+  assert.equal(noteOf(posts()[0].body), 'sem mudança de carga');
+});
+
 /** Tab A boots with version A; tab B saved version B under the same id before A queued. */
 async function divergentTabs(fetch) {
   const id = 'e'.repeat(32);
@@ -829,6 +1036,121 @@ function savingFetch(posts) {
     return jsonRes(200, { status: 'saved' });
   };
 }
+
+test('an idle tab syncing an older queued workout adopts and discloses the newer draft from the other tab', async () => {
+  const posts = [];
+  const storage = storageWith();
+  const fetch = savingFetch(posts);
+  const idle = await bootStandalone({ storage, fetch, online: false });
+  const original = { v: 1, id: 'a'.repeat(32), savedAt: 1, date: today(), session: SAMPLE.next, complete: true };
+  storage.setItem(DRAFT_KEY, JSON.stringify({ ...original, cards: notedCards('primeira versão') }));
+  const editor = await bootStandalone({ storage, fetch, online: false });
+  submitWorkout(editor);
+  const current = { ...original, id: 'b'.repeat(32), savedAt: 2, cards: notedCards('edições recentes') };
+  current.cards[0].sets[0].kg = '72,5';
+  storage.setItem(DRAFT_KEY, JSON.stringify(current));
+  idle.ctx.navigator.onLine = true;
+  idle.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(noteOf), ['primeira versão']);
+  assert.equal(idle.doc.getElementById('standalone-title').textContent, 'Versão anterior salva');
+  assert.match(idle.view.textContent, /continuam como rascunho/);
+  button(idle.view, 'Voltar à ficha').click();
+  await flush();
+  if (!idle.view.querySelector('.step-input')) idle.view.querySelector('.card-head').click();
+  assert.equal(idle.view.querySelector('.step-input').value, '72,5');
+  const kept = JSON.parse(storage.getItem(DRAFT_KEY));
+  assert.equal(kept.id, current.id);
+  assert.equal(kept.cards[0].note, 'edições recentes');
+  assert.deepEqual(kept.cards[0].sets, current.cards[0].sets);
+});
+
+test('a queued session and a status edit in another review never sync both versions automatically', async () => {
+  for (const revert of [false, true]) {
+    const posts = [];
+    const id = 'a2'.repeat(16);
+    const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
+      id, cards: notedCards('mesma ficha'), complete: false,
+    }));
+    const opts = { storage, online: false, fetch: savingFetch(posts) };
+    const a = await bootStandalone(opts);
+    const b = await bootStandalone(opts);
+    b.press();
+    b.timers.run(500);
+    submitWorkout(a);
+    const original = storage.getItem(queuePrefix + id);
+    assert.ok(original);
+    const toggle = b.review.querySelector('#review-complete');
+    toggle.checked = true;
+    toggle.dispatchEvent({ type: 'change', target: toggle });
+    if (revert) {
+      toggle.checked = false;
+      toggle.dispatchEvent({ type: 'change', target: toggle });
+    }
+    b.press();
+    assert.equal(storage.getItem(queuePrefix + id), original);
+    assert.equal(queuedKeys(storage).length, revert ? 1 : 2);
+    if (!revert) {
+      const twin = JSON.parse(storage.getItem(queuedKeys(storage).find(key => key !== queuePrefix + id)));
+      assert.equal(twin.held, true, 'status change must wait for a decision');
+      assert.equal(JSON.parse(twin.json).args.complete, true);
+      assert.notEqual(twin.id, id);
+      assert.match(b.view.textContent, /Duas versões deste treino/);
+    }
+    b.ctx.navigator.onLine = true;
+    b.pageEvent('online');
+    await flush();
+    assert.deepEqual(posts.map(s => JSON.parse(s).args.complete), [false]);
+    if (!revert) {
+      button(b.view, 'Manter só a versão da fila').click();
+      await flush();
+      assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).complete, true);
+    }
+    assert.equal(posts.length, 1);
+    assert.deepEqual(queuedKeys(storage), []);
+  }
+});
+
+test('a failed held write keeps the original id and a retry still requires a decision', async () => {
+  const id = '2e'.repeat(16), posts = [];
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
+    id, complete: false, cards: notedCards('sem espaço'),
+  }));
+  const opts = { storage, online: false, fetch: savingFetch(posts) };
+  const a = await bootStandalone(opts), b = await bootStandalone(opts);
+  b.press();
+  b.timers.run(500);
+  submitWorkout(a);
+  const toggle = b.review.querySelector('#review-complete');
+  toggle.checked = true;
+  toggle.dispatchEvent({ type: 'change', target: toggle });
+  const set = storage.setItem.bind(storage);
+  let blocked = 0;
+  storage.setItem = (key, value) => {
+    if (key.startsWith(queuePrefix) && JSON.parse(value).held) {
+      blocked++;
+      throw new Error('quota');
+    }
+    set(key, value);
+  };
+  b.press();
+  assert.equal(blocked, 1);
+  assert.deepEqual(queuedKeys(storage), [queuePrefix + id]);
+  assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).id, id);
+  storage.setItem = set;
+  b.press();
+  assert.match(b.view.textContent, /Duas versões deste treino/);
+  assert.equal(queuedKeys(storage).length, 2);
+  b.ctx.navigator.onLine = true;
+  b.pageEvent('online');
+  await flush();
+  assert.deepEqual(posts.map(s => JSON.parse(s).args.complete), [false]);
+  button(b.view, 'Enviar esta versão também').click();
+  await flush();
+  assert.deepEqual(posts.map(s => JSON.parse(s).args.complete), [false, true]);
+  assert.deepEqual(queuedKeys(storage), []);
+  assert.equal(storage.getItem(DRAFT_KEY), null);
+});
 
 test('two tabs queueing different versions under one id keep both until the user chooses', async () => {
   const posts = [];
@@ -1929,7 +2251,10 @@ test('standalone: the exercise beat and the "Treino feito" finale keep save and 
 
   open(0);
   fill(0, '60', '8');
-  p.timers.run(2000); // quiet window, then the (no-WAAPI) cross-fade beat
+  p.timers.run(2000);
+  assert.equal(cardEls()[0].querySelector('.card-head').getAttribute('aria-expanded'), 'true');
+  assert.match(p.say(), /Concluir exercício/);
+  cardEls()[0].querySelector('.confirm-set-btn').click();
   p.timers.run(400);
   assert.equal(p.doc.body.querySelector('.stroll-ghosts'), null, 'the beat finished on its own');
   assert.equal(cardEls()[0].querySelector('.card-head').getAttribute('aria-expanded'), 'false');
@@ -1937,18 +2262,26 @@ test('standalone: the exercise beat and the "Treino feito" finale keep save and 
 
   fill(1, '50', '10');
   p.timers.run(2000);
+  assert.equal(p.doc.body.querySelector('.stroll-finale'), null);
+  cardEls()[1].querySelector('.confirm-set-btn').click();
+  p.timers.run(400);
   const finale = p.doc.body.querySelector('.stroll-finale');
   assert.ok(finale, 'finale on screen');
   p.timers.run(400);
   button(finale, 'Revisar e salvar').click();
   assert.equal(p.doc.body.querySelector('.stroll-finale'), null);
   p.timers.run(1000);
+  const status = p.review.querySelector('#review-complete');
+  assert.ok(status);
+  assert.equal(status.checked, false, 'confirming every set does not silently conclude the session');
+  assert.equal(p.calls.some(c => c.url === '/api/workouts'), false);
   p.press(); // "Salvar treino"
   await flush();
   const post = p.calls.find((c) => c.url === '/api/workouts');
   assert.ok(post, 'the workout is saved through the normal standalone path');
   const sent = JSON.parse(post.body);
   assert.equal(sent.args.exercises.length, 2);
+  assert.equal(sent.args.complete, false, 'untouched session status stays partial');
   button(p.view, 'Desfazer treino').click();
   button(p.view, 'Confirmar desfazimento').click();
   await flush();
@@ -1979,6 +2312,96 @@ function typeInput(field, value) {
   field.value = value;
   field.dispatchEvent({ type: 'input', target: field, bubbles: true });
 }
+
+test('today is optional and separates confirmed totals, zeroes and drafts in all three activities', async () => {
+  const p = await bootStandalone({
+    dialogs: true,
+    fetch: async url => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'demo', catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, {
+        account: 'demo', catalog: nutritionCatalog({ day: { k: 0, w: 1.25 } }),
+      });
+      return jsonRes(404, {});
+    },
+  });
+  const sheet = p.doc.getElementById('sheet');
+  assert.equal(p.calls.filter(c => c.url.includes('include=nutrition')).length, 0);
+  p.doc.getElementById('today-summary').click();
+  await flush();
+  assert.match(sheet.textContent, /Próximo treino.*Superior A/);
+  assert.match(sheet.textContent, /Energia0 kcalProteína—Água1,25 L/);
+  button(sheet, 'Voltar ao treino').click();
+  p.view.querySelector('.confirm-set-btn').click();
+  restBar(p).querySelector('.rest-skip').click();
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '150');
+  button(p.view, '+250 ml').click();
+  p.doc.getElementById('tab-workout').click();
+  const before = [...p.storage.map];
+  const loads = () => p.calls.filter(c => c.url.includes('include=nutrition')).length;
+  const beforeOpening = loads();
+  p.doc.getElementById('today-summary').click();
+  await flush();
+  assert.equal(loads(), beforeOpening, 'an immediately preceding food request already provided this account and date');
+  assert.match(sheet.textContent, /1 série no rascunho/);
+  assert.match(sheet.textContent, /Almoço1 item no prato · rascunho/);
+  assert.match(sheet.textContent, /Água a revisar\+250 ml/);
+  assert.match(sheet.textContent, /Energia0 kcalProteína—Água1,25 L/);
+  assert.deepEqual([...p.storage.map], before);
+  button(sheet, 'Voltar ao treino').click();
+  assert.match(p.view.querySelector('#daily-entry').textContent, /Série 2 de 2/);
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.equal(p.view.querySelector('.plate-qty-input').value, '150');
+  assert.ok(p.view.querySelector('#water-send'));
+  assert.equal(p.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('today fails closed offline, rejects stale totals and ignores a response after closing', async () => {
+  let resolve;
+  let fresh = false;
+  const p = await bootStandalone({
+    online: false,
+    fetch: async url => {
+      if (url === '/api/catalog') return jsonRes(200, { account: 'demo', catalog: workoutCatalog() });
+      if (url.includes('include=nutrition')) {
+        if (fresh) return new Promise(r => { resolve = r; });
+        return jsonRes(200, { account: 'demo', catalog: nutritionCatalog({ today: '2020-01-01' }) });
+      }
+      return jsonRes(404, {});
+    },
+  });
+  const sheet = p.doc.getElementById('sheet');
+  p.doc.getElementById('today-summary').click();
+  assert.match(sheet.textContent, /Sem conexão/);
+  assert.equal(p.calls.filter(c => c.url.includes('include=nutrition')).length, 0);
+  p.ctx.navigator.onLine = true;
+  button(sheet, 'Tentar de novo').click();
+  await flush();
+  assert.match(sheet.textContent, /confirmar a data/);
+  assert.doesNotMatch(sheet.textContent, /600 kcal/);
+  fresh = true;
+  button(sheet, 'Tentar de novo').click();
+  await flush();
+  button(sheet, 'Voltar ao treino').click();
+  resolve(jsonRes(200, { account: 'other', catalog: nutritionCatalog() }));
+  await flush();
+  assert.ok(p.view.querySelector('#today-summary'));
+  assert.doesNotMatch(sheet.textContent, /600 kcal/);
+});
+
+test('today locks the tab if the server returns a different account and never shows its totals', async () => {
+  const p = await bootStandalone({ fetch: async url =>
+    url === '/api/catalog' ? jsonRes(200, { account: 'demo', catalog: workoutCatalog() })
+      : jsonRes(200, { account: 'other', catalog: nutritionCatalog() }),
+  });
+  p.doc.getElementById('today-summary').click();
+  await flush();
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Entrar no Shape');
+  assert.ok(p.doc.getElementById('sheet').hidden);
+  assert.doesNotMatch(p.doc.getElementById('sheet').textContent, /600 kcal/);
+});
 
 function addFoodOnTab(p, mealName, query, foodName, qty) {
   button(p.view, mealName).click();
@@ -2103,6 +2526,169 @@ test('standalone nutrition: POST /api/meals saves meal, prevents double submit, 
   assert.match(p.view.textContent, /Prato vazio/);
   assert.match(p.view.textContent, /918 \/ 2200 kcal/, 'daily balance updated from refreshed catalog');
   assert.match(p.view.textContent, /109 \/ 160 g/, 'protein balance updated from refreshed catalog');
+});
+
+async function repeatMealPilot({ storage = storageWith(), account = 'demo', onMeal } = {}) {
+  const posts = [];
+  const p = await bootStandalone({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/catalog') return jsonRes(200, { account, catalog: workoutCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account, catalog: nutritionCatalog() });
+      if (init.method === 'POST') {
+        posts.push({ url, body: JSON.parse(init.body) });
+        if (url === '/api/meals' && onMeal) return onMeal();
+        if (url === '/api/meals' || url === '/api/water') return jsonRes(200, { status: 'saved' });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.ok(p.view.querySelector('#meal-choices'));
+  const key = 'shape-miniapp:v2:f:' + encodeURIComponent('standalone:' + account);
+  return { ...p, posts, draft: () => JSON.parse(storage.getItem(key)) };
+}
+
+async function submitTestMeal(p) {
+  p.press();
+  p.timers.run(400);
+  assert.equal(p.review.hidden, false);
+  p.press();
+  await flush(8);
+}
+
+test('standalone nutrition 5.1: repeat keeps selected date and meal, water preserves edits, explicit save posts once', async () => {
+  const p = await repeatMealPilot();
+  assert.equal(p.view.querySelector('#repeat-meal'), null);
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  addFoodOnTab(p, 'Almoço', 'frango', 'Peito de frango grelhado', '200');
+  await submitTestMeal(p);
+  assert.deepEqual(p.posts.map(c => c.url), ['/api/meals']);
+  const original = p.posts[0].body;
+  assert.ok(p.view.querySelector('#repeat-meal'), 'available immediately after saved');
+
+  p.doc.querySelectorAll('.date-chip')[1].click();
+  button(p.view, 'Jantar').click();
+  p.view.querySelector('#repeat-meal').click();
+  assert.equal(p.view.querySelector('#repeat-meal'), null);
+  const copy = p.draft();
+  assert.match(copy.id, /^[0-9a-f]{32}$/);
+  assert.notEqual(copy.id, original.id);
+  assert.equal(copy.date, daysAgo(1));
+  assert.equal(copy.meal, 'Jantar');
+  assert.match(p.doc.getElementById('say').textContent, /Almoço.*rascunho de Jantar/);
+  assert.deepEqual(copy.items.map(i => Number(i.qty)), [100, 200]);
+  assert.equal(p.posts.length, 1);
+
+  typeInput(p.view.querySelector('.plate-qty-input'), '150');
+  const edited = p.draft();
+  const water = p.view.querySelector('.water-box');
+  let scrolled = false;
+  water.scrollIntoView = () => { scrolled = true; };
+  p.view.querySelector('#meal-water').click();
+  assert.ok(scrolled || p.doc.activeElement === water);
+  button(water, '+500 ml').click();
+  p.view.querySelector('#water-send').click();
+  p.timers.run(400);
+  assert.equal(p.posts.length, 1);
+  p.press();
+  await flush(8);
+  assert.deepEqual(p.posts.map(c => c.url), ['/api/meals', '/api/water']);
+  assert.deepEqual(p.posts[1].body.args, { date: daysAgo(1), waterDeltaL: 0.5 });
+  assert.deepEqual(p.draft(), edited);
+  assert.equal(p.view.querySelectorAll('.plate-item').length, 2);
+
+  p.press();
+  p.timers.run(400);
+  assert.equal(p.review.hidden, false);
+  assert.equal(p.posts.length, 2);
+  p.press();
+  p.press();
+  await flush(8);
+  assert.deepEqual(p.posts.map(c => c.url), ['/api/meals', '/api/water', '/api/meals']);
+  const saved = p.posts[2].body;
+  assert.notEqual(saved.id, original.id);
+  assert.equal(saved.args.date, daysAgo(1));
+  assert.equal(saved.args.meal, 'Jantar');
+  assert.deepEqual(saved.args.items, [{ ...original.args.items[0], qty: 150 }, original.args.items[1]]);
+});
+
+test('standalone nutrition 5.1: reopening restores only the latest confirmed meal for this account today or yesterday', async () => {
+  const p = await repeatMealPilot();
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  await submitTestMeal(p);
+  addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '40');
+  await submitTestMeal(p);
+  assert.equal(p.posts.length, 2);
+  const other = await repeatMealPilot({ storage: p.storage, account: 'other' });
+  assert.equal(other.view.querySelector('#repeat-meal'), null);
+  for (const offset of [0, 1]) {
+    const resumed = await repeatMealPilot({ storage: storageWith(Object.fromEntries(p.storage.map)) });
+    if (offset) resumed.doc.querySelectorAll('.date-chip')[offset].click();
+    const repeat = resumed.view.querySelector('#repeat-meal');
+    assert.ok(repeat, 'repeat available after reopening');
+    repeat.click();
+    assert.equal(resumed.draft().meal, 'Jantar');
+    assert.equal(resumed.draft().date, daysAgo(offset));
+    assert.deepEqual(resumed.view.querySelectorAll('.plate-name').map(el => el.textContent), ['Aveia em flocos']);
+    assert.equal(resumed.posts.length, 0);
+  }
+});
+
+test('standalone nutrition 5.1: changed source needs a fresh tap, mixed portions can be edited before saving', async () => {
+  const storage = storageWith();
+  const store = C.draftStore(storage, 'standalone:demo');
+  store.saveLastMeal({ date: today(), meal: 'Almoço', items: [{ description: 'Sopa' }] });
+  const p = await repeatMealPilot({ storage });
+  const stale = p.view.querySelector('#repeat-meal');
+  store.saveLastMeal({ date: daysAgo(1), meal: 'Jantar', items: [
+    { favorite: 'Shake pós-treino', portions: 1 },
+    { description: 'Pão', qty: 2, unit: 'un' },
+    { description: 'Salada' },
+  ] });
+  stale.click();
+  assert.match(p.doc.getElementById('say').textContent, /última refeição mudou/);
+  assert.equal(p.view.querySelector('.plate-item'), null);
+  const updated = p.view.querySelector('#repeat-meal');
+  assert.match(updated.textContent, /Jantar de ontem/);
+  updated.click();
+  button(p.view.querySelector('.mini-step'), '+').click();
+  typeInput(p.view.querySelector('.plate-qty-input'), '3');
+  assert.equal(p.posts.length, 0);
+  await submitTestMeal(p);
+  assert.deepEqual(p.posts[0].body.args.items, [
+    { favorite: 'Shake pós-treino', portions: 1.5 },
+    { description: 'Pão', qty: 3, unit: 'un' },
+    { description: 'Salada' },
+  ]);
+});
+
+test('standalone nutrition 5.1: a stale repeat button cannot overwrite an occupied plate', async () => {
+  const p = await repeatMealPilot();
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  await submitTestMeal(p);
+  const stale = p.view.querySelector('#repeat-meal');
+  assert.ok(stale);
+  addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '50');
+  const before = p.draft();
+  assert.equal(p.view.querySelector('#repeat-meal'), null);
+  stale.click();
+  assert.deepEqual(p.draft(), before);
+  assert.deepEqual(p.view.querySelectorAll('.plate-name').map(el => el.textContent), ['Aveia em flocos']);
+  assert.equal(p.posts.length, 1);
+});
+
+test('standalone nutrition 5.1: an unconfirmed POST does not unlock repeat on an empty plate', async () => {
+  const p = await repeatMealPilot({ onMeal: () => jsonRes(200, { status: 'pending' }) });
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  await submitTestMeal(p);
+  assert.equal(p.posts.length, 1);
+  // Simulate discarding the unsaved draft, keeping any saved meal history.
+  p.storage.removeItem('shape-miniapp:v2:f:' + encodeURIComponent('standalone:demo'));
+  const resumed = await repeatMealPilot({ storage: p.storage });
+  assert.equal(resumed.view.querySelector('.plate-item'), null);
+  assert.equal(resumed.view.querySelector('#repeat-meal'), null);
 });
 
 test('standalone nutrition: POST /api/water saves water delta, prevents double submit and refreshes Hoje vs. Meta', async () => {

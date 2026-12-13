@@ -482,7 +482,7 @@ test('3. Progress & Check-in: renders empty-state, full metrics + SVG charts, sw
             { date: '2026-04-15', waistCm: 82.5 },
           ],
           weeklyConsistency: [
-            { weekStart: '2026-04-13', workouts: 3, strengthTarget: 4, kcalAvg: 2150, proteinAvg: 165, waterAvgL: 3.1, activeDays: 5 },
+            { weekStart: '2026-04-13', workouts: 3, strengthTarget: 4, kcalAvg: 2150, proteinAvg: 165, waterAvgL: 3.1, activeDays: 2 },
           ],
           prs: [
             { exercise: 'Supino reto', muscleGroup: 'Peito', bestKg: 80, bestReps: 8, bestE1rm: 101.33, date: '2026-04-14' },
@@ -492,7 +492,10 @@ test('3. Progress & Check-in: renders empty-state, full metrics + SVG charts, sw
       if (url === '/api/checkins' && init.method === 'POST') {
         checkinPayload = JSON.parse(init.body);
         progressMode = 'full';
-        return jsonRes(200, { status: 'saved' });
+        return jsonRes(200, {
+          ok: true, status: 'saved',
+          checkin: { date: '2026-04-15', weightKg: 74.5, waistCm: 82, hipCm: null, chestCm: null, armCm: null, thighCm: null },
+        });
       }
       throw new Error('unexpected ' + url);
     },
@@ -502,12 +505,15 @@ test('3. Progress & Check-in: renders empty-state, full metrics + SVG charts, sw
   p.doc.getElementById('btn-progress').click();
   await flush();
   assert.match(p.view.textContent, /Falta registrar hoje/);
+  assert.match(p.view.querySelector('.p5-progress-focus').textContent, /Ainda sem dados semanais/);
+  assert.equal(p.view.querySelector('.p5-progress-bars'), null);
+  assert.equal(p.view.querySelector('#progress-week'), null);
   assert.match(p.view.textContent, /pelo menos 2 pesos/);
   assert.match(p.view.textContent, /Registre seus treinos/);
 
   // Switch to 4s period (with full data)
   progressMode = 'full';
-  findBtn(p.view, '4s').click();
+  findBtn(p.view, '4 semanas').click();
   await flush();
   assert.ok(p.calls.some((c) => c.url === '/api/progress?weeks=4'));
   assert.match(p.view.textContent, /5 dias/);
@@ -518,6 +524,8 @@ test('3. Progress & Check-in: renders empty-state, full metrics + SVG charts, sw
   assert.equal(svgs.length, 2, 'renders both weight and waist SVG charts');
   assert.match(p.view.textContent, /Supino reto/);
   assert.match(p.view.textContent, /3\/4 treinos/);
+  assert.equal(p.view.querySelector('.p5-progress-bars'), null, 'the only row is still in progress');
+  assert.match(p.view.querySelector('#progress-week').textContent, /13\/04 a 15\/04 · 3 de 4 treinos/);
 
   // Submit quick check-in
   p.doc.getElementById('checkin-weight').input('74,5');
@@ -528,7 +536,190 @@ test('3. Progress & Check-in: renders empty-state, full metrics + SVG charts, sw
   assert.match(checkinPayload.id, /^[0-9a-f]{32}$/);
   assert.equal(checkinPayload.weightKg, 74.5);
   assert.equal(checkinPayload.waistCm, 82);
+  assert.match(p.view.textContent, /Check-in registrado em 15\/04 · 74,5 kg · 82 cm/);
   assert.equal(p.calls.filter((c) => c.url === '/api/progress?weeks=4').length, 2, 'reloaded progress after check-in');
+});
+
+// GET /progress includes empty ISO weeks, and returns zero for averages with no logs.
+function progressWeek(weekStart, workouts, extra = {}) {
+  return { weekStart, workouts, strengthTarget: null, kcalAvg: 0, proteinAvg: 0, waterAvgL: 0,
+    activeDays: workouts > 0 ? 1 : 0, ...extra };
+}
+
+async function openProgressFixture(payload, { post, sessions } = {}) {
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: baseCatalog() });
+      if (url.startsWith('/api/progress?weeks=')) {
+        const weeks = Number(url.split('=')[1]);
+        return jsonRes(200, { weeks, today: '2026-01-04', heatmap: [], weightSeries: [], measuresSeries: [], prs: [],
+          ...payload, weeklyConsistency: payload.weeklyConsistency.slice(-weeks) });
+      }
+      if (url === '/api/checkins' && post) return post(JSON.parse(init.body));
+      if (url.startsWith('/api/exercises/history?') && sessions) return jsonRes(200, { sessions });
+      throw new Error('unexpected ' + url);
+    },
+  });
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  return p;
+}
+
+test('Progress V2: the account Sunday is partial even across New Year, with readable 12/8/4 week views', async () => {
+  const weeklyConsistency = ['2025-10-13', '2025-10-20', '2025-10-27', '2025-11-03', '2025-11-10', '2025-11-17',
+    '2025-11-24', '2025-12-01', '2025-12-08', '2025-12-15', '2025-12-22', '2025-12-29']
+    .map((date, i) => progressWeek(date, i < 9 ? 0 : [2, 3, 1][i - 9], { strengthTarget: 4, activeDays: 3 }));
+  const p = await openProgressFixture({ weeklyConsistency, streak: { currentDays: 0, bestDays: 1, activeToday: false } });
+  const focus = p.view.querySelector('.p5-progress-focus');
+  assert.ok(p.view.children.indexOf(focus) < p.view.children.indexOf(p.view.querySelector('.p5-checkin-card')));
+  assert.equal(focus.children[0].textContent, 'Quantos treinos por semana?');
+  assert.equal(focus.querySelector('.p5-progress-change').textContent, '1 treino a mais na semana de 22/12 do que na de 15/12.');
+  assert.equal(focus.querySelector('#progress-week').textContent, 'Semana em curso · 29/12 a 04/01 · 1 de 4 treinos');
+  const bars = focus.querySelector('.p5-progress-bars');
+  assert.equal(bars.getAttribute('role'), 'img');
+  assert.match(bars.getAttribute('aria-label'), /15\/12 · 2 treinos. 22\/12 · 3 treinos/);
+  assert.doesNotMatch(bars.getAttribute('aria-label'), /29\/12/);
+  assert.equal(bars.querySelectorAll('small').filter(el => el.textContent.trim()).length, 3);
+  assert.equal(bars.querySelector('.is-latest b').textContent, '3');
+  assert.equal(bars.children.length, 11);
+  assert.equal(bars.children[9].querySelector('i').style.height, '64px');
+  assert.equal(p.view.querySelectorAll('details .p5-week-item').length, 12);
+  for (const weeks of [8, 4]) {
+    findBtn(p.view, weeks + ' semanas').focus();
+    findBtn(p.view, weeks + ' semanas').click();
+    await flush();
+    assert.equal(findBtn(p.view, weeks + ' semanas').getAttribute('aria-pressed'), 'true');
+    assert.equal(p.doc.activeElement, findBtn(p.view, weeks + ' semanas'));
+    assert.equal(p.view.querySelectorAll('.p5-progress-column').length, weeks - 1);
+    assert.equal(p.view.querySelectorAll('.p5-week-item').length, weeks);
+  }
+  assert.deepEqual(p.view.querySelectorAll('.p5-progress-column small').map(n => n.textContent), ['08/12', '15/12', '22/12']);
+});
+
+test('Progress V2: empty padded weeks do not make a new account look like an established zero trend', async () => {
+  const p = await openProgressFixture({
+    streak: { currentDays: 0, bestDays: 0, activeToday: false },
+    weeklyConsistency: ['2025-12-08', '2025-12-15', '2025-12-22', '2025-12-29'].map(date => progressWeek(date, 0)),
+    heatmap: [{ date: '2026-01-04', level: 0 }],
+  });
+  assert.match(p.view.querySelector('.p5-progress-change').textContent, /primeiro treino/);
+  assert.match(p.view.querySelector('#progress-week').textContent, /0 treinos/);
+  assert.equal(p.view.querySelector('.p5-progress-bars'), null);
+  assert.equal(p.view.querySelector('.p5-week-bar'), null, 'there is no target');
+  assert.equal(p.view.querySelector('.p5-kpi-value').textContent, '0 dias');
+  assert.match(p.view.querySelector('.p5-hm-cell').getAttribute('aria-label'), /Sem registros/);
+  assert.deepEqual(p.view.querySelectorAll('.p5-week-metrics')[0].children.map(el => el.textContent),
+    ['— kcal/d', '— g de proteína/d', '— L de água/d']);
+});
+
+test('Progress V2: the first active week is a reference, later confirmed zero weeks count', async () => {
+  const prior = ['2025-12-08', '2025-12-15', '2025-12-22'].map(date => progressWeek(date, 0));
+  const running = progressWeek('2025-12-29', 2);
+  const first = await openProgressFixture({ weeklyConsistency: [...prior, running] });
+  assert.match(first.view.querySelector('.p5-progress-change').textContent, /sua referência/);
+  assert.equal(first.view.querySelector('.p5-progress-bars'), null);
+  assert.equal(first.view.querySelectorAll('.p5-week-item').length, 1, 'no invented history in the details');
+  prior[0].activeDays = 1;
+  const returning = await openProgressFixture({ weeklyConsistency: [...prior, running] });
+  assert.match(returning.view.querySelector('.p5-progress-change').textContent, /^0 treinos em cada/);
+  assert.deepEqual(returning.view.querySelectorAll('.p5-progress-column b').map(el => el.textContent), ['0', '0', '0']);
+  assert.ok(returning.view.querySelectorAll('.p5-progress-bar').every(bar => bar.style.height === '0px'));
+});
+
+test('Progress V2: missing values stay distinct from confirmed zeros, and one measurement is a reference', async () => {
+  const p = await openProgressFixture({
+    weeklyConsistency: [
+      progressWeek('2025-12-08', 2),
+      progressWeek('2025-12-15', null, { strengthTarget: 3, kcalAvg: null, proteinAvg: '', waterAvgL: null }),
+      progressWeek('2025-12-22', 0, { kcalAvg: 710.5, proteinAvg: 0, waterAvgL: 0.25, activeDays: 1 }),
+      progressWeek('2025-12-29', null, { strengthTarget: 4, activeDays: 1 }),
+    ],
+    heatmap: [{ date: '2025-12-29', level: 1 }, { date: '2026-01-01', level: null }, null],
+    weightSeries: [{ date: '2025-12-10', weightKg: null }, { date: '2025-12-20', weightKg: 76.25 }],
+    measuresSeries: [{ date: '2025-12-10', waistCm: null, hipCm: 98 }, { date: '2025-12-19', waistCm: 84 }, { date: '2025-12-22', waistCm: '' }],
+    prs: [null, { exercise: 'Supino', bestKg: 80, bestReps: null, bestE1rm: null, date: null }],
+  });
+  assert.match(p.view.querySelector('.p5-progress-change').textContent, /0 treinos. Sem dados da semana anterior/);
+  assert.match(p.view.querySelector('#progress-week').textContent, /Sem dados/);
+  assert.deepEqual(p.view.querySelectorAll('.p5-progress-column b').map(el => el.textContent), ['2', '—', '0']);
+  assert.equal(p.view.querySelector('.p5-streak-badge'), null);
+  assert.equal(p.view.querySelector('.p5-kpi-value').textContent, 'Sem dados');
+  assert.match(p.view.querySelector('.p5-hm-cell.is-missing').getAttribute('aria-label'), /Sem dados/);
+  const [current, last, previous] = p.view.querySelectorAll('.p5-week-item');
+  assert.match(current.textContent, /0 L de água\/d/);
+  assert.match(last.textContent, /710,5 kcal\/d0 g de proteína\/d0,25 L de água\/d/);
+  assert.equal(previous.querySelector('.p5-week-bar'), null);
+  assert.equal(previous.querySelector('.p5-week-workouts').textContent, 'Sem dados');
+  assert.deepEqual(p.view.querySelectorAll('.p5-chart-single').map(el => el.textContent),
+    ['Referência · 76,25 kg (20/12)', 'Referência · 84,0 cm (19/12)']);
+  assert.equal(p.view.querySelector('.p5-chart-svg'), null);
+  assert.doesNotMatch(p.view.textContent, /undefined|null|NaN|e1RM|0,0 kg|Falta registrar hoje|Δ/);
+});
+
+test('Progress V2: no comparison across gaps, duplicate Mondays or unverified dates', async () => {
+  const last = progressWeek('2025-12-22', 3);
+  const prev = progressWeek('2025-12-15', 1);
+  const p = await openProgressFixture({
+    weeklyConsistency: [last, progressWeek('2025-12-08', 2), progressWeek('2025-12-16', 4), progressWeek('2026-01-05', 8)],
+  });
+  assert.match(p.view.querySelector('.p5-progress-change').textContent, /Sem dados da semana anterior/);
+  assert.deepEqual(p.view.querySelectorAll('.p5-progress-column b').map(el => el.textContent), ['2', '—', '3']);
+  assert.equal(p.view.querySelector('#progress-week'), null);
+  assert.equal(p.view.querySelectorAll('.p5-week-item').length, 2);
+  const duplicate = await openProgressFixture({ weeklyConsistency: [prev, last, { ...last, workouts: 0 }] });
+  assert.match(duplicate.view.querySelector('.p5-progress-change').textContent, /Sem dados da última semana/);
+  for (const today of [null, '2026-02-30']) {
+    const unknown = await openProgressFixture({ today, weeklyConsistency: [prev, last] });
+    assert.equal(unknown.view.querySelector('.p5-progress-bars'), null);
+    assert.equal(unknown.view.querySelector('#progress-week'), null);
+    assert.doesNotMatch(unknown.view.querySelector('.p5-progress-focus').textContent, /a mais|a menos|em cada|em curso/);
+  }
+});
+
+test('Progress V2: Monday closes the prior week, including a verified drop to zero', async () => {
+  const p = await openProgressFixture({
+    today: '2026-01-05',
+    weeklyConsistency: [progressWeek('2025-12-22', 3), progressWeek('2025-12-29', 0), progressWeek('2026-01-05', 1)],
+  });
+  assert.match(p.view.querySelector('.p5-progress-change').textContent, /3 treinos a menos na semana de 29\/12 do que na de 22\/12/);
+  assert.equal(p.view.querySelector('#progress-week').textContent, 'Semana em curso · 05/01 · 1 treino');
+});
+
+test('Progress V2: incomplete sets remain in the history list without inventing points on the curve', async () => {
+  const p = await openProgressFixture({
+    weeklyConsistency: [],
+    prs: [{ exercise: 'Supino', muscleGroup: 'Peito', bestKg: 60, bestReps: 5, bestE1rm: 70, date: '2025-12-22' }],
+  }, { sessions: [
+    { date: '2025-12-30', work: [{ kg: 80, reps: null }] },
+    { date: '2025-12-22', work: [{ kg: 60, reps: 5 }] },
+    { date: '2025-12-15', work: [] },
+  ] });
+  p.view.querySelector('.p5-pr-btn').click();
+  await flush();
+  const sheet = p.doc.getElementById('sheet');
+  assert.equal(sheet.querySelectorAll('.p5-evo-list li').length, 3);
+  assert.equal(sheet.querySelector('.p5-chart-svg'), null);
+  assert.match(sheet.querySelector('.p5-chart-single').textContent, /70,0 kg \(22\/12\)/);
+});
+
+test('Progress V2: unconfirmed check-in keeps the draft and retries with the same identity', async () => {
+  const sends = [];
+  const p = await openProgressFixture({ weeklyConsistency: [] }, { post: body => {
+    sends.push(body);
+    return sends.length === 1 ? jsonRes(503, { status: 'uncertain', code: 'checkin_uncertain' })
+      : jsonRes(200, { ok: true, status: 'saved', checkin: { date: '2026-01-05', weightKg: 73.5, waistCm: 85 } });
+  } });
+  p.doc.getElementById('checkin-weight').input('73,5');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.equal(p.doc.getElementById('checkin-weight').value, '73,5');
+  assert.doesNotMatch(p.view.textContent, /Check-in registrado/);
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.deepEqual(sends[1], sends[0]);
+  assert.equal(p.view.querySelector('.p5-notice').textContent, 'Check-in registrado em 05/01 · 73,5 kg.');
 });
 
 test('4. Custom Foods & Favorites: create, 2-step delete, 422 error display and nutrition catalog reload', async () => {
@@ -853,7 +1044,7 @@ test('7. Logout and relogin on SAME account: monotonic sessionGen ignores in-fli
   p.doc.getElementById('checkin-weight').input('80');
   p.doc.getElementById('btn-checkin-submit').click();
   await flush();
-  findBtn(p.view, '4s').click();
+  findBtn(p.view, '4 semanas').click();
   await flush();
   assert.ok(resolveOldCheckinPost, 'old check-in POST is in flight');
   assert.ok(resolveOldProgressGet, 'old progress GET is in flight');

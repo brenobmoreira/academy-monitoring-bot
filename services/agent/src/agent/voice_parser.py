@@ -32,6 +32,7 @@ import litellm
 from agent.budget import Budget
 from agent.json_text import has_lone_surrogate
 from agent.logs import describe
+from agent.workout_limits import MAX_EXERCISES, MAX_WORK_SETS
 
 if TYPE_CHECKING:
     from agent.storage.exercise_match import ExerciseMatch
@@ -55,8 +56,6 @@ MEALS: tuple[str, ...] = (
 )
 
 MAX_TEXT_CHARS = 2000
-MAX_EXERCISES = 20
-MAX_SETS = 15
 MAX_ITEMS = 25
 MAX_WARNINGS = 12
 MAX_WARNING_CHARS = 200
@@ -443,9 +442,9 @@ def _sets(raw: Any, label: str, warnings: _Warnings, *, with_rir: bool) -> list[
     out: list[dict[str, Any]] = []
     if not isinstance(raw, list):
         return out
-    if len(raw) > MAX_SETS:
-        warnings.add(f"{label}: só as primeiras {MAX_SETS} séries foram mantidas.")
-    for entry in raw[:MAX_SETS]:
+    if len(raw) > MAX_WORK_SETS:
+        warnings.add(f"{label}: só as primeiras {MAX_WORK_SETS} séries foram mantidas.")
+    for entry in raw[:MAX_WORK_SETS]:
         if not isinstance(entry, dict):
             continue
         reps = _number(entry.get("reps"))

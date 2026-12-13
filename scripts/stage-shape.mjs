@@ -15,7 +15,8 @@ function replaceRequired(html, pattern, replacement) {
 export async function stageShape(destination) {
   let html = (await read('index.html')).toString('utf8');
   html = replaceRequired(html, /[ \t]*<script src="https:\/\/telegram\.org\/js\/telegram-web-app\.js"><\/script>\r?\n/, '');
-  html = replaceRequired(html, /[ \t]*<script src="dev\/voice-stub\.js"><\/script>\r?\n/, '');
+  html = replaceRequired(html, /<script src="dev\/voice-stub\.js"><\/script>/,
+    '<script src="exercise-guides.js"></script>');
   html = replaceRequired(html, /<\/head>/, [
     '  <meta name="shape-mode" content="standalone">',
     '  <meta name="theme-color" content="#1c1917">',
@@ -29,6 +30,27 @@ export async function stageShape(destination) {
   const publicFiles = new Map([
     ['index.html', Buffer.from(html)]
   ]);
+  // Only the public exercise dictionary ships offline. Never snapshot an account's catalog.
+  const data = new URL('../services/agent/src/agent/data/exercises.shape-br.json', import.meta.url);
+  const { exercises } = JSON.parse(await readFile(data, 'utf8'));
+  const dictionary = exercises.map(({ slug, name, group, secondary, equipment, aliasesPt, aliasesEn }) =>
+    ({ slug, name, group, secondary, equipment, aliases: [...aliasesPt, ...aliasesEn] }));
+  // Inline the listed drawing modules in the guide's closure. They share its renderer and
+  // ship as a single, integrity-checked offline asset, without adding browser globals.
+  const template = (await read('standalone/exercise-guides.js')).toString('utf8');
+  const guideModules = [
+    ['upper', 'registerUpperGuides'],
+    ['lower', 'registerLowerGuides'],
+    ['shoulders-biceps', 'registerShouldersBicepsGuides'],
+    ['triceps-core', 'registerTricepsCoreGuides'],
+  ];
+  const modules = await Promise.all(guideModules.map(async ([file, register]) => {
+    const code = await read('standalone/exercise-guides-' + file + '.js');
+    return code.toString('utf8') + '\n' + register + '(teach);';
+  }));
+  const guides = replaceRequired(template, /\/\* GUIDE_MODULES \*\//, () => modules.join('\n'));
+  publicFiles.set('exercise-guides.js', Buffer.from(replaceRequired(guides, /\/\* CATALOG \*\/\[\]/,
+    () => JSON.stringify(dictionary))));
   const sourcePaths = [
     'styles.css', 'assets/shape.svg', 'assets/plus-jakarta-sans-latin.woff2', 'src/app.js',
     'assets/shaping-hello.webp', 'assets/shaping-hello-motion.webp',

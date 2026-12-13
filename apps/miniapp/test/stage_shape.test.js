@@ -3,6 +3,57 @@ import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ShapeCore from '../src/core.js';
+import ShapeBody from '../src/body.js';
+
+// The renderer uses only round strokes and circles. Include the stroke radius so a
+// joint whose centre is inside the frame but whose outline is cropped fails here.
+function checkDrawing(svg, slug) {
+  assert.doesNotMatch(svg, /undefined|NaN|Infinity/, slug);
+  const [x, y, w, h] = svg.match(/viewBox="([^"]+)"/)[1].split(' ').map(Number);
+  function point(cx, cy, r) {
+    assert.ok(r > 0 && cx - r >= x && cx + r <= x + w && cy - r >= y && cy + r <= y + h,
+      slug + ' fora do quadro em (' + cx + ', ' + cy + '), raio ' + r);
+  }
+  const lines = [...svg.matchAll(/<polyline points="([^"]+)"[^>]*stroke-width="([^"]+)"/g)];
+  assert.ok(lines.length > 1, slug);
+  for (const [, points, width] of lines) {
+    for (const pair of points.split(' ')) {
+      const [cx, cy] = pair.split(',').map(Number);
+      point(cx, cy, Number(width) / 2);
+    }
+  }
+  for (const [, cx, cy, r] of svg.matchAll(/<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)"/g)) {
+    point(Number(cx), Number(cy), Number(r));
+  }
+}
+
+function checkGuide(guides, row) {
+  const figures = [], steps = [], captions = [];
+  function element(tag, attributes) {
+    const node = { appendChild() {} };
+    if (tag === 'figure') figures.push(node);
+    if (tag === 'figcaption') captions.push(attributes.text);
+    if (tag === 'li') steps.push(attributes.text);
+    return node;
+  }
+  guides.content(row, element);
+  assert.equal(figures.length, 2, row.slug);
+  if (['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa'].includes(row.slug)) {
+    assert.deepEqual(captions, ['Preparação', 'Sustentação'], row.slug);
+  } else {
+    assert.deepEqual(captions, ['Início', 'Movimento'], row.slug);
+  }
+  assert.notEqual(figures[0].innerHTML, figures[1].innerHTML, row.slug);
+  for (const figure of figures) checkDrawing(figure.innerHTML, row.slug);
+  assert.equal(steps.length, 3, row.slug);
+  assert.equal(new Set(steps).size, 3, row.slug);
+  for (const step of steps) assert.ok(typeof step === 'string' && step.trim(), row.slug);
+  if (row.slug === 'barra-fixa') assert.match(steps[0], /palmas para a frente/);
+  if (row.slug === 'barra-fixa-supinada') assert.match(steps[0], /palmas para você/);
+  if (row.slug === 'barra-fixa-neutra') assert.match(steps[0], /palmas voltadas uma para a outra/);
+}
 
 import { stageShape } from '../../../scripts/stage-shape.mjs';
 
@@ -91,6 +142,47 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     }
 
     const sw = await readFile(join(dest, 'sw.js'), 'utf8');
+    const script = 'exercise-guides.js';
+    assert.ok(html.indexOf(script) > html.indexOf('src/body.js'));
+    assert.ok(html.indexOf(script) < html.indexOf('src/app.js'));
+    assert.ok(sw.includes(script));
+    const window = { ShapeCore };
+    runInNewContext(await readFile(join(dest, script), 'utf8'), { window });
+    const guides = window.ShapeExerciseGuides;
+    const source = JSON.parse(await readFile(new URL(
+      '../../../services/agent/src/agent/data/exercises.shape-br.json', import.meta.url), 'utf8'));
+    assert.equal(guides.library.length, source.count);
+    const equipment = ShapeCore.exerciseFacets(guides.library).equipment.map(item => item.key);
+    assert.deepEqual(equipment.sort(), [...new Set(source.exercises.map(e => e.equipment))].sort());
+    // Test the diagrams independently from the anatomy module, which requires a browser DOM.
+    const illustrated = guides.library.filter(guides.illustrated);
+    assert.ok(illustrated.length >= 189, 'Um módulo de demonstrações ficou fora do pacote');
+    for (const row of illustrated) checkGuide(guides, row);
+    window.ShapeBody = ShapeBody;
+    for (const exercise of source.exercises) {
+      const row = guides.find(exercise);
+      assert.equal(row.slug, exercise.slug);
+      assert.equal(row.ref, undefined);
+      for (const name of [...exercise.aliasesPt, ...exercise.aliasesEn]) {
+        assert.equal(guides.find({ name })?.slug, exercise.slug, name);
+      }
+    }
+    assert.equal(guides.find({ name: 'Supino reto com barra', group: 'Pernas' }), null);
+    assert.equal(guides.find({ name: 'Supino reto com barra', equipment: 'halter' }), null);
+    assert.equal(guides.find({ name: 'Supino personalizado' }), null);
+    assert.equal(guides.find({ name: 'constructor' }), null);
+    for (const name of ['Supino Declinado Barra', 'Barra Fixa', 'Barra Fixa Supinada', 'Barra Fixa Neutra',
+      'Cadeira Abdutora', 'Ponte de Glúteo', 'Desenvolvimento Arnold', 'Rosca Scott Halter',
+      'Tríceps Pulley Corda', 'Prancha Lateral', 'Abdominal Canoa', 'Abdominal Borboleta']) {
+      const row = guides.find({ name });
+      assert.ok(row && guides.illustrated(row), name);
+    }
+    assert.equal(guides.illustrated(guides.find({ name: 'Supino Reto Smith' })), false);
+    const sample = JSON.parse(await readFile(new URL('../dev/sample-catalog.json', import.meta.url), 'utf8'));
+    for (const { e: name, g: group } of sample.plan) {
+      const row = guides.find({ name, group });
+      assert.ok(row && guides.illustrated(row), name);
+    }
     assert.match(sw, /src\/slide-confirm\.js/);
     assert.match(sw, /src\/seg-pill\.js/);
     assert.match(sw, /src\/progress-photos\.js/);

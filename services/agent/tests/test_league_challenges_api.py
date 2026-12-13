@@ -649,7 +649,7 @@ def test_migration_adds_the_challenge_tables_to_a_v10_database(env) -> None:
         db.execute("PRAGMA user_version = 10")
     SqliteShapeStore(path, PEPPER)
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
         assert [r[1] for r in db.execute("PRAGMA table_info(league_challenges)")] == [
             "id",
             "league_id",
@@ -719,7 +719,7 @@ def test_migration_to_v12_keeps_the_data_and_the_feed(env, from_version: int) ->
     before = _snapshot(path) if from_version == 11 else None
     store = SqliteShapeStore(path, PEPPER)
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert {"league_challenges", "league_challenge_participants", "league_reactions"} <= tables
     if before is not None:

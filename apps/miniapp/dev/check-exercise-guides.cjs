@@ -1,0 +1,697 @@
+'use strict';
+
+// node apps/miniapp/dev/check-exercise-guides.cjs [playwright] [existing screenshot directory] [scenario]
+// Builds the Shape PWA with stageShape into a new temporary directory and opens it in local Chrome.
+// Files and API are answered in memory: no account, real network, service worker or server write.
+// Each scenario runs on its own context and reports alone, so a missing piece does not hide the rest.
+const { chromium } = require(process.argv[2] || 'playwright');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const repo = path.resolve(__dirname, '..', '..', '..');
+const out = process.argv[3];
+const only = process.argv[4];
+const origin = 'https://shape.test';
+const base = '/shape/';
+const query = 'rosca martelo halter';
+const sample = require('./sample-catalog.json');
+const { exercises } = require(path.join(repo, 'services/agent/src/agent/data/exercises.shape-br.json'));
+// The same public dictionary stageShape embeds and the server lists. Never an account's catalog.
+const dictionary = exercises.map(({ slug, name, group, secondary, equipment, aliasesPt, aliasesEn }) =>
+  ({ slug, name, group, secondary, equipment, aliases: [...aliasesPt, ...aliasesEn] }));
+const superiorA = sample.plan.filter(row => row.s === sample.plan[0].s);
+const api = {
+  '/api/catalog': { account: 'demo', catalog: { ...sample, view: 'workout' } },
+  '/api/profile': {
+    name: 'Demo', supportsProfileWrite: true, goals: {},
+    onboarding: { needsOnboarding: false, completed: true },
+  },
+  '/api/capabilities': { authMode: 'multi', storage: 'sqlite', features: { plan: true } },
+  '/api/exercises/catalog': { exercises: dictionary },
+  '/api/plan': {
+    plan: { name: 'Minha Ficha', sessions: [{ name: superiorA[0].s, exercises: superiorA.map(row => ({
+      name: row.e, muscleGroup: row.g, setsTarget: 2, repsMin: 8, repsMax: 10, rirTarget: 1, restSeconds: 90,
+    })) }] },
+    exercisesCatalog: sample.ex.map(([name, muscleGroup]) => ({ name, muscleGroup })),
+    muscleGroups: [...new Set(sample.ex.map(([, group]) => group))],
+  },
+};
+const screens = [
+  { width: 320, height: 680, colorScheme: 'dark', reducedMotion: 'reduce' },
+  { width: 390, height: 844, colorScheme: 'light', reducedMotion: 'no-preference' },
+];
+
+function checkPackage(root) {
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const core = html.indexOf('<script src="src/core.js"');
+  const guides = html.indexOf('<script src="exercise-guides.js"');
+  assert.ok(guides > core && core >= 0, 'index.html deve carregar exercise-guides.js depois de src/core.js');
+  assert.ok(!html.includes('dev/voice-stub.js'), 'O pacote não deve carregar dev/voice-stub.js');
+  const source = fs.readFileSync(path.join(root, 'exercise-guides.js'));
+  assert.ok(!source.includes('/* CATALOG */'), 'stageShape deve trocar /* CATALOG */[] pelo dicionário');
+  assert.ok(source.includes(JSON.stringify(dictionary)), 'exercise-guides.js deve embutir exatamente o dicionário público');
+  const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+  const files = JSON.parse(sw.match(/^const FILES = (.+);$/m)[1]);
+  const entry = files.find(([name]) => name === 'exercise-guides.js');
+  assert.ok(entry, 'exercise-guides.js deve entrar no precache offline');
+  assert.equal(entry[1], 'sha256-' + createHash('sha256').update(source).digest('base64'), 'Integridade do guia no sw.js');
+}
+
+async function checkWidth(page, stage) {
+  const overflow = await page.evaluate(() => {
+    const doc = document.documentElement;
+    return Math.max(doc.scrollWidth, document.body.scrollWidth) - doc.clientWidth;
+  });
+  assert.ok(overflow <= 1, `${stage}: overflow horizontal de ${overflow}px`);
+}
+
+function literal(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** The guide button of `name` inside `scope`: the class the spec names and an accessible name for it. */
+function guideButton(scope, name) {
+  return scope.locator('.exercise-guide-btn')
+    .and(scope.getByRole('button', { name: new RegExp('^Ver (execução|músculos) de ' + literal(name) + '$') }));
+}
+
+async function boot(page) {
+  await page.goto(origin + base + '?mode=standalone');
+  await page.locator('#daily-entry button').waitFor();
+  await page.locator('.pl-intro').waitFor({ state: 'detached' });
+  const size = await page.evaluate(() => window.ShapeExerciseGuides && window.ShapeExerciseGuides.library.length);
+  assert.equal(size, dictionary.length, 'exercise-guides.js do pacote deve carregar o dicionário inteiro');
+}
+
+function catalogResponse(page) {
+  return page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/api/exercises/catalog'))
+    .then(response => response.finished());
+}
+
+async function inspectGuide(page, title, stage) {
+  const dialog = page.locator('dialog.exercise-guide[open]');
+  await dialog.waitFor();
+  assert.equal(await dialog.count(), 1, `${stage}: um único guia aberto`);
+  const state = await dialog.evaluate(el => ({ modal: el.matches(':modal'), inside: el.contains(document.activeElement) }));
+  assert.ok(state.modal, `${stage}: o guia deve abrir como modal`);
+  assert.ok(state.inside, `${stage}: o foco deve entrar no guia`);
+  await page.getByRole('dialog', { name: title, exact: true }).waitFor();
+  await dialog.getByRole('button', { name: 'Fechar', exact: true }).waitFor();
+  const poses = dialog.locator('.exercise-poses svg');
+  assert.equal(await poses.count(), 2, `${stage}: duas ilustrações em .exercise-poses`);
+  for (const i of [0, 1]) {
+    const box = await poses.nth(i).boundingBox();
+    assert.ok(box && box.width >= 48 && box.height >= 48, `${stage}: ilustração ${i + 1} sem tamanho visível`);
+  }
+  await checkWidth(page, stage + ' com guia');
+  const outside = await dialog.evaluate(el => {
+    const frame = el.getBoundingClientRect();
+    const found = [];
+    if (frame.left < -1 || frame.right > innerWidth + 1) found.push(`guia em ${Math.round(frame.left)}..${Math.round(frame.right)}px`);
+    for (const node of [el, ...el.querySelectorAll('*')]) {
+      const r = node.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const name = node.tagName.toLowerCase() + (node.getAttribute('class') ? '.' + node.getAttribute('class').trim().split(/\s+/).join('.') : '');
+      if (r.left < frame.left - 1 || r.right > frame.right + 1) found.push(name + ' passa da borda do guia');
+      if (/auto|scroll/.test(getComputedStyle(node).overflowX) && node.scrollWidth > node.clientWidth + 1) found.push(name + ' rola na horizontal');
+    }
+    return found;
+  });
+  assert.deepEqual(outside, [], `${stage}: conteúdo do guia estoura a largura`);
+  await checkContrast(dialog, stage);
+}
+
+/** Text against the first opaque background up to the dialog; any CSS color goes through a 1px canvas. */
+async function checkContrast(dialog, stage) {
+  const ratios = await dialog.evaluate(el => {
+    const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+    if (!ctx) return [];
+    const rgba = color => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data];
+    };
+    const lum = c => {
+      const f = v => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+    };
+    return [['h2', 3], ['ol li', 4.5]].map(([selector, min]) => {
+      const node = el.querySelector(selector);
+      let bg = null;
+      for (let n = node; n && !bg; n = n === el ? null : n.parentElement) {
+        const c = rgba(getComputedStyle(n).backgroundColor);
+        if (c[3] >= 250) bg = c;
+      }
+      if (!node || !bg) return { selector, min, ratio: null };
+      const fg = rgba(getComputedStyle(node).color);
+      const mixed = fg.slice(0, 3).map((v, i) => v * fg[3] / 255 + bg[i] * (1 - fg[3] / 255));
+      const [a, b] = [lum(mixed), lum(bg)].sort((x, y) => y - x);
+      return { selector, min, ratio: Math.round((a + 0.05) / (b + 0.05) * 100) / 100 };
+    });
+  });
+  for (const { selector, min, ratio } of ratios) {
+    if (ratio === null) console.warn(`  aviso: ${stage}: contraste de ${selector} não medido (sem fundo opaco)`);
+    else assert.ok(ratio >= min, `${stage}: contraste de ${selector} ${ratio}:1, mínimo ${min}:1`);
+  }
+}
+
+async function assertFocus(page, locator, stage) {
+  const handle = await locator.elementHandle();
+  const back = await page.waitForFunction(el => el === document.activeElement, handle, { timeout: 2000 })
+    .then(() => true, () => false);
+  if (back) return;
+  const active = await page.evaluate(() => document.activeElement ? document.activeElement.outerHTML.slice(0, 160) : 'nenhum');
+  assert.fail(`${stage}: o foco devia voltar ao botão do guia, está em ${active}`);
+}
+
+/** Opens the guide twice from `opener`, closing once by "Fechar" and once by Escape. */
+async function openAndClose(page, env, opener, title, stage, preserved) {
+  for (const how of ['Fechar', 'Escape']) {
+    const step = `${stage} (${how})`;
+    await opener.click();
+    await inspectGuide(page, title, step);
+    if (how === 'Fechar') await env.shot(stage);
+    if (how === 'Escape') await page.keyboard.press('Escape');
+    else await page.locator('dialog.exercise-guide[open]').getByRole('button', { name: 'Fechar', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('dialog.exercise-guide[open]'));
+    await assertFocus(page, opener, step);
+    await preserved(step);
+    assert.deepEqual(env.writes, [], `${step}: abrir o guia não grava nada`);
+  }
+}
+
+async function openCard(page, env) {
+  await boot(page);
+  const card = page.locator('.card.is-open', { has: page.locator('.card-name', { hasText: /^Supino reto com barra$/ }) });
+  const inputs = card.locator('.step-input');
+  await inputs.nth(0).fill('47,5');
+  await inputs.nth(1).fill('9');
+  await checkWidth(page, 'cartão');
+  await openAndClose(page, env, guideButton(card, 'Supino reto com barra'), 'Supino Reto Barra', 'cartão', async step => {
+    assert.equal(await card.count(), 1, `${step}: o cartão continua aberto`);
+    assert.equal(await inputs.nth(0).inputValue(), '47,5', `${step}: carga preservada`);
+    assert.equal(await inputs.nth(1).inputValue(), '9', `${step}: repetições preservadas`);
+  });
+}
+
+async function trainingFocus(page, env) {
+  await boot(page);
+  await page.locator('.card.is-open .focus-enter').first().click();
+  const focus = page.locator('dialog.training-focus');
+  await focus.locator('.focus-title', { hasText: /^Supino reto com barra$/ }).waitFor();
+  const inputs = focus.locator('.focus-set .step-input');
+  await inputs.nth(0).fill('43');
+  await inputs.nth(1).fill('11');
+  await checkWidth(page, 'foco');
+  await openAndClose(page, env, guideButton(focus, 'Supino reto com barra'), 'Supino Reto Barra', 'foco', async step => {
+    assert.equal(await page.locator('#app[data-training-focus] dialog.training-focus[open]').count(), 1, `${step}: o modo foco continua aberto`);
+    assert.equal(await inputs.nth(0).inputValue(), '43', `${step}: carga preservada`);
+    assert.equal(await inputs.nth(1).inputValue(), '11', `${step}: repetições preservadas`);
+  });
+  // The kept values are the ones the set records.
+  await focus.locator('.focus-confirm').click();
+  const rest = page.locator('#app[data-focus-rest]');
+  await rest.locator('.focus-clock').waitFor();
+  await rest.locator('.rest-skip:visible').click();
+  await rest.waitFor({ state: 'detached' });
+  await focus.locator('.focus-exit').click();
+  await focus.waitFor({ state: 'detached' });
+  const card = page.locator('.card.is-open').first().locator('.step-input');
+  assert.equal(await card.nth(0).inputValue(), '43', 'Carga confirmada no foco');
+  assert.equal(await card.nth(1).inputValue(), '11', 'Repetições confirmadas no foco');
+}
+
+async function workoutPicker(page, env) {
+  await boot(page);
+  const cards = page.locator('#view .card');
+  const total = await cards.count();
+  const loaded = catalogResponse(page);
+  await page.locator('.add-ex').click();
+  const sheet = page.locator('#sheet');
+  await sheet.waitFor();
+  await loaded;
+  assert.ok(env.catalogHits > 0, 'Adicionar exercício deve consultar /api/exercises/catalog');
+  const search = sheet.locator('input[type="search"]');
+  await search.fill(query);
+  const names = sheet.locator('.result > span:first-child');
+  const result = sheet.locator('.result', { has: page.locator('span', { hasText: /^Rosca Martelo Halter$/ }) });
+  await result.waitFor();
+  const listed = await names.allInnerTexts();
+  const scroll = await sheet.evaluate(el => el.scrollTop);
+  await checkWidth(page, 'busca');
+  await openAndClose(page, env, guideButton(sheet, 'Rosca Martelo Halter'), 'Rosca Martelo Halter', 'busca', async step => {
+    assert.ok(await sheet.isVisible(), `${step}: a folha Adicionar exercício continua aberta`);
+    assert.equal(await sheet.locator('#sheet-title').innerText(), 'Adicionar exercício');
+    assert.equal(await search.inputValue(), query, `${step}: busca preservada`);
+    assert.deepEqual(await names.allInnerTexts(), listed, `${step}: resultados preservados`);
+    assert.equal(await sheet.evaluate(el => el.scrollTop), scroll, `${step}: rolagem preservada`);
+    assert.equal(await cards.count(), total, `${step}: ver o guia não adiciona o exercício`);
+  });
+  await result.click();
+  await sheet.waitFor({ state: 'hidden' });
+  assert.equal(await cards.count(), total + 1, 'O toque no resultado adiciona um exercício');
+  const added = page.locator('.card.is-open', { has: page.locator('.card-name', { hasText: /^Rosca Martelo Halter$/ }) });
+  assert.equal(await added.count(), 1, 'Rosca Martelo Halter entra aberta na ficha');
+  assert.equal(await guideButton(added, 'Rosca Martelo Halter').count(), 1, 'O exercício adicionado também tem guia');
+  await checkWidth(page, 'exercício adicionado');
+}
+
+async function planEditor(page, env) {
+  await boot(page);
+  await page.locator('#btn-edit-plan').click();
+  const session = page.locator('.p5-session-card').first();
+  await session.waitFor();
+  const rows = session.locator('.p5-ex-name');
+  const before = await rows.allInnerTexts();
+  assert.deepEqual(before, superiorA.map(row => row.e), 'Ficha simulada carregada no editor');
+  const loaded = catalogResponse(page);
+  await session.getByRole('button', { name: '+ Adicionar exercício', exact: true }).click();
+  await loaded;
+  const search = session.locator('.p5-picker-search');
+  await search.fill(query);
+  const list = session.locator('.p5-picker-list');
+  const item = list.locator('.p5-picker-item', { has: page.locator('.p5-picker-name', { hasText: /^Rosca Martelo Halter$/ }) });
+  await item.waitFor();
+  const listed = await list.locator('.p5-picker-name').allInnerTexts();
+  await checkWidth(page, 'editor de plano');
+  await openAndClose(page, env, guideButton(list, 'Rosca Martelo Halter'), 'Rosca Martelo Halter', 'editor de plano', async step => {
+    assert.ok(await search.isVisible(), `${step}: a busca do editor continua aberta`);
+    assert.equal(await search.inputValue(), query, `${step}: busca preservada`);
+    assert.deepEqual(await list.locator('.p5-picker-name').allInnerTexts(), listed, `${step}: resultados preservados`);
+    assert.deepEqual(await rows.allInnerTexts(), before, `${step}: ver o guia não adiciona o exercício`);
+  });
+  await item.click();
+  await search.waitFor({ state: 'detached' });
+  assert.deepEqual(await rows.allInnerTexts(), [...before, 'Rosca Martelo Halter'], 'O toque no item adiciona à sessão');
+}
+
+async function guideVariants(page) {
+  await boot(page);
+  const loaded = catalogResponse(page);
+  await page.locator('.add-ex').click();
+  await loaded;
+  const sheet = page.locator('#sheet');
+  const search = sheet.locator('input[type="search"]');
+  for (const [term, slug] of [['chin up', 'barra-fixa-supinada'], ['glute bridge', 'ponte-de-gluteo'],
+    ['arnold press', 'desenvolvimento-arnold'], ['dumbbell preacher curl', 'rosca-scott-halter'],
+    ['rope pushdown', 'triceps-pulley-corda'], ['side plank', 'prancha-lateral'], ['hollow hold', 'abdominal-canoa'],
+    ['butterfly sit up', 'abdominal-borboleta'], ['supino reto smith', 'supino-reto-smith']]) {
+    const row = dictionary.find(item => item.slug === slug);
+    await search.fill(term);
+    const opener = guideButton(sheet, row.name);
+    await opener.click();
+    const dialog = page.getByRole('dialog', { name: row.name, exact: true });
+    await dialog.waitFor();
+    if (slug === 'supino-reto-smith') {
+      assert.equal(await dialog.locator('.exercise-poses').count(), 0);
+    } else {
+      await inspectGuide(page, row.name, term);
+      const hold = slug === 'prancha-lateral' || slug === 'abdominal-canoa';
+      assert.deepEqual(await dialog.locator('.exercise-poses figcaption').allInnerTexts(),
+        hold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'], row.name);
+      if (slug === 'barra-fixa-supinada') assert.match(await dialog.innerText(), /palmas para você/);
+      await dialog.locator('summary').click();
+    }
+    await dialog.locator('.shape-body').waitFor();
+    assert.match(await dialog.innerText(), new RegExp(literal(row.group)));
+    await page.keyboard.press('Escape');
+    await assertFocus(page, opener, row.name);
+    assert.equal(await search.inputValue(), term);
+  }
+}
+
+async function lateCatalog(page, editor) {
+  await boot(page);
+  if (editor) await page.locator('#btn-edit-plan').click();
+  const host = page.locator(editor ? '.p5-session-card' : '#sheet').first();
+  const add = editor ? host.getByRole('button', { name: '+ Adicionar exercício', exact: true }) : page.locator('.add-ex');
+  const search = host.locator('input[type="search"]');
+  const extra = { name: 'Rosca Martelo Halter Especial', group: 'Bíceps', equipment: 'halter', aliases: [] };
+  // Hold the response until the offline result has opened its modal. Observe parsing
+  // independently of network completion, since fetch can finish before the app reads JSON.
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/exercises/catalog', async route => {
+    await gate;
+    await route.fulfill({ json: { exercises: [...dictionary, extra] } });
+  }, { times: 1 });
+  await page.evaluate(() => {
+    const parse = window.ShapeCore.exerciseLibrary;
+    window.ShapeCore.exerciseLibrary = function (data) {
+      const result = parse(data);
+      window.ShapeCore.exerciseLibrary = parse;
+      window.catalogParsed = result.length;
+      return result;
+    };
+  });
+  const opener = guideButton(host, 'Rosca Martelo Halter');
+  try {
+    await add.click();
+    await search.fill(query);
+    await opener.click();
+    await page.locator('dialog.exercise-guide[open]').waitFor();
+  } finally {
+    release();
+  }
+  await page.waitForFunction(size => window.catalogParsed === size, dictionary.length + 1);
+  await page.keyboard.press('Escape');
+  await assertFocus(page, opener, 'Resposta durante o guia');
+  assert.equal(await search.inputValue(), query);
+  assert.equal(await host.getByText(extra.name, { exact: true }).count(), 0);
+  // The response must still be available on the next opening, even before another fetch.
+  await page.route('**/api/exercises/catalog', route => route.fulfill({ json: {} }));
+  if (editor) await host.locator('.p5-picker-head button').click();
+  else await page.keyboard.press('Escape');
+  await add.click();
+  await search.fill(query);
+  await host.getByText(extra.name, { exact: true }).waitFor();
+}
+
+async function lateWorkoutCatalog(page) { await lateCatalog(page, false); }
+async function latePlanCatalog(page) { await lateCatalog(page, true); }
+
+function trainingDay() {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+}
+
+async function checkConfirmButton(focus, stage) {
+  const box = await focus.locator('.focus-confirm').evaluate(button => {
+    const { top, bottom, height, left, right, width } = button.getBoundingClientRect();
+    const panel = button.closest('.focus-panel');
+    const style = getComputedStyle(panel);
+    const gutters = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    // Also measure the panel, since the footer and button can shrink together.
+    const expectedWidth = Math.max(button.parentElement.clientWidth, panel.clientWidth - gutters);
+    const midX = (left + right) / 2;
+    const midY = (top + bottom) / 2;
+    // Probe the straight edges closely and keep corner probes inside the 16px radius.
+    const points = [
+      ['centro', midX, midY], ['esquerda', left + 2, midY], ['direita', right - 2, midY],
+      ['topo', midX, top + 2], ['base', midX, bottom - 2],
+      ['superior esquerdo', left + 7, top + 7], ['superior direito', right - 7, top + 7],
+      ['inferior esquerdo', left + 7, bottom - 7], ['inferior direito', right - 7, bottom - 7],
+    ];
+    const blocked = points.filter(([, x, y]) => !button.contains(document.elementFromPoint(x, y)))
+      .map(([name]) => name);
+    return { top, bottom, height, left, right, width, expectedWidth,
+      screenWidth: innerWidth, screenHeight: innerHeight, blocked };
+  });
+  const issues = [];
+  if (box.top < 0 || box.bottom > box.screenHeight || box.left < 0 || box.right > box.screenWidth) {
+    issues.push('cortado na tela');
+  }
+  if (box.height < 58) issues.push('altura insuficiente');
+  if (box.width < box.expectedWidth - 2) issues.push('largura reduzida');
+  if (box.blocked.length) issues.push(`coberto em ${box.blocked.join(', ')}`);
+  assert.equal(issues.length, 0, `${stage}: botão de confirmação inválido (${issues.join('; ')}) ${JSON.stringify(box)}`);
+}
+
+async function confirmButtonGuards(page) {
+  await boot(page);
+  await page.locator('.card.is-open .focus-enter').first().click();
+  const focus = page.locator('dialog.training-focus');
+  await focus.locator('.focus-confirm').waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  await checkConfirmButton(focus, 'botão real');
+
+  for (const [side, reason] of [['left', /\(coberto em esquerda\b/], ['right', /\(coberto em direita\b/]]) {
+    // The overlay must be in the modal's top layer to intercept a tap.
+    await focus.evaluate((dialog, which) => {
+      const rect = dialog.querySelector('.focus-confirm').getBoundingClientRect();
+      const cover = document.createElement('div');
+      cover.dataset.testCover = which;
+      Object.assign(cover.style, {
+        position: 'fixed', zIndex: '9999', width: '8px', height: `${rect.height}px`,
+        left: `${which === 'left' ? rect.left : rect.right - 8}px`, top: `${rect.top}px`,
+      });
+      dialog.appendChild(cover);
+    }, side);
+    try {
+      await assert.rejects(() => checkConfirmButton(focus, side), reason);
+    } finally {
+      await focus.locator('[data-test-cover]').evaluate(el => el.remove());
+    }
+  }
+
+  const shrink = await page.addStyleTag({ content:
+    '.training-focus .focus-footer, .training-focus .focus-confirm { width:160px !important; max-width:160px !important; }'
+  });
+  try {
+    const widths = await focus.locator('.focus-confirm').evaluate(button =>
+      [button.parentElement.offsetWidth, button.offsetWidth]);
+    assert.deepEqual(widths, [160, 160]);
+    await assert.rejects(() => checkConfirmButton(focus, '160px'), /\(largura reduzida\)/);
+  } finally {
+    await shrink.evaluate(el => el.remove());
+  }
+
+  await checkConfirmButton(focus, 'após restaurar');
+}
+
+async function progressionWithTechniques(page, env) {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await progression(page, env, true);
+}
+
+async function progression(page, env, techniques = false) {
+  const today = trainingDay();
+  const date = new Date(Date.parse(today) - 3 * 86400000).toISOString().slice(0, 10);
+  const next = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas últimas sessões' };
+  const plan = sample.plan.map((row, i) => i ? row : { ...row, lastWork: { date, next } });
+  const catalog = { ...sample, today, plan, view: 'workout' };
+  if (techniques) catalog.workoutLimits = { sets: 20, exercises: 30, bytes: 65536, techniques: true };
+  env.api['/api/catalog'] = { account: 'demo', catalog };
+  await boot(page);
+  const card = page.locator('.card.is-open').first();
+  await card.locator('.suggest[data-state="ready"]').waitFor();
+  assert.equal(await card.locator('.suggest-target').textContent(), '62,5 kg × 8');
+  await card.locator('.focus-enter').click();
+  const focus = page.locator('dialog.training-focus');
+  const chip = focus.locator('.suggest-chip');
+  assert.match(await chip.textContent(), /Subir carga/);
+  assert.ok((await chip.textContent()).includes(next.why));
+  await page.evaluate(() => document.fonts.ready);
+  await checkConfirmButton(focus, 'abertura');
+  await env.shot('sugestao');
+  const viewport = page.viewportSize();
+  for (const [width, height] of [[360, 640], [320, 568]]) {
+    await page.setViewportSize({ width, height });
+    await checkConfirmButton(focus, `${width}×${height}`);
+    assert.ok(await chip.locator('.suggest-why').evaluate(el =>
+      el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1));
+  }
+  await chip.click();
+  await focus.locator('.suggest[data-state="applied"]').waitFor();
+  await checkConfirmButton(focus, '320×568 após aplicar');
+  const inputs = focus.locator('.focus-set .step-input');
+  assert.equal(await inputs.nth(0).inputValue(), '62,5');
+  assert.equal(await inputs.nth(1).inputValue(), '8');
+  assert.equal(await page.locator('#app[data-focus-rest]').count(), 0);
+  assert.ok(await focus.locator('.focus-confirm').isVisible());
+  await checkWidth(page, 'sugestão no foco');
+  if (techniques) {
+    await focus.locator('.focus-rir summary').click();
+    await inputs.nth(2).fill('2');
+    const drop = focus.locator('.focus-drop');
+    await drop.scrollIntoViewIfNeeded();
+    await drop.click({ trial: true });
+    const confirm = await focus.locator('.focus-confirm').boundingBox();
+    const last = await drop.boundingBox();
+    assert.ok(last.y + last.height <= confirm.y, 'o último controle não fica atrás da confirmação');
+    await checkConfirmButton(focus, 'com RIR expandido e drop set visível');
+    await checkWidth(page, 'técnicas em tela curta');
+  }
+  await page.setViewportSize(viewport);
+  await inputs.nth(1).fill('7');
+  await focus.locator('.focus-exit').click();
+  await focus.waitFor({ state: 'detached' });
+  assert.equal(await card.locator('.step-input').nth(1).inputValue(), '7');
+  assert.equal(await card.locator('.suggest[data-state="ready"]').count(), 0);
+}
+
+async function progressInsights(page, env) {
+  const today = trainingDay();
+  const ago = n => new Date(Date.parse(today) - n * 86400000).toISOString().slice(0, 10);
+  const monday = (new Date(today).getUTCDay() + 6) % 7;
+  const exercise = sample.plan[0].e;
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today, view: '' } };
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { progress: true } };
+  env.api['/api/progress'] = {
+    today,
+    weeklyConsistency: [3, 2, 0, 3, 1].map((workouts, i) => ({
+      weekStart: ago(monday + 7 * (4 - i)), workouts, strengthTarget: 4,
+    })),
+    prs: [{ exercise, muscleGroup: 'Peito', bestKg: 62.5, bestReps: 8, bestE1rm: 79.17, date: ago(1) }],
+  };
+  const history = env.api['/api/exercises/history'] = {
+    name: exercise,
+    sessions: [1, 8, 15].map(n => ({ date: ago(n), work: [{ kg: 62.5, reps: 8, rir: 2 }] })),
+  };
+  await boot(page);
+  await page.locator('#btn-progress').click();
+  const weekly = page.locator('.p5-week-insight');
+  await weekly.waitFor();
+  assert.match(await weekly.innerText(), /8 treinos nas últimas 4 semanas completas/);
+  assert.match(await weekly.innerText(), /3 das 4 semanas/);
+  await checkWidth(page, 'frequência semanal');
+  await weekly.scrollIntoViewIfNeeded();
+  await env.shot('frequencia');
+  const opener = page.locator('.p5-pr-btn');
+  await opener.click();
+  const detail = page.locator('.p5-evo');
+  const trend = detail.locator('.p5-evo-insight');
+  await trend.waitFor();
+  assert.match(await trend.innerText(), /Mesma marca em 3 sessões/);
+  assert.match(await trend.innerText(), /62,5 kg × 8/);
+  assert.ok(await detail.locator('.p5-evo-scroll').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await env.shot('evolucao');
+  await detail.locator('.p5-evo-close').click();
+  await assertFocus(page, opener, 'Saída da evolução');
+  history.sessions[0].source = 'import_hevy';
+  await opener.click();
+  await detail.locator('.p5-evo-list').waitFor();
+  assert.equal(await trend.count(), 0, 'não reutilizar uma comparação com histórico incomparável');
+  assert.equal(await detail.locator('.p5-evo-list li').count(), 3);
+}
+
+async function personalRecords(page, env) {
+  const today = trainingDay();
+  const ago = n => new Date(Date.parse(today) - n * 86400000).toISOString().slice(0, 10);
+  const exercise = sample.plan[0].e;
+  const records = {
+    e1rm: { kg: 80, reps: 8, e1rm: 101.33, date: ago(2) },
+    load: { kg: 90, reps: 1, date: ago(400) },
+    reps: { kg: 50, reps: 15, date: ago(20), source: 'import_hevy' },
+  };
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today, view: '' } };
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { progress: true } };
+  env.api['/api/progress'] = { today, prs: [
+    { exercise, muscleGroup: 'Peito', bestKg: 80, bestReps: 8, bestE1rm: 101.33, date: ago(2), records },
+  ] };
+  env.api['/api/exercises/history'] = { name: exercise, sessions: [
+    { date: ago(2), work: [{ kg: 80, reps: 8 }] },
+    { date: ago(20), work: [{ kg: 50, reps: 15 }] },
+    { date: ago(400), work: [{ kg: 90, reps: 1 }] },
+  ] };
+  await boot(page);
+  await page.locator('#btn-progress').click();
+  const opener = page.locator('.p5-pr-btn');
+  await opener.click();
+  const detail = page.locator('.p5-evo');
+  await detail.locator('.p5-evo-list').waitFor();
+  const values = await detail.locator('.p5-evo-record dd').allTextContents();
+  assert.equal(values.length, 3);
+  assert.match(values[0], /101,3 kg · 80 kg × 8/);
+  assert.ok(values[1].startsWith('90 kg × 1') && values[1].endsWith(ago(400).slice(0, 4)));
+  assert.match(values[2], /15 reps com 50 kg .*Hevy/);
+  await checkWidth(page, 'recordes');
+  assert.ok(await detail.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await env.shot('recordes');
+  await page.setViewportSize({ width: 568, height: 320 });
+  const last = detail.locator('.p5-evo-list li').last();
+  await last.scrollIntoViewIfNeeded();
+  assert.ok(await last.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1));
+  assert.ok(await detail.locator('.p5-evo-close').evaluate(el => el.getBoundingClientRect().top >= 0));
+  await detail.locator('.p5-evo-close').click();
+  await assertFocus(page, opener, 'Saída dos recordes');
+}
+
+async function run(browser, screen, scenario) {
+  const { width, height, colorScheme, reducedMotion } = screen;
+  const tag = `${width}-${colorScheme}`;
+  const context = await browser.newContext({
+    viewport: { width, height }, colorScheme, reducedMotion, isMobile: true, hasTouch: true,
+    serviceWorkers: 'block', locale: 'pt-BR',
+  });
+  const env = { api: { ...api }, writes: [], errors: [], missing: [], catalogHits: 0, shot: async () => {} };
+  const page = await context.newPage();
+  try {
+    if (context.routeWebSocket) await context.routeWebSocket(/.*/, socket => socket.close());
+    await context.route('**/*', route => serve(route, env));
+    page.setDefaultTimeout(12000);
+    page.on('pageerror', error => env.errors.push(error.stack || error.message));
+    page.on('console', message => { if (message.type() === 'error') env.errors.push(message.text()); });
+    if (out) env.shot = name => page.screenshot({ path: path.join(out, `${tag}-${scenario.name}-${name.replace(/\s+/g, '-')}.png`) });
+    await scenario(page, env);
+    assert.deepEqual(env.missing, [], 'Arquivos ausentes no pacote');
+    assert.deepEqual(env.writes, [], 'Nenhuma gravação no servidor');
+    assert.deepEqual(env.errors, [], 'Erros no navegador');
+  } catch (error) {
+    if (out) await page.screenshot({ path: path.join(out, `${tag}-${scenario.name}-erro.png`) }).catch(() => {});
+    error.message += [env.errors, env.missing, env.writes].some(list => list.length)
+      ? '\n  ' + JSON.stringify({ erros: env.errors, ausentes: env.missing, gravações: env.writes }) : '';
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+let staged;
+function serve(route, env) {
+  const request = route.request();
+  const url = new URL(request.url());
+  if (url.origin !== origin) return route.abort();
+  const p = url.pathname.startsWith(base) ? url.pathname.slice(base.length - 1) : url.pathname;
+  if (p.startsWith('/api/')) {
+    if (request.method() !== 'GET') {
+      env.writes.push(request.method() + ' ' + p);
+      return route.fulfill({ json: {} });
+    }
+    if (p === '/api/exercises/catalog') env.catalogHits++;
+    return route.fulfill({ json: env.api[p] || {} });
+  }
+  const file = path.resolve(staged, p === '/' ? 'index.html' : decodeURIComponent(p.slice(1)));
+  if (!url.pathname.startsWith(base) || !file.startsWith(staged + path.sep) ||
+      !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    if (url.pathname !== '/favicon.ico') env.missing.push(url.pathname);
+    return route.fulfill({ status: 404, body: '' });
+  }
+  return route.fulfill({ path: file });
+}
+
+async function main() {
+  if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
+  const scenarios = [progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
+    guideVariants, lateWorkoutCatalog, latePlanCatalog]
+    .filter(s => !only || s.name === only);
+  assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));
+  staged = path.join(temp, 'shape');
+  const failures = [];
+  let browser;
+  try {
+    const { stageShape } = await import(pathToFileURL(path.join(repo, 'scripts', 'stage-shape.mjs')).href);
+    const release = await stageShape(staged);
+    checkPackage(staged);
+    console.log('PWA', release.slice(0, 12), 'com guias e dicionário de', dictionary.length, 'exercícios');
+    browser = await chromium.launch({ channel: 'chrome' });
+    for (const screen of screens) {
+      for (const scenario of scenarios) {
+        const label = `${scenario.name} ${screen.width}x${screen.height} ${screen.colorScheme}`;
+        try {
+          await run(browser, screen, scenario);
+          console.log('OK', label);
+        } catch (error) {
+          failures.push(label);
+          console.error('FALHOU', label + '\n ', error.message);
+        }
+      }
+    }
+  } finally {
+    if (browser) await browser.close();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+  const total = screens.length * scenarios.length;
+  console.log(`${total - failures.length}/${total} cenários OK`);
+  if (failures.length) process.exitCode = 1;
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

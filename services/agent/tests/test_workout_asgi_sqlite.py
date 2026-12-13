@@ -112,6 +112,104 @@ def test_sqlite_startup_validation(monkeypatch, tmp_path):
         pass
 
 
+def test_workout_techniques_and_history(sqlite_env):
+    uid = sqlite_env["luan"].id
+    store = SqliteShapeStore(sqlite_env["db"], PEPPER)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert _login(client, {"slug": "luan", "code": LUAN_CODE}).status_code == 200
+        headers = {"Origin": ORIGIN, "X-Shape-Account": uid}
+        work = [
+            {"kg": 60, "reps": 8, "rir": 0, "type": "failure"},
+            {"kg": 50, "reps": 25, "type": "dropset"},
+        ]
+        a = {"name": "Supino inclinado", "work": work, "supersetWith": "Remada"}
+        b = {"name": "Remada", "work": [{"kg": 20, "reps": 5}], "supersetWith": a["name"]}
+
+        def send(*exercises):
+            args = {"date": _today_sp().isoformat(), "session": "Push", "exercises": exercises}
+            body = {"v": 1, "t": "workout", "id": "b" * 32, "args": args}
+            return client.post("/api/workouts", json=body, headers=headers)
+
+        assert send(a).status_code == 422
+        assert send({**a, "supersetWith": a["name"]}).status_code == 422
+        assert send(a, {**b, "supersetWith": "Outra"}).status_code == 422
+        for bad in [work[1], {**work[0], "rir": 1}, {**work[0], "type": "other"}]:
+            assert send({**a, "work": [bad]}, b).status_code == 422
+        assert send(a, b).json() == {"status": "saved"}
+        assert send(a, b).json() == {"status": "saved"}
+        history = client.get("/api/exercises/history", params={"name": a["name"]}, headers=headers).json()
+        assert len(history["sessions"]) == 1
+        last = history["sessions"][0]
+        assert last["work"] == [work[0], {**work[1], "rir": None}]
+        assert last["supersetWith"] == "Remada"
+        exported = store.export_user_data(uid)["workouts"][0]["exercises"]
+        assert [ex["superset_with"] for ex in exported] == [b["name"], a["name"]]
+        assert [row["type"] for row in exported[0]["work"]] == ["failure", "dropset"]
+        assert store.export_user_data(sqlite_env["breno"].id)["workouts"] == []
+        text = client.get("/api/catalog").json()["catalog"]["plan"][0]["l"]
+        assert "(falha)" in text and "(drop set)" in text
+        pr = next(r for r in store.get_progress(uid)["prs"] if r["exercise"] == a["name"])
+        assert pr["bestE1rm"] == 76
+        with store.connect() as db:
+            row = db.execute(
+                "SELECT * FROM workout_exercises WHERE exercise_name = ?", (a["name"],)
+            ).fetchone()
+            assert row["work_sets_count"] == 2
+            assert row["best_e1rm"] == 76
+
+
+def test_previous_db_preserves_ordinary_workout_when_reopened(sqlite_env):
+    uid = sqlite_env["luan"].id
+    store = SqliteShapeStore(sqlite_env["db"], PEPPER)
+    name = "Supino inclinado"
+    args = {
+        "date": _today_sp().isoformat(),
+        "session": "Push",
+        "exercises": [{"name": name, "work": [{"kg": 50, "reps": 6}]}],
+    }
+    store.upsert_workout(uid, "a" * 32, "digest", args)
+    before = store.exercise_history(uid, name)
+    with store.connect() as db:
+        db.execute("ALTER TABLE workout_exercises DROP COLUMN superset_with")
+        db.execute("PRAGMA user_version = 12")
+        db.commit()
+    for _ in range(2):
+        reopened = SqliteShapeStore(sqlite_env["db"], PEPPER)
+        assert reopened.exercise_history(uid, name) == before
+
+
+def test_flexible_sets_round_trip_and_limits(sqlite_env):
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert _login(client, {"slug": "luan", "code": LUAN_CODE}).status_code == 200
+        headers = {"Origin": ORIGIN, "X-Shape-Account": sqlite_env["luan"].id}
+        limits = {"sets": 20, "exercises": 30, "bytes": 65536, "techniques": True}
+        assert client.get("/api/catalog").json()["catalog"]["workoutLimits"] == limits
+        work = [{"kg": 60 + i, "reps": 8, "rir": 2} for i in range(20)]
+        exercises = [{"name": "Supino inclinado", "work": work}]
+        args = {"date": _today_sp().isoformat(), "session": "Push", "exercises": exercises}
+        body = {"v": 1, "t": "workout", "id": "f" * 32, "args": args}
+        path = "/api/workouts"
+        for invalid in ([], work + work[:1], work[:3] + [{"kg": 1001, "reps": 8}]):
+            exercises[0]["work"] = invalid
+            assert client.post(path, json=body, headers=headers).status_code == 422
+        exercises[0]["work"] = work
+        exercises.extend({"name": f"Extra {i}", "work": work} for i in range(30))
+        assert client.post(path, json=body, headers=headers).status_code == 422
+        exercises.pop()
+        assert client.post(path, json={**body, "padding": "x" * 65536}, headers=headers).status_code == 413
+        saved = client.post(path, json=body, headers=headers)
+        assert len(saved.request.content) > 4096
+        assert saved.json() == {"status": "saved"}
+        assert client.post(path, json=body, headers=headers).json() == {"status": "saved"}
+        history = client.get("/api/exercises/history", params={"name": "Supino inclinado"}, headers=headers)
+        assert [row["work"] for row in history.json()["sessions"]] == [work]
+        plan = client.get("/api/catalog?include=nutrition").json()["catalog"]
+        assert plan["workoutLimits"] == limits
+        assert plan["plan"][0]["l"].count(" kg") == 20
+        work[3]["kg"] = 90
+        assert client.post(path, json=body, headers=headers).status_code == 409
+
+
 def test_sqlite_all_endpoints_and_default_user_compat(sqlite_env, monkeypatch):
     monkeypatch.setenv("SHAPE_DEFAULT_USER", "luan")
     today_s = _today_sp().isoformat()

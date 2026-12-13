@@ -14,6 +14,7 @@
     PAYLOAD_BYTES: 4096,
     MAX_EXERCISES: 15,
     MAX_WORK_SETS: 2,
+    FLEX_WORK_SETS: 20,
     MAX_FOOD_ITEMS: 20,
     KG_MIN: 0, KG_MAX: 1000,
     REPS_MIN: 1, REPS_MAX: 100,
@@ -427,7 +428,7 @@
 
   var EQUIPMENT_LABELS = {
     barra: 'Barra', halter: 'Halter', maquina: 'Máquina', polia: 'Polia', smith: 'Smith',
-    peso_corporal: 'Peso corporal', kettlebell: 'Kettlebell', elastico: 'Elástico', anilha: 'Anilha',
+    peso_corporal: 'Peso corporal', kettlebell: 'Kettlebell', elastico: 'Elástico', anilha: 'Anilha', outro: 'Outro',
   };
 
   /** GET /api/exercises/catalog → [{name, group, equipment, aliases}]; malformed rows are dropped. */
@@ -466,9 +467,151 @@
     return out;
   }
 
+  /** Label of a catalogue equipment key ("peso_corporal" → "Peso corporal"); '' when unknown. */
+  function equipmentLabel(key) {
+    return typeof key === 'string' && Object.prototype.hasOwnProperty.call(EQUIPMENT_LABELS, key) ? EQUIPMENT_LABELS[key] : '';
+  }
+
+  /**
+   * Folded texts of a picker option, kept per object (WeakMap) and rebuilt when one of its fields
+   * changes, so typing over the full catalogue folds each exercise once: `head` is "name group"
+   * (what the ranking reads), `aliases` the other names, `all` every searchable word (name, group,
+   * equipment label, aliases) and `group` the folded group (the filter key).
+   */
+  var exerciseTextCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+  function sameExerciseSource(cached, e, aliases) {
+    if (cached.name !== e.name || cached.groupSrc !== e.group || cached.equipment !== e.equipment) return false;
+    if (cached.aliasSrc.length !== aliases.length) return false;
+    for (var i = 0; i < aliases.length; i++) {
+      if (cached.aliasSrc[i] !== aliases[i]) return false;
+    }
+    return true;
+  }
+
+  function exerciseText(e) {
+    var aliases = Array.isArray(e.aliases) ? e.aliases : [];
+    var cached = exerciseTextCache ? exerciseTextCache.get(e) : null;
+    if (cached && sameExerciseSource(cached, e, aliases)) return cached;
+    var folded = [];
+    aliases.forEach(function (a) {
+      var fa = fold(a);
+      if (fa) folded.push(fa);
+    });
+    var head = fold(str(e.name) + ' ' + str(e.group));
+    var entry = {
+      name: e.name,
+      groupSrc: e.group,
+      equipment: e.equipment,
+      aliasSrc: aliases.slice(),
+      head: head,
+      aliases: folded,
+      all: [head, fold(equipmentLabel(e.equipment))].concat(folded).join(' '),
+      group: fold(e.group),
+    };
+    if (exerciseTextCache) exerciseTextCache.set(e, entry);
+    return entry;
+  }
+
+  /**
+   * Search of "Adicionar exercício": every word of the query, in any order, without accents or
+   * case, must appear in the name, group, equipment or an alias. Hits on "name group" rank first
+   * (exact, prefix, word start, anywhere: as `search`), each right before the same kind of hit on
+   * an alias, then words spread over several fields; ties keep the list order. The items
+   * themselves are returned, never copied nor renamed to the alias. No `limit`: every hit.
+   */
   function searchExercises(query, list, limit) {
-    return search(query, list, limit, function (e) { return e.name + ' ' + e.group; },
-      { aliases: function (e) { return e.aliases; } });
+    var items = Array.isArray(list) ? list : [];
+    var max = limit === undefined ? Infinity : limit;
+    var q = fold(query);
+    if (!q) return items.slice(0, max);
+    var words = q.split(' ');
+    var hits = [];
+    items.forEach(function (e, i) {
+      if (!e || typeof e !== 'object') return;
+      var t = exerciseText(e);
+      var score = matchScore(t.head, q, words);
+      var best = score === null ? Infinity : score;
+      t.aliases.forEach(function (fa) {
+        var s = matchScore(fa, q, words);
+        if (s !== null) best = Math.min(best, s + 0.5);
+      });
+      if (best === Infinity && words.every(function (w) { return t.all.indexOf(w) >= 0; })) best = 4;
+      if (best !== Infinity) hits.push({ item: e, score: best, i: i });
+    });
+    hits.sort(function (a, b) { return a.score - b.score || a.i - b.i; });
+    return hits.slice(0, max).map(function (x) { return x.item; });
+  }
+
+  /**
+   * Values of the picker filters found in `list`: {groups: [{key, label}], equipment: [{key, label}]}.
+   * A group key is the folded group (one chip for "Costas" and "costas", labelled as first seen),
+   * sorted by key; equipment keeps the catalogue keys EQUIPMENT_LABELS knows, in its order.
+   */
+  function exerciseFacets(list) {
+    var seenGroup = Object.create(null);
+    var seenEquipment = Object.create(null);
+    var groups = [];
+    (Array.isArray(list) ? list : []).forEach(function (e) {
+      if (!e || typeof e !== 'object') return;
+      var g = exerciseText(e).group;
+      if (g && !seenGroup[g]) {
+        seenGroup[g] = true;
+        groups.push({ key: g, label: str(e.group) });
+      }
+      if (equipmentLabel(e.equipment)) seenEquipment[e.equipment] = true;
+    });
+    groups.sort(function (a, b) { return a.key < b.key ? -1 : a.key > b.key ? 1 : 0; });
+    return {
+      groups: groups,
+      equipment: Object.keys(EQUIPMENT_LABELS).filter(function (k) { return seenEquipment[k]; })
+        .map(function (k) { return { key: k, label: EQUIPMENT_LABELS[k] }; }),
+    };
+  }
+
+  /** Array of keys → lookup (no prototype), or null when nothing is chosen. */
+  function keySet(keys) {
+    if (!Array.isArray(keys) || !keys.length) return null;
+    var set = Object.create(null);
+    keys.forEach(function (k) { if (typeof k === 'string') set[k] = true; });
+    return set;
+  }
+
+  function inSet(set, key) {
+    return !set || (typeof key === 'string' && set[key] === true);
+  }
+
+  /**
+   * The items of `list` (same objects, same order) that pass `filters` = {groups, equipment}:
+   * one of the chosen group keys AND one of the chosen equipment keys. An empty or missing side
+   * lets everything through.
+   */
+  function filterExercises(list, filters) {
+    var groups = keySet(filters && filters.groups);
+    var equipment = keySet(filters && filters.equipment);
+    return (Array.isArray(list) ? list : []).filter(function (e) {
+      if (!e || typeof e !== 'object') return false;
+      return inSet(groups, exerciseText(e).group) && inSet(equipment, e.equipment);
+    });
+  }
+
+  /**
+   * How many items of `list` each chip would show: {groups: {key: n}, equipment: {key: n}}, each
+   * side counted under the other side's filter (choosing a group updates the equipment counts).
+   */
+  function facetCounts(list, filters) {
+    var groups = keySet(filters && filters.groups);
+    var equipment = keySet(filters && filters.equipment);
+    var out = { groups: Object.create(null), equipment: Object.create(null) };
+    (Array.isArray(list) ? list : []).forEach(function (e) {
+      if (!e || typeof e !== 'object') return;
+      var g = exerciseText(e).group;
+      if (g && inSet(equipment, e.equipment)) out.groups[g] = (out.groups[g] || 0) + 1;
+      if (equipmentLabel(e.equipment) && inSet(groups, g)) {
+        out.equipment[e.equipment] = (out.equipment[e.equipment] || 0) + 1;
+      }
+    });
+    return out;
   }
 
   /** "Peito · Barra": the muscle group and the equipment, when known. */
@@ -509,13 +652,123 @@
     return raw.slice();
   }
 
-  /** `plan[].lastWork` ({date, next}, standalone only) → the load suggestion, or null. */
+  // exercise_history only supplies source for imports, whose work can omit the heaviest set.
+  // Keep the comparison to ordinary sets, with narrower bounds than the logging form.
+  function trendReference(session) {
+    var work = session.work;
+    if (session.source != null || session.supersetWith != null || session.assisted ||
+        !Array.isArray(work) || !work.length || work.length > LIMITS.FLEX_WORK_SETS) return null;
+    var top = null;
+    var ambiguous = false;
+    for (var i = 0; i < work.length; i++) {
+      var set = work[i];
+      if (!set || set.assisted || (set.type !== undefined && set.type !== 'normal') ||
+          !Number.isFinite(set.kg) || set.kg < 0 || set.kg > 500 || round(set.kg, 3) !== set.kg ||
+          !Number.isInteger(set.reps) || set.reps < 1 || set.reps > 30 ||
+          (set.rir != null && (!Number.isFinite(set.rir) || set.rir <= 0 || set.rir > 5))) return null;
+      var rir = set.rir == null ? null : set.rir;
+      if (!top || set.kg > top.kg || (set.kg === top.kg && set.reps > top.reps)) {
+        top = { kg: set.kg, reps: set.reps, rir: rir };
+        ambiguous = false;
+      } else if (set.kg === top.kg && set.reps === top.reps && rir !== top.rir) {
+        ambiguous = true;
+      }
+    }
+    return ambiguous ? null : top;
+  }
+
+  /**
+   * Compare the latest three sessions of one exercise, never skipping an inconvenient day.
+   * first/last follow metric, kg/reps describe the latest reference. No prescription involved.
+   */
+  function exerciseTrend(sessions, today) {
+    if (!isDateKey(today) || !Array.isArray(sessions) || sessions.length < 3) return null;
+    for (var i = 0; i < sessions.length; i++) {
+      if (!sessions[i] || !isDateKey(sessions[i].date) || sessions[i].date > today) return null;
+    }
+    var recent = sessions.slice().sort(function (a, b) {
+      return a.date === b.date ? 0 : a.date > b.date ? -1 : 1;
+    });
+    // Same history and freshness windows as agent.progression. A fourth row can tie the third.
+    if (recent[0].date < addDays(today, -21) || recent[2].date < addDays(today, -35) ||
+        recent[0].date === recent[1].date || recent[1].date === recent[2].date ||
+        (recent[3] && recent[2].date === recent[3].date)) return null;
+
+    var a = trendReference(recent[2]);
+    var b = trendReference(recent[1]);
+    var c = trendReference(recent[0]);
+    if (!a || !b || !c || a.rir !== b.rir || b.rir !== c.rir) return null;
+    var sameLoad = a.kg === b.kg && b.kg === c.kg;
+    if (!sameLoad && (a.reps !== b.reps || b.reps !== c.reps)) return null;
+    var key = sameLoad ? 'reps' : 'kg';
+    var first = a[key], middle = b[key], last = c[key];
+    var low = Math.min(first, last), high = Math.max(first, last);
+    // Reject reversals, large jumps and transitions between unloaded and loaded work.
+    if (middle < low || middle > high || high > 2 * low) return null;
+    return {
+      kind: first === last ? 'stable' : first < last ? 'up' : 'down',
+      metric: sameLoad ? 'reps' : 'load', first: first, last: last,
+      from: recent[2].date, to: recent[0].date, count: 3, kg: c.kg, reps: c.reps,
+    };
+  }
+
+  /**
+   * `plan[].lastWork` ({date, next}, standalone only) → the load suggestion, or null.
+   * `kind` is 'load' (more weight), 'reps' (same weight, more reps) or '' when a cached
+   * catalog predates it or sends something else: the page then makes no claim about it.
+   */
   function loadSuggestion(last) {
     var next = last && last.next;
     if (!next || !isDateKey(last.date)) return null;
     if (typeof next.kg !== 'number' || !(next.kg >= LIMITS.KG_MIN && next.kg <= LIMITS.KG_MAX)) return null;
     if (!Number.isInteger(next.reps) || next.reps < LIMITS.REPS_MIN || next.reps > LIMITS.REPS_MAX) return null;
-    return { date: last.date, kg: next.kg, reps: next.reps, why: str(next.why) };
+    var kind = next.kind === 'load' || next.kind === 'reps' ? next.kind : '';
+    if (kind === 'load' && next.kg === 0) return null; // "more weight" to 0 kg contradicts itself
+    return { date: last.date, kg: next.kg, reps: next.reps, kind: kind, why: str(next.why) };
+  }
+
+  /**
+   * Short texts for a load suggestion. A bodyweight target (0 kg) names the reps only.
+   * `basis` is the session it comes from and, when the server sent one, its reason.
+   */
+  function suggestionText(next) {
+    var bodyweight = next.kg === 0;
+    var reps = next.reps === 1 ? '1 rep' : next.reps + ' reps';
+    // Short enough for one line on a 320px card.
+    var action = next.kind === 'load' ? 'Subir carga'
+      : next.kind === 'reps' ? (bodyweight ? 'Mais repetições' : 'Mesma carga, +reps')
+        : 'Sugestão';
+    return {
+      action: action,
+      target: bodyweight ? reps : formatBR(next.kg) + ' kg × ' + next.reps,
+      date: 'Treino de ' + shortDate(next.date),
+      why: next.why || '',
+    };
+  }
+
+  /**
+   * Where a suggestion stands against series 1 of the card (the set the server measured):
+   * 'ready' (no kg nor reps yet), 'applied' (it holds exactly the suggestion, unconfirmed),
+   * or why it is off: 'pain' (pain above 0 on the card), 'confirmed', 'filled' (other values).
+   */
+  function suggestionState(card, next, confirmed) {
+    if (!card || !next) return 'filled';
+    if (!blank(card.pain) && parseDecimal(card.pain) !== 0) return 'pain';
+    var set = card.sets && card.sets[0];
+    if (set && set.type === 'dropset') return 'filled';
+    if (confirmed) return 'confirmed';
+    if (!set || (blank(set.kg) && blank(set.reps))) return 'ready';
+    if (parseDecimal(set.kg) === next.kg && parseDecimal(set.reps) === next.reps) return 'applied';
+    return 'filled';
+  }
+
+  // Only the standalone API can opt into larger workouts. Old snapshots and Telegram
+  // catalogs keep the sheet limits, including when a field is missing or invalid.
+  function workoutLimits(raw) {
+    if (!raw || !Number.isInteger(raw.sets) || raw.sets < LIMITS.MAX_WORK_SETS || raw.sets > LIMITS.FLEX_WORK_SETS ||
+        !Number.isInteger(raw.exercises) || raw.exercises < LIMITS.MAX_EXERCISES || raw.exercises > 30 ||
+        !Number.isInteger(raw.bytes) || raw.bytes < LIMITS.PAYLOAD_BYTES || raw.bytes > 65536) return null;
+    return { sets: raw.sets, exercises: raw.exercises, bytes: raw.bytes, techniques: raw.techniques === true };
   }
 
   /**
@@ -523,14 +776,14 @@
    * become []. `foods` stays null when absent: the bot dropped it to fit the URL, so the page
    * accepts free food names (the sheet still validates them).
    */
-  function normalizeCatalog(raw) {
+  function normalizeCatalog(raw, standalone) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('catálogo inválido');
     if (raw.v !== 1) throw new Error('catálogo de versão desconhecida (v=' + raw.v + ')');
     var plan = Array.isArray(raw.plan) ? raw.plan.filter(function (r) {
       return r && typeof r === 'object' && str(r.s) && str(r.e);
     }).map(function (r) {
       var row = { s: str(r.s), e: str(r.e), g: str(r.g), p: str(r.p), l: str(r.l) };
-      var next = loadSuggestion(r.lastWork);
+      var next = assistedMovement(row.e) ? null : loadSuggestion(r.lastWork);
       if (next) row.next = next;
       return row;
     }) : [];
@@ -576,6 +829,7 @@
       next: next,
       sessions: sessions,
       plan: plan,
+      workoutLimits: standalone === true ? workoutLimits(raw.workoutLimits) : null,
       ex: ex,
       week: weekList(raw.wk),
       weeklyWorkouts: weeklyWorkouts(raw.ws),
@@ -842,8 +1096,12 @@
 
   var SET_RE = /^(\d+(?:[.,]\d+)?)\s*(?:kg)?\s*[x×X*]\s*(\d+)\s*(?:\(?\s*(?:RIR|@)\s*(\d+(?:[.,]\d+)?)\s*\)?)?$/i;
 
+  function maxWorkSets(catalog) {
+    return catalog && catalog.workoutLimits ? catalog.workoutLimits.sets : LIMITS.MAX_WORK_SETS;
+  }
+
   /**
-   * Last-work text → up to 2 work sets, or null when any part is not understood (never guesses).
+   * Last-work text → work sets in order, or null when any part is not understood (never guesses).
    * Accepts "80×8, 80×7", "82,5x8; 80x7" and the sheet's "80 kg × 8 (RIR 1) · 80 kg × 7".
    */
   function parseLastWork(text) {
@@ -852,11 +1110,13 @@
     if (!parts.length) return null;
     var sets = [];
     for (var i = 0; i < parts.length; i++) {
-      var m = SET_RE.exec(parts[i]);
+      var label = / \((falha|drop set)\)$/.exec(parts[i]);
+      var m = SET_RE.exec(label ? parts[i].slice(0, label.index) : parts[i]);
       if (!m) return null;
       var kg = parseDecimal(m[1]);
       var reps = Number(m[2]);
       var set = { kg: kg, reps: reps };
+      if (label) set.type = label[1] === 'falha' ? 'failure' : 'dropset';
       if (m[3] !== undefined) {
         var rir = parseDecimal(m[3]);
         if (rir >= LIMITS.RIR_MIN && rir <= LIMITS.RIR_MAX) set.rir = rir;
@@ -864,12 +1124,21 @@
       if (!(kg >= LIMITS.KG_MIN && kg <= LIMITS.KG_MAX) || !(reps >= LIMITS.REPS_MIN && reps <= LIMITS.REPS_MAX)) return null;
       sets.push(set);
     }
-    return sets.slice(0, LIMITS.MAX_WORK_SETS);
+    return sets.length <= LIMITS.FLEX_WORK_SETS ? sets : null;
+  }
+
+  function techniqueLabel(set) {
+    return set && set.type === 'dropset' ? 'Drop set' : set && set.type === 'failure' ? 'Até a falha' : '';
+  }
+
+  function techniquesEnabled(catalog) {
+    return !!(catalog && catalog.workoutLimits && catalog.workoutLimits.techniques);
   }
 
   /** {kg, reps, rir?} → "80 kg × 8, RIR 1". */
   function describeSet(set) {
     var s = formatBR(set.kg) + ' kg × ' + set.reps;
+    if (techniqueLabel(set)) s += ' · ' + techniqueLabel(set);
     if (set.rir !== undefined && set.rir !== null) s += ', RIR ' + formatBR(set.rir);
     return s;
   }
@@ -906,11 +1175,14 @@
   }
 
   /** Last-work sets as field texts, ready to fill a card's sets ("repetir última"). */
-  function repeatSets(lastText) {
+  function repeatSets(lastText, catalog) {
     var sets = parseLastWork(lastText);
-    if (!sets) return null;
+    if (!sets || sets.length > maxWorkSets(catalog)) return null;
+    if (sets.some(techniqueLabel) && !techniquesEnabled(catalog)) return null;
     return sets.map(function (s) {
-      return { kg: formatBR(s.kg), reps: String(s.reps), rir: s.rir === undefined ? '' : formatBR(s.rir) };
+      var row = { kg: formatBR(s.kg), reps: String(s.reps), rir: s.rir === undefined ? '' : formatBR(s.rir) };
+      if (s.type) row.type = s.type;
+      return row;
     });
   }
 
@@ -1026,13 +1298,28 @@
       if (seen.some(function (s) { return sameName(s, card.name); })) e.push({ path: 'name', message: 'repetido; junte as séries num só card' });
       seen.push(card.name);
       var ex = { name: card.name, work: [] };
+      if (card.supersetWith) {
+        var partner = state.cards.find(function (other) { return other.name === card.supersetWith; });
+        if (!techniquesEnabled(catalog) || !partner || card === partner || partner.supersetWith !== card.name) {
+          e.push({ path: 'supersetWith', message: 'confira a dupla da supersérie' });
+        } else if (cardIsEmpty(partner)) {
+          e.push({ path: 'supersetWith', message: 'registre uma série de ' + partner.name + ' ou desfaça a supersérie' });
+        } else ex.supersetWith = partner.name;
+      }
       var sets = filledSets(card);
       if (!sets.length) e.push({ path: 'work', message: 'registre ao menos uma série de trabalho' });
-      if (sets.length > LIMITS.MAX_WORK_SETS) e.push({ path: 'work', message: 'no máximo ' + LIMITS.MAX_WORK_SETS + ' séries de trabalho' });
+      if (sets.length > maxWorkSets(catalog)) e.push({ path: 'work', message: 'no máximo ' + maxWorkSets(catalog) + ' séries de trabalho' });
       card.sets.forEach(function (s, j) {
         if (setBlank(s)) return;
         var se = [];
         var built = buildSet(se, s, 'work[' + j + ']', true);
+        if (s.type) {
+          var issue = !techniquesEnabled(catalog) || !techniqueLabel(s) ? 'tipo de série indisponível' :
+            s.type === 'dropset' && !ex.work.length ? 'o drop set precisa de uma série anterior' :
+            s.type === 'failure' && built.rir !== 0 ? 'até a falha exige RIR 0' : '';
+          if (issue) se.push({ path: 'work[' + j + '].type', message: issue });
+          else built.type = s.type;
+        }
         se.forEach(function (x) { x.message = 'série ' + (j + 1) + ', ' + x.message; e.push(x); });
         ex.work.push(built);
       });
@@ -1057,8 +1344,9 @@
     if (!exercises.length && !complete) {
       errors.push({ path: 'exercises', message: 'Preencha ao menos um exercício (ou marque a sessão como concluída)' });
     }
-    if (exercises.length > LIMITS.MAX_EXERCISES) {
-      errors.push({ path: 'exercises', message: 'No máximo ' + LIMITS.MAX_EXERCISES + ' exercícios por envio' });
+    var maxExercises = catalog.workoutLimits ? catalog.workoutLimits.exercises : LIMITS.MAX_EXERCISES;
+    if (exercises.length > maxExercises) {
+      errors.push({ path: 'exercises', message: 'No máximo ' + maxExercises + ' exercícios por envio' });
     }
     var args = { date: state.date, session: state.session, complete: complete, exercises: exercises };
     return { args: errors.length ? null : args, errors: errors };
@@ -1152,6 +1440,14 @@
     return m && Number(m[1]) > 0 ? Number(m[1]) : null;
   }
 
+  // A drop contributes to volume but does not replace a prescribed straight set.
+  function plannedRows(card) {
+    var planned = plannedSets(card.p);
+    return planned === null ? null : planned + card.sets.filter(function (s) { return s.type === 'dropset'; }).length;
+  }
+
+  function prescribedDone(s) { return s.type !== 'dropset' && workSetDone(s); }
+
   function pulsoPlan(list, rows) {
     var plan = Array.isArray(rows) ? rows.map(function (row) {
       var card = (list || []).filter(function (c) { return sameName(c.name, row.e); })[0];
@@ -1162,18 +1458,32 @@
       var n = plannedSets(card.p);
       if (n === null) { known = false; return; }
       total += n;
-      done += Math.min(n, card.sets.filter(workSetDone).length);
+      done += Math.min(n, card.sets.filter(prescribedDone).length);
     });
     return { known: known, total: total, done: done, remaining: total - done, complete: known && done === total };
   }
 
+  // Drops can occur at different positions in two sessions. Match by straight-set number.
+  function workReference(card, index, last, allowFallback) {
+    if (!last || (card.sets[index] && card.sets[index].type === 'dropset')) return null;
+    var straight = last.filter(function (s) { return s.type !== 'dropset'; });
+    var position = card.sets.slice(0, index).filter(function (s) { return s.type !== 'dropset'; }).length;
+    return straight[position] || (allowFallback && straight[straight.length - 1]) || null;
+  }
+
+  // Counterweight is not external load. Keep in sync with the standalone API.
+  function assistedMovement(name) {
+    var key = fold(name).replace(/[^a-z0-9]+/g, ' ');
+    return /\b(?:assistid[ao]s?|assistencia|assisted|assistance|gravitr?on|contra ?pesos?|com ajuda)\b/.test(key);
+  }
+
   /** Compare the same numbered work set only (no invented reference for extra sets). */
   function pulsoGain(card, index) {
-    if (!card || !workSetDone(card.sets[index])) return null;
+    if (!card || assistedMovement(card.name) || !workSetDone(card.sets[index])) return null;
     var errors = [];
     buildSet(errors, card.sets[index], '', true);
     if (errors.length) return null;
-    var last = parseLastWork(card.l), ref = last && last[index];
+    var ref = workReference(card, index, parseLastWork(card.l), false);
     if (!ref) return null;
     var kg = parseDecimal(card.sets[index].kg), reps = parseDecimal(card.sets[index].reps);
     var delta = kg > ref.kg ? kg - ref.kg : kg === ref.kg && reps > ref.reps ? reps - ref.reps : 0;
@@ -1200,7 +1510,7 @@
         index = -1;
         list.forEach(function (c, i) {
           var n = plannedSets(c.p);
-          if (index < 0 && (n === null || c.sets.filter(workSetDone).length < n)) index = i;
+          if (index < 0 && (n === null || c.sets.filter(prescribedDone).length < n)) index = i;
         });
         if (index < 0) index = 0;
       }
@@ -1208,7 +1518,8 @@
       if (last) tips.push(card.name + ', última vez: ' + last.map(describeSet).join(' · ') + '.');
       var plan = pulsoPlan(list, context.plan);
       if (plan.known) tips.push(plan.remaining ? 'Faltam ' + plan.remaining + (plan.remaining === 1 ? ' série planejada.' : ' séries planejadas.') : 'Todas as séries planejadas estão preenchidas.');
-      if (card && list[index + 1]) tips.push('Depois de ' + card.name + ': ' + list[index + 1].name + '.');
+      if (card && card.supersetWith) tips.push('Supersérie: ' + card.name + ' e ' + card.supersetWith + '.');
+      else if (card && list[index + 1]) tips.push('Depois de ' + card.name + ': ' + list[index + 1].name + '.');
     }
     return tips.length ? tips : ['Tô por aqui. Um registro de cada vez.'];
   }
@@ -1293,11 +1604,14 @@
   }
   function isSubmissionId(id) { return typeof id === 'string' && SUBMISSION_ID_RE.test(id); }
 
-  /** {v:1, t, id, args} → compact JSON + its UTF-8 size; ok when within Telegram's 4096 bytes. */
-  function serializePayload(t, args, id) {
+  function payloadLimit(t, catalog) {
+    return t === 'workout' && catalog && catalog.workoutLimits ? catalog.workoutLimits.bytes : LIMITS.PAYLOAD_BYTES;
+  }
+
+  function serializePayload(t, args, id, catalog) {
     var json = JSON.stringify({ v: 1, t: t, id: id, args: args });
     var bytes = utf8Bytes(json);
-    return { json: json, bytes: bytes, ok: bytes <= LIMITS.PAYLOAD_BYTES };
+    return { json: json, bytes: bytes, ok: bytes <= payloadLimit(t, catalog) };
   }
 
   /* drafts and the "last sent" history ---------------------------------------------------- */
@@ -1305,8 +1619,17 @@
   var DRAFT_PREFIX = 'shape-miniapp:v2:';
   var SENT_MAX = 5;
 
+  function validWorkoutCards(cards) {
+    return Array.isArray(cards) && cards.every(function (card) {
+      return card && typeof card.name === 'string' && Array.isArray(card.sets) &&
+        card.sets.every(function (set) { return set && typeof set === 'object' && !Array.isArray(set); });
+    });
+  }
+
   function workoutFormEmpty(form) {
-    return !form || (!form.complete && (form.cards || []).every(cardIsEmpty));
+    return !form || (!form.complete && (form.cards || []).every(function (card) {
+      return cardIsEmpty(card) && !card.supersetWith && !card.sets.some(techniqueLabel);
+    }));
   }
   function foodFormEmpty(form) {
     return !form || (!(form.items && form.items.length) && !form.meal);
@@ -1382,7 +1705,13 @@
       sentKey: sKey,
       /** form = {date, session, complete, cards}; an empty form removes its key. */
       saveWorkout: function (form) {
-        if (workoutFormEmpty(form)) { del(wKey(form.date, form.session)); return; }
+        if (workoutFormEmpty(form)) {
+          var key = wKey(form.date, form.session);
+          var saved = get(key);
+          // An untouched empty form must not erase a draft skipped during recovery.
+          if (!saved || validWorkoutCards(saved.cards)) del(key);
+          return;
+        }
         set(wKey(form.date, form.session), { v: 1, savedAt: form.savedAt || Date.now(), id: form.id, date: form.date, session: form.session, complete: !!form.complete, cards: form.cards });
       },
       /** Drafts still on an offered date (today or yesterday); stale ones are deleted. */
@@ -1416,6 +1745,7 @@
         del(lastMealKey);
         return false;
       },
+      clearLastMeal: function () { del(lastMealKey); },
       loadLastMeal: function (today, catalog) {
         if (!str(client) || !isDateKey(today) || !catalog) return null;
         var record = get(lastMealKey);
@@ -2302,10 +2632,15 @@
   var api = {
     apiErrorText: apiErrorText,
     LIMITS: LIMITS,
+    maxWorkSets: maxWorkSets,
+    techniquesEnabled: techniquesEnabled,
+    techniqueLabel: techniqueLabel,
+    payloadLimit: payloadLimit,
     MEASURES: MEASURES,
     DEFAULT_MEALS: DEFAULT_MEALS,
     DEFAULT_UNITS: DEFAULT_UNITS,
     fold: fold,
+    assistedMovement: assistedMovement,
     sameName: sameName,
     search: search,
     utf8Bytes: utf8Bytes,
@@ -2323,6 +2658,10 @@
     inflateRawBrowser: inflateRawBrowser,
     decodeCatalog: decodeCatalog,
     normalizeCatalog: normalizeCatalog,
+    exerciseTrend: exerciseTrend,
+    loadSuggestion: loadSuggestion,
+    suggestionText: suggestionText,
+    suggestionState: suggestionState,
     foodKey: foodKey,
     canonicalFood: canonicalFood,
     normalizeUnit: normalizeUnit,
@@ -2334,6 +2673,9 @@
     exerciseLibrary: exerciseLibrary,
     pickerOptions: pickerOptions,
     searchExercises: searchExercises,
+    exerciseFacets: exerciseFacets,
+    filterExercises: filterExercises,
+    facetCounts: facetCounts,
     exerciseMeta: exerciseMeta,
     parseHash: parseHash,
     parseLastWork: parseLastWork,
@@ -2354,12 +2696,15 @@
     draftUsable: draftUsable,
     formulaProblem: formulaProblem,
     workoutFormEmpty: workoutFormEmpty,
+    validWorkoutCards: validWorkoutCards,
     foodFormEmpty: foodFormEmpty,
     pushSent: pushSent,
     draftStore: draftStore,
     SENT_MAX: SENT_MAX,
     PULSO_IDLE_MS: PULSO_IDLE_MS,
     workSetDone: workSetDone,
+    workReference: workReference,
+    plannedRows: plannedRows,
     plannedSets: plannedSets,
     pulsoPlan: pulsoPlan,
     pulsoGain: pulsoGain,

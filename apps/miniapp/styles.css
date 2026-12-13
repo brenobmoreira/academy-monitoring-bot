@@ -752,10 +752,20 @@ body:has(.training-focus[open]) { overflow:hidden; }
 [data-scheme="dark"] .training-focus { --paper:#191917; --ink:#faf5e8; --sub:#bdb7ab; --rule:#45433c; --fire:#ff8854; }
 .training-focus::backdrop { background:rgb(22 20 18 / .72); }
 .focus-panel {
+  --focus-gutter:clamp(18px,6vw,28px);
   min-height:100%; display:flex; flex-direction:column;
-  padding:max(12px,env(safe-area-inset-top)) clamp(18px,6vw,28px) max(24px,env(safe-area-inset-bottom));
+  padding:max(12px,env(safe-area-inset-top)) var(--focus-gutter) max(24px,env(safe-area-inset-bottom));
 }
 .focus-panel > * { flex-shrink:0; }
+/* Keep confirmation and validation outside the scrollable fields. On very short
+   viewports (landscape or keyboard), let the whole dialog scroll instead. */
+@media (min-height:480px) {
+  .focus-panel:has(> .focus-fields) { height:100%; }
+  .focus-panel > .focus-fields {
+    flex:1 1 auto; min-height:0; overflow-y:auto;
+    margin-inline:calc(-1 * var(--focus-gutter)); padding-inline:var(--focus-gutter);
+  }
+}
 .focus-header,.focus-header > span { display:flex; align-items:center; gap:7px; }
 .focus-header {
   min-height:64px; justify-content:space-between; color:var(--ink);
@@ -766,7 +776,26 @@ body:has(.training-focus[open]) { overflow:hidden; }
 .focus-exit { min-height:44px; color:var(--fire); font:inherit; background:none; padding:0; }
 .focus-title { font:800 clamp(29px,8vw,37px)/1.13 var(--font-display); letter-spacing:-.052em; margin:26px 0 9px; overflow-wrap:anywhere; outline:none; }
 .focus-meta { margin:0; color:var(--sub); font-size:15px; }
+.pair-row { display:flex; align-items:center; gap:10px; color:var(--hint); font-size:13px; font-weight:650; }
+.pair-picker,.set-technique {
+  min-width:0; min-height:44px; max-width:100%; padding:0 8px; border:1px solid var(--line);
+  border-radius:12px; background:var(--bg); color:var(--text); font:600 14px var(--font-sans,system-ui);
+  text-overflow:ellipsis; cursor:pointer;
+}
+.pair-picker { flex:1; }
+.card-group.pair-tag { color:var(--accent-text); overflow-wrap:anywhere; }
+.set-head .set-technique { margin-left:auto; margin-right:4px; max-width:49%; }
+.fixed-rir .step-btn[hidden] { display:none; }
+.fixed-rir .stepper { display:flex; justify-content:center; }
 .focus-set { margin-top:clamp(24px,5vh,52px); }
+.focus-set:has(.set-technique) { margin-top:12px; }
+.focus-set .set-technique,.focus-drop {
+  min-height:44px; width:100%; background:var(--paper); border:1px solid var(--rule);
+  color:var(--ink); font-size:16px; font-weight:650; border-radius:12px; padding:0 12px;
+}
+.focus-set .set-technique { margin-bottom:14px; }
+.focus-drop { font-size:14px; margin-top:10px; cursor:pointer; }
+.focus-drop:active { background:var(--fill-strong); }
 .focus-label,.focus-next span { display:block; font-size:11px; font-weight:800; letter-spacing:.11em; text-transform:uppercase; color:var(--sub); }
 .focus-set .stepper {
   grid-template-columns:56px minmax(0,1fr) 56px;
@@ -2251,18 +2280,28 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   column-gap: 8px;
   margin-top: 6px;
 }
+.suggest.is-bare { grid-template-columns: minmax(0, 1fr); }
+/* Two fixed lines (what to do, the target): the height holds when the state text changes. */
 .suggest-chip {
-  min-height: 44px;
-  padding: 0 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  min-width: 0;
+  min-height: 48px;
+  padding: 5px 14px;
   border-radius: 12px;
   background: var(--fill);
   color: var(--text);
   font-family: var(--font-display);
-  font-size: 14px;
-  font-weight: 650;
   font-variant-numeric: tabular-nums;
   text-align: left;
 }
+.suggest-kind { font-size: 12px; font-weight: 700; line-height: 1.3; color: var(--hint); overflow-wrap: anywhere; }
+.suggest-target { font-size: 15px; font-weight: 750; line-height: 1.3; overflow-wrap: anywhere; }
+/* Filled, confirmed or paused: a plain outline, so it no longer reads as a button to press. */
+.suggest-chip[aria-disabled="true"] { background: none; box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
+.suggest[data-state="applied"] .suggest-kind { color: var(--accent-text); }
 .suggest-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .suggest-why {
   grid-column: 1 / -1;
@@ -2270,6 +2309,37 @@ details.raw summary { min-height: 44px; display: flex; align-items: center; colo
   font-size: 12.5px;
   line-height: 1.35;
   color: var(--hint);
+}
+.suggest-date { font-weight: 650; }
+/* Keep the reason readable on short screens by reducing the space around the steppers. */
+.training-focus .suggest { margin-top: 8px; }
+.training-focus .suggest + .focus-set { margin-top: 10px; }
+.training-focus .suggest-chip {
+  flex-direction: row; flex-wrap: wrap; justify-content: flex-start; align-content: center; align-items: baseline;
+  gap: 1px 8px; min-height: 44px; padding: 6px 14px; color: var(--ink); background: var(--fill-strong);
+}
+.training-focus .suggest-chip[aria-disabled="true"] { background: none; box-shadow: inset 0 0 0 1px var(--rule); }
+.training-focus .suggest-kind,.training-focus .suggest-why { color: var(--sub); }
+.training-focus .suggest[data-state="applied"] .suggest-kind { color: var(--fire); }
+.training-focus .suggest-why { display: block; flex-basis: 100%; min-width: 0; margin: 0; font-size: 12px; line-height: 1.3; }
+@media (max-height: 740px) {
+  .training-focus .suggest + .focus-set .stepper { min-height: 64px; }
+  .training-focus .suggest + .focus-set .focus-rir { margin-top: 5px; }
+  .focus-fields:has(.suggest) ~ .focus-footer p { margin-bottom: 5px; }
+  .focus-fields:has(.suggest) ~ .focus-footer .focus-confirm { margin-top: 5px; }
+}
+@media (max-height: 660px) {
+  .focus-panel:has(> .focus-fields) {
+    padding-block: max(6px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom));
+  }
+  .focus-fields .focus-header { min-height: 44px; padding-bottom: 3px; }
+  .focus-fields .focus-face { width: 40px; height: 40px; }
+  .focus-fields .focus-title { font-size: 24px; margin: 8px 0 0; }
+  .focus-fields .suggest { margin-top: 2px; }
+  .focus-fields .focus-set .step-input { padding-block: 0; font-size: 32px; }
+  .focus-fields .focus-ruler { height: 44px; margin-bottom: 0; }
+  .focus-fields .focus-rir summary { min-height: 44px; padding: 11px 0; }
+  .focus-footer { padding-top: 6px; }
 }
 .history-sheet {
   gap: 10px;
@@ -3200,6 +3270,54 @@ body:has(.onboarding-panel) .bubble-text { color: var(--hint); font-size: 12.5px
   background: var(--accent-soft);
   color: var(--accent-text);
 }
+body:has(.exercise-guide[open]) { overflow: hidden; }
+.exercise-guide-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--accent-text);
+  min-height: 44px; padding: 4px 6px; border-radius: var(--radius-sm);
+  font-size: 13px; line-height: 1.2; font-weight: 700;
+}
+.exercise-guide-btn:active { background: var(--accent-soft); }
+.exercise-guide-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ref-box .exercise-guide-btn { display: flex; margin-left: -6px; }
+.sheet .results li:has(.exercise-guide-btn) > .result {
+  flex-direction: column; align-items: flex-start; justify-content: center;
+  gap: 3px; padding: 10px 4px; overflow-wrap: anywhere;
+}
+.sheet .results li:has(.exercise-guide-btn) > .result .tag { text-align: left; }
+.focus-meta .exercise-guide-btn { margin-left: 4px; }
+.exercise-guide {
+  width: min(440px, calc(100% - 24px)); margin: auto; border: 0; border-radius: 22px;
+  background: var(--surface); color: var(--text); padding: 0; max-height: none;
+}
+.exercise-guide::backdrop { background: rgba(15, 12, 10, .60); }
+.exercise-guide-scroll {
+  padding: 0 18px 18px; max-height: 85vh; max-height: 85dvh; overflow: auto;
+  overscroll-behavior: contain; overflow-wrap: anywhere; font-size: 15px; line-height: 1.5;
+}
+.exercise-guide header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 16px 0; position: sticky; top: 0; z-index: 1; background: var(--surface);
+}
+.exercise-guide header small { color: var(--accent-text); font-weight: 700; }
+.exercise-guide header button { flex: none; min-height: 44px; }
+.exercise-guide h2 { margin: 2px 0 0; font-size: 20px; line-height: 1.2; }
+.exercise-poses { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.exercise-poses figure { margin: 0; background: var(--fill); padding: 6px; border-radius: 14px; }
+.exercise-poses svg { display: block; width: 100%; }
+.exercise-poses figcaption { font-size: 13px; text-align: center; color: var(--hint); font-weight: 650; }
+.exercise-guide ol { padding-left: 22px; }
+.exercise-guide li + li { margin-top: 10px; }
+.exercise-guide li::marker { color: var(--accent-text); font-weight: 750; }
+.exercise-guide summary { padding: 12px 0; border-top: 1px solid var(--line); font-weight: 650; }
+.exercise-info p { margin: 8px 0 0; }
+.p5-picker-entry { display: flex; align-items: center; gap: 4px; }
+.p5-picker-entry .p5-picker-item { flex: 1; min-width: 0; flex-wrap: wrap; }
+.p5-picker-entry .p5-picker-name { flex-basis: 100%; }
+.p5-picker-entry .p5-picker-group { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.p5-picker-filters { display: flex; gap: 6px; margin-top: 8px; }
+.p5-picker-filters select { min-width: 0; flex: 1; text-overflow: ellipsis; }
+.p5-picker-summary { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: var(--hint); }
 .p5-picker {
   margin-top: 10px;
   padding: 12px;
@@ -3259,6 +3377,18 @@ body:has(.onboarding-panel) .bubble-text { color: var(--hint); font-size: 12.5px
   letter-spacing: -.035em; text-wrap: balance; margin: 0;
 }
 .p5-progress-change { font-size: 15px; line-height: 1.45; margin: 8px 0 0; }
+.p5-week-insight, .p5-evo-insight {
+  margin: 14px 0 0;
+  padding-inline-start: 12px;
+  border-inline-start: 3px solid var(--accent);
+  font: 500 14px/1.45 var(--font-display);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.p5-week-insight strong, .p5-evo-insight strong { font-weight: 750; }
+.p5-week-insight p, .p5-evo-insight p { margin: 4px 0 0; }
+.p5-evo-insight { margin: 8px 0 16px; }
+.p5-evo-insight small { display: block; margin-top: 4px; font-size: 12.5px; color: var(--hint); }
 .p5-progress-figure { margin: 20px 0 0; }
 .p5-progress-figure figcaption { margin-top: 8px; font-size: 12.5px; }
 .p5-progress-bars {
@@ -3583,7 +3713,29 @@ body:has(.onboarding-panel) .bubble-text { color: var(--hint); font-size: 12.5px
 .p5-pr-more { display: block; width: 100%; min-height: 44px; margin-top: 4px; }
 .p5-evo-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .p5-evo-best { margin: 0; font-size: 13.5px; color: var(--hint); font-variant-numeric: tabular-nums; }
-.p5-evo-body { min-height: 0; overflow-y: auto; padding-top: 4px; }
+.p5-evo-scroll { min-height: 0; overflow-y: auto; }
+.p5-evo-records {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 4px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.p5-evo-record {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+.p5-evo-record dt { color: var(--hint); }
+.p5-evo-record dd { margin: 0; color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+@media (max-width: 370px) {
+  .p5-evo-record { flex-direction: column; }
+}
+.p5-evo-body { padding-top: 4px; }
 .p5-evo-caption { margin: 6px 0 0; font-size: 12.5px; color: var(--hint); }
 .p5-evo-heading { margin: 14px 0 6px; font-size: 14px; font-weight: 700; }
 .p5-evo-list { list-style: none; margin: 0; padding: 0; }
@@ -6309,3 +6461,25 @@ body.is-auth-v4 #view {
   transform: translate(var(--seg-x, 0px), calc(var(--seg-y, 0px) + var(--seg-h, 0px) - 2px));
 }
 .lsoc-tabs.seg-ready > .lsoc-tab[aria-selected="true"] { border-bottom-color: transparent; }
+
+/* Exercise picker: filters by muscle group and equipment, result count, paging ---------------- */
+.ex-picker-filters { flex: 0 0 auto; display: grid; gap: 4px; margin-top: 10px; }
+.ex-picker-chips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 4px;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.ex-picker-chips::-webkit-scrollbar { display: none; }
+.ex-picker-chips .chip { padding: 0 13px; font-size: 14px; }
+.ex-picker-bar { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; margin-top: 2px; }
+.ex-picker-count { margin: 0; font-size: 13px; color: var(--hint); font-variant-numeric: tabular-nums; }
+.ex-picker-clear { flex: 0 0 auto; }
+.sheet .ex-picker .results { margin-top: 0; }
+.ex-picker-row { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--line); }
+.sheet .ex-picker-row > .result { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
+.ex-picker-row > .result > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.ex-picker-row > :not(.result) { flex: 0 0 auto; }
+.ex-picker-more { padding: 12px 0 4px; }

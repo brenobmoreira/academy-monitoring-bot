@@ -687,19 +687,137 @@ test('Progress V2: Monday closes the prior week, including a verified drop to ze
   assert.equal(p.view.querySelector('#progress-week').textContent, 'Semana em curso · 05/01 · 1 treino');
 });
 
+test('Progress V2: frequency uses at most four closed weeks and follows the selected period', async () => {
+  const weeklyConsistency = ['2025-11-24', '2025-12-01', '2025-12-08', '2025-12-15', '2025-12-22', '2025-12-29']
+    .map((date, i) => progressWeek(date, [10, 3, 2, 2, 2, 9][i], { strengthTarget: 5 }));
+  const p = await openProgressFixture({ weeklyConsistency });
+  const focus = p.view.querySelector('.p5-progress-focus');
+  assert.equal(focus.querySelectorAll('.p5-week-insight').length, 1);
+  const insight = focus.querySelector('.p5-week-insight');
+  assert.equal(insight.children.length, 2);
+  assert.equal(insight.querySelector('strong').textContent, '9 treinos nas últimas 4 semanas completas');
+  assert.match(insight.querySelector('p').textContent, /todas elas\. Se quiser, escolha os horários/);
+  assert.doesNotMatch(insight.textContent, /meta|5 treinos|faltou/i);
+  assert.match(focus.querySelector('.p5-progress-change').textContent, /2 treinos em cada/);
+
+  findBtn(p.view, '4 semanas').click();
+  await flush();
+  const shorter = p.view.querySelector('.p5-week-insight');
+  assert.equal(shorter.querySelector('strong').textContent, '6 treinos nas últimas 3 semanas completas');
+  assert.match(shorter.querySelector('p').textContent, /2 treinos por semana\. Se quiser, reserve horários fixos/);
+});
+
+test('Progress V2: frequency keeps confirmed zeros, counts sessions and stops at the first gap', async () => {
+  const p = await openProgressFixture({ today: '2026-01-05', weeklyConsistency: [
+    progressWeek('2025-12-29', 0), progressWeek('2025-12-01', 4), progressWeek('2025-12-15', 0),
+    progressWeek('2026-01-05', 2), progressWeek('2025-12-22', 1, { activeDays: 6 }),
+  ] });
+  const insight = p.view.querySelector('.p5-week-insight');
+  assert.equal(insight.querySelector('strong').textContent, '1 treino nas últimas 3 semanas completas');
+  assert.match(insight.querySelector('p').textContent, /em 1 das 3 semanas\. Se quiser, deixe um horário alternativo/);
+
+  const empty = await openProgressFixture({ weeklyConsistency: [
+    progressWeek('2025-11-24', 2), progressWeek('2025-12-01', 0), progressWeek('2025-12-08', 0),
+    progressWeek('2025-12-15', 0), progressWeek('2025-12-22', 0),
+  ] });
+  assert.equal(empty.view.querySelector('.p5-week-insight strong').textContent,
+    'Nenhum treino registrado nas últimas 4 semanas completas');
+  assert.match(empty.view.querySelector('.p5-week-insight p').textContent, /^Se quiser/);
+});
+
+test('Progress V2: frequency requires the latest three consecutive, reliable closed weeks', async () => {
+  const earlier = ['2025-11-17', '2025-11-24', '2025-12-01'].map(date => progressWeek(date, 2));
+  const third = progressWeek('2025-12-08', 2);
+  const previous = progressWeek('2025-12-15', 3);
+  const last = progressWeek('2025-12-22', 1);
+  const current = progressWeek('2025-12-29', 4);
+  const cases = [
+    [progressWeek('2025-12-01', 0), progressWeek('2025-12-08', 0), previous, last, current],
+    [...earlier, third, previous, current],
+    [...earlier, progressWeek('2025-12-09', 2), previous, last, current],
+    [...earlier, third, previous, { ...previous }, last, current],
+    [...earlier, third, previous, last, { ...last, workouts: 2 }, current],
+    ...[null, undefined, '2', -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER]
+      .map(workouts => [...earlier, { ...third, workouts }, previous, last, current]),
+  ];
+  for (const weeklyConsistency of cases) {
+    const p = await openProgressFixture({ weeklyConsistency });
+    assert.equal(p.view.querySelectorAll('.p5-week-insight').length, 0, JSON.stringify(weeklyConsistency));
+  }
+  const undated = await openProgressFixture({ today: '2026-02-30', weeklyConsistency: [third, previous, last, current] });
+  assert.equal(undated.view.querySelectorAll('.p5-week-insight').length, 0);
+});
+
+test('Progress V2: a late exercise history cannot populate the same exercise after an account switch', async () => {
+  let owner = 'alfa';
+  let resolveOld;
+  const p = await bootPhase5({
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: owner, catalog: baseCatalog() });
+      if (url === '/api/session') {
+        if (init.method === 'POST') owner = 'beta';
+        return jsonRes(200, { ok: true });
+      }
+      if (url.startsWith('/api/progress')) return jsonRes(200, {
+        today: '2026-04-15',
+        prs: [{ exercise: 'Supino', muscleGroup: 'Peito', bestKg: 50, bestReps: 8, bestE1rm: 63.3, date: '2026-04-14' }],
+        weeklyConsistency: owner === 'alfa'
+          ? ['2026-03-23', '2026-03-30', '2026-04-06'].map(date => progressWeek(date, 2)) : [],
+      });
+      if (url.startsWith('/api/exercises/history')) {
+        if (owner === 'alfa') return new Promise(resolve => { resolveOld = resolve; });
+        return jsonRes(200, { sessions: [] });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const sheet = p.doc.getElementById('sheet');
+  async function openHistory() {
+    p.doc.getElementById('btn-progress').click();
+    await flush();
+    p.view.querySelector('.p5-pr-btn').click();
+    await flush();
+  }
+  await openHistory();
+  assert.equal(typeof resolveOld, 'function');
+  assert.equal(p.view.querySelectorAll('.p5-week-insight').length, 1);
+  sheet.querySelector('.p5-evo-close').click();
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.getElementById('standalone-user').input('beta');
+  p.doc.getElementById('standalone-code').input('beta-ficticio');
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  await openHistory();
+  assert.equal(p.view.querySelectorAll('.p5-week-insight').length, 0);
+  assert.match(sheet.textContent, /Nenhuma sessão registrada/);
+  resolveOld(jsonRes(200, {
+    sessions: ['2026-04-14', '2026-04-07', '2026-03-31'].map(date => ({ date, work: [{ kg: 90, reps: 8, rir: 2 }] })),
+  }));
+  await flush();
+  assert.match(sheet.textContent, /Nenhuma sessão registrada/);
+  assert.equal(sheet.querySelectorAll('.p5-evo-insight').length, 0);
+  assert.equal(sheet.querySelectorAll('.p5-evo-list li').length, 0);
+});
+
 test('Progress V2: incomplete sets remain in the history list without inventing points on the curve', async () => {
   const p = await openProgressFixture({
     weeklyConsistency: [],
     prs: [{ exercise: 'Supino', muscleGroup: 'Peito', bestKg: 60, bestReps: 5, bestE1rm: 70, date: '2025-12-22' }],
   }, { sessions: [
     { date: '2025-12-30', work: [{ kg: 80, reps: null }] },
-    { date: '2025-12-22', work: [{ kg: 60, reps: 5 }] },
+    { date: '2025-12-22', supersetWith: 'Remada', work: [
+      { kg: 60, reps: 5, type: 'failure', rir: 0 }, { kg: 50, reps: 20, type: 'dropset' },
+    ] },
     { date: '2025-12-15', work: [] },
   ] });
   p.view.querySelector('.p5-pr-btn').click();
   await flush();
   const sheet = p.doc.getElementById('sheet');
   assert.equal(sheet.querySelectorAll('.p5-evo-list li').length, 3);
+  assert.match(sheet.querySelector('.p5-evo-list').textContent, /Supersérie com Remada.*Até a falha.*Drop set/);
   assert.equal(sheet.querySelector('.p5-chart-svg'), null);
   assert.match(sheet.querySelector('.p5-chart-single').textContent, /70,0 kg \(22\/12\)/);
 });
@@ -1088,6 +1206,34 @@ test('7. Logout and relogin on SAME account: monotonic sessionGen ignores in-fli
   );
 });
 
+for (const status of [200, 401]) test('plan save ignores late catalog after an account switch: ' + status, async () => {
+  const storage = storageWith();
+  const key = 'shape-standalone:session:v1';
+  let gets = 0;
+  let release;
+  const p = await bootPhase5({ storage, fetch: async (url, init) => {
+    if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+    if (url === '/api/catalog') {
+      if (++gets === 1) return jsonRes(200, { account: 'first', catalog: baseCatalog() });
+      return new Promise(r => { release = r; });
+    }
+    if (url === '/api/plan') return jsonRes(200, init.method === 'PUT' ? { status: 'saved' } :
+      { plan: { name: 'Ficha A', sessions: [] }, exercisesCatalog: [], muscleGroups: ['Peito'] });
+    return jsonRes(404, {});
+  } });
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  p.doc.getElementById('p5-save-plan').click();
+  await flush();
+  assert.equal(gets, 2);
+  storage.setItem(key, JSON.stringify({ account: 'second', catalog: baseCatalog() }));
+  release(jsonRes(status, { account: 'first', catalog: baseCatalog() }));
+  await flush();
+  assert.equal(JSON.parse(storage.getItem(key)).account, 'second');
+  assert.ok(p.doc.getElementById('standalone-code'));
+  assert.doesNotMatch(p.say(), /Ficha salva e atualizada/);
+});
+
 test('8. PUT /api/plan followed by /api/catalog failure: transient error shows warning + retry; 401 locks to login', async () => {
   let catalogReloadMode = 'ok';
   let catalogGets = 0;
@@ -1315,6 +1461,38 @@ test('plan editor picker searches the full catalog by alias and shows group and 
   assert.equal(call.headers['X-Shape-Account'], 'breno');
   item.click();
   assert.match(p.view.textContent, /Puxada Alta Pronada/);
+});
+
+test('plan picker pages the full list and combines search, group and equipment without losing the input', async () => {
+  const exercises = Array.from({ length: 43 }, (_, i) => ({
+    name: 'Variação ' + i, group: i % 2 ? 'Ombros' : 'Peito',
+    equipment: i % 3 ? 'barra' : 'halter', aliases: ['alternativa'],
+  }));
+  const p = await bootPhase5({ fetch: pickerFetch(() => jsonRes(200, { exercises })) });
+  p.doc.getElementById('btn-edit-plan').click();
+  await flush();
+  findBtn(p.view, '+ Adicionar exercício').click();
+  await flush();
+  typeSearch(p.view, 'alternativa');
+  const list = p.view.querySelector('.p5-picker-list');
+  const input = p.view.querySelector('.p5-picker-search');
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 20);
+  findBtn(list, 'Mostrar mais').click();
+  findBtn(list, 'Mostrar mais').click();
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 43);
+  const [group, gear] = p.view.querySelector('.p5-picker-filters').querySelectorAll('select');
+  group.value = 'ombros';
+  group.dispatchEvent({ type: 'change' });
+  gear.value = 'halter';
+  gear.dispatchEvent({ type: 'change' });
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 7);
+  assert.equal(p.view.querySelector('.p5-picker-search'), input);
+  findBtn(p.view, 'Limpar filtros').click();
+  assert.equal(input.value, '');
+  assert.equal(group.value, '');
+  assert.equal(gear.value, '');
+  assert.equal(p.doc.activeElement, input);
+  assert.equal(list.querySelectorAll('.p5-picker-item').length, 20);
 });
 
 test('plan editor picker keeps the local exercises when the catalog cannot be fetched', async () => {

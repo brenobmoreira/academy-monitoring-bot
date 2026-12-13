@@ -43,7 +43,7 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 PLAN_SHARE_CODE_LEN = 12
 PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
 PLAN_SHARE_MAX_ACTIVE = 5
@@ -652,14 +652,20 @@ def format_sets_text(work: list[dict[str, Any]]) -> str:
         reps = s["reps"]
         rir = s.get("rir")
         suffix = "" if rir is None else f" (RIR {_fmt_num(rir)})"
+        if s.get("type") == "dropset":
+            suffix += " (drop set)"
+        elif s.get("type") == "failure":
+            suffix += " (falha)"
         out.append(f"{kg} kg × {reps}{suffix}")
     return " · ".join(out)
 
 
 def compute_work_metrics(work: list[dict[str, Any]]) -> tuple[float | None, float | None, int]:
     """Compute (best_kg, best_e1rm, work_sets_count) from work sets."""
+    count = len(work)
+    work = [row for row in work if row.get("type") != "dropset"]
     if not work:
-        return None, None, 0
+        return None, None, count
     best_kg = max(float(s["kg"]) for s in work)
     e1rms: list[float] = []
     for s in work:
@@ -667,7 +673,7 @@ def compute_work_metrics(work: list[dict[str, Any]]) -> tuple[float | None, floa
         reps = int(s["reps"])
         e1rm = kg if reps <= 1 else round(kg * (1.0 + reps / 30.0), 2)
         e1rms.append(e1rm)
-    return round(best_kg, 2), max(e1rms), len(work)
+    return round(best_kg, 2), max(e1rms), count
 
 
 _UNIT_ALIASES: dict[str, str] = {
@@ -1532,6 +1538,10 @@ class SqliteShapeStore:
                     db.execute("ALTER TABLE league_challenge_participants ADD COLUMN water_goal_l REAL")
                 if "left_at" not in lcp_cols:
                     db.execute("ALTER TABLE league_challenge_participants ADD COLUMN left_at INTEGER")
+            if version < 13:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(workout_exercises)")}
+                if "superset_with" not in columns:
+                    db.execute("ALTER TABLE workout_exercises ADD COLUMN superset_with TEXT")
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
@@ -2641,7 +2651,7 @@ class SqliteShapeStore:
 
             hist_rows = db.execute(
                 """
-                SELECT wl.workout_date, wl.source, we.exercise_name, we.work_json
+                SELECT wl.workout_date, wl.source, we.exercise_name, we.work_json, we.superset_with
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.exercise_norm = ?
@@ -2660,8 +2670,18 @@ class SqliteShapeStore:
             sessions: list[dict[str, Any]] = []
             for r in hist_rows:
                 raw_work = json.loads(r["work_json"])
-                work = [{"kg": w.get("kg"), "reps": w.get("reps"), "rir": w.get("rir")} for w in raw_work]
+                work = [
+                    {
+                        "kg": w.get("kg"),
+                        "reps": w.get("reps"),
+                        "rir": w.get("rir"),
+                        **({"type": w["type"]} if "type" in w else {}),
+                    }
+                    for w in raw_work
+                ]
                 session: dict[str, Any] = {"date": r["workout_date"], "work": work}
+                if r["superset_with"]:
+                    session["supersetWith"] = r["superset_with"]
                 if r["source"].startswith("import"):
                     session["source"] = r["source"]
                 sessions.append(session)
@@ -2722,7 +2742,9 @@ class SqliteShapeStore:
             by_date: dict[str, dict[str, dict[str, Any]]] = {}
             for r in db.execute(
                 """
-                SELECT we.exercise_norm, we.work_json, we.pain, wl.workout_date, wl.source
+                SELECT we.exercise_norm, we.pain, wl.workout_date, wl.source,
+                       CASE WHEN wl.source LIKE 'import%' AND we.sets_json != '[]'
+                            THEN we.sets_json ELSE we.work_json END AS progression_sets
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL AND we.work_json != '[]'
@@ -2743,7 +2765,9 @@ class SqliteShapeStore:
                 # App rows come first: an imported copy of the same day adds nothing.
                 if r["source"].startswith("import") and not entry["source"].startswith("import"):
                     continue
-                entry["work"].extend(json.loads(r["work_json"]))
+                # Imported work_json is a two-set e1RM summary. The heaviest set can be
+                # absent, so let progression select it from the full import in original order.
+                entry["work"].extend(json.loads(r["progression_sets"]))
                 entry["pain"] = max(entry["pain"], r["pain"] or 0)
 
         return {
@@ -2808,8 +2832,8 @@ class SqliteShapeStore:
                     INSERT INTO workout_exercises (
                         workout_log_id, position, exercise_name, exercise_norm, muscle_group,
                         warmup_json, feeder_json, work_json,
-                        best_kg, best_e1rm, work_sets_count, pain, note, equipment
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        best_kg, best_e1rm, work_sets_count, pain, note, equipment, superset_with
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         log_id,
@@ -2830,6 +2854,7 @@ class SqliteShapeStore:
                         ex.get("pain"),
                         ex.get("note"),
                         ex.get("equipment"),
+                        ex.get("supersetWith"),
                     ),
                 )
 
@@ -4603,10 +4628,12 @@ class SqliteShapeStore:
                     cat_group_by_norm[r["name_norm"]] = r["muscle_group"]
 
             pr_by_norm: dict[str, dict[str, Any]] = {}
+            # exercise_norm -> criterion -> (rank, record); see _merge_pr_records.
+            records_by_norm: dict[str, dict[str, tuple[tuple[float, ...], dict[str, Any]]]] = {}
             for r in db.execute(
                 """
                 SELECT we.exercise_norm, we.exercise_name, we.muscle_group,
-                       we.work_json, wl.workout_date, wl.source
+                       we.work_json, we.sets_json, wl.workout_date, wl.source
                 FROM workout_exercises we
                 JOIN workout_logs wl ON wl.id = we.workout_log_id
                 WHERE wl.user_id = ? AND wl.undone_at IS NULL
@@ -4621,6 +4648,8 @@ class SqliteShapeStore:
                 best_set_reps = 0
                 best_set_e1rm = -1.0
                 for s in work:
+                    if s.get("type") == "dropset":
+                        continue
                     kg = float(s.get("kg") or 0)
                     reps = int(s.get("reps") or 0)
                     e1rm = kg if reps <= 1 else round(kg * (1.0 + reps / 30.0), 2)
@@ -4632,6 +4661,12 @@ class SqliteShapeStore:
                     continue
                 norm = r["exercise_norm"]
                 wdate = r["workout_date"]
+                self._merge_pr_records(
+                    records_by_norm.setdefault(norm, {}),
+                    self._pr_record_sets(work, r["sets_json"], r["source"]),
+                    wdate,
+                    r["source"],
+                )
                 grp = r["muscle_group"] or cat_group_by_norm.get(norm, "")
                 prev = pr_by_norm.get(norm)
                 if prev is None or (best_set_e1rm, best_set_kg, wdate) > (
@@ -4649,6 +4684,13 @@ class SqliteShapeStore:
                     }
                     if r["source"].startswith("import"):
                         pr_by_norm[norm]["source"] = r["source"]
+
+            # Additive: the set behind each record, over the whole history (null when it has none).
+            for norm, item in pr_by_norm.items():
+                held = records_by_norm.get(norm, {})
+                item["records"] = {
+                    key: held[key][1] if key in held else None for key in ("e1rm", "load", "reps")
+                }
 
             prs = sorted(
                 pr_by_norm.values(),
@@ -4669,6 +4711,59 @@ class SqliteShapeStore:
                 "weeklyConsistency": weekly_consistency,
                 "prs": prs,
             }
+
+    @staticmethod
+    def _pr_record_sets(work: list[Any], sets_json: str | None, source: str) -> list[tuple[float, int]]:
+        """(kg, reps) of each valid work set of one exercise in one workout, in their order.
+
+        An import keeps every set in sets_json but only its 2 best by e1RM in work_json, where the
+        heaviest single or the longest set can be missing. Warm-ups and drop sets never count, and a
+        set outside the app limits (kg 0..1000, whole reps 1..100) is not a valid set.
+        """
+        rows: Any = work
+        if source.startswith("import") and sets_json:
+            try:
+                rows = json.loads(sets_json) or work
+            except ValueError:
+                rows = work
+        out: list[tuple[float, int]] = []
+        for s in rows if isinstance(rows, list) else []:
+            if not isinstance(s, dict) or s.get("type") in ("warmup", "dropset"):
+                continue
+            kg, reps = s.get("kg"), s.get("reps")
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (kg, reps)
+            ):
+                continue
+            if 0 <= kg <= 1000 and 1 <= reps <= 100 and reps == int(reps):
+                out.append((round(float(kg), 2), int(reps)))
+        return out
+
+    @staticmethod
+    def _merge_pr_records(
+        held: dict[str, tuple[tuple[float, ...], dict[str, Any]]],
+        sets: list[tuple[float, int]],
+        day: str,
+        source: str,
+    ) -> None:
+        """Keep, per criterion, the one set that holds the record: best e1RM (then load, reps), heaviest
+        load (then reps) and most reps (then load). Rows come newest first and a tie never replaces, so
+        an exact tie keeps the most recent day, as bestE1rm/date do. A loadless set only competes for
+        reps: no 0 kg load record and no e1RM.
+        """
+        for kg, reps in sets:
+            e1rm = kg if reps <= 1 else round(kg * (1.0 + reps / 30.0), 2)
+            for key, rank in (("e1rm", (e1rm, kg, reps)), ("load", (kg, reps)), ("reps", (reps, kg))):
+                if (key != "reps" and kg <= 0) or (key in held and rank <= held[key][0]):
+                    continue
+                record: dict[str, Any] = {"kg": _clean_num(kg), "reps": reps}
+                if key == "e1rm":
+                    record["e1rm"] = _clean_num(e1rm)
+                record["date"] = day
+                if source.startswith("import"):
+                    record["source"] = source
+                held[key] = (rank, record)
 
     def upsert_checkin(
         self,
@@ -6818,11 +6913,13 @@ class SqliteShapeStore:
                         "note": r["note"],
                         "equipment": r["equipment"],
                         "sets": json.loads(r["sets_json"]),
+                        **({"superset_with": r["superset_with"]} if r["superset_with"] else {}),
                     }
                     for r in db.execute(
                         """
                         SELECT exercise_name, muscle_group, warmup_json, feeder_json, work_json,
-                               best_kg, best_e1rm, work_sets_count, pain, note, equipment, sets_json
+                               best_kg, best_e1rm, work_sets_count, pain, note, equipment,
+                               sets_json, superset_with
                         FROM workout_exercises WHERE workout_log_id = ? ORDER BY position ASC, id ASC
                         """,
                         (wl["id"],),

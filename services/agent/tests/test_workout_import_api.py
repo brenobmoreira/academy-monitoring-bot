@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from agent import workout_asgi, workout_csv_import
+from agent import progression, workout_asgi, workout_csv_import
 from agent.storage.sqlite_store import SCHEMA_VERSION, SqliteShapeStore
 from agent.workout_csv_import import parse_workout_csv
 
@@ -144,7 +144,7 @@ def test_v7_to_v8_keeps_history_and_is_idempotent(tmp_path: Path, half_applied: 
 
     for _ in range(2):
         store = SqliteShapeStore(path, PEPPER)
-        assert _rows(store, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(12,)]
+        assert _rows(store, "PRAGMA user_version") == [(SCHEMA_VERSION,)] == [(13,)]
         assert _rows(store, "SELECT source, import_id FROM workout_logs") == [("app", None)]
         assert _rows(store, "SELECT sets_json FROM workout_exercises") == [("[]",)]
         assert _rows(store, "SELECT COUNT(*) FROM import_jobs") == [(0,)]
@@ -539,6 +539,38 @@ def _league_score(env, rows: list[str], app: list[tuple[str, str, float, int]]) 
     for n, (day, name, kg, reps) in enumerate(app, start=1):
         _app_workout(store, luan, n, day, name, kg, reps)
     return _score(store, luan, "2024-03-01", "2024-03-31")
+
+
+@pytest.mark.parametrize(("top_type", "expected"), [("normal", (70, 9, "reps")), ("failure", None)])
+def test_progression_uses_the_heaviest_imported_set_even_outside_the_two_best_estimates(
+    env, top_type, expected
+) -> None:
+    store, user = env["store"], env["luan"]
+    day = date(2024, 3, 6)
+    exercise = "Supino Reto Barra"
+    store.replace_training_plan(
+        user, "Plano", ["Push"], [{"session": "Push", "exercise": exercise, "reps_min": 8, "reps_max": 10}]
+    )
+    csv = _csv(
+        _row(kg=75, reps=1, set_type="warmup"),
+        _row(kg=70, reps=8, set_type=top_type),
+        _row(kg=70, reps=7),
+        _row(kg=65, reps=12),
+        _row(kg=64, reps=13),
+        _row(kg=80, reps=1, set_type="dropset"),
+    )
+    job = store.create_import_job(user, parse_workout_csv(csv, user))
+    assert store.commit_import_job(user, job["importId"], {})["imported"] == 1
+    # Replay keeps the two highest e1RM sets. Progression needs the first heaviest work set.
+    assert store.get_catalog(user, today=day)["plan"][0]["l"] == "65 kg × 12 · 64 kg × 13"
+    inputs = store.progression_inputs(user, today=day, history_days=progression.HISTORY_DAYS)
+    key = exercise.lower()
+    result = progression.suggest(
+        inputs["history"][key], inputs["prescriptions"][("Push", key)], inputs["equipment"][key], today=day
+    )
+    assert ((result["kg"], result["reps"], result["kind"]) if result else None) == expected
+    assert store.undo_import(user, job["importId"]) == 1
+    assert key not in store.progression_inputs(user, today=day, history_days=35)["history"]
 
 
 def test_tiny_imported_loads_do_not_turn_a_first_app_workout_into_prs(env) -> None:

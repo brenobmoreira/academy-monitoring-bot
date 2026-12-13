@@ -53,6 +53,8 @@ def run(*history: dict[str, Any], plan: Any = PLAN, equipment: str | None = None
         ([session(2, kg=60, reps=10), session(5, kg=55)], None),  # just changed load, one at rmax
         ([session(2), session(5, reps=9)], None),  # only one session reached rmax
         ([session(2), session(5, rir=1)], None),  # S2 was not comfortable
+        ([session(2), session(5, pain=2)], None),  # a painful previous session isn't confirmation
+        ([session(2, reps=9), session(5, pain=2)], (60, 10, "reps")),
     ],
 )
 def test_rules(history, expected):
@@ -175,6 +177,13 @@ def test_imported_rpe_counts_as_rir():
     assert run(easy) == (60, 10, "reps")
 
 
+def test_imported_failure_without_rir_is_not_treated_as_unknown_effort():
+    entry = session(2, reps=12, rir=None, source="import_hevy")
+    entry["work"][0]["type"] = "failure"
+    assert run(entry) is None
+    assert run(session(1), entry) is None
+
+
 def test_float_noise_is_rounded_away():
     result = suggest([session(2, kg=100.1, reps=12)], PLAN, today=TODAY)
     assert result is not None
@@ -269,6 +278,11 @@ def test_catalog_equipment_sets_the_step_and_bodyweight_only_adds_reps(tmp_path)
         "Supino Reto Halter": (24, (26, 8, "load")),
         "supino neutro": (30, (32, 8, "load")),  # catalog alias of a dumbbell exercise
         "Supino Máquina": (60, (65, 8, "load")),
+        "Barra Fixa Assistida": (50, None),
+        "Mergulho Assistido": (50, None),
+        "Gravitron": (50, None),
+        "Paralela com contra-peso": (50, None),
+        "Assisted chin up": (50, None),
         "Crossover": (60, (65, 8, "load")),  # cable
         "Mergulho nas Paralelas": (10, (10, 13, "reps")),  # bodyweight, even with a belt
         "Exercício Inventado": (60, (62.5, 8, "load")),  # not in the catalog
@@ -302,6 +316,8 @@ def test_catalog_equipment_sets_the_step_and_bodyweight_only_adds_reps(tmp_path)
             row["lastWork"]["next"]["reps"],
             row["lastWork"]["next"]["kind"],
         )
+        if "lastWork" in row
+        else None
         for row in data["plan"]
     }
     assert got == {name: expected for name, (_, expected) in cases.items()}

@@ -56,6 +56,7 @@ from agent.logs import describe
 from agent.sheet_client import request_id_scope, write_outcome
 from agent.summary import confirmation
 from agent.tools import OUTAGE_CODES
+from agent.workout_limits import MAX_EXERCISES, MAX_WORK_SETS
 
 log = logging.getLogger(__name__)
 
@@ -165,16 +166,36 @@ class WorkSet(WarmupSet):
     # The validator checks rir as a number (0..10), not an integer; null means "not informed".
     NULLABLE: ClassVar[frozenset[str]] = frozenset({"rir"})
     rir: Rir | None = None
+    type: Literal["failure", "dropset"] | None = None
+
+    @model_validator(mode="after")
+    def _technique(self, info: ValidationInfo) -> WorkSet:
+        if self.type is not None and not (info.context or {}).get("sqlite_workout"):
+            raise ValueError("tipo de série disponível apenas no Shape individual")
+        if self.type == "failure" and self.rir != 0:
+            raise ValueError("série até a falha exige RIR 0")
+        return self
 
 
 class Exercise(_Model):
     name: Name
-    work: Annotated[list[WorkSet], Field(min_length=1, max_length=2)]
+    work: Annotated[list[WorkSet], Field(min_length=1, max_length=MAX_WORK_SETS)]
     warmup: WarmupSet | None = None
     feeder: WarmupSet | None = None
     pain: Pain | None = None
     note: Note | None = None
     equipment: Equipment | None = None
+    supersetWith: Name | None = None
+
+    @field_validator("work")
+    @classmethod
+    def _sheet_limit(cls, work: list[WorkSet], info: ValidationInfo) -> list[WorkSet]:
+        # Only the SQLite handler opts in. Telegram and the sheet still have two slots.
+        if len(work) > 2 and not (info.context or {}).get("sqlite_workout"):
+            raise ValueError("quantidade de itens fora do permitido (1 a 2)")
+        if work[0].type == "dropset":
+            raise ValueError("drop set precisa de uma série anterior")
+        return work
 
 
 def _check_date(value: str, info: ValidationInfo) -> str:
@@ -202,12 +223,23 @@ class WorkoutArgs(_Model):
     complete: bool = False
 
     @model_validator(mode="after")
-    def _count(self) -> WorkoutArgs:
+    def _count(self, info: ValidationInfo) -> WorkoutArgs:
         low = 0 if self.complete is True else 1
-        if not low <= len(self.exercises) <= 15:
-            raise ValueError(f"exercises deve ter entre {low} e 15 itens, recebido {len(self.exercises)}")
+        high = MAX_EXERCISES if (info.context or {}).get("sqlite_workout") else 15
+        if not low <= len(self.exercises) <= high:
+            raise ValueError(f"exercises deve ter entre {low} e {high} itens, recebido {len(self.exercises)}")
+        by_name = {ex.name: ex for ex in self.exercises}
         seen: list[str] = []
         for i, ex in enumerate(self.exercises):
+            if ex.supersetWith is not None:
+                partner = by_name.get(ex.supersetWith)
+                if (
+                    not (info.context or {}).get("sqlite_workout")
+                    or not partner
+                    or partner is ex
+                    or partner.supersetWith != ex.name
+                ):
+                    raise ValueError("supersérie exige dois exercícios vinculados entre si")
             key = _normalize(ex.name)
             if key in seen:
                 raise ValueError(

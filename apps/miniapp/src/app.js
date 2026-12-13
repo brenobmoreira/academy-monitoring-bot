@@ -404,7 +404,7 @@
       var i = nextExerciseIndex(list);
       var card = list[i];
       if (card) {
-        var count = doneSets(card), planned = C.plannedSets(card.p);
+        var count = doneSets(card), planned = C.plannedRows(card);
         line(card.name + ' · ' + (planned ? count + ' de ' + planned + ' séries' : plural(count, 'série', 'séries')));
         var next = nextWorkSetIndex(card);
         if (next >= 0) {
@@ -1323,6 +1323,10 @@
     // Loading another session's draft must not borrow this one's prescription.
     return mine || (!session && rows[0]) || null;
   }
+  function serializePayload(kind, args, id) {
+    return C.serializePayload(kind, args, id, S.catalog);
+  }
+
   function build() {
     var opts = { today: S.today };
     if (S.view === 'workout') {
@@ -1483,6 +1487,11 @@
     var plus = h('button', { type: 'button', class: 'step-btn', 'aria-label': 'Mais ' + stepText + ' em ' + opts.label, onclick: function () { step(1); } }, opts.big ? '+' + stepText : '+');
     var field = h('label', { class: 'step-field' }, input, opts.unit ? h('span', { class: 'step-unit', text: opts.unit }) : null);
     var wrap = h('div', {}, h('div', { class: 'stepper' + (opts.big ? ' big' : '') }, minus, field, plus));
+    if (opts.fixed) {
+      input.readOnly = true;
+      minus.hidden = plus.hidden = true;
+      wrap.className = 'fixed-rir';
+    }
     if (opts.caption) wrap.appendChild(h('span', { class: 'step-label' + (opts.help ? ' has-help' : ''), text: opts.caption }, opts.help));
     return wrap;
   }
@@ -2003,7 +2012,7 @@
     for (var j = 0; j < card.sets.length; j++) {
       if (!C.workSetDone(card.sets[j])) return j;
     }
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     if (planned !== null && card.sets.length < planned) return card.sets.length;
     return -1;
   }
@@ -2023,8 +2032,8 @@
         onclick: function () { focusCardSetInput(i, k, 0); },
       }));
     });
-    var planned = C.plannedSets(card.p);
-    var total = Math.max(card.sets.length, planned || 0);
+    var planned = C.plannedRows(card);
+    var total = Math.max(card.sets.length, Math.min(planned || 0, C.maxWorkSets(S.catalog)));
     var curIdx = nextWorkSetIndex(card);
     for (var j = 0; j < total; j++) {
       (function (idx) {
@@ -2033,15 +2042,17 @@
         var isCur = idx === curIdx;
         var val = done ? formatSetPillValue(set) : '';
         var label = val ? 'S' + (idx + 1) + ' ' + val : 'S' + (idx + 1);
+        if (C.techniqueLabel(set)) label += ' · ' + C.techniqueLabel(set);
         var pending = isCur && !set && idx > 0 && isSetConfirmed(card.sets[idx - 1]);
         pills.push(h('button', {
           type: 'button',
           class: 'set-pill' + (done ? ' is-done' : isCur ? ' is-current' : ''),
-          'aria-label': (pending ? 'Ajustar série ' : set ? 'Editar série ' : 'Adicionar série ') + (idx + 1) + (val ? ', ' + val : ''),
+          'aria-label': (pending ? 'Ajustar série ' : set ? 'Editar série ' : 'Adicionar série ') + (idx + 1) +
+            (val ? ', ' + val : '') + (C.techniqueLabel(set) ? ', ' + C.techniqueLabel(set) : ''),
           text: pending ? 'Ajustar série ' + (idx + 1) : label,
           onclick: function () {
             if (idx >= card.sets.length) {
-              while (card.sets.length <= idx && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+              while (card.sets.length <= idx && card.sets.length < C.maxWorkSets(S.catalog)) {
                 card.sets.push(C.newSet());
               }
               haptic('light');
@@ -2123,8 +2134,83 @@
     }
   }
 
+  function pairIndex(card) {
+    if (!C.techniquesEnabled(S.catalog) || !card.supersetWith) return -1;
+    return cards().findIndex(function (c) {
+      return c !== card && c.name === card.supersetWith && c.supersetWith === card.name;
+    });
+  }
+
+  function unlinkPair(card) {
+    var other = cards().find(function (c) { return c.name === card.supersetWith; });
+    if (other && other.supersetWith === card.name) delete other.supersetWith;
+    delete card.supersetWith;
+  }
+
+  function pairPicker(card, i) {
+    var choices = cards().filter(function (c) {
+      return c !== card && (!c.supersetWith || c.supersetWith === card.name);
+    });
+    if (!choices.length && !card.supersetWith) return null;
+    var select = h('select', { class: 'pair-picker', 'aria-label': 'Supersérie com ' + card.name,
+      onchange: function () {
+        var partner = choices.find(function (c) { return c.name === select.value; });
+        if (cards()[i] !== card || (partner && (cards().indexOf(partner) < 0 ||
+            (partner.supersetWith && partner.supersetWith !== card.name)))) return;
+        strollStop();
+        unlinkPair(card);
+        if (partner) {
+          card.supersetWith = partner.name;
+          partner.supersetWith = card.name;
+        }
+        renderWorkout();
+        changed(true);
+        saveDraft();
+        var picker = cardEls[i].querySelector('.pair-picker');
+        if (picker) picker.focus({ preventScroll: true });
+      } },
+      h('option', { value: '', text: 'Sem dupla' }),
+      choices.map(function (c) { return h('option', { value: c.name, text: c.name }); }));
+    select.value = card.supersetWith || '';
+    return h('label', { class: 'pair-row' }, h('span', { text: 'Supersérie' }), select);
+  }
+
+  function techniquePicker(card, idx, set, i, focus) {
+    if (!C.techniquesEnabled(S.catalog)) return null;
+    var select = h('select', { class: 'set-technique', 'aria-label': 'Tipo da série ' + (idx + 1),
+      onchange: function () {
+        if (cards()[i] !== card || (focus && !validFocus(focus))) return;
+        if (!card.sets[idx]) card.sets.push(set);
+        if (set.type === 'failure') {
+          set.rir = set._rirBeforeFailure || '';
+          delete set._rirBeforeFailure;
+        }
+        if (select.value) set.type = select.value;
+        else delete set.type;
+        if (set.type === 'failure') {
+          set._rirBeforeFailure = set.rir;
+          set.rir = '0';
+        }
+        markSetConfirmed(set, false);
+        strollDisarm();
+        replaceCard(i, null, true);
+        changed(true);
+        saveDraft();
+        if (focus) drawTrainingFocus();
+        else {
+          var row = cardEls[i].querySelectorAll('.set-technique')[idx];
+          if (row) row.focus({ preventScroll: true });
+        }
+      } },
+      h('option', { value: '', text: 'Normal' }),
+      h('option', { value: 'failure', text: 'Até a falha' }),
+      idx > 0 || set.type === 'dropset' ? h('option', { value: 'dropset', text: 'Drop set' }) : null);
+    select.value = set.type || '';
+    return select;
+  }
+
   function analyzeConfirmAction(card) {
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     var doneCount = card.sets.filter(C.workSetDone).length;
     var unconfirmedDoneIdx = -1;
     var firstUndoneIdx = -1;
@@ -2132,6 +2218,11 @@
       var done = C.workSetDone(card.sets[j]);
       if (done && !isSetConfirmed(card.sets[j]) && unconfirmedDoneIdx < 0) unconfirmedDoneIdx = j;
       if (!done && firstUndoneIdx < 0) firstUndoneIdx = j;
+    }
+    // Keep the base set and its drops in order even when later rows were prefilled.
+    if (firstUndoneIdx >= 0 && firstUndoneIdx < unconfirmedDoneIdx &&
+        (card.sets[firstUndoneIdx].type === 'dropset' || card.sets[unconfirmedDoneIdx].type === 'dropset')) {
+      return { kind: 'fill_and_confirm', idx: firstUndoneIdx, completes: false, planned: planned, doneCount: doneCount };
     }
     if (unconfirmedDoneIdx >= 0) {
       return {
@@ -2153,7 +2244,7 @@
     }
     if (planned === null && firstUndoneIdx < 0) {
       return {
-        kind: card.sets.length < C.LIMITS.MAX_WORK_SETS ? 'add_set' : 'rest_only',
+        kind: card.sets.length < C.maxWorkSets(S.catalog) ? 'add_set' : 'rest_only',
         idx: card.sets.length,
         completes: false,
         planned: planned,
@@ -2161,7 +2252,7 @@
       };
     }
     var targetIdx = firstUndoneIdx >= 0 ? firstUndoneIdx : card.sets.length;
-    if (targetIdx >= C.LIMITS.MAX_WORK_SETS) {
+    if (targetIdx >= C.maxWorkSets(S.catalog)) {
       return { kind: 'rest_only', idx: targetIdx, completes: false, planned: planned, doneCount: doneCount };
     }
     return {
@@ -2178,6 +2269,11 @@
     var restInfo = C.restPresetsFor(card.p);
     var restClock = C.formatRestClock(restInfo.suggested);
     var action = analyzeConfirmAction(card);
+    if (action.idx >= 0 && (action.kind === 'fill_and_confirm' || action.kind === 'confirm_filled') &&
+        (pairIndex(card) >= 0 || card.sets.some(C.techniqueLabel))) {
+      btn.textContent = 'Confirmar série ' + (action.idx + 1);
+      return;
+    }
     if (action.kind === 'fill_and_confirm' && action.idx === card.sets.length && action.idx > 0) {
       var previous = card.sets[action.idx - 1];
       if (C.workSetDone(previous)) {
@@ -2213,11 +2309,14 @@
   }
 
   function workHint(card, idx, last) {
-    if (idx > 0 && C.workSetDone(card.sets[idx - 1])) {
+    if (idx < 0 || (card.sets[idx] && card.sets[idx].type === 'dropset')) return null;
+    if (idx > 0 && C.workSetDone(card.sets[idx - 1]) && card.sets[idx - 1].type !== 'dropset') {
       var prev = card.sets[idx - 1];
-      return { kg: C.parseDecimal(prev.kg), reps: C.parseDecimal(prev.reps), rir: prev.rir };
+      return { kg: C.parseDecimal(prev.kg), reps: C.parseDecimal(prev.reps), rir: prev.type === 'failure' ? '' : prev.rir };
     }
-    return last[idx] || last[last.length - 1] || null;
+    var hint = C.workReference(card, idx, last, true);
+    if (hint && hint.type === 'failure') return { kg: hint.kg, reps: hint.reps };
+    return hint;
   }
 
   // The focus view edits the same set as the open exercise. Opening it is read-only:
@@ -2227,6 +2326,7 @@
   function leaveTrainingFocus(restore) {
     var f = trainingFocus;
     if (!f) return;
+    closeExerciseGuide();
     var origin = restore && f.face.getBoundingClientRect();
     trainingFocus = null;
     f.app.removeAttribute('data-training-focus');
@@ -2339,7 +2439,7 @@
     if (!validFocus(f)) { leaveTrainingFocus(false); return; }
     var card = f.card, action = analyzeConfirmAction(card);
     var idx = action.idx, count = action.planned;
-    var atLimit = idx >= C.LIMITS.MAX_WORK_SETS;
+    var atLimit = idx >= C.maxWorkSets(S.catalog);
     var set = card.sets[idx] || C.newSet();
     var hint = workHint(card, idx, C.parseLastWork(card.l) || []);
     var pause = f.pause = rest.active && (!rest.label || rest.label === card.name);
@@ -2358,7 +2458,13 @@
     var header = h('div', { class: 'focus-header' },
       h('span', {}, pause ? null : f.face, pause ? 'Descanso' : atLimit ? 'Limite de séries' : step,
         h('span', { class: 'focus-date' })), exit);
-    f.panel.replaceChildren(header, title, meta);
+    var finished = atLimit || action.kind === 'finish' || action.kind === 'rest_only';
+    var content = f.panel;
+    if (!pause && !finished) {
+      content = h('div', { class: 'focus-fields' });
+      f.panel.replaceChildren(content);
+    }
+    content.replaceChildren(header, title, meta);
     syncFocusDate(f);
     clearTimeout(f.reaction);
     if (f.orb) { f.orb.look(0, 0); f.orb.mood(pause && !arrival ? 'rest' : 'idle'); }
@@ -2374,12 +2480,14 @@
       if (idx >= 0 && !atLimit) f.panel.appendChild(h('div', { class: 'focus-next' },
         h('span', { text: 'A seguir' }), h('b', { text: step + (reference(set) || reference(hint) ? ' · ' + (reference(set) || reference(hint)) : '') })));
       syncFocusDial(rest.endAt - nowMs());
-    } else if (atLimit || action.kind === 'finish' || action.kind === 'rest_only') {
-      meta.textContent = atLimit ? 'Você chegou ao limite de ' + C.LIMITS.MAX_WORK_SETS + ' séries por exercício.' : 'Confira as séries na ficha para continuar.';
+    } else if (finished) {
+      meta.textContent = atLimit ? 'Você chegou ao limite de ' + C.maxWorkSets(S.catalog) + ' séries por exercício.' : 'Confira as séries na ficha para continuar.';
       f.panel.appendChild(h('button', { type: 'button', class: 'focus-confirm', text: 'Ver ficha',
         onclick: function () { leaveTrainingFocus(true); } }));
     } else {
       meta.textContent = reference(hint) ? (idx ? 'Referência · ' : 'Última sessão · ') + reference(hint) : card.p || 'Preencha a carga e as repetições.';
+      append(meta, exerciseGuideButton(card));
+      var suggestion = idx === 0 ? focusSuggestionBox(f, card, set) : null;
       var error = h('p', { class: 'focus-error', role: 'alert' });
       function control(key, label, stepSize, min, max, unit) {
         var start = hint && !isBlank(hint[key]) ? C.parseDecimal(hint[key]) : null;
@@ -2396,6 +2504,7 @@
             var source = cardEls[f.i].querySelector('[data-error-path="work[' + idx + '].' + key + '"]');
             if (source) source.value = v;
             liveCard(f.i, idx);
+            if (suggestion) suggestion._sync();
           }
         });
       }
@@ -2413,8 +2522,10 @@
       rir.addEventListener('input', syncRir);
       extra.open = !isBlank(set.rir);
       var controls = h('div', { class: 'focus-set' },
+        techniquePicker(card, idx, set, f.i, f),
         h('span', { class: 'focus-label', text: 'Carga' }), kg, focusRuler(kg.querySelector('input')),
-        h('span', { class: 'focus-label', text: 'Repetições' }), reps, extra);
+        h('span', { class: 'focus-label', text: 'Repetições' }), reps,
+        set.type === 'failure' ? h('p', { class: 'focus-meta', text: 'Até a falha · RIR 0' }) : extra);
       var btn = h('button', { type: 'button', class: 'focus-confirm', text: 'Confirmar série ' + (idx + 1),
         onclick: function () {
           if (!validFocus(f) || f.pause) return;
@@ -2433,8 +2544,36 @@
           if (trainingFocus === f) drawTrainingFocus(true);
         } });
       var info = C.restPresetsFor(card.p);
-      var note = count && idx + 1 >= count ? 'Última série planejada' : idx + 1 >= L.MAX_WORK_SETS ? 'Última série disponível' : 'Descanso de ' + C.formatRestClock(info.suggested) + ' após confirmar';
-      f.panel.appendChild(controls);
+      var note = count && idx + 1 >= count ? 'Última série planejada' : idx + 1 >= C.maxWorkSets(S.catalog) ? 'Última série disponível' : 'Descanso de ' + C.formatRestClock(info.suggested) + ' após confirmar';
+      var nextDrop = card.sets[idx + 1] && card.sets[idx + 1].type === 'dropset';
+      var paired = pairIndex(card);
+      if (paired >= 0) note = 'Supersérie com ' + cards()[paired].name;
+      if (nextDrop) note = 'A seguir · drop set sem descanso';
+      if (C.techniquesEnabled(S.catalog) && idx + 1 < C.maxWorkSets(S.catalog) && !card.sets[idx + 1]) {
+        controls.appendChild(h('button', { class: 'focus-drop', type: 'button', text: '+ Drop set a seguir',
+          onclick: function () {
+            if (!validFocus(f) || f.pause || card.sets[idx + 1]) return;
+            if (!card.sets[idx]) card.sets.push(set);
+            card.sets.push(Object.assign(C.newSet(), { type: 'dropset' }));
+            replaceCard(f.i, null, true);
+            changed(true);
+            saveDraft();
+            drawTrainingFocus();
+          } }));
+      }
+      if (nextDrop && C.setBlank(card.sets[idx + 1]) && card.sets.length === idx + 2) {
+        controls.appendChild(h('button', { class: 'focus-drop', type: 'button', text: 'Remover próximo drop set',
+          onclick: function () {
+            if (!validFocus(f) || f.pause || !C.setBlank(card.sets[idx + 1])) return;
+            card.sets.pop();
+            replaceCard(f.i, null, true);
+            changed(true);
+            saveDraft();
+            drawTrainingFocus();
+          } }));
+      }
+      if (suggestion) content.appendChild(suggestion);
+      content.appendChild(controls);
       f.panel.appendChild(error);
       f.panel.appendChild(h('div', { class: 'focus-footer' }, h('p', { text: note }), btn));
     }
@@ -2471,7 +2610,7 @@
     var card = cards()[i];
     if (!card) return;
     if (focusTarget && (!Number.isInteger(focusTarget.idx) || focusTarget.idx < 0 ||
-        focusTarget.idx > card.sets.length || focusTarget.idx >= C.LIMITS.MAX_WORK_SETS)) return;
+        focusTarget.idx > card.sets.length || focusTarget.idx >= C.maxWorkSets(S.catalog))) return;
     userInteractedSinceBoot = true;
     wake();
     clearRestAlert();
@@ -2492,7 +2631,7 @@
           return;
         }
       }
-      if (standalone && action.completes) {
+      if (standalone && action.completes && pairIndex(card) < 0 && !card.sets.some(C.techniqueLabel)) {
         // "Concluir exercício" applies to the whole card, unlike the focus dialog.
         card.sets.forEach(function (set) {
           if (C.workSetDone(set) && !hasInvalidSetField(set)) markSetConfirmed(set, true);
@@ -2502,10 +2641,12 @@
       var el1 = cardEls[i];
       if (el1 && el1._trail) renderSetTrail(el1._trail, card, i);
       if (el1 && el1._confirmBtn) syncConfirmSetBtn(el1._confirmBtn, card);
+      if (el1 && el1._suggest) el1._suggest._sync();
       if (Avatar && Avatar.pulse) Avatar.pulse('nod');
       syncProgress();
       updateMainForForm();
-      if (action.completes) {
+      if (advanceTechnique(i, action.idx)) return;
+      if (action.completes && analyzeConfirmAction(card).kind === 'finish') {
         finishExerciseFromButton(card);
       } else {
         startRest(restInfo.suggested, card.name);
@@ -2561,12 +2702,54 @@
     changed(false, { cardIndex: i, setIndex: targetIdx });
     if (standalone) saveDraft();
 
+    if (advanceTechnique(i, targetIdx)) return;
     var next = focusTarget && analyzeConfirmAction(card);
     if (focusTarget ? next.kind === 'finish' : plannedDone(card)) {
       finishExerciseFromButton(card);
     } else if (!focusTarget || next.kind !== 'rest_only') {
       startRest(restInfo.suggested, card.name);
     }
+  }
+
+  // A drop continues the current exercise. In a pair the side with fewer
+  // confirmed rounds goes next; rest starts only after both sides finished.
+  function advanceTechnique(i, idx) {
+    var list = cards(), card = list[i];
+    if (!C.techniquesEnabled(S.catalog)) return false;
+    var following = card.sets[idx + 1];
+    if (following && following.type === 'dropset' && !isSetConfirmed(following)) {
+      if (rest.active) stopRest(true);
+      if (!trainingFocus) focusCardSetInput(i, 'work', idx + 1);
+      return true;
+    }
+    var k = pairIndex(card);
+    if (k < 0) return false;
+    var other = list[k], next = analyzeConfirmAction(other);
+    if (next.kind === 'finish' || next.kind === 'rest_only') return false;
+    function rounds(c) {
+      return c.sets.filter(function (s) { return isSetConfirmed(s) && s.type !== 'dropset'; }).length;
+    }
+    var pause = rounds(card) <= rounds(other);
+    if (rest.active) stopRest(true);
+    strollStop();
+    card.open = false;
+    other.open = true;
+    focusedCard = k;
+    replaceCard(i, null, true);
+    replaceCard(k, null, true);
+    var f = trainingFocus;
+    if (f) {
+      f.card = other;
+      f.i = k;
+      f.dialog.setAttribute('aria-label', 'Modo foco · ' + other.name);
+    }
+    saveDraft();
+    if (pause) startRest(C.restPresetsFor(card.p).suggested, other.name);
+    else say('focused', 'Supersérie · ' + other.name);
+    syncDailyEntry();
+    if (f) drawTrainingFocus(pause);
+    else scrollInto(cardEls[k], 'start');
+    return true;
   }
 
   function workCandidate(existing, hint) {
@@ -2609,45 +2792,129 @@
     localWrite(suggestionHiddenKey(), saved);
   }
 
-  /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
-  function loadSuggestionRow(card, i) {
-    if (!standalone || !account) return null;
+  /** The server's suggestion for this card today, or null (Telegram, another day, stale cache, hidden). */
+  function suggestionFor(card) {
+    if (!standalone || !account || !card || !S.workout.session) return null;
     // Logging a past date: the suggestion may come from a session that happened after it.
     if (S.workout.date !== S.today) return null;
-    var row = planRowFor(card.name);
+    // This session's row only: the same exercise in another session follows another prescription.
+    var row = S.catalog.plan.filter(function (r) {
+      return r.s === S.workout.session && C.sameName(r.e, card.name);
+    })[0];
     var next = row && row.next;
     if (!next || suggestionDismissed(card.name, next.date)) return null;
     // A cached catalog can be old: same limits as the server (not logged today, 21 days at most).
     var age = (Date.parse(S.today) - Date.parse(next.date)) / 86400000;
     if (!(age >= 1 && age <= 21)) return null;
-    if (card.sets[0] && isSetConfirmed(card.sets[0])) return null;
-    var label = 'Sugestão: ' + C.formatBR(next.kg) + ' kg × ' + next.reps;
-    var help = guideHelp('progression');
-    var box = h('div', { class: 'suggest' + (help ? ' has-help' : '') },
-      h('button', {
-        type: 'button', class: 'suggest-chip', text: label,
-        'aria-label': label + '. Preencher a série 1 de ' + card.name,
-        onclick: function () {
-          if (!card.sets[0]) card.sets.push(C.newSet());
-          card.sets[0].kg = C.formatBR(next.kg);
-          card.sets[0].reps = String(next.reps);
-          haptic('light');
-          replaceCard(i);
-          motion('fill', cardEls[i]);
-          // Quiet: filled is not lifted, so no celebration yet.
-          changed(true, { quiet: true });
-        },
-      }),
-      help,
-      h('button', {
-        type: 'button', class: 'btn-x', text: '×', 'aria-label': 'Esconder sugestão de ' + card.name,
-        onclick: function () {
-          dismissSuggestion(card.name, next.date);
-          replaceCard(i);
-        },
-      }),
-      next.why ? h('p', { class: 'suggest-why', text: next.why }) : null);
+    return next;
+  }
+
+  /** Shown only while series 1 can take it or already holds it; pain or other values drop it. */
+  function suggestionShown(card, next) {
+    var state = next ? C.suggestionState(card, next, isSetConfirmed(card.sets[0])) : '';
+    return state === 'ready' || state === 'applied';
+  }
+
+  /** Series 1 gets the suggested kg and reps. RIR, type and confirmation stay as they were. */
+  function applySuggestion(card, next, blankSet) {
+    if (!card.sets[0]) card.sets.push(blankSet || C.newSet());
+    card.sets[0].kg = C.formatBR(next.kg);
+    card.sets[0].reps = String(next.reps);
+  }
+
+  function focusSuggestionChip(root) {
+    var chip = root && root.querySelector('.suggest-chip');
+    if (chip) chip.focus({ preventScroll: true });
+  }
+
+  // Why a suggestion no longer takes the fill: [short line on the chip, what a reader hears].
+  var SUGGESTION_OFF = {
+    pain: ['Dor registrada', 'dor registrada no exercício'],
+    confirmed: ['Já confirmada', 'série 1 já confirmada'],
+    filled: ['Já preenchida', 'série 1 já preenchida'],
+  };
+
+  /**
+   * The suggestion block, in the card or in the focus view. A tap fills series 1 only while it
+   * has no kg nor reps; it never confirms, sends or starts a rest. While the user types, the
+   * block keeps its place and height (no jump under a finger on a stepper): a state that no
+   * longer takes the fill turns the chip inert and says why; the card's next render drops it.
+   * In the focus view the date and reason sit inside the chip, to keep "Confirmar" on screen.
+   */
+  function suggestionBox(card, next, opts) {
+    var text = C.suggestionText(next);
+    var basisText = text.date + (text.why ? ' · ' + text.why : '');
+    var kind = h('span', { class: 'suggest-kind' });
+    var target = h('b', { class: 'suggest-target' });
+    var basis = h(opts.focus ? 'span' : 'p', { class: 'suggest-why' },
+      h('span', { class: 'suggest-date', text: text.date }), text.why ? ' · ' + text.why : null);
+    var chip = h('button', { type: 'button', class: 'suggest-chip',
+      onclick: function () { if (box._sync() === 'ready') opts.apply(); } }, kind, target, opts.focus ? basis : null);
+    var help = opts.focus ? null : guideHelp('progression');
+    var hide = opts.dismiss ? h('button', { type: 'button', class: 'btn-x', text: '×',
+      'aria-label': 'Esconder sugestão de ' + card.name, onclick: opts.dismiss }) : null;
+    var box = h('div', { class: 'suggest' + (help ? ' has-help' : '') + (hide ? '' : ' is-bare') },
+      chip, help, hide, opts.focus ? null : basis);
+    // In the focus view the date and reason are inside the button, so its name carries them too.
+    var tail = opts.focus ? ' ' + basisText + '.' : '';
+    box._sync = function () {
+      var state = C.suggestionState(card, next, isSetConfirmed(card.sets[0]));
+      var off = SUGGESTION_OFF[state];
+      box.setAttribute('data-state', state);
+      kind.textContent = state === 'ready' ? text.action : state === 'applied' ? 'Falta confirmar' : 'Sugestão pausada';
+      target.textContent = off ? off[0] : text.target;
+      chip.setAttribute('aria-label', (state === 'ready'
+        ? text.action + ' ' + text.target + '. Toque para preencher a série 1 de ' + card.name + ', sem confirmar.'
+        : state === 'applied' ? 'Falta confirmar ' + text.target + ' na série 1 de ' + card.name + '.'
+          : 'Sugestão pausada: ' + off[1] + '.') + tail);
+      // Inert but still focusable, so a reader hears the new state after the tap.
+      if (state === 'ready') chip.removeAttribute('aria-disabled');
+      else chip.setAttribute('aria-disabled', 'true');
+      return state;
+    };
+    box._sync();
     return box;
+  }
+
+  /** The suggestion under the card's reference row. A tap only fills series 1; nothing is sent. */
+  function loadSuggestionRow(card, i) {
+    var next = suggestionFor(card);
+    if (!suggestionShown(card, next)) return null;
+    return suggestionBox(card, next, {
+      apply: function () {
+        applySuggestion(card, next);
+        haptic('light');
+        replaceCard(i);
+        motion('fill', cardEls[i]);
+        // Quiet: filled is not lifted, so no celebration yet.
+        changed(true, { quiet: true });
+        focusSuggestionChip(cardEls[i]);
+      },
+      dismiss: function () {
+        dismissSuggestion(card.name, next.date);
+        replaceCard(i);
+        var head = cardEls[i] && cardEls[i].querySelector('.card-head');
+        if (head) head.focus({ preventScroll: true });
+      },
+    });
+  }
+
+  /** Series 1 in the focus view: the same block, without ×; hiding stays a choice made in the card. */
+  function focusSuggestionBox(f, card, blankSet) {
+    var next = suggestionFor(card);
+    if (!suggestionShown(card, next)) return null;
+    return suggestionBox(card, next, { focus: true,
+      apply: function () {
+        if (!validFocus(f) || f.pause) return;
+        applySuggestion(card, next, blankSet);
+        haptic('light');
+        replaceCard(f.i, null, true);
+        changed(true, { quiet: true });
+        if (trainingFocus !== f) return;
+        drawTrainingFocus();
+        focusSuggestionChip(f.panel);
+      },
+    });
   }
 
   function renderCard(card, i, errors) {
@@ -2671,11 +2938,12 @@
       },
     },
     h('span', { class: 'dot', 'aria-hidden': 'true' }),
-    h('span', {}, h('span', { class: 'card-name', text: card.name }), card.group ? h('span', { class: 'card-group', text: card.group }) : null),
+    h('span', {}, h('span', { class: 'card-name', text: card.name }),
+      card.supersetWith ? h('span', { class: 'card-group pair-tag', text: 'Supersérie · ' + card.supersetWith }) : card.group ? h('span', { class: 'card-group', text: card.group }) : null),
     h('span', {}, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron'))));
 
     var el = h('article', { class: 'card' + (card.open ? ' is-open' : ''), 'data-status': status, 'data-card-index': i }, headBtn);
-    var planned = C.plannedSets(card.p);
+    var planned = C.plannedRows(card);
     if (planned && doneSets(card) < planned) el.setAttribute('data-incomplete', 'true');
     el._summary = summary;
     el._done = doneSets(card);
@@ -2686,19 +2954,25 @@
     var refs = h('div', { class: 'ref' },
       h('div', { class: 'ref-box' + (card.p ? '' : ' empty') }, h('small', { text: 'Plano' }), h('b', { text: card.p || 'sem prescrição' })));
     body.appendChild(refs);
+    append(refs.firstChild, exerciseGuideButton(card));
 
     var refActions = [];
-    if (C.repeatSets(card.l)) {
+    if (C.repeatSets(card.l, S.catalog)) {
       refActions.push(h('button', {
         type: 'button', class: 'btn-soft repeat',
         onclick: function () {
-          card.sets = C.repeatSets(card.l);
+          var repeated = C.repeatSets(card.l, S.catalog);
+          if (!repeated) { say('alert', 'Confira as séries no histórico antes de continuar.'); return; }
+          card.sets = repeated;
           haptic('light');
           replaceCard(i);
           motion('fill', cardEls[i]);
           changed(true, { action: 'repeat', cardIndex: i });
         },
       }, icon('repeat'), 'Repetir última'));
+    } else if (last.length > C.maxWorkSets(S.catalog)) {
+      refActions.push(h('small', { text: 'A última sessão tem ' + last.length +
+        ' séries. Nesta versão, cabem até ' + C.maxWorkSets(S.catalog) + ' por exercício.' }));
     }
     if (standalone && account) {
       refActions.push(h('button', {
@@ -2714,8 +2988,13 @@
         h('div', { class: 'ref-box' }, h('small', { text: 'Última sessão' }), h('b', { text: card.l || 'Sem registro' })),
         h('div', { class: 'ref-actions' }, refActions)));
     }
+    if (C.techniquesEnabled(S.catalog)) {
+      var pair = pairPicker(card, i);
+      if (pair) body.appendChild(pair);
+    }
     var suggestion = loadSuggestionRow(card, i);
     if (suggestion) body.appendChild(suggestion);
+    el._suggest = suggestion;
 
     var trail = h('div', { class: 'set-trail', role: 'group', 'aria-label': 'Séries de ' + card.name });
     renderSetTrail(trail, card, i);
@@ -2731,13 +3010,24 @@
       body.appendChild(h('div', { class: 'set', hidden: j < card.sets.length - 1 && isSetConfirmed(s) && C.workSetDone(s) && !hasInvalidSetField(s) && !errs.length },
         h('div', { class: 'set-head' },
           h('span', { class: 'set-label' }, 'Série ' + (j + 1) + (planned && j < planned ? ' de ' + planned : '')),
-          card.sets.length > 1 ? h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover série ' + (j + 1), text: '×', onclick: function (e) { card.sets.splice(j, 1); replaceCard(i, e.currentTarget.closest('.set')); changed(true); } }) : null),
+          techniquePicker(card, j, s, i),
+          card.sets.length > 1 ? h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Remover série ' + (j + 1), text: '×',
+            onclick: function (e) {
+              if (j === 0 && card.sets[1].type === 'dropset') {
+                focusCardSetInput(i, 'work', 1);
+                say('alert', 'Antes de remover a primeira série, altere ou remova o drop set seguinte.');
+                return;
+              }
+              card.sets.splice(j, 1);
+              replaceCard(i, e.currentTarget.closest('.set'));
+              changed(true);
+            } }) : null),
         stepper({ value: s.kg, step: 2.5, min: C.LIMITS.KG_MIN, max: C.LIMITS.KG_MAX, start: hint ? hint.kg : null, unit: 'kg', label: 'kg da série ' + (j + 1), big: true,
           path: 'work[' + j + '].kg', say: 'Os botões andam 2,5 kg. Vírgula vale: 82,5.', onChange: function (v) { s.kg = v; liveCard(i, j); } }),
         h('div', { class: 'pair' },
           stepper({ value: s.reps, step: 1, min: C.LIMITS.REPS_MIN, max: C.LIMITS.REPS_MAX, start: hint ? hint.reps : null, label: 'reps da série ' + (j + 1), integer: true, caption: 'reps',
             path: 'work[' + j + '].reps', say: 'Reps de trabalho, sem contar aquecimento.', onChange: function (v) { s.reps = v; liveCard(i, j); } }),
-          stepper({ value: s.rir, step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint ? C.parseDecimal(hint.rir) : null, label: 'RIR da série ' + (j + 1), caption: 'RIR (opcional)',
+          stepper({ value: s.rir, fixed: s.type === 'failure', step: 1, min: C.LIMITS.RIR_MIN, max: C.LIMITS.RIR_MAX, start: hint ? C.parseDecimal(hint.rir) : null, label: 'RIR da série ' + (j + 1), caption: s.type === 'failure' ? 'RIR na falha' : 'RIR (opcional)',
             path: 'work[' + j + '].rir', say: 'RIR: quantas reps ainda sobravam.', help: j === 0 ? guideHelp('rir') : null, onChange: function (v) { s.rir = v; liveCard(i, j); } }))));
     });
 
@@ -2802,7 +3092,7 @@
     }
 
     var extras = [];
-    if (card.sets.length < C.LIMITS.MAX_WORK_SETS) extras.push(['Série ' + (card.sets.length + 1), function () { card.sets.push(C.newSet()); }]);
+    if (card.sets.length < C.maxWorkSets(S.catalog)) extras.push(['Série ' + (card.sets.length + 1), function () { card.sets.push(C.newSet()); }]);
     if (!card.warmup) extras.push(['Aquecimento', function () { card.warmup = { kg: '', reps: '' }; }]);
     if (!card.feeder) extras.push(['Feeder', function () { card.feeder = { kg: '', reps: '' }; }]);
     if (!card.showPain && isBlank(card.pain)) extras.push(['Dor', function () { card.showPain = true; }]);
@@ -2824,7 +3114,7 @@
     if (!card.fromPlan) {
       body.appendChild(h('div', { class: 'card-foot' }, h('button', {
         type: 'button', class: 'btn-text danger', text: 'Remover exercício',
-        onclick: function () { dropping(el, function () { cards().splice(i, 1); renderWorkout(); changed(true); }); },
+        onclick: function () { dropping(el, function () { unlinkPair(card); cards().splice(i, 1); renderWorkout(); changed(true); }); },
       })));
     }
     el.appendChild(body);
@@ -2884,8 +3174,9 @@
       }
       if (el._trail) renderSetTrail(el._trail, card, i);
       if (el._confirmBtn) syncConfirmSetBtn(el._confirmBtn, card);
+      if (el._suggest) el._suggest._sync();
       if (!trainingFocus) strollWatch(i, card, el._done, done, j);
-      var planned = C.plannedSets(card.p);
+      var planned = C.plannedRows(card);
       if (planned && done < planned) el.setAttribute('data-incomplete', 'true');
       else el.removeAttribute('data-incomplete');
       el._done = done;
@@ -2903,11 +3194,11 @@
 
   /** An explicit NxReps prescription whose sets are all filled (prose prescriptions never are). */
   function plannedDone(card) {
-    var n = C.plannedSets(card.p);
+    var n = C.plannedRows(card);
     return n !== null && card.sets.filter(C.workSetDone).length >= n;
   }
   function cardUnfinished(card) {
-    var n = C.plannedSets(card.p);
+    var n = C.plannedRows(card);
     return n !== null ? card.sets.filter(C.workSetDone).length < n : C.cardIsEmpty(card);
   }
   /** The next exercise to open: the first unfinished card after `i`, then from the top. */
@@ -2938,7 +3229,7 @@
   }
   /** Called by liveCard after every work-set edit (`j` = the set typed in). */
   function strollWatch(i, card, before, now, j) {
-    var n = C.plannedSets(card.p);
+    var n = C.plannedRows(card);
     if (n === null) return;
     var mine = strollPending && strollPending.card === card;
     if (now >= n && before < n && j !== undefined && card.open) {
@@ -2973,7 +3264,9 @@
     strollDisarm();
     if (standalone && analyzeConfirmAction(p.card).kind === 'confirm_filled') {
       syncDailyEntry();
-      say('focused', 'Toque em Concluir exercício para confirmar as séries de ' + p.card.name + '.');
+      say('focused', pairIndex(p.card) >= 0 || p.card.sets.some(C.techniqueLabel) ?
+        'Confirme cada série de ' + p.card.name + ' para continuar.' :
+        'Toque em Concluir exercício para confirmar as séries de ' + p.card.name + '.');
       return;
     }
     var k = nextUnfinished(i);
@@ -3037,6 +3330,7 @@
       commit();
       f.card = next;
       f.i = k;
+      f.dialog.setAttribute('aria-label', 'Modo foco · ' + next.name);
       drawTrainingFocus();
       if (f.orb && trainingFocus === f) {
         f.orb.mood('happy');
@@ -3220,7 +3514,7 @@
   }
 
   function onSheetKeydown(e) {
-    if (!S.sheetOpen) return;
+    if (!S.sheetOpen || exerciseGuideDialog) return;
     if (e.key === 'Escape') {
       closeSheet();
       return;
@@ -3306,46 +3600,150 @@
   }
   els.backdrop.addEventListener('click', closeSheet);
 
+  /** Rows the exercise picker draws at a time; "Mostrar mais" adds the next ones. */
+  var PICKER_PAGE = 60;
+
+  function pickerCountText(total, drawn) {
+    var label = total === 1 ? '1 exercício' : total + ' exercícios';
+    return drawn < total ? label + ' · mostrando ' + drawn : label;
+  }
+
   function openExercisePicker() {
     var present = cards().map(function (c) { return C.fold(c.name); });
     var options = [];
+    var filters = { groups: [], equipment: [] };
+    var chips = { groups: [], equipment: [] };
+    var visible = [];
+    var drawn = PICKER_PAGE;
+    var filterBox = h('div', { class: 'ex-picker-filters' });
+    var count = h('p', { class: 'ex-picker-count', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+    var clearBtn = h('button', {
+      type: 'button', class: 'btn-text ex-picker-clear', hidden: true, text: 'Limpar filtros',
+      onclick: function () {
+        filters.groups = [];
+        filters.equipment = [];
+        drawn = PICKER_PAGE;
+        fill();
+        input.focus();
+      },
+    });
+    function facetRow(facet, label, values) {
+      chips[facet] = values.map(function (f) {
+        var tag = h('span', { class: 'tag' });
+        var el = h('button', {
+          type: 'button', class: 'chip', 'aria-pressed': String(filters[facet].indexOf(f.key) >= 0),
+          onclick: function () {
+            var chosen = filters[facet];
+            var at = chosen.indexOf(f.key);
+            if (at < 0) chosen.push(f.key);
+            else chosen.splice(at, 1);
+            drawn = PICKER_PAGE;
+            haptic('select');
+            fill();
+          },
+        }, h('span', { text: f.label }), tag);
+        return { key: f.key, el: el, tag: tag };
+      });
+      return chips[facet].length ? h('div', { class: 'ex-picker-chips', role: 'group', 'aria-label': label },
+        chips[facet].map(function (c) { return c.el; })) : null;
+    }
     function build() {
       options = C.pickerOptions(S.catalog.ex, knownExerciseLibrary())
         .filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
+      var facets = C.exerciseFacets(options);
+      ['groups', 'equipment'].forEach(function (facet) {
+        filters[facet] = filters[facet].filter(function (k) {
+          return facets[facet].some(function (f) { return f.key === k; });
+        });
+      });
+      var active = document.activeElement;
+      var refocus = null;
+      ['groups', 'equipment'].forEach(function (facet) {
+        chips[facet].forEach(function (c) { if (c.el === active) refocus = { facet: facet, key: c.key }; });
+      });
+      filterBox.replaceChildren.apply(filterBox, [
+        facetRow('groups', 'Filtrar por grupo muscular', facets.groups),
+        facetRow('equipment', 'Filtrar por equipamento', facets.equipment),
+      ].filter(Boolean));
+      if (refocus) {
+        var again = chips[refocus.facet].filter(function (c) { return c.key === refocus.key; })[0];
+        if (again) again.el.focus();
+      }
     }
     var list = h('ul', { class: 'results' });
     var input = h('input', {
       class: 'text-input', type: 'search', placeholder: 'Buscar no catálogo', autocomplete: 'off', enterkeyhint: 'search',
-      'aria-label': 'Buscar exercício', oninput: function () { fill(); },
+      'aria-label': 'Buscar exercício', oninput: function () { drawn = PICKER_PAGE; fill(); },
     });
+    function moreRow() {
+      var rest = visible.length - drawn;
+      if (rest <= 0) return null;
+      var li = h('li', { class: 'ex-picker-more' });
+      li.appendChild(h('button', {
+        type: 'button', class: 'btn-soft btn-block', text: 'Mostrar mais ' + Math.min(rest, PICKER_PAGE),
+        onclick: function () {
+          var from = drawn;
+          drawn = Math.min(visible.length, drawn + PICKER_PAGE);
+          var rows = visible.slice(from, drawn).map(resultRow);
+          list.removeChild(li);
+          rows.forEach(function (r) { list.appendChild(r); });
+          var next = moreRow();
+          if (next) list.appendChild(next);
+          count.textContent = pickerCountText(visible.length, drawn);
+          if (rows[0] && rows[0].firstChild) rows[0].firstChild.focus();
+        },
+      }));
+      return li;
+    }
     function fill() {
-      var found = C.searchExercises(input.value, options, 60);
-      list.replaceChildren.apply(list, found.length ? found.map(function (e) {
-        return h('li', {}, h('button', {
-          type: 'button', class: 'result',
-          onclick: function () {
-            var row = planRowFor(e.name);
-            var card = C.newCard(e.name, e.group, row);
-            card.fromPlan = false;
-            if (!S.catalog.ex.some(function (x) { return x.name === e.name; })) card.library = true;
-            card.open = true;
-            cards().push(card);
-            closeSheet();
-            haptic('light');
-            renderWorkout();
-            changed(true);
-            say('idle', e.name + ' entrou na lista. Preencha as séries.');
-            var el = cardEls[cardEls.length - 1];
-            motion('enter', el);
-            scrollInto(el, 'center');
-          },
-        }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })));
-      }) : [h('li', { class: 'hint', text: options.length ? 'Nada com esse nome no catálogo.' : 'Todos os exercícios do catálogo já estão na lista.' })]);
+      var found = C.searchExercises(input.value, options);
+      var counts = C.facetCounts(found, filters);
+      ['groups', 'equipment'].forEach(function (facet) {
+        chips[facet].forEach(function (c) {
+          c.el.setAttribute('aria-pressed', String(filters[facet].indexOf(c.key) >= 0));
+          c.tag.textContent = String(counts[facet][c.key] || 0);
+        });
+      });
+      visible = C.filterExercises(found, filters);
+      drawn = Math.min(Math.max(drawn, PICKER_PAGE), Math.max(visible.length, PICKER_PAGE));
+      clearBtn.hidden = !(filters.groups.length || filters.equipment.length);
+      count.textContent = options.length ? pickerCountText(visible.length, Math.min(drawn, visible.length)) : '';
+      if (!visible.length) {
+        list.replaceChildren(h('li', {
+          class: 'hint',
+          text: !options.length ? 'Todos os exercícios do catálogo já estão na lista.'
+            : !found.length ? 'Nada com esse nome no catálogo.' : 'Nenhum exercício com esses filtros.',
+        }));
+        return;
+      }
+      list.replaceChildren.apply(list, visible.slice(0, drawn).map(resultRow).concat(moreRow() || []));
+    }
+    function resultRow(e) {
+      return h('li', { class: 'ex-picker-row' }, h('button', {
+        type: 'button', class: 'result',
+        onclick: function () {
+          var row = planRowFor(e.name);
+          var card = C.newCard(e.name, e.group, row);
+          card.fromPlan = false;
+          if (!S.catalog.ex.some(function (x) { return x.name === e.name; })) card.library = true;
+          card.open = true;
+          cards().push(card);
+          closeSheet();
+          haptic('light');
+          renderWorkout();
+          changed(true);
+          say('idle', e.name + ' entrou na lista. Preencha as séries.');
+          var el = cardEls[cardEls.length - 1];
+          motion('enter', el);
+          scrollInto(el, 'center');
+        },
+      }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })), exerciseGuideButton(e));
     }
     build();
     fill();
-    openSheet('Adicionar exercício', h('div', { class: 'sheet-col' },
-      h('label', { class: 'search' }, icon('search'), input), list), input);
+    openSheet('Adicionar exercício', h('div', { class: 'sheet-col ex-picker' },
+      h('label', { class: 'search' }, icon('search'), input), filterBox,
+      h('div', { class: 'ex-picker-bar' }, count, clearBtn), list), input);
     loadExerciseLibrary().then(function (library) {
       if (!library || !S.sheetOpen || !isElementConnected(list)) return;
       build();
@@ -3357,8 +3755,53 @@
 
   var exerciseLib = { owner: '', list: null, pending: null };
 
+  // A separate native modal preserves the picker query, scroll, and any active focus set.
+  var exerciseGuideDialog = null;
+  function closeExerciseGuide() {
+    if (!exerciseGuideDialog) return;
+    var dialog = exerciseGuideDialog;
+    exerciseGuideDialog = null;
+    dialog.close();
+    dialog.remove();
+  }
+
+  function exerciseGuideButton(item) {
+    var guides = window.ShapeExerciseGuides;
+    if (!standalone || !account || !guides || !window.HTMLDialogElement ||
+        !window.HTMLDialogElement.prototype.showModal) return null;
+    var row = guides.find(item);
+    if (!row) return null;
+    var label = guides.illustrated(row) ? 'Ver execução' : 'Ver músculos';
+    var button = h('button', {
+      type: 'button', class: 'exercise-guide-btn', text: label,
+      'aria-haspopup': 'dialog', 'aria-label': label + ' de ' + item.name,
+      onclick: function () {
+        if (exerciseGuideDialog) return;
+        var dialog = h('dialog', { class: 'exercise-guide', 'aria-labelledby': 'exercise-guide-title',
+          oncancel: function (event) { event.preventDefault(); closeExerciseGuide(); },
+          onclick: function (event) { if (event.target === dialog) closeExerciseGuide(); },
+        }, h('div', { class: 'exercise-guide-scroll' },
+          h('header', {}, h('div', {},
+            h('small', { text: C.exerciseMeta(row) }),
+            h('h2', { id: 'exercise-guide-title', text: row.name })),
+            h('button', { type: 'button', class: 'btn-text', text: 'Fechar', onclick: closeExerciseGuide })),
+          guides.content(row, h)));
+        exerciseGuideDialog = dialog;
+        button.focus({ preventScroll: true });
+        document.body.appendChild(dialog);
+        dialog.showModal();
+      },
+    });
+    return button;
+  }
+
   function knownExerciseLibrary() {
-    return exerciseLib.owner && exerciseLib.owner === account ? exerciseLib.list : null;
+    if (exerciseLib.owner === account && exerciseLib.list) return exerciseLib.list;
+    // On a cold offline start capabilities are unavailable. A cached flexible workout is
+    // SQLite-only, so it can still use the public dictionary without changing Sheet mode.
+    var cachedPlan = standaloneOffline && C.maxWorkSets(S.catalog) === C.LIMITS.FLEX_WORK_SETS;
+    return standalone && account && (hasFeature('plan') || cachedPlan) && window.ShapeExerciseGuides
+      ? window.ShapeExerciseGuides.library : null;
   }
 
   /** Resolves to the catalog, or to what is already known (maybe null) when it cannot be fetched.
@@ -3373,7 +3816,9 @@
       if (slot !== exerciseLib || slot.owner !== account) return null;
       var list = C.exerciseLibrary(data);
       if (list.length) slot.list = list;
-      return slot.list;
+      // Replacing the results behind a guide would remove the button that regains focus.
+      // Keep the refreshed list for the next opening in this case.
+      return exerciseGuideDialog ? null : slot.list;
     };
     slot.pending = standaloneRequest('exercises/catalog', 'GET', undefined, slot.owner, 'no-cache')
       .then(done, function () { return done(null); });
@@ -4260,7 +4705,7 @@
       react(C.pulsoError(r.errors));
       return;
     }
-    var p = C.serializePayload('water', r.args, currentWaterId());
+    var p = serializePayload('water', r.args, currentWaterId());
     if (!p.ok) {
       haptic('error');
       say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + '.');
@@ -4273,7 +4718,7 @@
     reviewTimer = setTimeout(function () {
       reviewTimer = null;
       var now = S.view === 'food' && S.screen === 'form' ? buildWaterState() : null;
-      if (!now || !now.args || C.serializePayload('water', now.args, currentWaterId()).json !== p.json) {
+      if (!now || !now.args || serializePayload('water', now.args, currentWaterId()).json !== p.json) {
         S.reviewView = '';
         updateMood();
         return;
@@ -4312,11 +4757,11 @@
       return;
     }
     var view = S.view;
-    var p = C.serializePayload(view, r.args, currentId());
+    var p = serializePayload(view, r.args, currentId());
     if (!p.ok) {
       haptic('error');
       nudge(null);
-      say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + ' (' + p.bytes + ' de ' + C.LIMITS.PAYLOAD_BYTES + ' bytes). Encurte as notas ou envie em duas partes.');
+      say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + ' (' + p.bytes + ' de ' + C.payloadLimit(view, S.catalog) + ' bytes). Encurte as notas ou envie em duas partes.');
       return;
     }
     S.showErrors = false;
@@ -4329,7 +4774,7 @@
       reviewTimer = null;
       // This also refuses a snapshot that went stale without cancelling the timer.
       var now = S.view === view && S.screen === 'form' ? build() : null;
-      if (!now || !now.args || C.serializePayload(view, now.args, currentId()).json !== p.json) { S.reviewView = ''; updateMood(); return; }
+      if (!now || !now.args || serializePayload(view, now.args, currentId()).json !== p.json) { S.reviewView = ''; updateMood(); return; }
       S.screen = 'review';
       renderReview(r.args, p, view);
       motion('review', els.review);
@@ -4405,13 +4850,13 @@
                 S.screen !== 'review' || S.reviewView !== 'workout' || S.view !== 'workout' ||
                 !isElementConnected(statusSwitch)) return;
             var current = build().args;
-            if (!current || C.serializePayload('workout', current, currentId()).json !== p.json) {
+            if (!current || serializePayload('workout', current, currentId()).json !== p.json) {
               showForm();
               say('alert', 'O treino mudou. Confira a ficha antes de revisar.');
               return;
             }
             current.complete = selected;
-            var nextPayload = C.serializePayload('workout', current, currentId());
+            var nextPayload = serializePayload('workout', current, currentId());
             if (!nextPayload.ok) {
               say('alert', 'O registro passou do limite. Encurte as notas antes de mudar o status.');
               return;
@@ -4438,6 +4883,7 @@
       }
       list = args.exercises.length ? h('ul', { class: 'review-list' }, args.exercises.map(function (ex) {
         var lines = ex.work.map(function (s, j) { return 'Série ' + (j + 1) + ': ' + C.describeSet(s); });
+        if (ex.supersetWith) lines.unshift('Supersérie com ' + ex.supersetWith);
         if (ex.warmup) lines.push('Aquecimento: ' + C.describeSet(ex.warmup));
         if (ex.feeder) lines.push('Feeder: ' + C.describeSet(ex.feeder));
         if (ex.pain !== undefined) lines.push('Dor: ' + ex.pain);
@@ -4643,7 +5089,7 @@
     // Rebuild right before sending so what goes out is what the review showed.
     var r = targetView === 'water' ? buildWaterState() : build();
     var id = targetView === 'water' ? currentWaterId() : currentId();
-    var p = r.args ? C.serializePayload(targetView, r.args, id) : null;
+    var p = r.args ? serializePayload(targetView, r.args, id) : null;
     if (!p || !p.ok || p.json !== json) { showForm(); if (targetView === 'water') goWaterReview(); else goReview(); return; }
     sending = true;
     notifyUpdateGuard();
@@ -5250,7 +5696,7 @@
     if (list.length && !f) {
       warnings.push('Escolha uma sessão na ficha para preencher os exercícios.');
     }
-    var maxSets = (C.LIMITS && C.LIMITS.MAX_WORK_SETS) || 2;
+    var maxSets = C.maxWorkSets(S.catalog);
     list.forEach(function (ex) {
       if (!ex || typeof ex !== 'object') return;
       var rawName = typeof ex.name === 'string' ? ex.name.trim() : '';
@@ -5287,17 +5733,23 @@
             rir: fmtVoiceNum(item.rir),
           };
         });
-        var existingFilled = (card.sets || []).filter(isVoiceSetFilled);
-        var freeSlots = Math.max(0, maxSets - existingFilled.length);
-        var toAdd = incomingSets.slice(0, freeSlots);
-        var dropped = incomingSets.length - toAdd.length;
-        if (toAdd.length > 0) {
-          card.sets = existingFilled.concat(toAdd);
-        }
+        // A planned drop belongs to the preceding set, even before that set has values.
+        var merged = [];
+        var used = 0;
+        card.sets.forEach(function (row, index, sets) {
+          if (isVoiceSetFilled(row) || row.type) merged.push(row);
+          else if (sets[index + 1] && sets[index + 1].type === 'dropset') {
+            merged.push(used < incomingSets.length ? incomingSets[used++] : row);
+          }
+        });
+        var kept = merged.length - used;
+        while (used < incomingSets.length && merged.length < maxSets) merged.push(incomingSets[used++]);
+        if (used) card.sets = merged;
+        var dropped = incomingSets.length - used;
         if (dropped > 0) {
-          if (existingFilled.length > 0) {
+          if (kept > 0) {
             warnings.push(
-              card.name + ': mantive ' + existingFilled.length + ' série(s) já preenchida(s); ' +
+              card.name + ': mantive ' + kept + ' série(s) da ficha; ' +
               dropped + ' série(s) da voz ficaram de fora (limite de ' + maxSets + ').'
             );
           } else {
@@ -6326,6 +6778,21 @@
   /* standalone pilot ------------------------------------------------------------------------ */
 
   var sessionKey = 'shape-standalone:session:v1';
+  var startupSessionChange = 0;
+  // Local generation only, never a credential. Legacy snapshots have no loginId.
+  var activeLoginId;
+  var missingInitialSnapshot = false;
+  function sameSessionOwner(a, b) {
+    return (a && a.account) === (b && b.account) && (a && a.loginId) === (b && b.loginId) &&
+      !!(a && a.locked) === !!(b && b.locked);
+  }
+  function ownsSnapshot(snapshot) {
+    return snapshot && !snapshot.locked && snapshot.account === account && snapshot.loginId === activeLoginId;
+  }
+  function persistRefreshedCatalog(snapshot) {
+    if (activeLoginId) snapshot.loginId = activeLoginId;
+    if (localWrite(sessionKey, snapshot)) missingInitialSnapshot = false;
+  }
   var lastUserKey = 'shape.lastUser';
   var standaloneCapabilities = null;
   function usesAccountHistory() {
@@ -8169,7 +8636,7 @@
   function applyNutritionCatalog(raw) {
     var merged = Object.assign({}, raw);
     delete merged.view;
-    var normalized = C.normalizeCatalog(merged);
+    var normalized = C.normalizeCatalog(merged, true);
     normalized.view = '';
     S.catalog = normalized;
     syncCatalogGoalFromProfile();
@@ -8346,7 +8813,7 @@
     }
     var r = kind === 'water' ? buildWaterState() : build();
     var id = kind === 'water' ? currentWaterId() : currentId();
-    var p = r.args ? C.serializePayload(kind, r.args, id) : null;
+    var p = r.args ? serializePayload(kind, r.args, id) : null;
     if (!p || !p.ok || p.json !== json) {
       showForm();
       if (kind === 'water') goWaterReview();
@@ -8443,14 +8910,14 @@
         // Divergent body for the same submission ID: rotate ID so a subsequent attempt is clean.
         if (kind === 'water') S.food.waterId = C.newSubmissionId();
         else { S.food.id = C.newSubmissionId(); saveDraft(); }
-        var rotated = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
+        var rotated = serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
         if (rotated && rotated.ok) nextJson = rotated.json;
         msg = 'Este código de envio já foi usado com outros dados. Confira o saldo antes de reenviar para evitar duplicidade.';
       } else if (err && standRejectStatus(err.status)) {
         if (err.code === 'sheet_rejected') {
           if (kind === 'water') S.food.waterId = C.newSubmissionId();
           else { S.food.id = C.newSubmissionId(); saveDraft(); }
-          var fresh = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
+          var fresh = serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
           if (fresh && fresh.ok) nextJson = fresh.json;
         }
         if (err.status === 413) {
@@ -8543,7 +9010,7 @@
   function topSetSummary(work) {
     var best = null;
     work.forEach(function (row) {
-      if (!row || typeof row.kg !== 'number' || !Number.isFinite(row.kg)) return;
+      if (!row || row.type === 'dropset' || typeof row.kg !== 'number' || !Number.isFinite(row.kg)) return;
       var reps = typeof row.reps === 'number' && Number.isFinite(row.reps) ? row.reps : -1;
       if (!best || row.kg > best.kg || (row.kg === best.kg && reps > best.reps)) {
         best = { kg: row.kg, reps: reps };
@@ -8563,7 +9030,7 @@
     sessions.forEach(function (session) {
       var work = Array.isArray(session.work) ? session.work : [];
       work.forEach(function (row) {
-        if (row && typeof row.kg === 'number' && Number.isFinite(row.kg)) {
+        if (row && row.type !== 'dropset' && typeof row.kg === 'number' && Number.isFinite(row.kg)) {
           if (maxKg === null || row.kg > maxKg) maxKg = row.kg;
         }
       });
@@ -8618,7 +9085,7 @@
           var hasRir = typeof row.rir === 'number' && Number.isFinite(row.rir);
           return h('li', { class: 'history-set' },
             h('span', { class: 'history-set-index', text: 'S' + (idx + 1) }),
-            h('span', { class: 'history-set-value', text: formatHistoryWorkSet(row) }),
+            h('span', { class: 'history-set-value', text: formatHistoryWorkSet(row) + (C.techniqueLabel(row) ? ' · ' + C.techniqueLabel(row) : '') }),
             hasRir ? h('span', { class: 'history-set-rir', text: 'RIR ' + C.formatBR(row.rir) }) : null);
         }))
         : h('p', { class: 'history-empty-sets', text: 'Sem séries registradas' });
@@ -8627,6 +9094,7 @@
           h('strong', { class: 'history-date', text: formatHistoryDate(session.date) }),
           importBadge(session.source),
           h('span', { class: 'history-session-meta', text: meta })),
+        session.supersetWith ? h('small', { text: 'Supersérie com ' + session.supersetWith }) : null,
         setsEl);
     }));
     bodyEl.replaceChildren(
@@ -8828,7 +9296,7 @@
     if (!d || !entry || d.id !== entry.id || !Array.isArray(d.cards)) return false;
     try {
       var built = C.buildWorkout({ date: d.date, session: d.session, complete: !!d.complete, cards: d.cards }, S.catalog, { today: S.today });
-      var payload = built && built.args ? C.serializePayload('workout', built.args, d.id) : null;
+      var payload = built && built.args ? serializePayload('workout', built.args, d.id) : null;
       return !!payload && payload.json === entry.json;
     } catch (e) { return false; }
   }
@@ -9157,6 +9625,16 @@
     window.scrollTo(0, 0);
   }
 
+  // A response can arrive before the storage event from another tab. Check the
+  // shared owner before using the response, including on an authentication error.
+  function currentCatalogOwner(owner, gen) {
+    if (!owner || owner !== account || gen !== sessionGen) return false;
+    var shared = localRead(sessionKey);
+    if (ownsSnapshot(shared) || (!shared && missingInitialSnapshot)) return true;
+    lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+    return false;
+  }
+
   function reloadCatalogAfterPlanSave(owner, gen) {
     var expectedGen = typeof gen === 'number' ? gen : sessionGen;
     if (!owner || owner !== account || expectedGen !== sessionGen) {
@@ -9165,7 +9643,7 @@
     var includeNut = nutritionState === 'ready' || (nutritionCache.owner === owner && !!nutritionCache.raw);
     var path = includeNut ? 'catalog?include=nutrition' : 'catalog';
     return standaloneRequest(path, 'GET', undefined, owner).then(function (response) {
-      if (owner !== account || expectedGen !== sessionGen) {
+      if (!currentCatalogOwner(owner, expectedGen)) {
         return { ok: false, stale: true };
       }
       if (response && typeof response.account === 'string' && response.account && response.account !== owner) {
@@ -9175,14 +9653,14 @@
         return { ok: false, stale: false, status: 0, code: 'invalid_catalog', message: 'invalid catalog response' };
       }
       var snapshot = { account: response.account || owner, catalog: standCatalog(response.catalog) };
-      localWrite(sessionKey, snapshot);
+      var normalized = C.normalizeCatalog(snapshot.catalog, true);
+      persistRefreshedCatalog(snapshot);
       if (includeNut) {
         nutritionCache.owner = owner;
         nutritionCache.raw = response.catalog;
         applyNutritionCatalog(response.catalog);
         nutritionState = 'ready';
       } else {
-        var normalized = C.normalizeCatalog(snapshot.catalog);
         normalized.view = '';
         S.catalog = normalized;
         syncCatalogGoalFromProfile();
@@ -9194,7 +9672,7 @@
       S.view = 'workout';
       return { ok: true, stale: false };
     }).catch(function (err) {
-      if (owner !== account || expectedGen !== sessionGen) {
+      if (!currentCatalogOwner(owner, expectedGen)) {
         return { ok: false, stale: true };
       }
       return {
@@ -9318,6 +9796,7 @@
       openShareCard: openShareCard,
       loadExerciseLibrary: loadExerciseLibrary,
       getExerciseLibrary: knownExerciseLibrary,
+      exerciseGuideButton: exerciseGuideButton,
       reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
       invalidateNutritionCatalog: invalidateNutritionCatalog,
     })
@@ -9866,14 +10345,16 @@
         confirmInput.value = '';
         syncPasswordRules();
 
+        var staleSignup = startupGuard(localRead(sessionKey));
         standaloneRequest('signup', 'POST', payload).then(function () {
+          if (staleSignup()) return;
           writeLastUser(userSlug);
           pendingInviteCode = '';
           submitBtn.classList.add('is-ok');
           submitBtn.textContent = '✓ Conta criada';
           if (ui && ui.celebrate) ui.celebrate();
           return loadStandalone(true).then(function () {
-            motion('toast', 'Conta criada! Bem-vindo ao Shape.');
+            if (account) motion('toast', 'Conta criada! Bem-vindo ao Shape.');
           }, function () {
             // The account exists (201); only loading the ficha failed. Never report a failed
             // signup here: send the person to "Entrar" with the user pre-filled.
@@ -9946,7 +10427,20 @@
     };
   }
 
+  function persistSessionLock() {
+    var shared = localRead(sessionKey);
+    if (shared && shared.locked) return true;
+    if (account && shared && !ownsSnapshot(shared)) return false;
+    if (localWrite(sessionKey, { locked: true })) return true;
+    // Quota can prevent even a smaller replacement. Evict only our own cached
+    // catalog and retry the lock. Drafts and pending submissions use other keys.
+    if (!shared || !sameSessionOwner(shared, localRead(sessionKey))) return false;
+    if (!localWrite(sessionKey, null) || localRead(sessionKey)) return false;
+    return localWrite(sessionKey, { locked: true });
+  }
+
   function lockStandalone(message, writeLock) {
+    closeExerciseGuide();
     leaveTrainingFocus(false);
     resetAnnouncer();
     cleanupAuthV4();
@@ -9957,7 +10451,11 @@
     resetPhotoState();
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
-    if (writeLock) localWrite(sessionKey, { locked: true });
+    if (store) store.clearLastMeal();
+    var locked = writeLock && persistSessionLock();
+    if (writeLock && !locked) {
+      message = 'Não foi possível confirmar a saída neste dispositivo. Feche as abas do Shape e confira o acesso com conexão.';
+    }
     cancelReview();
     stopRest(true);
     resetExerciseHistoryState();
@@ -10520,7 +11018,9 @@
             var body = isMulti
               ? JSON.stringify({ user: userSlug, code: code })
               : JSON.stringify({ code: code });
+            var staleLogin = startupGuard(localRead(sessionKey));
             standaloneRequest('session', 'POST', body).then(function () {
+              if (staleLogin()) return;
               if (userSlug) writeLastUser(userSlug);
               button.classList.add('is-ok');
               button.textContent = '✓ Bem-vindo';
@@ -10528,6 +11028,7 @@
               hopMascot();
               return loadStandalone(true);
             }).catch(function (err) {
+              if (staleLogin()) return;
               var isAuth = standAuthFailure(err);
               var msg = isAuth
                 ? (isMulti
@@ -10684,6 +11185,7 @@
         announceAuth('idle', message || DEFAULT_AUTH_PROMPT);
       }
     });
+    return locked;
   }
 
   function logoutStandalone() {
@@ -10694,13 +11196,15 @@
     clearPendingDismissLocal();
     // A received plan link belongs to the visit that opened it, not to whoever signs in next.
     if (window.ShapePlanShare) window.ShapePlanShare.clearPending(window);
-    lockStandalone('Sessão encerrada neste dispositivo.', true);
+    var locked = lockStandalone('Sessão encerrada neste dispositivo.', true);
     setStandaloneBusy(true);
     var loginBtns = els.view.querySelectorAll('.standalone-login button');
     for (var bi = 0; bi < loginBtns.length; bi++) loginBtns[bi].disabled = true;
     standaloneRequest('session', 'DELETE').catch(function () {
       if (!account) {
-        var offlineLogoutMsg = 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.';
+        var offlineLogoutMsg = locked
+          ? 'Sessão bloqueada neste dispositivo. O servidor está indisponível para concluir a saída.'
+          : 'Não foi possível confirmar a saída. Feche as abas do Shape e confira o acesso com conexão.';
         say('idle', offlineLogoutMsg);
         var live = els.view.querySelector('#auth-v4-live');
         if (live) live.textContent = offlineLogoutMsg;
@@ -10714,21 +11218,20 @@
   function standCatalog(raw) {
     // Only retain workout fields in localStorage; nutrition catalog stays in memory per session.
     var compact = {};
-    ['v', 'today', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws'].forEach(function (key) { compact[key] = raw[key]; });
+    ['v', 'today', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws', 'workoutLimits'].forEach(function (key) { compact[key] = raw[key]; });
     return compact;
   }
 
   function refreshStandaloneCatalog(owner) {
     if (!owner) return;
+    var gen = sessionGen;
     standaloneRequest('catalog', 'GET', undefined, owner).then(function (response) {
-      if (owner !== account) return;
-      var cached = localRead(sessionKey);
-      if (cached && cached.locked) return;
+      if (!currentCatalogOwner(owner, gen)) return;
       if (!response || response.account !== owner || !response.catalog) return;
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
-      var normalized = C.normalizeCatalog(snapshot.catalog);
+      var normalized = C.normalizeCatalog(snapshot.catalog, true);
       normalized.view = '';
-      localWrite(sessionKey, snapshot);
+      persistRefreshedCatalog(snapshot);
       if (nutritionCache.owner === owner && nutritionCache.raw) {
         var combined = Object.assign({}, nutritionCache.raw, snapshot.catalog);
         nutritionCache.raw = combined;
@@ -10758,7 +11261,7 @@
     // (it would open "Criar conta" and hide the "session ended" notice).
     pendingInviteCode = '';
     if (!document.hidden) restPageSuspended = false;
-    var catalog = C.normalizeCatalog(snapshot.catalog);
+    var catalog = C.normalizeCatalog(snapshot.catalog, true);
     catalog.view = '';
     if (snapshot.account !== account) {
       savedWorkouts.clear();
@@ -10780,6 +11283,8 @@
       lastSaved = null;
     }
     account = snapshot.account;
+    activeLoginId = snapshot.loginId;
+    if (offline) missingInitialSnapshot = false;
     restoreReceipts(catalog);
     pending = readPending();
     standaloneBootAt = nowMs();
@@ -10823,30 +11328,52 @@
     }
   }
 
+  function startupGuard(cached) {
+    var gen = sessionGen;
+    var change = startupSessionChange;
+    return function () {
+      if (gen !== sessionGen) return true;
+      // An HTTP result can beat the storage event. Check the shared owner as well.
+      var latest = localRead(sessionKey);
+      if (change === startupSessionChange && sameSessionOwner(cached, latest)) return false;
+      lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+      return true;
+    };
+  }
+
   function loadStandalone(signingIn) {
     var cached = localRead(sessionKey);
+    var staleStartup = startupGuard(cached);
+    // Before openStandalone there may be no active store. Scope cleanup to the
+    // previous snapshot, never to the incoming account or its drafts.
+    function clearCachedMeal() {
+      if (cached && typeof cached.account === 'string' && cached.account) {
+        C.draftStore(storage, 'standalone:' + cached.account).clearLastMeal();
+      }
+    }
     if (!signingIn && cached && cached.locked) {
       lockStandalone('Use seu código individual para abrir a ficha.', false);
       return Promise.resolve();
     }
     return standaloneRequest('catalog', 'GET').then(function (response) {
-      if (!signingIn) {
-        var latest = localRead(sessionKey);
-        if (latest && latest.locked) {
-          lockStandalone('Use seu código individual para abrir a ficha.', false);
-          return;
-        }
-      }
+      if (staleStartup()) return;
       if (!response || typeof response.account !== 'string' || !response.account || !response.catalog) {
         throw new Error('invalid catalog response');
       }
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
-      C.normalizeCatalog(snapshot.catalog);
-      localWrite(sessionKey, snapshot);
-      openStandalone(snapshot, false);
+      C.normalizeCatalog(snapshot.catalog, true);
+      if (cached && cached.account !== snapshot.account) clearCachedMeal();
+      if (signingIn) snapshot.loginId = C.newSubmissionId();
+      else if (cached && cached.account === snapshot.account && cached.loginId) snapshot.loginId = cached.loginId;
+      missingInitialSnapshot = !localWrite(sessionKey, snapshot) && !cached;
+      // Activation itself advances sessionGen. Its failures are not stale requests.
+      try { openStandalone(snapshot, false); }
+      catch (e) { lockStandalone('Não foi possível abrir a ficha. Entre novamente para tentar de novo.', false); }
     }).catch(function (err) {
+      if (staleStartup()) return;
       if (signingIn) throw err;
       if (standAuthFailure(err)) {
+        if (!store) clearCachedMeal();
         lockStandalone(cached && cached.account ? 'A sessão expirou. Entre para recuperar seus rascunhos.' :
           'Use seu código individual para abrir a ficha.', true);
         return;
@@ -10854,7 +11381,11 @@
       var latest = localRead(sessionKey);
       if (cached && cached.account && cached.catalog && latest && latest.account === cached.account) {
         try { openStandalone(cached, true); return; }
-        catch (e) { localWrite(sessionKey, { locked: true }); }
+        catch (e) {
+          clearCachedMeal();
+          lockStandalone('A ficha está indisponível. Conecte-se à internet para acessar.', true);
+          return;
+        }
       }
       lockStandalone('A ficha está indisponível. Conecte-se à internet para acessar.', false);
     });
@@ -10886,10 +11417,19 @@
         maybeOpenPlanShare();
       });
       window.addEventListener('storage', function (event) {
-        if (!account) return;
+        if (!account) {
+          // Remember logout/reentry even if the final account id is unchanged.
+          if (event.key === null) startupSessionChange++;
+          if (event.key === sessionKey) {
+            try {
+              if (!sameSessionOwner(JSON.parse(event.oldValue), JSON.parse(event.newValue))) startupSessionChange++;
+            } catch (e) { startupSessionChange++; }
+          }
+          return;
+        }
         if (event.key === sessionKey || event.key === null) {
           var snapshot = localRead(sessionKey);
-          if (!snapshot || snapshot.account !== account) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+          if (!ownsSnapshot(snapshot)) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
         } else if ((event.key === pendingKey() || event.key.indexOf(queuePrefix()) === 0) && !standaloneBusy) {
           if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
           if (!event.newValue && pending && event.key === pendingStorageKey(pending)) {
@@ -10981,9 +11521,7 @@
     var editable = !!draft && draft.id === entry.id;
     var persisted = localRead(draftKey);
     if (persisted && (persisted.date !== args.date || persisted.session !== args.session ||
-        !Array.isArray(persisted.cards) || persisted.cards.some(function (card) {
-          return !card || !Array.isArray(card.sets) || typeof card.name !== 'string';
-        }))) persisted = null;
+        !C.validWorkoutCards(persisted.cards))) persisted = null;
     if (persisted && saved && draftSends(persisted, entry)) {
       store.clearWorkout(args.date, args.session);
       persisted = null;
@@ -11269,7 +11807,7 @@
     if (standaloneBusy || !account) return;
     lastSaved = null;
     var result = build();
-    var payload = result.args ? C.serializePayload('workout', result.args, currentId()) : null;
+    var payload = result.args ? serializePayload('workout', result.args, currentId()) : null;
     if (!payload || !payload.ok || payload.json !== json) { showForm(); goReview(); return; }
     var entry = { id: currentId(), json: json, queued: true, created: Date.now() };
     var existing = readEntry(pendingKey()) || readEntry(pendingStorageKey(entry));
@@ -11278,7 +11816,7 @@
       // storage event reached us. Keep both: this version goes under a new id, held until the
       // user chooses what to send.
       var twinId = C.newSubmissionId();
-      var twin = C.serializePayload('workout', result.args, twinId);
+      var twin = serializePayload('workout', result.args, twinId);
       entry = { id: twinId, json: twin.json, queued: true, created: Date.now(), held: true };
       existing = null;
     }
@@ -11499,7 +12037,7 @@
         restPageSuspended = false;
         if (!account) return;
         var cached = localRead(sessionKey);
-        if (cached ? (cached.locked || cached.account !== account) : restCachedAccount) {
+        if (cached ? !ownsSnapshot(cached) : restCachedAccount) {
           lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
           return;
         }
@@ -11562,7 +12100,13 @@
       if (!standalone) {
         try { if (storage) storage.removeItem(LEGACY_DRAFT_KEY); } catch (e) { /* ignore */ }
       }
-      var drafts = store.loadWorkouts(S.today).filter(function (d) { return catalog.sessions.indexOf(d.session) >= 0; });
+      var invalidDraft = false;
+      var drafts = store.loadWorkouts(S.today).filter(function (d) {
+        if (catalog.sessions.indexOf(d.session) < 0) return false;
+        if (C.validWorkoutCards(d.cards)) return true;
+        invalidDraft = true;
+        return false;
+      });
       drafts.forEach(function (d) {
         d.cards.forEach(function (card) {
           var row = planRowFor(card.name, d.session);
@@ -11604,7 +12148,8 @@
       if (catalog.prefillFood) {
         say('idle', 'Rascunho carregado! Ajuste as gramas ou troque itens antes de enviar.');
         choreograph('notice');
-      } else if (draft) say('idle', 'Rascunho recuperado. Continue de onde parou.');
+      } else if (invalidDraft) say('alert', 'Um rascunho inválido não pôde ser aberto. Confira a ficha antes de registrar.');
+      else if (draft) say('idle', 'Rascunho recuperado. Continue de onde parou.');
       if (!standalone || hasFeature('voice')) initVoice();
       if (catalog.ft) {
         var timeout = new Promise(function (resolve) {

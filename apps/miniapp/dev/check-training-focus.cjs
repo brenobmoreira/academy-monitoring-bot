@@ -531,6 +531,146 @@ async function finaleLayout(page) {
   await page.locator('.stroll-finale').waitFor({ state: 'detached' });
 }
 
+async function editTechniques(page) {
+  await page.route('**/api/exercises/history*', route => route.fulfill({ json: {
+    name: 'Supino reto com barra',
+    sessions: [{ date: '2026-12-01', supersetWith: 'Remada curvada', work: [
+      { kg: 60, reps: 8, rir: 0, type: 'failure' }, { kg: 40, reps: 15, type: 'dropset' },
+    ] }],
+  } }));
+  await page.goto(origin + '/?mode=standalone');
+  const first = page.locator('.card').first();
+  const pair = first.locator('.pair-picker');
+  await pair.selectOption({ label: 'Remada curvada' });
+  await pair.selectOption({ label: 'Sem dupla' });
+  assert.equal(await page.locator('.pair-tag').count(), 0);
+  const rir = first.getByLabel('RIR da série 1', { exact: true });
+  const kind = first.locator('.set-technique').first();
+  await rir.fill('2');
+  await kind.selectOption('failure');
+  assert.equal(await rir.inputValue(), '0');
+  assert.equal(await rir.isEditable(), false);
+  await kind.selectOption({ label: 'Normal' });
+  assert.equal(await rir.inputValue(), '2');
+  await first.getByRole('button', { name: 'Adicionar série 2', exact: true }).click();
+  const second = first.locator('.set-technique').nth(1);
+  await second.selectOption('dropset');
+  await first.getByRole('button', { name: 'Remover série 1', exact: true }).click();
+  assert.equal(await second.inputValue(), 'dropset');
+  assert.equal(await rir.inputValue(), '2');
+  await second.selectOption({ label: 'Normal' });
+  await first.getByRole('button', { name: 'Remover série 1', exact: true }).click();
+  assert.equal(await first.locator('.set-technique').count(), 1);
+  await first.locator('.work-history summary').click();
+  await first.locator('.history-btn').click();
+  const history = page.locator('.history-session').first();
+  await history.waitFor();
+  assert.match(await history.innerText(), /Supersérie com Remada curvada/);
+  assert.match(await history.innerText(), /Até a falha/);
+  assert.match(await history.innerText(), /Drop set/);
+  await checkWidth(page, 'histórico de técnicas');
+}
+
+async function techniques(page) {
+  const sent = [];
+  await page.route('**/api/workouts', route => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ json: { status: 'saved' } });
+  });
+  await page.goto(origin + '/?mode=standalone');
+  const first = page.locator('.card').first();
+  const focus = page.locator('.training-focus');
+  const start = page.locator('#daily-entry button');
+  const confirm = focus.locator('.focus-confirm');
+  const title = focus.locator('.focus-title');
+  const fields = focus.locator('.focus-set input');
+  await first.locator('.pair-picker').selectOption({ label: 'Remada curvada' });
+  await checkWidth(page, 'supersérie');
+  await start.click();
+  await focus.locator('.set-technique').selectOption('failure');
+  await fields.first().fill('60');
+  await fields.nth(1).fill('8');
+  await focus.locator('.focus-drop').click();
+  await confirm.click();
+  assert.equal(await focus.locator('.set-technique').inputValue(), 'dropset');
+  assert.equal(await fields.first().inputValue(), '');
+  await fields.first().fill('40');
+  await fields.nth(1).fill('12');
+  await confirm.click();
+  assert.equal(await title.innerText(), 'Remada curvada');
+  assert.equal(await focus.locator('.focus-clock').count(), 0);
+  await confirm.click();
+  await focus.locator('.focus-clock').waitFor();
+  await page.reload();
+  await page.locator('#app > #rest-bar .rest-time').waitFor();
+  await start.click();
+  await focus.locator('.rest-skip').click();
+  assert.equal(await title.innerText(), 'Supino reto com barra');
+  await fields.first().fill('55');
+  await fields.nth(1).fill('7');
+  await confirm.click();
+  assert.equal(await title.innerText(), 'Remada curvada');
+  await confirm.click();
+  await focus.locator('.focus-title', { hasText: 'Desenvolvimento' }).waitFor();
+  await focus.locator('.focus-exit').click();
+  await page.locator('#dock-primary').click();
+  const review = page.locator('#review');
+  await review.waitFor();
+  assert.match(await review.innerText(), /Até a falha/);
+  assert.match(await review.innerText(), /Drop set/);
+  assert.match(await review.innerText(), /Supersérie com Remada curvada/);
+  await checkWidth(page, 'revisão de supersérie');
+  assert.equal(sent.length, 0);
+  await page.locator('#dock-primary').click();
+  await page.getByRole('button', { name: 'Voltar à ficha' }).waitFor();
+  assert.equal(sent.length, 1);
+  const [a, b] = sent[0].args.exercises;
+  assert.equal(a.supersetWith, b.name);
+  assert.equal(b.supersetWith, a.name);
+  assert.deepEqual(a.work[0], { kg: 60, reps: 8, rir: 0, type: 'failure' });
+  assert.deepEqual(a.work[1], { kg: 40, reps: 12, type: 'dropset' });
+  assert.equal(a.work[2].kg, 55);
+  assert.equal(b.work.length, 2);
+}
+
+async function fourSets(page) {
+  const posted = [];
+  await page.route('**/api/workouts', route => {
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { status: 'saved' } });
+  });
+  await page.goto(origin + '/?mode=standalone');
+  const start = page.locator('#daily-entry button');
+  await start.click();
+  for (let n = 1; n <= 4; n++) {
+    assert.match(await page.locator('.focus-header').innerText(), new RegExp('Série ' + n + ' de 4'));
+    const inputs = page.locator('.focus-set input');
+    await inputs.first().fill(String(60 + n));
+    await inputs.nth(1).fill('8');
+    await page.locator('.focus-confirm').click();
+    if (n === 4) break;
+    await page.locator('.focus-clock').waitFor();
+    if (n === 2) {
+      await page.reload();
+      await page.locator('#app > #rest-bar .rest-time').waitFor();
+      await start.click();
+    }
+    assert.match(await page.locator('.focus-next').innerText(), new RegExp('Série ' + (n + 1) + ' de 4'));
+    await page.locator('.rest-skip:visible').click();
+  }
+  await page.locator('.focus-title', { hasText: 'Remada curvada' }).waitFor();
+  await page.locator('.focus-exit').click();
+  await checkWidth(page, 'quatro séries');
+  await page.locator('#dock-primary').click();
+  await page.locator('#review').waitFor();
+  assert.match(await page.locator('#review').innerText(), /Série 4: 64 kg/);
+  assert.equal(posted.length, 0);
+  await page.locator('#dock-primary').click();
+  await page.getByRole('button', { name: 'Voltar à ficha' }).waitFor();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0].args.exercises[0].work.map(s => [s.kg, s.reps]), [[61, 8], [62, 8], [63, 8], [64, 8]]);
+}
+
 async function repeatAndLimit(page) {
   await page.goto(origin + '/?mode=standalone');
   const card = page.locator('.card.is-open').first();
@@ -582,6 +722,19 @@ async function main() {
   if (videos) assert.ok(fs.statSync(videos).isDirectory(), 'Informe uma pasta de vídeo existente');
   const browser = await chromium.launch({ channel: 'chrome' });
   try {
+    const catalog = api['/api/catalog'].catalog;
+    const originalPlan = catalog.plan;
+    try {
+      catalog.workoutLimits = { sets: 20, exercises: 30, bytes: 65536, techniques: true };
+      await run(browser, 390, 844, 'light', 'reduce', editTechniques);
+      await run(browser, 320, 680, 'dark', 'reduce', techniques);
+      if (process.argv[4] === 'techniques') return;
+      catalog.plan = [{ ...originalPlan[0], p: '4×8 · 90 s' }, ...originalPlan.slice(1)];
+      await run(browser, 320, 680, 'dark', 'reduce', fourSets);
+    } finally {
+      catalog.plan = originalPlan;
+      delete catalog.workoutLimits;
+    }
     await run(browser, 390, 844, 'light', 'no-preference', dailyReturn);
     if (process.argv[4] === 'daily') return;
     await run(browser, 390, 844, 'light', 'no-preference', confirmNod);

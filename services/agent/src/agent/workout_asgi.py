@@ -127,6 +127,7 @@ from agent.voice_parser import (
 )
 from agent.workout_csv_import import MAX_BYTES as CSV_MAX_BYTES
 from agent.workout_csv_import import WorkoutCsvError, parse_workout_csv
+from agent.workout_limits import MAX_EXERCISES, MAX_WORK_SETS, MAX_WORKOUT_BYTES
 
 log = logging.getLogger(__name__)
 COOKIE_NAME = "__Secure-shape_pilot_session"
@@ -1051,6 +1052,12 @@ async def capabilities(request: Request) -> JSONResponse:
     )
 
 
+# Mirror ShapeCore.assistedMovement, including aliases on cached and custom plans.
+_ASSISTED_MOVEMENT = re.compile(
+    r"\b(?:assistid[ao]s?|assistencia|assisted|assistance|gravitr?on|contra ?pesos?|com ajuda)\b"
+)
+
+
 def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, Any]) -> None:
     """Add `plan[].lastWork = {date, next}` where a load suggestion exists (standalone only)."""
     rows = data.get("plan")
@@ -1060,7 +1067,7 @@ def _attach_progression(store: SqliteShapeStore, user_id: str, data: dict[str, A
     for row in rows:
         key = _exercise_key(row["e"])
         history = inputs["history"].get(key)
-        if not history:
+        if not history or _ASSISTED_MOVEMENT.search(re.sub(r"[^a-z0-9]+", " ", key)):
             continue
         suggestion = progression.suggest(
             history,
@@ -1077,6 +1084,13 @@ async def catalog(request: Request) -> JSONResponse:
     if _is_sqlite(request):
         store, user = await _authorize_sqlite(request, check_account_if_present=True)
         data = await run_in_threadpool(store.get_catalog, user.user_id, include_nutrition=nutrition)
+        # Travels with the cached plan, including on an offline restart.
+        data["workoutLimits"] = {
+            "sets": MAX_WORK_SETS,
+            "exercises": MAX_EXERCISES,
+            "bytes": MAX_WORKOUT_BYTES,
+            "techniques": True,
+        }
         await run_in_threadpool(_attach_progression, store, user.user_id, data)
         return _json({"catalog": data, "account": user.user_id})
 
@@ -1206,10 +1220,12 @@ async def workouts(request: Request) -> JSONResponse:
     _mutation(request, config)
     if config.backend == "sqlite":
         store, user = await _authorize_sqlite(request, check_account=True)
-        data = await _body(request)
+        data = await _body(request, max_bytes=MAX_WORKOUT_BYTES)
         tz = _user_timezone(user, config.timezone)
         try:
-            payload = WorkoutPayload.model_validate(data, context={"today": datetime.now(tz).date()})
+            payload = WorkoutPayload.model_validate(
+                data, context={"today": datetime.now(tz).date(), "sqlite_workout": True}
+            )
             args = payload.args.model_dump(mode="json", exclude_none=True)
             digest = _canonical_digest(args)
         except (ValidationError, ValueError):
@@ -2035,8 +2051,8 @@ def _validate_plan_put(
             ex_out: list[dict[str, Any]] = []
             if not isinstance(raw_exercises, list):
                 add_err(f"{s_path}.exercises", "expected array")
-            elif len(raw_exercises) > 30:
-                add_err(f"{s_path}.exercises", "at most 30 exercises per session")
+            elif len(raw_exercises) > MAX_EXERCISES:
+                add_err(f"{s_path}.exercises", f"at most {MAX_EXERCISES} exercises per session")
             else:
                 allowed_ex = {
                     "name",
@@ -2082,7 +2098,7 @@ def _validate_plan_put(
 
                     sets_target: int | None = None
                     if raw_sets is not None:
-                        sets_target = _parse_int_strict(raw_sets, 1, 20)
+                        sets_target = _parse_int_strict(raw_sets, 1, MAX_WORK_SETS)
                         if sets_target is None:
                             add_err(f"{e_path}.setsTarget", "expected integer 1..20")
 

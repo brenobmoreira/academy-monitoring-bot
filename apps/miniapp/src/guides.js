@@ -26,13 +26,14 @@
       title: 'Dupla progressão (sugestão de carga)',
       summary: 'Primeiro as repetições, depois o peso.',
       text: [
-        'Mantenha a carga e ganhe repetições até o topo da faixa, sem passar do esforço previsto. Só então suba o peso e volte ao começo da faixa.',
-        'Faixa de 8 a 12: chegou a 12 com 40 kg em duas sessões seguidas, passe para 42,5 kg e recomece perto de 8.',
+        'O Shape compara a primeira série de trabalho com a faixa de repetições e o RIR da ficha. Em treinos importados, usa a série de trabalho mais pesada. Aquecimentos e drop sets ficam fora.',
+        'Se a faixa é de 8 a 12, uma série de 40 kg × 10 pode render uma sugestão de 40 kg × 11. Ao chegar a 12 em duas sessões com o esforço previsto, a sugestão com barra pode passar para 42,5 kg × 8.',
       ],
       rows: [
         ['Barra', '+2,5 kg'],
         ['Halter', '+2 kg (+1 kg abaixo de 10 kg)'],
         ['Máquina e polia', '+5 kg'],
+        ['Peso corporal e elástico', 'Só repetições'],
       ],
       tip: 'A sugestão é um convite. Se o dia não estiver bom ou houver dor, não suba.',
     },
@@ -87,8 +88,8 @@
       title: 'O que é e1RM (1RM estimado)',
       summary: 'Um número para comparar séries diferentes.',
       text: [
-        'É a estimativa da carga que você levantaria uma única vez. Pela fórmula de Epley: carga × (1 + reps ÷ 30).',
-        'Assim dá para comparar com justiça:',
+        'O e1RM estima a carga para uma repetição. Para séries com mais de uma repetição, o Shape usa a fórmula de Epley, carga × (1 + reps ÷ 30).',
+        'A série com a maior estimativa pode ser diferente daquela em que você levantou mais peso ou fez mais repetições.',
       ],
       rows: [
         ['80 kg × 10', 'e1RM de 106,7 kg'],

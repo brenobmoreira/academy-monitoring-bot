@@ -300,8 +300,8 @@ async function bootStandalone(opts = {}) {
     storage,
     sessionStorage,
     calls,
-    storageEvent(key) {
-      for (const listener of windowListeners.storage || []) listener({ key, newValue: storage.getItem(key) });
+    storageEvent(key, oldValue = null) {
+      for (const listener of windowListeners.storage || []) listener({ key, oldValue, newValue: storage.getItem(key) });
     },
     pageEvent(type, persisted = false) {
       for (const listener of windowListeners[type] || []) listener({ type, persisted });
@@ -977,6 +977,61 @@ function notedCards(note) {
 }
 const noteOf = (json) => JSON.parse(json).args.exercises.find(e => e.note)?.note;
 
+test('only cached SQLite workouts can browse the public exercise dictionary on cold offline start', async () => {
+  for (const flexible of [true, false]) {
+    const catalog = workoutCatalog(flexible ? { workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } } : {});
+    const storage = storageWith();
+    await bootStandalone({ storage, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'demo', catalog }) : jsonRes(404, {}) });
+    const page = await bootStandalone({
+      storage, online: false, fetch: async () => { throw new Error('offline'); },
+      prelude: [['exercise-guides.js', 'window.ShapeExerciseGuides = {library:[{name:"Teste público",group:"Costas",equipment:"polia",aliases:[]}]}']],
+    });
+    page.view.querySelector('.add-ex').click();
+    const sheet = page.doc.getElementById('sheet');
+    assert.equal(sheet.textContent.includes('Teste público'), flexible);
+    assert.equal(page.calls.some(call => call.url === '/api/exercises/catalog'), false);
+  }
+});
+
+test('four work sets survive offline reopening, explicit review and a single reconnect', async () => {
+  const catalog = workoutCatalog({ workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } });
+  const cards = notedCards('4×8');
+  cards[0].sets = [60, 62, 64, 66].map(kg => ({ kg: String(kg), reps: '8', rir: '1' }));
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
+    id: 'c'.repeat(32), cards,
+  }));
+  const posts = [];
+  let offline = false;
+  const fetch = async (url, init) => {
+    if (offline) throw new Error('offline');
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog });
+    if (url === '/api/workouts') {
+      posts.push(JSON.parse(init.body));
+      return jsonRes(200, { status: 'saved' });
+    }
+    return jsonRes(404, {});
+  };
+  await bootStandalone({ storage, fetch });
+  offline = true;
+  const page = await bootStandalone({ storage, fetch, online: false });
+  page.press();
+  page.timers.run(1000);
+  assert.equal(page.review.hidden, false);
+  assert.match(page.review.textContent, /Série 4: 66 kg/);
+  assert.deepEqual(queuedKeys(storage), []);
+  page.press();
+  await flush();
+  assert.equal(queuedKeys(storage).length, 1);
+  offline = false;
+  page.ctx.navigator.onLine = true;
+  page.pageEvent('online');
+  await flush(8);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].args.exercises[0].work.map(s => s.kg), [60, 62, 64, 66]);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
 test('session status in review is an explicit draft edit and follows the confirmation into the payload', async () => {
   const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
     id: 'abababababababababababababababab', complete: false, cards: notedCards('sem mudança de carga'),
@@ -1331,6 +1386,72 @@ test('saving from review replaces a corrupt pending record and sends the workout
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
 });
 
+test('late refresh after saving a workout cannot replace another tab’s account before storage fires', async () => {
+  const storage = storageWith(standaloneDraft('first', today(), SAMPLE.next));
+  let release;
+  let gets = 0;
+  const first = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/catalog') {
+      if (++gets === 1) return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+      return new Promise(r => { release = r; });
+    }
+    if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+    return jsonRes(404, {});
+  } });
+  first.press();
+  first.timers.run(1000);
+  first.press();
+  await flush(10);
+  assert.equal(gets, 2);
+  storage.setItem(SESSION_KEY, JSON.stringify({ account: 'second', catalog: workoutCatalog() }));
+  release(jsonRes(200, { account: 'first', catalog: workoutCatalog() }));
+  await flush(10);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'second');
+  assert.ok(first.doc.getElementById('standalone-code'));
+});
+
+test('malformed workout cards never trap startup or erase the saved draft', async () => {
+  for (const cards of [[null], [{ name: 'Supino', sets: [null] }]]) {
+    const entry = standaloneDraft('first', today(), SAMPLE.next, { cards });
+    const key = Object.keys(entry)[0];
+    const storage = storageWith(entry);
+    const before = storage.getItem(key);
+    const p = await bootStandalone({ storage, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'first', catalog: workoutCatalog() }) : jsonRes(404, {}) });
+    assert.ok(p.view.querySelectorAll('.card').length > 0);
+    assert.match(p.say(), /rascunho/i);
+    p.pageEvent('pagehide');
+    assert.equal(storage.getItem(key), before);
+  }
+});
+
+test('a failed first snapshot write does not lock a valid session on the next catalog refresh', async () => {
+  const storage = storageWith(standaloneDraft('first', today(), SAMPLE.next));
+  const write = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key === SESSION_KEY) throw new Error('quota');
+    write(key, value);
+  };
+  let gets = 0;
+  const p = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/catalog') {
+      gets++;
+      return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    }
+    if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+    return jsonRes(404, {});
+  } });
+  assert.equal(storage.getItem(SESSION_KEY), null);
+  storage.setItem = write;
+  p.press();
+  p.timers.run(1000);
+  p.press();
+  await flush(14);
+  assert.equal(gets, 2);
+  assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'first');
+});
+
 test('finishPending(saved) triggers best-effort GET /api/catalog refresh updating sessionKey', async () => {
   const acct = 'luan';
   let catalogCalls = 0;
@@ -1353,6 +1474,71 @@ test('finishPending(saved) triggers best-effort GET /api/catalog refresh updatin
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
   assert.equal(catalogCalls, 2, 'refreshed catalog after save');
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).catalog.next, SAMPLE.sessions[1]);
+});
+
+for (const status of [200, 401, 503]) test('cold start ignores an old catalog after another tab signs in: ' + status, async () => {
+  const storage = storageWith({ [SESSION_KEY]: { account: 'first', catalog: workoutCatalog() } });
+  let resolve;
+  const pending = new Promise(r => { resolve = r; });
+  const first = await bootStandalone({ storage, noFlush: true,
+    fetch: url => url === '/api/catalog' ? pending : jsonRes(404, {}) });
+  const second = await bootStandalone({ storage, fetch: async url => url === '/api/catalog'
+    ? jsonRes(200, { account: 'second', catalog: workoutCatalog() }) : jsonRes(404, {}) });
+  const snapshot = storage.getItem(SESSION_KEY);
+  assert.equal(JSON.parse(snapshot).account, 'second');
+  // A storage event can arrive after the HTTP result. Both orders must be safe.
+  if (status !== 401) first.storageEvent(SESSION_KEY);
+  resolve(jsonRes(status, { account: 'first', catalog: workoutCatalog() }));
+  await flush(16);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'second');
+  assert.equal(storage.getItem(SESSION_KEY) === snapshot, true);
+  assert.ok(first.doc.getElementById('standalone-code'));
+  assert.equal(first.view.querySelectorAll('.card').length, 0);
+  second.storageEvent(SESSION_KEY);
+  assert.ok(second.view.querySelectorAll('.card').length > 0);
+});
+
+for (const status of [200, 401]) test('same account login invalidates an old request before storage fires: ' + status, async () => {
+  const storage = storageWith({ [SESSION_KEY]: { account: 'first', catalog: workoutCatalog() } });
+  let release;
+  const pending = new Promise(r => { release = r; });
+  const old = await bootStandalone({ storage, noFlush: true,
+    fetch: url => url === '/api/catalog' ? pending : jsonRes(404, {}) });
+  storage.setItem(SESSION_KEY, JSON.stringify({ locked: true }));
+  const fresh = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/session') return jsonRes(200, {});
+    if (url === '/api/catalog') return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    return jsonRes(404, {});
+  } });
+  fresh.doc.getElementById('standalone-code').value = 'individual-code';
+  fresh.view.querySelector('.standalone-login').submit();
+  await flush(16);
+  const current = storage.getItem(SESSION_KEY);
+  assert.equal(JSON.parse(current).account, 'first');
+  release(jsonRes(status, { account: 'first', catalog: workoutCatalog({ next: SAMPLE.sessions[1] }) }));
+  await flush(16);
+  assert.equal(storage.getItem(SESSION_KEY) === current, true);
+  assert.ok(old.doc.getElementById('standalone-code'));
+});
+
+for (const relogin of [false, true]) test('cold start distinguishes a catalog refresh from logout and reentry: ' + relogin, async () => {
+  const initial = { account: 'first', catalog: workoutCatalog() };
+  const storage = storageWith({ [SESSION_KEY]: initial });
+  let resolve;
+  const pending = new Promise(r => { resolve = r; });
+  const page = await bootStandalone({ storage, noFlush: true,
+    fetch: url => url === '/api/catalog' ? pending : jsonRes(404, {}) });
+  function change(snapshot) {
+    const old = storage.getItem(SESSION_KEY);
+    storage.setItem(SESSION_KEY, JSON.stringify(snapshot));
+    page.storageEvent(SESSION_KEY, old);
+  }
+  if (relogin) change({ locked: true });
+  change({ account: 'first', catalog: workoutCatalog({ today: today() }) });
+  resolve(jsonRes(relogin ? 401 : 200, initial));
+  await flush(16);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'first');
+  assert.equal(page.view.querySelectorAll('.card').length > 0, !relogin);
 });
 
 test('in-flight loadStandalone(false) does not reopen session if another tab locked sessionKey, and logout waits for DELETE', async () => {
@@ -1393,6 +1579,25 @@ test('in-flight loadStandalone(false) does not reopen session if another tab loc
   resolveDelete();
   await flush();
   assert.equal(submitBtn.disabled, false, 'login button re-enabled after DELETE /api/session settles');
+});
+
+for (const status of [200, 401]) test('late login cannot replace a newer session in another tab: ' + status, async () => {
+  const storage = storageWith({ [SESSION_KEY]: { locked: true } });
+  let release;
+  const p = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/session') return new Promise(r => { release = r; });
+    if (url === '/api/catalog') return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    return jsonRes(404, {});
+  } });
+  p.doc.getElementById('standalone-code').value = 'individual-code';
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  storage.setItem(SESSION_KEY, JSON.stringify({ account: 'second', catalog: workoutCatalog() }));
+  release(jsonRes(status, {}));
+  await flush(12);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'second');
+  assert.ok(p.doc.getElementById('standalone-code'));
+  assert.equal(p.calls.filter(c => c.url === '/api/catalog').length, 0);
 });
 
 test('login 502 preserves offline snapshot, 429 shows rate-limit message, and #standalone-code trims with maxlength 256', async () => {
@@ -2614,6 +2819,89 @@ test('standalone nutrition 5.1: repeat keeps selected date and meal, water prese
   assert.deepEqual(saved.args.items, [{ ...original.args.items[0], qty: 150 }, original.args.items[1]]);
 });
 
+for (const mode of ['retry', 'quota', 'blocked']) test('offline logout with failed lock write: ' + mode, async () => {
+  const storage = storageWith(standaloneDraft('first', today(), SAMPLE.next, { cards: notedCards('preserve') }));
+  const draftKey = [...storage.map.keys()][0];
+  const p = await bootStandalone({ storage, fetch: async url => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'first', catalog: workoutCatalog() });
+    throw new Error('offline');
+  } });
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).account, 'first');
+  const write = storage.setItem, remove = storage.removeItem;
+  storage.setItem = (key, value) => {
+    if (key === SESSION_KEY && (mode !== 'retry' || storage.getItem(key))) throw new Error('quota');
+    write(key, value);
+  };
+  storage.removeItem = key => {
+    if (key === SESSION_KEY && mode === 'blocked') throw new Error('blocked');
+    remove(key);
+  };
+  p.ctx.navigator.onLine = false;
+  button(p.doc.body, 'Sair').click();
+  await flush(16);
+  assert.ok(p.doc.getElementById('standalone-code'));
+  assert.match(storage.getItem(draftKey), /preserve/);
+  if (mode === 'retry') assert.deepEqual(JSON.parse(storage.getItem(SESSION_KEY)), { locked: true });
+  else {
+    assert.match(p.view.textContent, /Não foi possível confirmar a saída/);
+    assert.doesNotMatch(p.say(), /Sessão bloqueada/);
+  }
+  if (mode !== 'blocked') {
+    const reopened = await bootStandalone({ storage, online: false, fetch: async () => { throw new Error('offline'); } });
+    assert.ok(reopened.doc.getElementById('standalone-code'));
+    assert.equal(reopened.view.querySelectorAll('.card').length, 0);
+  }
+});
+
+test('logout removes only this account’s last meal shortcut, even when offline', async () => {
+  const p = await repeatMealPilot();
+  const other = C.draftStore(p.storage, 'standalone:other');
+  const own = C.draftStore(p.storage, 'standalone:demo');
+  other.saveLastMeal({ date: today(), meal: 'Jantar', items: [{ description: 'Sopa' }] });
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  await submitTestMeal(p);
+  const catalog = C.normalizeCatalog(nutritionCatalog(), true);
+  assert.ok(own.loadLastMeal(today(), catalog));
+  addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '40');
+  p.ctx.navigator.onLine = false;
+  button(p.doc.body, 'Sair').click();
+  await flush();
+  assert.equal(p.draft().meal, 'Jantar');
+  assert.equal(p.draft().items[0].food, 'Aveia em flocos');
+  assert.equal(p.draft().items[0].qty, '40');
+  assert.equal(own.loadLastMeal(today(), catalog), null);
+  assert.equal(other.loadLastMeal(today(), catalog).meal, 'Jantar');
+  assert.equal(p.posts.length, 1);
+});
+
+for (const scenario of ['expired', 'switched', 'corrupt offline catalog']) {
+  test('cold start clears only the previous meal shortcut and keeps the draft: ' + scenario, async () => {
+    const cached = scenario === 'corrupt offline catalog' ? { v: 999 } : workoutCatalog();
+    const storage = storageWith({ [SESSION_KEY]: { account: 'demo', catalog: cached } });
+    const own = C.draftStore(storage, 'standalone:demo');
+    const other = C.draftStore(storage, 'standalone:other');
+    other.saveLastMeal({ date: today(), meal: 'Almoço', items: [{ description: 'Macarrão' }] });
+    own.saveLastMeal({ date: today(), meal: 'Jantar', items: [{ description: 'Sopa' }] });
+    const catalog = C.normalizeCatalog(nutritionCatalog(), true);
+    assert.ok(own.loadLastMeal(today(), catalog));
+    own.saveFood({ date: today(), meal: 'Almoço', items: [{ kind: 'description', description: 'Arroz' }] });
+    const draft = storage.getItem(own.foodKey);
+    assert.ok(draft);
+    await bootStandalone({ storage, fetch: async url => {
+      if (scenario === 'expired') return jsonRes(401, { code: 'unauthorized' });
+      if (scenario === 'corrupt offline catalog') throw new Error('offline');
+      if (url === '/api/catalog') return jsonRes(200, { account: 'other', catalog: workoutCatalog() });
+      return jsonRes(404, {});
+    } });
+    const session = JSON.parse(storage.getItem(SESSION_KEY));
+    if (scenario === 'switched') assert.equal(session.account, 'other');
+    else assert.equal(session.locked, true);
+    assert.equal(own.loadLastMeal(today(), catalog), null);
+    assert.equal(other.loadLastMeal(today(), catalog).meal, 'Almoço');
+    assert.equal(storage.getItem(own.foodKey), draft);
+  });
+}
+
 test('standalone nutrition 5.1: reopening restores only the latest confirmed meal for this account today or yesterday', async () => {
   const p = await repeatMealPilot();
   addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
@@ -2621,8 +2909,6 @@ test('standalone nutrition 5.1: reopening restores only the latest confirmed mea
   addFoodOnTab(p, 'Jantar', 'aveia', 'Aveia em flocos', '40');
   await submitTestMeal(p);
   assert.equal(p.posts.length, 2);
-  const other = await repeatMealPilot({ storage: p.storage, account: 'other' });
-  assert.equal(other.view.querySelector('#repeat-meal'), null);
   for (const offset of [0, 1]) {
     const resumed = await repeatMealPilot({ storage: storageWith(Object.fromEntries(p.storage.map)) });
     if (offset) resumed.doc.querySelectorAll('.date-chip')[offset].click();
@@ -2634,6 +2920,10 @@ test('standalone nutrition 5.1: reopening restores only the latest confirmed mea
     assert.deepEqual(resumed.view.querySelectorAll('.plate-name').map(el => el.textContent), ['Aveia em flocos']);
     assert.equal(resumed.posts.length, 0);
   }
+  const other = await repeatMealPilot({ storage: p.storage, account: 'other' });
+  assert.equal(other.view.querySelector('#repeat-meal'), null);
+  const back = await repeatMealPilot({ storage: p.storage });
+  assert.equal(back.view.querySelector('#repeat-meal'), null);
 });
 
 test('standalone nutrition 5.1: changed source needs a fresh tap, mixed portions can be edited before saving', async () => {
@@ -3485,9 +3775,10 @@ const NEXT = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas
 
 test('the suggestion chip fills series 1 on tap and never sends anything', async () => {
   const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
-  const chip = button(p.view, 'Sugestão: 62,5 kg × 8');
+  const chip = button(p.view, 'Subir carga62,5 kg × 8');
   assert.ok(chip, p.view.textContent);
-  assert.equal(p.view.querySelector('.suggest-why').textContent, NEXT.why);
+  assert.equal(p.view.querySelector('.suggest-why').textContent,
+    'Treino de ' + C.shortDate(daysAgo(3)) + ' · ' + NEXT.why);
   const field = (label) => p.view.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === label);
   assert.equal(field('kg da série 1').getAttribute('value') || field('kg da série 1').value, '');
 
@@ -3548,4 +3839,216 @@ test('no chip while logging a past date; it comes back on today', async () => {
   chips()[0].click();
   openFirstCard();
   assert.ok(p.view.querySelector('.suggest'));
+});
+
+// Progression in the card and in the focus view ----------------------------------------------------
+
+const inputOf = (root, label) => root.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === label);
+const typeInto = (input, value) => {
+  input.value = value;
+  input.dispatchEvent({ type: 'input', bubbles: false, target: input });
+};
+const suggestBox = (root) => root.querySelector('.suggest');
+const chipText = (root) => suggestBox(root).querySelector('.suggest-chip').textContent;
+/** Collapse and reopen the first card: a fresh render of it. */
+const rerenderFirstCard = (p) => {
+  p.view.querySelector('.card-head').click();
+  p.view.querySelector('.card-head').click();
+  assert.ok(p.view.querySelector('.card.is-open'), 'the first card is open again');
+};
+
+// The fake DOM has no dialog, layout or comment nodes; just enough of them to open the focus view.
+const FOCUS_PRELUDE = ['focus-prelude.js', `
+  (function () {
+    var proto = Element.prototype;
+    proto.getBoundingClientRect = function () { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; };
+    proto.before = function (node) { this.parentNode.insertBefore(node, this); };
+    proto.replaceWith = function (node) { this.parentNode.replaceChild(node, this); };
+    proto.remove = function () { if (this.parentNode) this.parentNode.removeChild(this); };
+    proto.toggleAttribute = function (k, force) {
+      var on = force === undefined ? !this.hasAttribute(k) : !!force;
+      if (on) this.setAttribute(k, ''); else this.removeAttribute(k);
+      return on;
+    };
+    proto.showModal = function () { this.open = true; };
+    proto.close = function () { this.open = false; };
+    document.createComment = function () { return document.createElement('x-comment'); };
+    var app = document.createElement('div');
+    app.setAttribute('id', 'app');
+    document.body.appendChild(app);
+  })();
+`];
+const focusPilot = (last, opts = {}) => suggestionPilot(last, { ...opts, dialogs: true, prelude: [FOCUS_PRELUDE] });
+const openFocus = (p) => {
+  p.view.querySelector('.focus-enter').click();
+  const dialog = p.doc.querySelector('dialog');
+  assert.ok(dialog && dialog.open, 'the focus view is open');
+  return dialog;
+};
+
+test('core: kind, bodyweight target and where series 1 stands', () => {
+  const last = (next) => ({ date: '2026-12-10', next });
+  assert.equal(C.loadSuggestion(last({ kg: 62.5, reps: 8, kind: 'load' })).kind, 'load');
+  assert.equal(C.loadSuggestion(last({ kg: 60, reps: 9, kind: 'reps' })).kind, 'reps');
+  assert.equal(C.loadSuggestion(last({ kg: 60, reps: 9 })).kind, '', 'a cache without kind makes no claim');
+  assert.equal(C.loadSuggestion(last({ kg: 60, reps: 9, kind: 'deload' })).kind, '');
+  assert.equal(C.loadSuggestion(last({ kg: 0, reps: 9, kind: 'load' })), null, 'more weight to 0 kg is contradictory');
+
+  const text = (next) => C.suggestionText(C.loadSuggestion(last(next)));
+  assert.deepEqual(text({ kg: 62.5, reps: 8, kind: 'load', why: ' 10 reps ' }),
+    { action: 'Subir carga', target: '62,5 kg × 8', date: 'Treino de 10/12', why: '10 reps' });
+  assert.equal(text({ kg: 60, reps: 9, kind: 'reps' }).action, 'Mesma carga, +reps');
+  assert.deepEqual(text({ kg: 0, reps: 9, kind: 'reps' }),
+    { action: 'Mais repetições', target: '9 reps', date: 'Treino de 10/12', why: '' });
+  assert.equal(text({ kg: 0, reps: 1 }).target, '1 rep');
+  assert.equal(text({ kg: 60, reps: 9 }).action, 'Sugestão');
+
+  const next = C.loadSuggestion(last({ kg: 62.5, reps: 8, kind: 'load' }));
+  const state = (sets, pain, confirmed) => C.suggestionState({ sets, pain }, next, confirmed);
+  const blankSet = { kg: '', reps: '', rir: '' };
+  assert.equal(state([]), 'ready');
+  assert.equal(state([{ kg: '', reps: '', rir: '2' }]), 'ready', 'an RIR alone stays and takes the fill');
+  assert.equal(state([{ kg: '62,5', reps: '8', rir: '' }]), 'applied');
+  assert.equal(state([{ kg: '60', reps: '', rir: '' }]), 'filled');
+  assert.equal(state([{ kg: '', reps: '8', rir: '' }]), 'filled');
+  assert.equal(state([{ kg: '62,5', reps: '8', rir: '' }], '', true), 'confirmed');
+  assert.equal(state([blankSet], '3'), 'pain');
+  assert.equal(state([blankSet], 'x'), 'pain', 'an unreadable pain value still suppresses');
+  assert.equal(state([blankSet], '0'), 'ready', 'pain 0 is no pain');
+  assert.equal(state([{ ...blankSet, type: 'dropset' }]), 'filled');
+});
+
+test('a tap fills series 1 only: no confirmation, rest or request, and a second tap changes nothing', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const name = SAMPLE.plan[0].e;
+  assert.equal(suggestBox(p.view).querySelector('.suggest-chip').getAttribute('aria-label'),
+    `Subir carga 62,5 kg × 8. Toque para preencher a série 1 de ${name}, sem confirmar.`);
+  const before = p.calls.length;
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+
+  const box = suggestBox(p.view);
+  const chip = box.querySelector('.suggest-chip');
+  assert.equal(box.getAttribute('data-state'), 'applied');
+  assert.equal(chip.getAttribute('aria-label'), `Falta confirmar 62,5 kg × 8 na série 1 de ${name}.`);
+  assert.equal(chip.textContent, 'Falta confirmar62,5 kg × 8');
+  assert.equal(chip.getAttribute('aria-disabled'), 'true');
+  assert.equal(p.doc.activeElement, chip, 'focus lands on the new state');
+  assert.match(p.view.querySelector('.confirm-set-btn').textContent, /^Confirmar série 1 · inicia/);
+  const bar = p.doc.getElementById('rest-bar');
+  assert.ok(!bar || bar.hidden, 'no rest starts');
+
+  typeInto(inputOf(p.view, 'kg da série 1'), '62,5'); // same value: still applied
+  chip.click();
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '62,5');
+  assert.equal(inputOf(p.view, 'reps da série 1').value, '8');
+  assert.equal(p.calls.length, before, 'nothing is sent');
+});
+
+test('manual values in series 1 are never overwritten: the chip turns inert at once and leaves on the next render', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const box = suggestBox(p.view);
+  typeInto(inputOf(p.view, 'kg da série 1'), '70');
+  assert.equal(box.getAttribute('data-state'), 'filled');
+  assert.equal(chipText(p.view), 'Sugestão pausadaJá preenchida');
+  box.querySelector('.suggest-chip').click();
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '70');
+  assert.equal(inputOf(p.view, 'reps da série 1').value, '');
+
+  typeInto(inputOf(p.view, 'kg da série 1'), '');
+  assert.equal(box.getAttribute('data-state'), 'ready', 'cleared again: offered again in place');
+  typeInto(inputOf(p.view, 'reps da série 1'), '6');
+  rerenderFirstCard(p);
+  assert.equal(suggestBox(p.view), null);
+});
+
+test('pain on the card suppresses the suggestion in the card and in the focus view', async () => {
+  const p = await focusPilot({ date: daysAgo(3), next: NEXT });
+  button(p.view, 'Dor').click();
+  typeInto(inputOf(p.view, 'dor de 0 a 10'), '0');
+  assert.equal(suggestBox(p.view).getAttribute('data-state'), 'ready', 'pain 0 is no pain');
+  typeInto(inputOf(p.view, 'dor de 0 a 10'), '2');
+  assert.equal(suggestBox(p.view).getAttribute('data-state'), 'pain');
+  assert.equal(chipText(p.view), 'Sugestão pausadaDor registrada');
+  rerenderFirstCard(p);
+  assert.equal(suggestBox(p.view), null);
+  assert.equal(suggestBox(openFocus(p)), null);
+});
+
+test('confirming the filled series 1 retires the chip; it does not come back', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+  p.view.querySelector('.confirm-set-btn').click();
+  assert.equal(suggestBox(p.view).getAttribute('data-state'), 'confirmed');
+  assert.equal(chipText(p.view), 'Sugestão pausadaJá confirmada');
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '62,5');
+  rerenderFirstCard(p);
+  assert.equal(suggestBox(p.view), null);
+});
+
+test('same load with more reps, bodyweight and an old cache each say only what the server sent', async () => {
+  const reps = await suggestionPilot({ date: daysAgo(2), next: { kg: 60, reps: 9, kind: 'reps', why: '8 reps na última sessão; a faixa vai até 10' } });
+  assert.equal(chipText(reps.view), 'Mesma carga, +reps60 kg × 9');
+
+  const bodyweight = await suggestionPilot({ date: daysAgo(2), next: { kg: 0, reps: 9, kind: 'reps', why: '8 reps na última sessão; tente mais uma' } });
+  assert.equal(chipText(bodyweight.view), 'Mais repetições9 reps');
+  assert.doesNotMatch(suggestBox(bodyweight.view).textContent, /\b0 ?kg/);
+  suggestBox(bodyweight.view).querySelector('.suggest-chip').click();
+  assert.equal(inputOf(bodyweight.view, 'kg da série 1').value, '0', 'the set still records its 0 kg');
+  assert.equal(inputOf(bodyweight.view, 'reps da série 1').value, '9');
+  assert.equal(chipText(bodyweight.view), 'Falta confirmar9 reps');
+
+  const old = await suggestionPilot({ date: daysAgo(2), next: { kg: 62.5, reps: 8 } });
+  assert.equal(chipText(old.view), 'Sugestão62,5 kg × 8');
+  assert.equal(old.view.querySelector('.suggest-why').textContent, 'Treino de ' + C.shortDate(daysAgo(2)));
+});
+
+test('a running rest keeps going when the suggestion fills series 1', async () => {
+  const p = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  p.view.querySelector('.rest-chip').click();
+  const bar = p.doc.getElementById('rest-bar');
+  assert.equal(bar.hidden, false);
+  const clock = bar.textContent;
+  suggestBox(p.view).querySelector('.suggest-chip').click();
+  assert.equal(p.doc.getElementById('rest-bar').hidden, false);
+  assert.equal(p.doc.getElementById('rest-bar').textContent, clock);
+});
+
+test('focus view: series 1 shows the suggestion; a tap fills both views and confirms nothing', async () => {
+  const p = await focusPilot({ date: daysAgo(3), next: NEXT });
+  const dialog = openFocus(p);
+  const box = () => suggestBox(dialog);
+  const basis = 'Treino de ' + C.shortDate(daysAgo(3)) + ' · ' + NEXT.why;
+  assert.equal(chipText(dialog), 'Subir carga62,5 kg × 8' + basis, 'date and reason inside the chip');
+  assert.equal(box().querySelector('.suggest-chip').getAttribute('aria-label'),
+    `Subir carga 62,5 kg × 8. Toque para preencher a série 1 de ${SAMPLE.plan[0].e}, sem confirmar. ${basis}.`);
+  assert.equal(box().querySelector('.btn-x'), null, 'hiding stays in the card');
+
+  const before = p.calls.length;
+  box().querySelector('.suggest-chip').click();
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '62,5');
+  assert.equal(inputOf(dialog, 'Repetições da série 1').value, '8');
+  assert.equal(inputOf(p.view, 'kg da série 1').value, '62,5', 'the card follows');
+  assert.equal(box().getAttribute('data-state'), 'applied');
+  assert.equal(p.doc.activeElement, box().querySelector('.suggest-chip'));
+  assert.equal(dialog.querySelector('.focus-confirm').textContent, 'Confirmar série 1');
+  assert.equal(dialog.querySelector('.focus-break'), null, 'no rest');
+  assert.equal(p.calls.length, before);
+
+  const plus = dialog.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === 'Mais 2,5 em Carga da série 1');
+  plus.click();
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '65');
+  assert.equal(box().getAttribute('data-state'), 'filled', 'inert in place while adjusting');
+  box().querySelector('.suggest-chip').click();
+  assert.equal(inputOf(dialog, 'Carga da série 1').value, '65');
+});
+
+test('focus view: no suggestion for a dismissed one or past series 1', async () => {
+  const p = await focusPilot({ date: daysAgo(3), next: NEXT });
+  p.view.querySelector('.repeat').click(); // series 1 and 2 from the last session (manual values)
+  assert.equal(suggestBox(openFocus(p)), null);
+
+  const q = await focusPilot({ date: daysAgo(3), next: NEXT });
+  suggestBox(q.view).querySelector('.btn-x').click();
+  assert.equal(suggestBox(openFocus(q)), null);
 });

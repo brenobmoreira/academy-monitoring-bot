@@ -8,6 +8,10 @@ node scripts/stage-shape.mjs /srv/shape/releases/piloto-01
 
 O diretório pai precisa existir. O comando exige um diretório de destino novo e monta o HTML, os scripts públicos, o CSS, os ícones, o manifest e o service worker. Publique o diretório preparado como uma unidade e aponte `/srv/shape/current` para ele. A cada atualização, prepare outro diretório e troque o apontador atomicamente.
 
+O empacotamento lê também `services/agent/src/agent/data/exercises.shape-br.json`. Mantenha esse arquivo na árvore de origem. O pacote individual inclui os nomes, apelidos, grupos musculares e equipamentos públicos em `exercise-guides.js`, com verificação de integridade pelo service worker. Os exercícios pessoais continuam na conta. Os guias usam o nome completo ou um apelido exato e não alteram o nome salvo no histórico.
+
+Para testar os guias, use o pacote gerado. O HTML de desenvolvimento e o Telegram não carregam esse módulo. A opção **Ver músculos** abre o mapa muscular. Quando existe um esquema de execução, **Ver execução** abre duas posições ilustradas e três passos, com o mapa em **Músculos trabalhados**. As figuras são esquemas originais. As referências de movimento incluem a [coleção da Mayo Clinic](https://www.mayoclinic.org/healthy-lifestyle/fitness/in-depth/strength-training/art-20046031) e a [biblioteca da ACE](https://www.acefitness.org/resources/everyone/exercise-library/317/romanian-deadlift/).
+
 No bloco HTTPS do **mesmo hostname da API**, adicione os handlers a seguir antes do handler genérico:
 
 ```caddyfile
@@ -38,6 +42,38 @@ handle_path /shape/* {
 Abra `https://<hostname-da-api>/shape/` (ou `/shape/?mode=standalone`) para instalar pelo menu do navegador. No iPhone, abra no Safari e use **Compartilhar → Adicionar à Tela de Início**. O primeiro carregamento e o acesso à API exigem conexão. Depois da instalação do service worker, o navegador guarda os arquivos públicos da interface. Abra o app de novo após o primeiro carregamento para conferir o shell offline. O cache do service worker contém somente arquivos públicos verificados do mesmo pacote. Requisições da API e dados da sessão seguem o fluxo normal da aplicação.
 
 Uma atualização aguarda o fechamento de todas as abas e janelas controladas pelo service worker anterior para ativar. Feche essas janelas do Shape e abra o app novamente para usar a nova versão.
+
+## Séries flexíveis no treino individual
+
+A API SQLite envia `workoutLimits` no catálogo inicial e no catálogo com nutrição. O app guarda esses limites junto com a ficha para poder reabrir o treino sem conexão. Cada sessão aceita até 30 exercícios, cada exercício aceita até 20 séries de trabalho e o envio do treino aceita até 64 KiB. O aquecimento e a série de preparação continuam separados. O Telegram e a planilha conservam os limites anteriores de 15 exercícios, duas séries de trabalho e 4 KiB.
+
+Quando o catálogo informa `workoutLimits.techniques: true`, a ficha oferece três opções durante o registro.
+
+- **Supersérie** vincula dois exercícios da sessão. O modo foco alterna entre eles e inicia o descanso entre rodadas. A dupla fica no rascunho e no histórico daquela sessão. Para desfazer o vínculo, escolha **Sem dupla**.
+- **Até a falha** fixa o RIR em zero. Voltar para **Normal** restaura o RIR que estava preenchido antes da escolha.
+- **Drop set** continua a série anterior sem descanso. Conta no volume e no limite de 20 séries, sem substituir uma série prescrita. A comparação de cargas, a progressão e os recordes de força desconsideram os drops.
+
+A sugestão de progressão usa a primeira série de trabalho registrada no Shape. Nos treinos importados, usa a série de trabalho mais pesada do dia, com preferência pela primeira em caso de empate. Essa série pode ficar fora do resumo de duas séries por força estimada que aparece em **Repetir última**. Desfazer a importação retira as séries do cálculo. Se o treino mais recente registrou dor, o Shape não sugere progressão. Um treino anterior com dor também não conta como confirmação para subir a carga em duas sessões consecutivas.
+
+Na ficha e no modo foco, tocar na sugestão preenche a primeira série se a carga e as repetições ainda estiverem em branco. A confirmação fica com quem treina. O toque preserva o RIR preenchido e não inicia o descanso.
+
+Em **Progresso**, toque no exercício para ver os recordes de todo o histórico. Força estimada (e1RM), maior carga e mais repetições mostram a série e a data de cada marca, com indicação de Hevy ou Strong quando importada. Séries sem carga concorrem apenas em repetições. Aquecimentos, drops e treinos desfeitos ficam de fora. Em caso de empate na carga, vence a série com mais repetições. Se as repetições empatarem, vence a maior carga. Séries idênticas mostram a data mais recente.
+
+Quando identifica assistência ou contrapeso no nome do exercício, o Shape omite sugestões de progressão e a celebração por aumento de carga. A PWA mostra repetições no gráfico e nos recordes. O peso informado continua no histórico. A versão antiga da API pode não informar o recorde de repetições. Nesse caso, a PWA oferece o histórico sem atribuir uma marca de força ao contrapeso.
+
+A tendência compara as três sessões mais recentes, em dias distintos, sem pular sessões incompatíveis. A última deve ter ocorrido há no máximo 21 dias e a terceira há no máximo 35. A comparação usa séries comuns de até 500 kg e 30 repetições, com RIR de referência igual nas três sessões ou ausente em todas. RIR zero ou acima de cinco, falha, drop, supersérie, assistência ou importação impedem a comparação. O histórico continua disponível mesmo sem tendência. Esses critérios não limitam o registro do treino.
+
+Antes de atualizar a API, confira um backup do banco. A inicialização migra o SQLite para a versão 13 e acrescenta a coluna opcional `workout_exercises.superset_with`. As técnicas de cada série ficam em `work_json`. Os treinos anteriores continuam sem vínculo de supersérie.
+
+Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o módulo `agent/workout_limits.py`. Verifique os limites e a opção `techniques` nos dois catálogos com uma conta de teste antes de publicar a PWA. Sem os novos limites, o app assume os valores anteriores. Após atualizar, abra a ficha com conexão uma vez para renovar o catálogo local.
+
+**Reversão após liberar séries flexíveis.** Mantenha a API compatível e o banco em v13. Só troque o apontador da PWA para um pacote já validado com séries flexíveis e técnicas. Se não houver um pacote compatível, corrija a versão atual. Feche as abas e janelas antigas e confira a versão ativa ao reabrir. Não limpe o armazenamento dos aparelhos.
+
+A PWA anterior ao suporte a séries flexíveis pode enviar o JSON da fila intacto, mas deixar o treino salvo como rascunho com outro identificador. Confirmá-lo de novo pode duplicar o treino. Ela também pode perder técnicas durante a edição. Se houve retorno a essa versão, confira o histórico na interface compatível antes de editar ou confirmar qualquer rascunho.
+
+Antes da troca, ensaie com dados fictícios. Coloque na fila offline um treino de quatro séries com falha, drop e supersérie. Reabra com o pacote de reversão, reconecte e confira um único envio com o mesmo identificador e as mesmas séries, fila vazia e remoção apenas do rascunho idêntico. Um rascunho editado depois do envio deve ser preservado.
+
+O atalho **Repetir refeição** usa uma cópia local da última refeição confirmada. O app remove essa cópia ao sair da conta, inclusive offline, ou ao detectar uma sessão expirada. Ao reabrir, também remove a cópia da conta anterior se a conta mudou ou se o catálogo offline estiver corrompido e a sessão precisar ser bloqueada. Os rascunhos e o histórico salvo permanecem disponíveis para a conta.
 
 ## Operação do serviço piloto
 
@@ -411,7 +447,9 @@ aviso no log sem valores.
   transcrição. O prompt proíbe inventar números; o servidor revalida tudo:
   - `workout`: `{"view", "session", "exercises": [{"name", "matched", "work": [{"kg", "reps", "rir"}],
     "warmup": [{"kg", "reps"}]}], "warnings"}`. `matched` só quando o nome existe na ficha/catálogo
-    (nome oficial devolvido). Faixas: kg 0–600, reps 1–200, RIR 0–10; até 20 exercícios e 15 séries.
+    (nome oficial devolvido). O rascunho de voz aceita até 30 exercícios e 20 séries de trabalho por exercício,
+    com 0–600 kg, 1–200 repetições e RIR 0–10. Para salvar o treino, cada série precisa ter de 1 a 100
+    repetições. Confira e ajuste os valores acima de 100 antes de confirmar.
   - `food`: `{"view", "meal", "items": [{"name", "foodId", "source": "taco" | "custom", "grams",
     "matched"}], "waterMl", "warnings"}`. `meal` só entre as refeições do app (ou `null`). Todo `foodId`
     é conferido no servidor: TACO, ou alimento próprio **do mesmo usuário** — alimento de outra conta

@@ -250,7 +250,9 @@
     }
     if (!movement) return info;
     var poses = h('div', { class: 'exercise-poses' });
-    ['Início', 'Movimento'].forEach(function (label, index) {
+    var isHold = ['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa'].includes(row.slug);
+    var labels = isHold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'];
+    labels.forEach(function (label, index) {
       var figure = h('figure');
       figure.innerHTML = frame(row, index === 1);
       figure.appendChild(h('figcaption', { text: label }));

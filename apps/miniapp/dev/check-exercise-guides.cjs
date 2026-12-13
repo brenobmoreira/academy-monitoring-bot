@@ -298,7 +298,9 @@ async function guideVariants(page) {
   const sheet = page.locator('#sheet');
   const search = sheet.locator('input[type="search"]');
   for (const [term, slug] of [['chin up', 'barra-fixa-supinada'], ['glute bridge', 'ponte-de-gluteo'],
-    ['supino reto smith', 'supino-reto-smith']]) {
+    ['arnold press', 'desenvolvimento-arnold'], ['dumbbell preacher curl', 'rosca-scott-halter'],
+    ['rope pushdown', 'triceps-pulley-corda'], ['side plank', 'prancha-lateral'], ['hollow hold', 'abdominal-canoa'],
+    ['butterfly sit up', 'abdominal-borboleta'], ['supino reto smith', 'supino-reto-smith']]) {
     const row = dictionary.find(item => item.slug === slug);
     await search.fill(term);
     const opener = guideButton(sheet, row.name);
@@ -309,6 +311,9 @@ async function guideVariants(page) {
       assert.equal(await dialog.locator('.exercise-poses').count(), 0);
     } else {
       await inspectGuide(page, row.name, term);
+      const hold = slug === 'prancha-lateral' || slug === 'abdominal-canoa';
+      assert.deepEqual(await dialog.locator('.exercise-poses figcaption').allInnerTexts(),
+        hold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'], row.name);
       if (slug === 'barra-fixa-supinada') assert.match(await dialog.innerText(), /palmas para você/);
       await dialog.locator('summary').click();
     }

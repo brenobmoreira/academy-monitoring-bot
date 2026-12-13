@@ -30,18 +30,25 @@ function checkDrawing(svg, slug) {
 }
 
 function checkGuide(guides, row) {
-  const figures = [], steps = [];
+  const figures = [], steps = [], captions = [];
   function element(tag, attributes) {
     const node = { appendChild() {} };
     if (tag === 'figure') figures.push(node);
+    if (tag === 'figcaption') captions.push(attributes.text);
     if (tag === 'li') steps.push(attributes.text);
     return node;
   }
   guides.content(row, element);
   assert.equal(figures.length, 2, row.slug);
+  if (['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa'].includes(row.slug)) {
+    assert.deepEqual(captions, ['Preparação', 'Sustentação'], row.slug);
+  } else {
+    assert.deepEqual(captions, ['Início', 'Movimento'], row.slug);
+  }
   assert.notEqual(figures[0].innerHTML, figures[1].innerHTML, row.slug);
   for (const figure of figures) checkDrawing(figure.innerHTML, row.slug);
   assert.equal(steps.length, 3, row.slug);
+  assert.equal(new Set(steps).size, 3, row.slug);
   for (const step of steps) assert.ok(typeof step === 'string' && step.trim(), row.slug);
   if (row.slug === 'barra-fixa') assert.match(steps[0], /palmas para a frente/);
   if (row.slug === 'barra-fixa-supinada') assert.match(steps[0], /palmas para você/);
@@ -148,7 +155,9 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     const equipment = ShapeCore.exerciseFacets(guides.library).equipment.map(item => item.key);
     assert.deepEqual(equipment.sort(), [...new Set(source.exercises.map(e => e.equipment))].sort());
     // Test the diagrams independently from the anatomy module, which requires a browser DOM.
-    for (const row of guides.library.filter(guides.illustrated)) checkGuide(guides, row);
+    const illustrated = guides.library.filter(guides.illustrated);
+    assert.ok(illustrated.length >= 189, 'Um módulo de demonstrações ficou fora do pacote');
+    for (const row of illustrated) checkGuide(guides, row);
     window.ShapeBody = ShapeBody;
     for (const exercise of source.exercises) {
       const row = guides.find(exercise);
@@ -163,7 +172,8 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(guides.find({ name: 'Supino personalizado' }), null);
     assert.equal(guides.find({ name: 'constructor' }), null);
     for (const name of ['Supino Declinado Barra', 'Barra Fixa', 'Barra Fixa Supinada', 'Barra Fixa Neutra',
-      'Cadeira Abdutora', 'Ponte de Glúteo']) {
+      'Cadeira Abdutora', 'Ponte de Glúteo', 'Desenvolvimento Arnold', 'Rosca Scott Halter',
+      'Tríceps Pulley Corda', 'Prancha Lateral', 'Abdominal Canoa', 'Abdominal Borboleta']) {
       const row = guides.find({ name });
       assert.ok(row && guides.illustrated(row), name);
     }

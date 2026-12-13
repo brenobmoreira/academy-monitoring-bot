@@ -35,13 +35,20 @@ export async function stageShape(destination) {
   const { exercises } = JSON.parse(await readFile(data, 'utf8'));
   const dictionary = exercises.map(({ slug, name, group, secondary, equipment, aliasesPt, aliasesEn }) =>
     ({ slug, name, group, secondary, equipment, aliases: [...aliasesPt, ...aliasesEn] }));
-  // Inline both drawing modules in the guide's closure. They share its renderer and
+  // Inline the listed drawing modules in the guide's closure. They share its renderer and
   // ship as a single, integrity-checked offline asset, without adding browser globals.
   const template = (await read('standalone/exercise-guides.js')).toString('utf8');
-  const upper = await read('standalone/exercise-guides-upper.js');
-  const lower = await read('standalone/exercise-guides-lower.js');
-  const guides = replaceRequired(template, /\/\* GUIDE_MODULES \*\//, () =>
-    [upper, lower, 'registerUpperGuides(teach);', 'registerLowerGuides(teach);'].join('\n'));
+  const guideModules = [
+    ['upper', 'registerUpperGuides'],
+    ['lower', 'registerLowerGuides'],
+    ['shoulders-biceps', 'registerShouldersBicepsGuides'],
+    ['triceps-core', 'registerTricepsCoreGuides'],
+  ];
+  const modules = await Promise.all(guideModules.map(async ([file, register]) => {
+    const code = await read('standalone/exercise-guides-' + file + '.js');
+    return code.toString('utf8') + '\n' + register + '(teach);';
+  }));
+  const guides = replaceRequired(template, /\/\* GUIDE_MODULES \*\//, () => modules.join('\n'));
   publicFiles.set('exercise-guides.js', Buffer.from(replaceRequired(guides, /\/\* CATALOG \*\/\[\]/,
     () => JSON.stringify(dictionary))));
   const sourcePaths = [

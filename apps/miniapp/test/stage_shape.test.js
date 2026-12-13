@@ -7,6 +7,47 @@ import { runInNewContext } from 'node:vm';
 import ShapeCore from '../src/core.js';
 import ShapeBody from '../src/body.js';
 
+// The renderer uses only round strokes and circles. Include the stroke radius so a
+// joint whose centre is inside the frame but whose outline is cropped fails here.
+function checkDrawing(svg, slug) {
+  assert.doesNotMatch(svg, /undefined|NaN|Infinity/, slug);
+  const [x, y, w, h] = svg.match(/viewBox="([^"]+)"/)[1].split(' ').map(Number);
+  function point(cx, cy, r) {
+    assert.ok(r > 0 && cx - r >= x && cx + r <= x + w && cy - r >= y && cy + r <= y + h,
+      slug + ' fora do quadro em (' + cx + ', ' + cy + '), raio ' + r);
+  }
+  const lines = [...svg.matchAll(/<polyline points="([^"]+)"[^>]*stroke-width="([^"]+)"/g)];
+  assert.ok(lines.length > 1, slug);
+  for (const [, points, width] of lines) {
+    for (const pair of points.split(' ')) {
+      const [cx, cy] = pair.split(',').map(Number);
+      point(cx, cy, Number(width) / 2);
+    }
+  }
+  for (const [, cx, cy, r] of svg.matchAll(/<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)"/g)) {
+    point(Number(cx), Number(cy), Number(r));
+  }
+}
+
+function checkGuide(guides, row) {
+  const figures = [], steps = [];
+  function element(tag, attributes) {
+    const node = { appendChild() {} };
+    if (tag === 'figure') figures.push(node);
+    if (tag === 'li') steps.push(attributes.text);
+    return node;
+  }
+  guides.content(row, element);
+  assert.equal(figures.length, 2, row.slug);
+  assert.notEqual(figures[0].innerHTML, figures[1].innerHTML, row.slug);
+  for (const figure of figures) checkDrawing(figure.innerHTML, row.slug);
+  assert.equal(steps.length, 3, row.slug);
+  for (const step of steps) assert.ok(typeof step === 'string' && step.trim(), row.slug);
+  if (row.slug === 'barra-fixa') assert.match(steps[0], /palmas para a frente/);
+  if (row.slug === 'barra-fixa-supinada') assert.match(steps[0], /palmas para você/);
+  if (row.slug === 'barra-fixa-neutra') assert.match(steps[0], /palmas voltadas uma para a outra/);
+}
+
 import { stageShape } from '../../../scripts/stage-shape.mjs';
 
 async function exists(path) {
@@ -98,7 +139,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.ok(html.indexOf(script) > html.indexOf('src/body.js'));
     assert.ok(html.indexOf(script) < html.indexOf('src/app.js'));
     assert.ok(sw.includes(script));
-    const window = { ShapeCore, ShapeBody };
+    const window = { ShapeCore };
     runInNewContext(await readFile(join(dest, script), 'utf8'), { window });
     const guides = window.ShapeExerciseGuides;
     const source = JSON.parse(await readFile(new URL(
@@ -106,6 +147,9 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(guides.library.length, source.count);
     const equipment = ShapeCore.exerciseFacets(guides.library).equipment.map(item => item.key);
     assert.deepEqual(equipment.sort(), [...new Set(source.exercises.map(e => e.equipment))].sort());
+    // Test the diagrams independently from the anatomy module, which requires a browser DOM.
+    for (const row of guides.library.filter(guides.illustrated)) checkGuide(guides, row);
+    window.ShapeBody = ShapeBody;
     for (const exercise of source.exercises) {
       const row = guides.find(exercise);
       assert.equal(row.slug, exercise.slug);
@@ -118,7 +162,12 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.equal(guides.find({ name: 'Supino reto com barra', equipment: 'halter' }), null);
     assert.equal(guides.find({ name: 'Supino personalizado' }), null);
     assert.equal(guides.find({ name: 'constructor' }), null);
-    assert.equal(guides.illustrated(guides.find({ name: 'Supino Declinado Barra' })), false);
+    for (const name of ['Supino Declinado Barra', 'Barra Fixa', 'Barra Fixa Supinada', 'Barra Fixa Neutra',
+      'Cadeira Abdutora', 'Ponte de Glúteo']) {
+      const row = guides.find({ name });
+      assert.ok(row && guides.illustrated(row), name);
+    }
+    assert.equal(guides.illustrated(guides.find({ name: 'Supino Reto Smith' })), false);
     const sample = JSON.parse(await readFile(new URL('../dev/sample-catalog.json', import.meta.url), 'utf8'));
     for (const { e: name, g: group } of sample.plan) {
       const row = guides.find({ name, group });

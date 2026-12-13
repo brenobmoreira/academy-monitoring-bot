@@ -290,6 +290,36 @@ async function planEditor(page, env) {
   assert.deepEqual(await rows.allInnerTexts(), [...before, 'Rosca Martelo Halter'], 'O toque no item adiciona à sessão');
 }
 
+async function guideVariants(page) {
+  await boot(page);
+  const loaded = catalogResponse(page);
+  await page.locator('.add-ex').click();
+  await loaded;
+  const sheet = page.locator('#sheet');
+  const search = sheet.locator('input[type="search"]');
+  for (const [term, slug] of [['chin up', 'barra-fixa-supinada'], ['glute bridge', 'ponte-de-gluteo'],
+    ['supino reto smith', 'supino-reto-smith']]) {
+    const row = dictionary.find(item => item.slug === slug);
+    await search.fill(term);
+    const opener = guideButton(sheet, row.name);
+    await opener.click();
+    const dialog = page.getByRole('dialog', { name: row.name, exact: true });
+    await dialog.waitFor();
+    if (slug === 'supino-reto-smith') {
+      assert.equal(await dialog.locator('.exercise-poses').count(), 0);
+    } else {
+      await inspectGuide(page, row.name, term);
+      if (slug === 'barra-fixa-supinada') assert.match(await dialog.innerText(), /palmas para você/);
+      await dialog.locator('summary').click();
+    }
+    await dialog.locator('.shape-body').waitFor();
+    assert.match(await dialog.innerText(), new RegExp(literal(row.group)));
+    await page.keyboard.press('Escape');
+    await assertFocus(page, opener, row.name);
+    assert.equal(await search.inputValue(), term);
+  }
+}
+
 async function lateCatalog(page, editor) {
   await boot(page);
   if (editor) await page.locator('#btn-edit-plan').click();
@@ -395,7 +425,7 @@ function serve(route, env) {
 
 async function main() {
   if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
-  const scenarios = [openCard, trainingFocus, workoutPicker, planEditor, lateWorkoutCatalog, latePlanCatalog]
+  const scenarios = [openCard, trainingFocus, workoutPicker, planEditor, guideVariants, lateWorkoutCatalog, latePlanCatalog]
     .filter(s => !only || s.name === only);
   assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));

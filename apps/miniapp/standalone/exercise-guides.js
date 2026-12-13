@@ -4,6 +4,7 @@
   var C = root.ShapeCore;
   var byName = new Map();
   var movements = new Map();
+  var catalogSlugs = new Set(rows.map(function (row) { return row.slug; }));
   function key(name) { return C.fold(name).replace(/(\d)°$/, '$1'); }
   rows.forEach(function (row) {
     [row.name].concat(row.aliases).forEach(function (name) {
@@ -25,7 +26,11 @@
   }
 
   function teach(slugs, pose, setup, action, back) {
-    slugs.split(' ').forEach(function (slug) { movements.set(slug, { pose: pose, steps: [setup, action, back] }); });
+    slugs.trim().split(/\s+/).forEach(function (slug) {
+      if (!catalogSlugs.has(slug)) throw new Error('Exercício ausente do catálogo: ' + slug);
+      if (movements.has(slug)) throw new Error('Guia duplicado: ' + slug);
+      movements.set(slug, { pose: pose, steps: [setup, action, back] });
+    });
   }
 
   teach('supino-reto-barra supino-reto-halter supino-reto-halter-pegada-neutra', 'bench',
@@ -89,6 +94,8 @@
     'Eleve os calcanhares sem dobrar os joelhos nem girar os pés.',
     'Baixe os calcanhares com controle, sem quicar.');
 
+  /* GUIDE_MODULES */
+
   // Original, static two-frame diagrams. Coordinates and colors are all local constants.
   // Side views overlay the far limbs. Front views mirror one arm around the spine.
   function frame(row, end) {
@@ -129,7 +136,9 @@
     }
     var hip = [66,71], shoulder = [66,32], hand, knee, ankle;
     line([[8,140],[142,140]], 2, 'var(--line-strong)');
-    if (pose === 'bench' || pose === 'incline') {
+    if (typeof pose === 'function') {
+      pose({ line, dot, weight, bench, body, arm, leg, ink, active, steel, paper }, end, row);
+    } else if (pose === 'bench' || pose === 'incline') {
       var inclined = pose === 'incline';
       hip = [81,99];
       shoulder = inclined ? [46,79] : [42,99];
@@ -202,7 +211,7 @@
       leg(hip,knee,ankle,[ankle[0]-(angled ? 10 : 0),ankle[1]-12],true);
       var x = ankle[0]+6, y0 = ankle[1]-6;
       line([[x-(angled ? 22 : 0),y0-22],[x+(angled ? 15 : 0),y0+15]],6,steel);
-    } else {
+    } else if (pose === 'seatedRow' || pose === 'extend' || pose === 'flex') {
       var rowing = pose === 'seatedRow';
       var straight = pose === 'extend' ? end : !end;
       hip = [46,100];
@@ -221,6 +230,8 @@
         var side = pose === 'extend' ? 9 : -9;
         dot(straight ? [105,100-side] : [80+side,127],7,steel);
       }
+    } else {
+      throw new Error('Posição desconhecida: ' + row.slug);
     }
     return '<svg viewBox="0 -6 150 156" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
       parts.join('') + '</svg>';
@@ -253,6 +264,9 @@
       'rosca-direta-halter': 'Comece com as palmas para a frente.',
       'puxada-supinada': 'Vire as palmas para você.',
       'puxada-alta-pronada': 'Vire as palmas para a frente.',
+      'barra-fixa': 'Vire as palmas para a frente.',
+      'barra-fixa-supinada': 'Vire as palmas para você.',
+      'barra-fixa-neutra': 'Mantenha as palmas voltadas uma para a outra.',
       'remada-curvada-supinada': 'Segure a barra com as palmas para a frente.',
       'agachamento-livre': 'Apoie a barra na parte alta das costas, abaixo do pescoço.',
       'agachamento-goblet': 'Segure o halter junto ao peito, na vertical.',

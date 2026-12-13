@@ -731,12 +731,12 @@ def test_sanitize_workout_limits() -> None:
     ctx = WorkoutContext(sessions={"Upper A": ["Supino"]}, exercises=["Supino"])
     raw = {
         "session": "Inexistente",
-        "exercises": [{"name": "Supino", "work": [{"kg": 50, "reps": 5}] * 20}] * 25,
+        "exercises": [{"name": "Supino", "work": [{"kg": 50, "reps": 5}] * 21}] * 31,
     }
     result = sanitize_workout(raw, ctx)
     assert result["session"] is None
-    assert len(result["exercises"]) == 20
-    assert all(len(ex["work"]) == 15 for ex in result["exercises"])
+    assert len(result["exercises"]) == 30
+    assert all(len(ex["work"]) == 20 for ex in result["exercises"])
     assert result["warnings"]
 
 

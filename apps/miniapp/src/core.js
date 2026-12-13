@@ -14,6 +14,7 @@
     PAYLOAD_BYTES: 4096,
     MAX_EXERCISES: 15,
     MAX_WORK_SETS: 2,
+    FLEX_WORK_SETS: 20,
     MAX_FOOD_ITEMS: 20,
     KG_MIN: 0, KG_MAX: 1000,
     REPS_MIN: 1, REPS_MAX: 100,
@@ -518,12 +519,21 @@
     return { date: last.date, kg: next.kg, reps: next.reps, why: str(next.why) };
   }
 
+  // Only the standalone API can opt into larger workouts. Old snapshots and Telegram
+  // catalogs keep the sheet limits, including when a field is missing or invalid.
+  function workoutLimits(raw) {
+    if (!raw || !Number.isInteger(raw.sets) || raw.sets < LIMITS.MAX_WORK_SETS || raw.sets > LIMITS.FLEX_WORK_SETS ||
+        !Number.isInteger(raw.exercises) || raw.exercises < LIMITS.MAX_EXERCISES || raw.exercises > 30 ||
+        !Number.isInteger(raw.bytes) || raw.bytes < LIMITS.PAYLOAD_BYTES || raw.bytes > 65536) return null;
+    return { sets: raw.sets, exercises: raw.exercises, bytes: raw.bytes };
+  }
+
   /**
    * catalog_v1 (short keys) → the shape the page uses. Unknown keys are ignored; missing lists
    * become []. `foods` stays null when absent: the bot dropped it to fit the URL, so the page
    * accepts free food names (the sheet still validates them).
    */
-  function normalizeCatalog(raw) {
+  function normalizeCatalog(raw, standalone) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('catálogo inválido');
     if (raw.v !== 1) throw new Error('catálogo de versão desconhecida (v=' + raw.v + ')');
     var plan = Array.isArray(raw.plan) ? raw.plan.filter(function (r) {
@@ -576,6 +586,7 @@
       next: next,
       sessions: sessions,
       plan: plan,
+      workoutLimits: standalone === true ? workoutLimits(raw.workoutLimits) : null,
       ex: ex,
       week: weekList(raw.wk),
       weeklyWorkouts: weeklyWorkouts(raw.ws),
@@ -842,8 +853,12 @@
 
   var SET_RE = /^(\d+(?:[.,]\d+)?)\s*(?:kg)?\s*[x×X*]\s*(\d+)\s*(?:\(?\s*(?:RIR|@)\s*(\d+(?:[.,]\d+)?)\s*\)?)?$/i;
 
+  function maxWorkSets(catalog) {
+    return catalog && catalog.workoutLimits ? catalog.workoutLimits.sets : LIMITS.MAX_WORK_SETS;
+  }
+
   /**
-   * Last-work text → up to 2 work sets, or null when any part is not understood (never guesses).
+   * Last-work text → work sets in order, or null when any part is not understood (never guesses).
    * Accepts "80×8, 80×7", "82,5x8; 80x7" and the sheet's "80 kg × 8 (RIR 1) · 80 kg × 7".
    */
   function parseLastWork(text) {
@@ -864,7 +879,7 @@
       if (!(kg >= LIMITS.KG_MIN && kg <= LIMITS.KG_MAX) || !(reps >= LIMITS.REPS_MIN && reps <= LIMITS.REPS_MAX)) return null;
       sets.push(set);
     }
-    return sets.slice(0, LIMITS.MAX_WORK_SETS);
+    return sets.length <= LIMITS.FLEX_WORK_SETS ? sets : null;
   }
 
   /** {kg, reps, rir?} → "80 kg × 8, RIR 1". */
@@ -906,9 +921,9 @@
   }
 
   /** Last-work sets as field texts, ready to fill a card's sets ("repetir última"). */
-  function repeatSets(lastText) {
+  function repeatSets(lastText, catalog) {
     var sets = parseLastWork(lastText);
-    if (!sets) return null;
+    if (!sets || sets.length > maxWorkSets(catalog)) return null;
     return sets.map(function (s) {
       return { kg: formatBR(s.kg), reps: String(s.reps), rir: s.rir === undefined ? '' : formatBR(s.rir) };
     });
@@ -1028,7 +1043,7 @@
       var ex = { name: card.name, work: [] };
       var sets = filledSets(card);
       if (!sets.length) e.push({ path: 'work', message: 'registre ao menos uma série de trabalho' });
-      if (sets.length > LIMITS.MAX_WORK_SETS) e.push({ path: 'work', message: 'no máximo ' + LIMITS.MAX_WORK_SETS + ' séries de trabalho' });
+      if (sets.length > maxWorkSets(catalog)) e.push({ path: 'work', message: 'no máximo ' + maxWorkSets(catalog) + ' séries de trabalho' });
       card.sets.forEach(function (s, j) {
         if (setBlank(s)) return;
         var se = [];
@@ -1057,8 +1072,9 @@
     if (!exercises.length && !complete) {
       errors.push({ path: 'exercises', message: 'Preencha ao menos um exercício (ou marque a sessão como concluída)' });
     }
-    if (exercises.length > LIMITS.MAX_EXERCISES) {
-      errors.push({ path: 'exercises', message: 'No máximo ' + LIMITS.MAX_EXERCISES + ' exercícios por envio' });
+    var maxExercises = catalog.workoutLimits ? catalog.workoutLimits.exercises : LIMITS.MAX_EXERCISES;
+    if (exercises.length > maxExercises) {
+      errors.push({ path: 'exercises', message: 'No máximo ' + maxExercises + ' exercícios por envio' });
     }
     var args = { date: state.date, session: state.session, complete: complete, exercises: exercises };
     return { args: errors.length ? null : args, errors: errors };
@@ -1293,11 +1309,14 @@
   }
   function isSubmissionId(id) { return typeof id === 'string' && SUBMISSION_ID_RE.test(id); }
 
-  /** {v:1, t, id, args} → compact JSON + its UTF-8 size; ok when within Telegram's 4096 bytes. */
-  function serializePayload(t, args, id) {
+  function payloadLimit(t, catalog) {
+    return t === 'workout' && catalog && catalog.workoutLimits ? catalog.workoutLimits.bytes : LIMITS.PAYLOAD_BYTES;
+  }
+
+  function serializePayload(t, args, id, catalog) {
     var json = JSON.stringify({ v: 1, t: t, id: id, args: args });
     var bytes = utf8Bytes(json);
-    return { json: json, bytes: bytes, ok: bytes <= LIMITS.PAYLOAD_BYTES };
+    return { json: json, bytes: bytes, ok: bytes <= payloadLimit(t, catalog) };
   }
 
   /* drafts and the "last sent" history ---------------------------------------------------- */
@@ -1416,6 +1435,7 @@
         del(lastMealKey);
         return false;
       },
+      clearLastMeal: function () { del(lastMealKey); },
       loadLastMeal: function (today, catalog) {
         if (!str(client) || !isDateKey(today) || !catalog) return null;
         var record = get(lastMealKey);
@@ -2302,6 +2322,8 @@
   var api = {
     apiErrorText: apiErrorText,
     LIMITS: LIMITS,
+    maxWorkSets: maxWorkSets,
+    payloadLimit: payloadLimit,
     MEASURES: MEASURES,
     DEFAULT_MEALS: DEFAULT_MEALS,
     DEFAULT_UNITS: DEFAULT_UNITS,

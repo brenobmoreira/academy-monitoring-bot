@@ -39,6 +39,16 @@ Abra `https://<hostname-da-api>/shape/` (ou `/shape/?mode=standalone`) para inst
 
 Uma atualização aguarda o fechamento de todas as abas e janelas controladas pelo service worker anterior para ativar. Feche essas janelas do Shape e abra o app novamente para usar a nova versão.
 
+## Séries flexíveis no treino individual
+
+A API SQLite envia `workoutLimits` no catálogo inicial e no catálogo com nutrição. O app guarda esses limites junto com a ficha para poder reabrir o treino sem conexão. Cada sessão aceita até 30 exercícios, cada exercício aceita até 20 séries de trabalho e o envio do treino aceita até 64 KiB. O aquecimento e a série de preparação continuam separados. O Telegram e a planilha conservam os limites anteriores de 15 exercícios, duas séries de trabalho e 4 KiB.
+
+Ao publicar esta alteração, atualize primeiro a API do piloto, incluindo o módulo `agent/workout_limits.py`. Verifique os dois catálogos com uma conta de teste antes de publicar a PWA. Sem os novos limites, o app assume os valores anteriores. Após atualizar, abra a ficha com conexão uma vez para renovar o catálogo local.
+
+Para reverter, volte primeiro a PWA e mantenha a API compatível com os treinos maiores que possam estar na fila de aparelhos offline. A versão anterior da interface não consegue enviar um rascunho com mais de duas séries por exercício. Preserve esses rascunhos até a interface compatível estar disponível novamente.
+
+O atalho **Repetir refeição** usa uma cópia local da última refeição confirmada. Sair da conta ou detectar uma sessão expirada remove essa cópia. Os rascunhos e o histórico salvo permanecem disponíveis para a conta.
+
 ## Operação do serviço piloto
 
 ### Serviço `systemd` (`agent.workout_asgi:app`)

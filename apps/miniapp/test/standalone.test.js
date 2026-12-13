@@ -977,6 +977,44 @@ function notedCards(note) {
 }
 const noteOf = (json) => JSON.parse(json).args.exercises.find(e => e.note)?.note;
 
+test('four work sets survive offline reopening, explicit review and a single reconnect', async () => {
+  const catalog = workoutCatalog({ workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } });
+  const cards = notedCards('4×8');
+  cards[0].sets = [60, 62, 64, 66].map(kg => ({ kg: String(kg), reps: '8', rir: '1' }));
+  const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
+    id: 'c'.repeat(32), cards,
+  }));
+  const posts = [];
+  let offline = false;
+  const fetch = async (url, init) => {
+    if (offline) throw new Error('offline');
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog });
+    if (url === '/api/workouts') {
+      posts.push(JSON.parse(init.body));
+      return jsonRes(200, { status: 'saved' });
+    }
+    return jsonRes(404, {});
+  };
+  await bootStandalone({ storage, fetch });
+  offline = true;
+  const page = await bootStandalone({ storage, fetch, online: false });
+  page.press();
+  page.timers.run(1000);
+  assert.equal(page.review.hidden, false);
+  assert.match(page.review.textContent, /Série 4: 66 kg/);
+  assert.deepEqual(queuedKeys(storage), []);
+  page.press();
+  await flush();
+  assert.equal(queuedKeys(storage).length, 1);
+  offline = false;
+  page.ctx.navigator.onLine = true;
+  page.pageEvent('online');
+  await flush(8);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].args.exercises[0].work.map(s => s.kg), [60, 62, 64, 66]);
+  assert.deepEqual(queuedKeys(storage), []);
+});
+
 test('session status in review is an explicit draft edit and follows the confirmation into the payload', async () => {
   const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next, {
     id: 'abababababababababababababababab', complete: false, cards: notedCards('sem mudança de carga'),
@@ -2612,6 +2650,37 @@ test('standalone nutrition 5.1: repeat keeps selected date and meal, water prese
   assert.equal(saved.args.date, daysAgo(1));
   assert.equal(saved.args.meal, 'Jantar');
   assert.deepEqual(saved.args.items, [{ ...original.args.items[0], qty: 150 }, original.args.items[1]]);
+});
+
+test('logout removes only this account’s last meal shortcut, even when offline', async () => {
+  const p = await repeatMealPilot();
+  const other = C.draftStore(p.storage, 'standalone:other');
+  const own = C.draftStore(p.storage, 'standalone:demo');
+  other.saveLastMeal({ date: today(), meal: 'Jantar', items: [{ description: 'Sopa' }] });
+  addFoodOnTab(p, 'Almoço', 'arroz', 'Arroz branco cozido', '100');
+  await submitTestMeal(p);
+  const catalog = C.normalizeCatalog(nutritionCatalog(), true);
+  assert.ok(own.loadLastMeal(today(), catalog));
+  p.ctx.navigator.onLine = false;
+  button(p.doc.body, 'Sair').click();
+  await flush();
+  assert.equal(own.loadLastMeal(today(), catalog), null);
+  assert.equal(other.loadLastMeal(today(), catalog).meal, 'Jantar');
+  assert.equal(p.posts.length, 1);
+});
+
+test('cold startup with an expired session drops the last meal shortcut but keeps the draft', async () => {
+  const storage = storageWith({ [SESSION_KEY]: { account: 'demo', catalog: workoutCatalog() } });
+  const own = C.draftStore(storage, 'standalone:demo');
+  own.saveLastMeal({ date: today(), meal: 'Jantar', items: [{ description: 'Sopa' }] });
+  const catalog = C.normalizeCatalog(nutritionCatalog(), true);
+  assert.ok(own.loadLastMeal(today(), catalog));
+  own.saveFood({ date: today(), meal: 'Almoço', items: [{ kind: 'description', description: 'Arroz' }] });
+  const draft = storage.getItem(own.foodKey);
+  assert.ok(draft);
+  await bootStandalone({ storage, fetch: async () => jsonRes(401, { code: 'unauthorized' }) });
+  assert.equal(own.loadLastMeal(today(), catalog), null);
+  assert.equal(storage.getItem(own.foodKey), draft);
 });
 
 test('standalone nutrition 5.1: reopening restores only the latest confirmed meal for this account today or yesterday', async () => {

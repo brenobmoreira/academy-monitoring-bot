@@ -333,7 +333,7 @@ test('parseLastWork understands the spec and the sheet formats', () => {
   assert.deepEqual(C.parseLastWork('82,5x8; 80X7'), [{ kg: 82.5, reps: 8 }, { kg: 80, reps: 7 }]);
   assert.deepEqual(C.parseLastWork('80 kg × 8 (RIR 1) · 77,5 kg × 7 (RIR 2)'), [{ kg: 80, reps: 8, rir: 1 }, { kg: 77.5, reps: 7, rir: 2 }]);
   assert.deepEqual(C.parseLastWork('60×10 @2'), [{ kg: 60, reps: 10, rir: 2 }]);
-  assert.deepEqual(C.parseLastWork('40×12, 40×12, 40×10'), [{ kg: 40, reps: 12 }, { kg: 40, reps: 12 }], 'at most 2 work sets');
+  assert.deepEqual(C.parseLastWork('40×12, 40×12, 40×10'), [{ kg: 40, reps: 12 }, { kg: 40, reps: 12 }, { kg: 40, reps: 10 }]);
   assert.deepEqual(C.parseLastWork('80 kg × 8 (RIR 1,5)'), [{ kg: 80, reps: 8, rir: 1.5 }], 'RIR may be decimal');
   assert.deepEqual(C.parseLastWork('80 kg × 8 (RIR 12)'), [{ kg: 80, reps: 8 }], 'out-of-range RIR is dropped');
 });
@@ -395,6 +395,33 @@ test('buildWorkout: names are unique ignoring case and accents; complete default
   assert.ok(dup.errors.some((e) => /repetido/.test(e.message)));
   const old = C.buildWorkout({ date: '1999-12-31', session: 'Push A', cards: [card('Supino reto', [{ kg: '1', reps: '1' }])] }, CAT, { today: TODAY });
   assert.ok(old.errors.some((e) => e.path === 'date'), 'dates before 2000 are refused');
+});
+
+test('only an opted-in standalone workout can use plan-sized sets and a larger request', () => {
+  const raw = { ...SPEC_CATALOG, workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } };
+  const cat = C.normalizeCatalog(raw, true);
+  const text = Array.from({ length: 20 }, (_, i) => (40 + i) + ' kg × 8 (RIR 1)').join(' · ');
+  const sets = C.repeatSets(text, cat);
+  assert.equal(sets.length, 20);
+  assert.equal(C.repeatSets(text, CAT), null, 'never repeat a partial history');
+  const state = { date: TODAY, session: 'Push A', cards: [card('Supino reto', sets)] };
+  for (const legacy of [C.normalizeCatalog(raw), C.normalizeCatalog(SPEC_CATALOG, true),
+    C.normalizeCatalog({ ...raw, workoutLimits: { ...raw.workoutLimits, sets: 200 } }, true)]) {
+    assert.equal(C.maxWorkSets(legacy), 2);
+    assert.equal(C.buildWorkout(state, legacy).args, null);
+  }
+  assert.equal(C.buildWorkout(state, cat).args.exercises[0].work[19].kg, 59);
+  const full = Array.from({ length: 30 }, (_, i) => ({ ...card('Ex ' + i, sets), library: true }));
+  assert.equal(C.buildWorkout({ ...state, cards: full }, cat).args.exercises.length, 30);
+  full.push({ ...card('Ex 31', sets), library: true });
+  assert.equal(C.buildWorkout({ ...state, cards: full }, cat).args, null);
+  sets.push(sets[0]);
+  assert.equal(C.buildWorkout(state, cat).args, null);
+  const args = { note: 'á'.repeat(3000) };
+  assert.equal(C.serializePayload('workout', args, 'id', cat).ok, true);
+  assert.equal(C.serializePayload('workout', args, 'id', CAT).ok, false);
+  assert.equal(C.serializePayload('food', args, 'id', cat).ok, false);
+  assert.equal(C.serializePayload('workout', { note: 'á'.repeat(32768) }, 'id', cat).ok, false);
 });
 
 test('buildWorkout mirrors the sheet limits', () => {

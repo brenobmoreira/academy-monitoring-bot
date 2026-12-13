@@ -1323,6 +1323,10 @@
     // Loading another session's draft must not borrow this one's prescription.
     return mine || (!session && rows[0]) || null;
   }
+  function serializePayload(kind, args, id) {
+    return C.serializePayload(kind, args, id, S.catalog);
+  }
+
   function build() {
     var opts = { today: S.today };
     if (S.view === 'workout') {
@@ -2024,7 +2028,7 @@
       }));
     });
     var planned = C.plannedSets(card.p);
-    var total = Math.max(card.sets.length, planned || 0);
+    var total = Math.max(card.sets.length, Math.min(planned || 0, C.maxWorkSets(S.catalog)));
     var curIdx = nextWorkSetIndex(card);
     for (var j = 0; j < total; j++) {
       (function (idx) {
@@ -2041,7 +2045,7 @@
           text: pending ? 'Ajustar série ' + (idx + 1) : label,
           onclick: function () {
             if (idx >= card.sets.length) {
-              while (card.sets.length <= idx && card.sets.length < C.LIMITS.MAX_WORK_SETS) {
+              while (card.sets.length <= idx && card.sets.length < C.maxWorkSets(S.catalog)) {
                 card.sets.push(C.newSet());
               }
               haptic('light');
@@ -2153,7 +2157,7 @@
     }
     if (planned === null && firstUndoneIdx < 0) {
       return {
-        kind: card.sets.length < C.LIMITS.MAX_WORK_SETS ? 'add_set' : 'rest_only',
+        kind: card.sets.length < C.maxWorkSets(S.catalog) ? 'add_set' : 'rest_only',
         idx: card.sets.length,
         completes: false,
         planned: planned,
@@ -2161,7 +2165,7 @@
       };
     }
     var targetIdx = firstUndoneIdx >= 0 ? firstUndoneIdx : card.sets.length;
-    if (targetIdx >= C.LIMITS.MAX_WORK_SETS) {
+    if (targetIdx >= C.maxWorkSets(S.catalog)) {
       return { kind: 'rest_only', idx: targetIdx, completes: false, planned: planned, doneCount: doneCount };
     }
     return {
@@ -2339,7 +2343,7 @@
     if (!validFocus(f)) { leaveTrainingFocus(false); return; }
     var card = f.card, action = analyzeConfirmAction(card);
     var idx = action.idx, count = action.planned;
-    var atLimit = idx >= C.LIMITS.MAX_WORK_SETS;
+    var atLimit = idx >= C.maxWorkSets(S.catalog);
     var set = card.sets[idx] || C.newSet();
     var hint = workHint(card, idx, C.parseLastWork(card.l) || []);
     var pause = f.pause = rest.active && (!rest.label || rest.label === card.name);
@@ -2375,7 +2379,7 @@
         h('span', { text: 'A seguir' }), h('b', { text: step + (reference(set) || reference(hint) ? ' · ' + (reference(set) || reference(hint)) : '') })));
       syncFocusDial(rest.endAt - nowMs());
     } else if (atLimit || action.kind === 'finish' || action.kind === 'rest_only') {
-      meta.textContent = atLimit ? 'Você chegou ao limite de ' + C.LIMITS.MAX_WORK_SETS + ' séries por exercício.' : 'Confira as séries na ficha para continuar.';
+      meta.textContent = atLimit ? 'Você chegou ao limite de ' + C.maxWorkSets(S.catalog) + ' séries por exercício.' : 'Confira as séries na ficha para continuar.';
       f.panel.appendChild(h('button', { type: 'button', class: 'focus-confirm', text: 'Ver ficha',
         onclick: function () { leaveTrainingFocus(true); } }));
     } else {
@@ -2433,7 +2437,7 @@
           if (trainingFocus === f) drawTrainingFocus(true);
         } });
       var info = C.restPresetsFor(card.p);
-      var note = count && idx + 1 >= count ? 'Última série planejada' : idx + 1 >= L.MAX_WORK_SETS ? 'Última série disponível' : 'Descanso de ' + C.formatRestClock(info.suggested) + ' após confirmar';
+      var note = count && idx + 1 >= count ? 'Última série planejada' : idx + 1 >= C.maxWorkSets(S.catalog) ? 'Última série disponível' : 'Descanso de ' + C.formatRestClock(info.suggested) + ' após confirmar';
       f.panel.appendChild(controls);
       f.panel.appendChild(error);
       f.panel.appendChild(h('div', { class: 'focus-footer' }, h('p', { text: note }), btn));
@@ -2471,7 +2475,7 @@
     var card = cards()[i];
     if (!card) return;
     if (focusTarget && (!Number.isInteger(focusTarget.idx) || focusTarget.idx < 0 ||
-        focusTarget.idx > card.sets.length || focusTarget.idx >= C.LIMITS.MAX_WORK_SETS)) return;
+        focusTarget.idx > card.sets.length || focusTarget.idx >= C.maxWorkSets(S.catalog))) return;
     userInteractedSinceBoot = true;
     wake();
     clearRestAlert();
@@ -2688,17 +2692,22 @@
     body.appendChild(refs);
 
     var refActions = [];
-    if (C.repeatSets(card.l)) {
+    if (C.repeatSets(card.l, S.catalog)) {
       refActions.push(h('button', {
         type: 'button', class: 'btn-soft repeat',
         onclick: function () {
-          card.sets = C.repeatSets(card.l);
+          var repeated = C.repeatSets(card.l, S.catalog);
+          if (!repeated) { say('alert', 'Confira as séries no histórico antes de continuar.'); return; }
+          card.sets = repeated;
           haptic('light');
           replaceCard(i);
           motion('fill', cardEls[i]);
           changed(true, { action: 'repeat', cardIndex: i });
         },
       }, icon('repeat'), 'Repetir última'));
+    } else if (last.length > C.maxWorkSets(S.catalog)) {
+      refActions.push(h('small', { text: 'A última sessão tem ' + last.length +
+        ' séries. Nesta versão, cabem até ' + C.maxWorkSets(S.catalog) + ' por exercício.' }));
     }
     if (standalone && account) {
       refActions.push(h('button', {
@@ -2802,7 +2811,7 @@
     }
 
     var extras = [];
-    if (card.sets.length < C.LIMITS.MAX_WORK_SETS) extras.push(['Série ' + (card.sets.length + 1), function () { card.sets.push(C.newSet()); }]);
+    if (card.sets.length < C.maxWorkSets(S.catalog)) extras.push(['Série ' + (card.sets.length + 1), function () { card.sets.push(C.newSet()); }]);
     if (!card.warmup) extras.push(['Aquecimento', function () { card.warmup = { kg: '', reps: '' }; }]);
     if (!card.feeder) extras.push(['Feeder', function () { card.feeder = { kg: '', reps: '' }; }]);
     if (!card.showPain && isBlank(card.pain)) extras.push(['Dor', function () { card.showPain = true; }]);
@@ -4260,7 +4269,7 @@
       react(C.pulsoError(r.errors));
       return;
     }
-    var p = C.serializePayload('water', r.args, currentWaterId());
+    var p = serializePayload('water', r.args, currentWaterId());
     if (!p.ok) {
       haptic('error');
       say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + '.');
@@ -4273,7 +4282,7 @@
     reviewTimer = setTimeout(function () {
       reviewTimer = null;
       var now = S.view === 'food' && S.screen === 'form' ? buildWaterState() : null;
-      if (!now || !now.args || C.serializePayload('water', now.args, currentWaterId()).json !== p.json) {
+      if (!now || !now.args || serializePayload('water', now.args, currentWaterId()).json !== p.json) {
         S.reviewView = '';
         updateMood();
         return;
@@ -4312,11 +4321,11 @@
       return;
     }
     var view = S.view;
-    var p = C.serializePayload(view, r.args, currentId());
+    var p = serializePayload(view, r.args, currentId());
     if (!p.ok) {
       haptic('error');
       nudge(null);
-      say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + ' (' + p.bytes + ' de ' + C.LIMITS.PAYLOAD_BYTES + ' bytes). Encurte as notas ou envie em duas partes.');
+      say('alert', 'Passou do limite ' + (standalone ? 'do registro' : 'do Telegram') + ' (' + p.bytes + ' de ' + C.payloadLimit(view, S.catalog) + ' bytes). Encurte as notas ou envie em duas partes.');
       return;
     }
     S.showErrors = false;
@@ -4329,7 +4338,7 @@
       reviewTimer = null;
       // This also refuses a snapshot that went stale without cancelling the timer.
       var now = S.view === view && S.screen === 'form' ? build() : null;
-      if (!now || !now.args || C.serializePayload(view, now.args, currentId()).json !== p.json) { S.reviewView = ''; updateMood(); return; }
+      if (!now || !now.args || serializePayload(view, now.args, currentId()).json !== p.json) { S.reviewView = ''; updateMood(); return; }
       S.screen = 'review';
       renderReview(r.args, p, view);
       motion('review', els.review);
@@ -4405,13 +4414,13 @@
                 S.screen !== 'review' || S.reviewView !== 'workout' || S.view !== 'workout' ||
                 !isElementConnected(statusSwitch)) return;
             var current = build().args;
-            if (!current || C.serializePayload('workout', current, currentId()).json !== p.json) {
+            if (!current || serializePayload('workout', current, currentId()).json !== p.json) {
               showForm();
               say('alert', 'O treino mudou. Confira a ficha antes de revisar.');
               return;
             }
             current.complete = selected;
-            var nextPayload = C.serializePayload('workout', current, currentId());
+            var nextPayload = serializePayload('workout', current, currentId());
             if (!nextPayload.ok) {
               say('alert', 'O registro passou do limite. Encurte as notas antes de mudar o status.');
               return;
@@ -4643,7 +4652,7 @@
     // Rebuild right before sending so what goes out is what the review showed.
     var r = targetView === 'water' ? buildWaterState() : build();
     var id = targetView === 'water' ? currentWaterId() : currentId();
-    var p = r.args ? C.serializePayload(targetView, r.args, id) : null;
+    var p = r.args ? serializePayload(targetView, r.args, id) : null;
     if (!p || !p.ok || p.json !== json) { showForm(); if (targetView === 'water') goWaterReview(); else goReview(); return; }
     sending = true;
     notifyUpdateGuard();
@@ -5250,7 +5259,7 @@
     if (list.length && !f) {
       warnings.push('Escolha uma sessão na ficha para preencher os exercícios.');
     }
-    var maxSets = (C.LIMITS && C.LIMITS.MAX_WORK_SETS) || 2;
+    var maxSets = C.maxWorkSets(S.catalog);
     list.forEach(function (ex) {
       if (!ex || typeof ex !== 'object') return;
       var rawName = typeof ex.name === 'string' ? ex.name.trim() : '';
@@ -8169,7 +8178,7 @@
   function applyNutritionCatalog(raw) {
     var merged = Object.assign({}, raw);
     delete merged.view;
-    var normalized = C.normalizeCatalog(merged);
+    var normalized = C.normalizeCatalog(merged, true);
     normalized.view = '';
     S.catalog = normalized;
     syncCatalogGoalFromProfile();
@@ -8346,7 +8355,7 @@
     }
     var r = kind === 'water' ? buildWaterState() : build();
     var id = kind === 'water' ? currentWaterId() : currentId();
-    var p = r.args ? C.serializePayload(kind, r.args, id) : null;
+    var p = r.args ? serializePayload(kind, r.args, id) : null;
     if (!p || !p.ok || p.json !== json) {
       showForm();
       if (kind === 'water') goWaterReview();
@@ -8443,14 +8452,14 @@
         // Divergent body for the same submission ID: rotate ID so a subsequent attempt is clean.
         if (kind === 'water') S.food.waterId = C.newSubmissionId();
         else { S.food.id = C.newSubmissionId(); saveDraft(); }
-        var rotated = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
+        var rotated = serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
         if (rotated && rotated.ok) nextJson = rotated.json;
         msg = 'Este código de envio já foi usado com outros dados. Confira o saldo antes de reenviar para evitar duplicidade.';
       } else if (err && standRejectStatus(err.status)) {
         if (err.code === 'sheet_rejected') {
           if (kind === 'water') S.food.waterId = C.newSubmissionId();
           else { S.food.id = C.newSubmissionId(); saveDraft(); }
-          var fresh = C.serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
+          var fresh = serializePayload(kind, r.args, kind === 'water' ? S.food.waterId : S.food.id);
           if (fresh && fresh.ok) nextJson = fresh.json;
         }
         if (err.status === 413) {
@@ -8828,7 +8837,7 @@
     if (!d || !entry || d.id !== entry.id || !Array.isArray(d.cards)) return false;
     try {
       var built = C.buildWorkout({ date: d.date, session: d.session, complete: !!d.complete, cards: d.cards }, S.catalog, { today: S.today });
-      var payload = built && built.args ? C.serializePayload('workout', built.args, d.id) : null;
+      var payload = built && built.args ? serializePayload('workout', built.args, d.id) : null;
       return !!payload && payload.json === entry.json;
     } catch (e) { return false; }
   }
@@ -9182,7 +9191,7 @@
         applyNutritionCatalog(response.catalog);
         nutritionState = 'ready';
       } else {
-        var normalized = C.normalizeCatalog(snapshot.catalog);
+        var normalized = C.normalizeCatalog(snapshot.catalog, true);
         normalized.view = '';
         S.catalog = normalized;
         syncCatalogGoalFromProfile();
@@ -9957,6 +9966,7 @@
     resetPhotoState();
     clearTimeout(queueRetryTimer);
     queueRetryDelay = 5000;
+    if (store) store.clearLastMeal();
     if (writeLock) localWrite(sessionKey, { locked: true });
     cancelReview();
     stopRest(true);
@@ -10714,7 +10724,7 @@
   function standCatalog(raw) {
     // Only retain workout fields in localStorage; nutrition catalog stays in memory per session.
     var compact = {};
-    ['v', 'today', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws'].forEach(function (key) { compact[key] = raw[key]; });
+    ['v', 'today', 'tz', 'next', 'sessions', 'plan', 'ex', 'wk', 'ws', 'workoutLimits'].forEach(function (key) { compact[key] = raw[key]; });
     return compact;
   }
 
@@ -10726,7 +10736,7 @@
       if (cached && cached.locked) return;
       if (!response || response.account !== owner || !response.catalog) return;
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
-      var normalized = C.normalizeCatalog(snapshot.catalog);
+      var normalized = C.normalizeCatalog(snapshot.catalog, true);
       normalized.view = '';
       localWrite(sessionKey, snapshot);
       if (nutritionCache.owner === owner && nutritionCache.raw) {
@@ -10758,7 +10768,7 @@
     // (it would open "Criar conta" and hide the "session ended" notice).
     pendingInviteCode = '';
     if (!document.hidden) restPageSuspended = false;
-    var catalog = C.normalizeCatalog(snapshot.catalog);
+    var catalog = C.normalizeCatalog(snapshot.catalog, true);
     catalog.view = '';
     if (snapshot.account !== account) {
       savedWorkouts.clear();
@@ -10841,12 +10851,16 @@
         throw new Error('invalid catalog response');
       }
       var snapshot = { account: response.account, catalog: standCatalog(response.catalog) };
-      C.normalizeCatalog(snapshot.catalog);
+      C.normalizeCatalog(snapshot.catalog, true);
       localWrite(sessionKey, snapshot);
       openStandalone(snapshot, false);
     }).catch(function (err) {
       if (signingIn) throw err;
       if (standAuthFailure(err)) {
+        // On a cold start the expired account has no active draft store yet.
+        if (!store && cached && typeof cached.account === 'string' && cached.account) {
+          C.draftStore(storage, 'standalone:' + cached.account).clearLastMeal();
+        }
         lockStandalone(cached && cached.account ? 'A sessão expirou. Entre para recuperar seus rascunhos.' :
           'Use seu código individual para abrir a ficha.', true);
         return;
@@ -11269,7 +11283,7 @@
     if (standaloneBusy || !account) return;
     lastSaved = null;
     var result = build();
-    var payload = result.args ? C.serializePayload('workout', result.args, currentId()) : null;
+    var payload = result.args ? serializePayload('workout', result.args, currentId()) : null;
     if (!payload || !payload.ok || payload.json !== json) { showForm(); goReview(); return; }
     var entry = { id: currentId(), json: json, queued: true, created: Date.now() };
     var existing = readEntry(pendingKey()) || readEntry(pendingStorageKey(entry));
@@ -11278,7 +11292,7 @@
       // storage event reached us. Keep both: this version goes under a new id, held until the
       // user chooses what to send.
       var twinId = C.newSubmissionId();
-      var twin = C.serializePayload('workout', result.args, twinId);
+      var twin = serializePayload('workout', result.args, twinId);
       entry = { id: twinId, json: twin.json, queued: true, created: Date.now(), held: true };
       existing = null;
     }

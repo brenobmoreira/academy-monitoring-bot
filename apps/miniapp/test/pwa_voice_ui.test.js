@@ -719,8 +719,9 @@ test('6. lockStandalone / 401 aborts in-flight parse, stops mic tracks, clears p
   assert.equal(app2.doc.getElementById('voice-panel').hidden, true, 'stale response must not reopen voice panel');
 });
 
-test('7. workout autofill enforces MAX_WORK_SETS (2), preserves already typed sets/warmup, and avoids duplicate warnings', async () => {
+for (const flexible of [false, true]) test('voice respects the catalog set limit and preserves manual entries, flexible=' + flexible, async () => {
   const app = await bootStandaloneVoice({
+    catalog: makeStandaloneCatalog(flexible ? { workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } } : {}),
     voiceFeature: true,
     media: null,
     onFetch: async (url) => {
@@ -780,16 +781,16 @@ test('7. workout autofill enforces MAX_WORK_SETS (2), preserves already typed se
 
   const afterInputs = app.doc.getElementById('view').querySelectorAll('input');
   const vals = afterInputs.map((i) => i.value);
-  // Existing warmup 40 and set 1 (80 x 8) preserved; only 1 new set (60 x 10) added to respect MAX_WORK_SETS=2
+  // Existing warmup and manually entered set survive in both modes.
   assert.ok(vals.includes('40'), 'existing warmup kg preserved (A2)');
   assert.ok(vals.includes('80'), 'existing set 1 kg preserved (A2)');
   assert.ok(vals.includes('60'), 'free slot filled with first voice work set');
-  assert.equal(vals.includes('65'), false, 'second voice work set dropped due to MAX_WORK_SETS=2 (A1)');
-  assert.equal(vals.includes('70'), false, 'third voice work set dropped due to MAX_WORK_SETS=2 (A1)');
+  assert.equal(vals.includes('65'), flexible, 'third work set');
+  assert.equal(vals.includes('70'), flexible, 'fourth work set');
 
   const banner = app.doc.getElementById('voice-review-banner');
   assert.ok(banner, 'review banner shown');
-  assert.match(banner.textContent, /mantive 1 série/i, 'warns about preserved set and dropped voice sets');
+  assert.equal(/mantive 1 série/i.test(banner.textContent), !flexible);
   assert.match(banner.textContent, /Aquecimento.*mantido/i, 'warns that existing warmup was kept');
   // B2: server warning for Rosca Desconhecida not duplicated
   const roscaWarnings = banner.querySelectorAll('li').filter((li) => li.textContent.includes('Rosca Desconhecida'));

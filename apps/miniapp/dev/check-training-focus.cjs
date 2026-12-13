@@ -531,6 +531,44 @@ async function finaleLayout(page) {
   await page.locator('.stroll-finale').waitFor({ state: 'detached' });
 }
 
+async function fourSets(page) {
+  const posted = [];
+  await page.route('**/api/workouts', route => {
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { status: 'saved' } });
+  });
+  await page.goto(origin + '/?mode=standalone');
+  const start = page.locator('#daily-entry button');
+  await start.click();
+  for (let n = 1; n <= 4; n++) {
+    assert.match(await page.locator('.focus-header').innerText(), new RegExp('Série ' + n + ' de 4'));
+    const inputs = page.locator('.focus-set input');
+    await inputs.first().fill(String(60 + n));
+    await inputs.nth(1).fill('8');
+    await page.locator('.focus-confirm').click();
+    if (n === 4) break;
+    await page.locator('.focus-clock').waitFor();
+    if (n === 2) {
+      await page.reload();
+      await page.locator('#app > #rest-bar .rest-time').waitFor();
+      await start.click();
+    }
+    assert.match(await page.locator('.focus-next').innerText(), new RegExp('Série ' + (n + 1) + ' de 4'));
+    await page.locator('.rest-skip:visible').click();
+  }
+  await page.locator('.focus-title', { hasText: 'Remada curvada' }).waitFor();
+  await page.locator('.focus-exit').click();
+  await checkWidth(page, 'quatro séries');
+  await page.locator('#dock-primary').click();
+  await page.locator('#review').waitFor();
+  assert.match(await page.locator('#review').innerText(), /Série 4: 64 kg/);
+  assert.equal(posted.length, 0);
+  await page.locator('#dock-primary').click();
+  await page.getByRole('button', { name: 'Voltar à ficha' }).waitFor();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0].args.exercises[0].work.map(s => [s.kg, s.reps]), [[61, 8], [62, 8], [63, 8], [64, 8]]);
+}
+
 async function repeatAndLimit(page) {
   await page.goto(origin + '/?mode=standalone');
   const card = page.locator('.card.is-open').first();
@@ -582,6 +620,16 @@ async function main() {
   if (videos) assert.ok(fs.statSync(videos).isDirectory(), 'Informe uma pasta de vídeo existente');
   const browser = await chromium.launch({ channel: 'chrome' });
   try {
+    const catalog = api['/api/catalog'].catalog;
+    const originalPlan = catalog.plan;
+    try {
+      catalog.workoutLimits = { sets: 20, exercises: 30, bytes: 65536 };
+      catalog.plan = [{ ...originalPlan[0], p: '4×8 · 90 s' }, ...originalPlan.slice(1)];
+      await run(browser, 320, 680, 'dark', 'reduce', fourSets);
+    } finally {
+      catalog.plan = originalPlan;
+      delete catalog.workoutLimits;
+    }
     await run(browser, 390, 844, 'light', 'no-preference', dailyReturn);
     if (process.argv[4] === 'daily') return;
     await run(browser, 390, 844, 'light', 'no-preference', confirmNod);

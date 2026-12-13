@@ -112,6 +112,38 @@ def test_sqlite_startup_validation(monkeypatch, tmp_path):
         pass
 
 
+def test_flexible_sets_round_trip_and_limits(sqlite_env):
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert _login(client, {"slug": "luan", "code": LUAN_CODE}).status_code == 200
+        headers = {"Origin": ORIGIN, "X-Shape-Account": sqlite_env["luan"].id}
+        limits = {"sets": 20, "exercises": 30, "bytes": 65536}
+        assert client.get("/api/catalog").json()["catalog"]["workoutLimits"] == limits
+        work = [{"kg": 60 + i, "reps": 8, "rir": 2} for i in range(20)]
+        exercises = [{"name": "Supino inclinado", "work": work}]
+        args = {"date": _today_sp().isoformat(), "session": "Push", "exercises": exercises}
+        body = {"v": 1, "t": "workout", "id": "f" * 32, "args": args}
+        path = "/api/workouts"
+        for invalid in ([], work + work[:1], work[:3] + [{"kg": 1001, "reps": 8}]):
+            exercises[0]["work"] = invalid
+            assert client.post(path, json=body, headers=headers).status_code == 422
+        exercises[0]["work"] = work
+        exercises.extend({"name": f"Extra {i}", "work": work} for i in range(30))
+        assert client.post(path, json=body, headers=headers).status_code == 422
+        exercises.pop()
+        assert client.post(path, json={**body, "padding": "x" * 65536}, headers=headers).status_code == 413
+        saved = client.post(path, json=body, headers=headers)
+        assert len(saved.request.content) > 4096
+        assert saved.json() == {"status": "saved"}
+        assert client.post(path, json=body, headers=headers).json() == {"status": "saved"}
+        history = client.get("/api/exercises/history", params={"name": "Supino inclinado"}, headers=headers)
+        assert [row["work"] for row in history.json()["sessions"]] == [work]
+        plan = client.get("/api/catalog?include=nutrition").json()["catalog"]
+        assert plan["workoutLimits"] == limits
+        assert plan["plan"][0]["l"].count(" kg") == 20
+        work[3]["kg"] = 90
+        assert client.post(path, json=body, headers=headers).status_code == 409
+
+
 def test_sqlite_all_endpoints_and_default_user_compat(sqlite_env, monkeypatch):
     monkeypatch.setenv("SHAPE_DEFAULT_USER", "luan")
     today_s = _today_sp().isoformat()

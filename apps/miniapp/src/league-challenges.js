@@ -38,6 +38,9 @@
 
   /** "≈ 3,5 por semana" for `target` days spread over `duration` days. */
   function perWeekText(target, duration) {
+    if (typeof target !== 'number' || typeof duration !== 'number' || !isFinite(target) || !isFinite(duration) || target <= 0 || duration <= 0) {
+      return '';
+    }
     var perWeek = Math.round((target * 7 / duration) * 10) / 10;
     return '≈ ' + String(perWeek).replace('.', ',') + ' por semana';
   }
@@ -61,6 +64,117 @@
     return n + (n === 1 ? ' dia' : ' dias');
   }
 
+  function dateRangeText(startDate, endDate) {
+    var start = dayLabel(startDate);
+    var end = dayLabel(endDate);
+    return start && end ? ' · ' + start + ' a ' + end : '';
+  }
+
+  function safeCount(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  }
+
+  function safeTarget(value) {
+    return typeof value === 'number' && isFinite(value) && value >= 1 ? Math.floor(value) : 0;
+  }
+
+  function validParticipants(list) {
+    return Array.isArray(list) ? list.filter(function (p) { return !!p && typeof p === 'object'; }) : [];
+  }
+
+  function isParticipantDone(p, target) {
+    if (!p || typeof p !== 'object') return false;
+    var done = safeCount(p.done);
+    return !!p.completed || (target > 0 && done >= target);
+  }
+
+  /**
+   * Compact personal + group summary computed solely from the challenge payload already on screen.
+   * Never ranks participants by name and never recommends compensatory workouts.
+   */
+  function challengeSummary(c) {
+    var target = safeTarget(c && c.target);
+    var people = validParticipants(c && c.participants);
+    var me = null;
+    var completedParticipants = 0;
+    people.forEach(function (p) {
+      if (isParticipantDone(p, target)) completedParticipants++;
+      if (!me && p.isMe === true) me = p;
+    });
+    var joined = c && c.joined === false ? false : !!(c && (c.joined || me));
+    var myDone = joined && me ? safeCount(me.done) : 0;
+    var myCompleted = joined && (me ? isParticipantDone(me, target) : false);
+    var remaining = target > 0 ? Math.max(0, target - myDone) : 0;
+    var status = c && typeof c.status === 'string' && STATUS_LABELS[c.status] ? c.status : '';
+    var state = 'unknown';
+    if (joined && myCompleted) state = 'completed';
+    else if (status === 'upcoming') state = 'upcoming';
+    else if (status === 'ended') state = 'ended';
+    else if (status === 'active') state = 'active';
+
+    var personalText = '';
+    if (target <= 0) {
+      personalText = joined ? 'Seu progresso: ' + daysText(myDone) + '.' : 'Dados da meta indisponíveis.';
+    } else if (joined) {
+      if (myCompleted) {
+        personalText = status === 'ended'
+          ? 'Você concluiu a meta: ' + daysText(myDone) + ' de ' + daysText(target) + ' (finalizado).'
+          : 'Meta concluída: ' + daysText(myDone) + ' de ' + daysText(target) + '.';
+      } else if (status === 'upcoming') {
+        personalText = 'Você está dentro · começa amanhã · ' +
+          (remaining === 1 ? 'falta 1 dia' : 'faltam ' + remaining + ' dias') +
+          ' para a meta (' + myDone + '/' + target + ').';
+      } else if (status === 'ended') {
+        personalText = 'Desafio finalizado · seu resultado: ' + daysText(myDone) + ' de ' + daysText(target) +
+          ' (' + (remaining === 1 ? 'faltou 1 dia' : 'faltaram ' + remaining + ' dias') + ').';
+      } else {
+        personalText = 'Seu progresso: ' + myDone + '/' + target + ' · ' +
+          (remaining === 1 ? 'falta 1 dia para a meta.' : 'faltam ' + remaining + ' dias para a meta.');
+      }
+    } else if (status === 'upcoming') {
+      personalText = 'Desafio futuro · você ainda não entrou (meta: ' + daysText(target) + ').';
+    } else if (status === 'ended') {
+      personalText = 'Desafio finalizado · você não participou.';
+    } else {
+      personalText = 'Você ainda não entrou · meta de ' + daysText(target) + '.';
+    }
+
+    var total = people.length;
+    var groupText = total === 0
+      ? '0 participantes atingiram a meta.'
+      : completedParticipants + ' de ' + total +
+        (total === 1 ? ' participante atingiu a meta.' : (completedParticipants === 1 ? ' participantes atingiu a meta.' : ' participantes atingiram a meta.'));
+
+    return {
+      joined: joined,
+      target: target,
+      myDone: myDone,
+      remaining: remaining,
+      myCompleted: myCompleted,
+      status: status,
+      state: state,
+      totalParticipants: total,
+      completedParticipants: completedParticipants,
+      personalText: personalText,
+      groupText: groupText,
+    };
+  }
+
+  /**
+   * Generic pt-BR share text with ONLY challenge kind, personal days and target.
+   * Never includes league name, people, exact dates, invite codes, links, images or third-party data.
+   */
+  function buildShareText(c, summary) {
+    if (!c || !KIND_LABELS[c.kind]) return '';
+    var s = summary || challengeSummary(c);
+    if (!s.joined || s.target <= 0) return '';
+    var kindLabel = KIND_LABELS[c.kind];
+    if (s.myCompleted) {
+      return 'Concluí minha meta no desafio de ' + kindLabel + ': ' + daysText(s.myDone) + ' de ' + daysText(s.target) + '.';
+    }
+    return 'Meu progresso no desafio de ' + kindLabel + ': ' + daysText(s.myDone) + ' de ' + daysText(s.target) + '.';
+  }
+
   function validChallenge(c) {
     return !!c && typeof c === 'object' && typeof c.id === 'string' && !!KIND_LABELS[c.kind] &&
       typeof c.target === 'number' && typeof c.durationDays === 'number' && Array.isArray(c.participants);
@@ -72,6 +186,7 @@
 
     var state;
     var epoch = 0;
+    var shareSeq = 0;
     resetState();
 
     /**
@@ -92,11 +207,23 @@
       return { open: false, kind: '', duration: 0, tomorrow: false, busy: false, error: '' };
     }
 
+    function freshShare() {
+      shareSeq++;
+      return { id: '', text: '', notice: '', error: '', busy: false, seq: shareSeq };
+    }
+
+    function clearShare() {
+      forget('share-notice');
+      forget('share-error');
+      state.share = freshShare();
+    }
+
     function resetState() {
       epoch++;
       state = {
-        leagueId: '', status: 'idle', error: '', challenges: [], notice: '', busyId: '', confirmId: '',
-        creator: freshCreator(), loadSeq: 0, writes: 0,
+        leagueId: '', account: '', sessionGen: null,
+        status: 'idle', error: '', challenges: [], notice: '', busyId: '', confirmId: '',
+        creator: freshCreator(), share: freshShare(), loadSeq: 0, writes: 0,
       };
     }
 
@@ -159,6 +286,7 @@
         var list = data && Array.isArray(data.challenges) ? data.challenges.filter(validChallenge) : [];
         state.challenges = list;
         state.status = 'ready';
+        syncShareWithChallenges();
         repaint();
       }, function (err) {
         if (!current() || seq !== state.loadSeq || authFailed(err)) return;
@@ -180,10 +308,27 @@
      */
     function refresh(leagueId) {
       if (!enabled() || offline() || state.leagueId !== String(leagueId) || state.status === 'loading') return;
+      if (state.account && (state.account !== ctx.getAccount() || state.sessionGen !== ctx.getSessionGen())) {
+        resetState();
+        return;
+      }
       state.notice = '';
       state.confirmId = '';
+      clearShare();
       if (!state.creator.busy) state.creator = freshCreator();
       load();
+    }
+
+    /** Discards an open share preview if its challenge disappeared, is no longer joined or changed text. */
+    function syncShareWithChallenges() {
+      if (!state.share || !state.share.id) return;
+      var match = null;
+      state.challenges.forEach(function (item) {
+        if (item.id === state.share.id) match = item;
+      });
+      if (!match) { clearShare(); return; }
+      var nextText = buildShareText(match);
+      if (!nextText || nextText !== state.share.text) clearShare();
     }
 
     /** Replaces (or adds) one challenge that came back from a write. */
@@ -196,6 +341,7 @@
         return challenge;
       });
       if (!seen) state.challenges.push(challenge);
+      syncShareWithChallenges();
     }
 
     function failure(err) {
@@ -206,6 +352,7 @@
     /* creation: type -> duration -> goal (three taps) -------------------------------------------- */
 
     function openCreator() {
+      clearShare();
       state.creator = freshCreator();
       state.creator.open = true;
       state.notice = '';
@@ -279,6 +426,7 @@
       state.writes++;
       state.error = '';
       state.notice = '';
+      clearShare();
       notifyBusy();
       repaint();
       request(path, method).then(function (res) {
@@ -329,34 +477,174 @@
     function cancelChallenge(c) {
       return refused(act(c.id, 'DELETE', '/' + encodeURIComponent(c.id), function () {
         state.challenges = state.challenges.filter(function (x) { return x.id !== c.id; });
+        syncShareWithChallenges();
         forget('notice');
         state.notice = 'Desafio cancelado.';
       }));
     }
 
+    /* personal progress share (explicit preview, gesture-only, no network) ----------------------- */
+
+    function findChallengeById(id) {
+      var found = null;
+      state.challenges.forEach(function (c) {
+        if (c.id === id) found = c;
+      });
+      return found;
+    }
+
+    function canShareId(id) {
+      if (!enabled() || !state.share || state.share.id !== id || !state.share.text) return false;
+      var c = findChallengeById(id);
+      if (!c) return false;
+      var summary = challengeSummary(c);
+      return summary.joined && summary.target > 0;
+    }
+
+    function openShare(c) {
+      if (!enabled() || state.busyId) return;
+      var text = buildShareText(c);
+      if (!text) return;
+      state.confirmId = '';
+      clearShare();
+      state.share.id = c.id;
+      state.share.text = text;
+      repaint();
+    }
+
+    function closeShare() {
+      clearShare();
+      repaint();
+    }
+
+    function selectPreviewText(id) {
+      try {
+        var doc = env.document;
+        if (!doc || typeof doc.querySelectorAll !== 'function') return;
+        var cards = doc.querySelectorAll('.lc-card');
+        for (var i = 0; i < cards.length; i++) {
+          if (cards[i].getAttribute('data-challenge') === id) {
+            var field = typeof cards[i].querySelector === 'function' ? cards[i].querySelector('.lc-share-text') : null;
+            if (field) {
+              if (typeof field.focus === 'function') field.focus();
+              if (typeof field.select === 'function') field.select();
+            }
+            break;
+          }
+        }
+      } catch (e) { /* manual selection fallback only */ }
+    }
+
+    function copyShareText(id) {
+      if (!canShareId(id) || state.share.busy || state.busyId) return false;
+      var nav = env.navigator || {};
+      var current = guard();
+      var seq = state.share.seq;
+      var text = state.share.text;
+      var onFail = function () {
+        if (!current() || !state.share || state.share.seq !== seq || state.share.id !== id) return;
+        state.share.busy = false;
+        state.share.notice = '';
+        forget('share-error');
+        state.share.error = 'Não consegui copiar automaticamente. Selecione e copie o texto da prévia manualmente.';
+        repaint();
+        selectPreviewText(id);
+      };
+      if (!nav.clipboard || typeof nav.clipboard.writeText !== 'function') {
+        onFail();
+        return false;
+      }
+      state.share.busy = true;
+      state.share.notice = '';
+      state.share.error = '';
+      repaint();
+      try {
+        Promise.resolve(nav.clipboard.writeText(text)).then(function () {
+          if (!current() || !state.share || state.share.seq !== seq || state.share.id !== id) return;
+          state.share.busy = false;
+          state.share.error = '';
+          forget('share-notice');
+          state.share.notice = 'Texto copiado.';
+          repaint();
+        }, onFail);
+      } catch (e) {
+        onFail();
+        return false;
+      }
+      return true;
+    }
+
+    function shareViaWeb(id) {
+      if (!canShareId(id) || state.share.busy || state.busyId) return false;
+      var nav = env.navigator || {};
+      if (typeof nav.share !== 'function') {
+        forget('share-error');
+        state.share.notice = '';
+        state.share.error = 'Compartilhamento direto indisponível aqui. Use Copiar texto ou copie da prévia.';
+        repaint();
+        return false;
+      }
+      var current = guard();
+      var seq = state.share.seq;
+      var text = state.share.text;
+      var onError = function (err) {
+        if (!current() || !state.share || state.share.seq !== seq || state.share.id !== id) return;
+        state.share.busy = false;
+        if (err && err.name === 'AbortError') {
+          repaint();
+          return;
+        }
+        state.share.notice = '';
+        forget('share-error');
+        state.share.error = 'Não consegui abrir o compartilhamento. Você pode copiar o texto da prévia.';
+        repaint();
+      };
+      state.share.busy = true;
+      state.share.notice = '';
+      state.share.error = '';
+      repaint();
+      try {
+        Promise.resolve(nav.share({ text: text })).then(function () {
+          if (!current() || !state.share || state.share.seq !== seq || state.share.id !== id) return;
+          state.share.busy = false;
+          state.share.error = '';
+          forget('share-notice');
+          state.share.notice = 'Texto enviado para compartilhamento.';
+          repaint();
+        }, onError);
+      } catch (err) {
+        onError(err);
+        return false;
+      }
+      return true;
+    }
+
     /* rendering ---------------------------------------------------------------------------------- */
 
     function bar(done, target, name) {
-      var complete = done >= target;
-      var pct = target > 0 ? Math.max(0, Math.min(100, Math.round(done / target * 100))) : 0;
+      var safeDone = safeCount(done);
+      var safeT = safeTarget(target);
+      var complete = safeT > 0 && safeDone >= safeT;
+      var pct = safeT > 0 ? Math.max(0, Math.min(100, Math.round(safeDone / safeT * 100))) : 0;
       var fill = h('span', { class: 'lc-bar-fill' });
       if (fill.style) fill.style.width = pct + '%';
       return h('span', {
         class: 'lc-bar' + (complete ? ' is-done' : ''), role: 'progressbar',
-        'aria-valuemin': '0', 'aria-valuemax': String(target), 'aria-valuenow': String(Math.min(done, target)),
-        'aria-label': 'Progresso de ' + name,
+        'aria-valuemin': '0', 'aria-valuemax': String(safeT), 'aria-valuenow': String(safeT > 0 ? Math.min(safeDone, safeT) : 0),
+        'aria-label': 'Progresso de ' + (name || 'participante'),
       }, fill);
     }
 
     function participantRow(p, target) {
       var name = String(p.displayName || '');
-      var done = typeof p.done === 'number' ? p.done : 0;
-      var complete = !!p.completed || done >= target;
+      var done = safeCount(p.done);
+      var safeT = safeTarget(target);
+      var complete = isParticipantDone(p, safeT);
       return h('li', { class: 'lc-person' + (complete ? ' is-done' : '') + (p.isMe ? ' is-me' : '') },
         h('div', { class: 'lc-person-line' },
           h('span', { class: 'lc-person-name', text: p.isMe ? name + ' (você)' : name }),
-          h('span', { class: 'lc-person-count', text: done + '/' + target + (complete ? ' · concluído' : '') })),
-        bar(done, target, name));
+          h('span', { class: 'lc-person-count', text: done + '/' + safeT + (complete ? ' · concluído' : '') })),
+        bar(done, safeT, name));
     }
 
     /** Cancelling cannot be undone: it ends on the shared slide-to-confirm (src/slide-confirm.js). */
@@ -368,22 +656,77 @@
       return h('button', { type: 'button', class: className, text: label, onclick: onclick, disabled: disabled });
     }
 
+    function sharePreviewPanel(c) {
+      var share = state.share;
+      if (!share || share.id !== c.id || !share.text) return null;
+      var nav = env.navigator || {};
+      var canWebShare = typeof nav.share === 'function';
+      var shareActions = [];
+      if (canWebShare) {
+        shareActions.push(actionButton(
+          share.busy ? 'Compartilhando…' : 'Compartilhar agora',
+          'btn-soft lc-share-web',
+          function () { shareViaWeb(c.id); },
+          share.busy || !!state.busyId
+        ));
+      }
+      shareActions.push(actionButton(
+        'Copiar texto',
+        'btn-soft lc-share-copy',
+        function () { copyShareText(c.id); },
+        share.busy || !!state.busyId
+      ));
+      shareActions.push(actionButton(
+        'Fechar prévia',
+        'btn-text lc-share-close',
+        closeShare,
+        false
+      ));
+      var feedback = share.error
+        ? note('share-error', 'lc-error lc-share-feedback', share.error)
+        : note('share-notice', 'lc-notice lc-share-feedback', share.notice);
+      return h('div', { class: 'lc-share-preview', role: 'region', 'aria-label': 'Prévia do texto para compartilhar' },
+        h('p', { class: 'lc-share-title', text: 'Prévia para compartilhar' }),
+        h('textarea', {
+          class: 'lc-share-text',
+          readonly: true,
+          rows: '3',
+          'aria-label': 'Texto para compartilhar',
+          value: share.text,
+          text: share.text,
+        }),
+        h('p', { class: 'lc-hint lc-share-note', text: 'Vai só este texto: sem nome da liga, pessoas, datas, links ou outros dados.' }),
+        feedback,
+        h('div', { class: 'lc-actions' }, shareActions));
+    }
+
     function challengeCard(c) {
       var busy = state.busyId === c.id;
       var anyBusy = !!state.busyId || offline();
       var ended = c.status === 'ended';
-      var people = c.participants.length
-        ? h('ul', { class: 'lc-people' }, c.participants.map(function (p) { return participantRow(p, c.target); }))
+      var summary = challengeSummary(c);
+      var participants = validParticipants(c.participants);
+      var people = participants.length
+        ? h('ul', { class: 'lc-people' }, participants.map(function (p) { return participantRow(p, summary.target); }))
         : h('p', { class: 'lc-empty', text: 'Ninguém entrou ainda.' });
       var buttons = [];
       // Leaving an ended challenge would drop the result for good (re-entry is closed), so hide it.
-      if (c.joined && !ended) {
+      if (summary.joined && !ended) {
         buttons.push(actionButton('Sair', 'btn-text lc-leave', function () { leaveChallenge(c); }, anyBusy));
       } else if (!ended) {
         buttons.push(actionButton('Entrar', 'btn-soft lc-join', function () { joinChallenge(c); }, anyBusy));
       }
+      if (summary.joined && summary.target > 0 && state.share.id !== c.id) {
+        buttons.push(actionButton(
+          summary.myCompleted ? 'Compartilhar conquista' : 'Compartilhar progresso',
+          'btn-soft lc-share-open',
+          function () { openShare(c); },
+          !!state.busyId
+        ));
+      }
       if (c.canCancel && state.confirmId !== c.id) {
         buttons.push(actionButton('Cancelar', 'btn-text lc-cancel', function () {
+          clearShare();
           state.confirmId = c.id;
           repaint();
         }, anyBusy));
@@ -409,14 +752,23 @@
               repaint();
             }, false)))
         : null;
+      var duration = safeTarget(c.durationDays);
+      var rate = perWeekText(summary.target, duration);
+      var metaText = (summary.target > 0 && duration > 0
+        ? 'Meta: ' + daysText(summary.target) + ' de ' + daysText(duration) + (rate ? ' (' + rate + ')' : '')
+        : 'Meta indisponível') + dateRangeText(c.startDate, c.endDate);
+      var summaryBlock = h('div', { class: 'lc-summary', 'data-state': summary.state },
+        h('p', { class: 'lc-summary-me', text: summary.personalText }),
+        h('p', { class: 'lc-summary-group', text: summary.groupText }));
       return h('li', { class: 'lc-card' + (ended ? ' is-ended' : ''), 'data-challenge': c.id, 'aria-busy': busy ? 'true' : null },
         h('div', { class: 'lc-card-head' },
           h('h3', { class: 'lc-card-title', text: KIND_LABELS[c.kind] }),
           h('span', { class: 'lc-status', text: STATUS_LABELS[c.status] || '' })),
-        h('p', { class: 'lc-card-meta', text: 'Meta: ' + daysText(c.target) + ' de ' + daysText(c.durationDays) +
-          ' (' + perWeekText(c.target, c.durationDays) + ') · ' + dayLabel(c.startDate) + ' a ' + dayLabel(c.endDate) }),
+        h('p', { class: 'lc-card-meta', text: metaText }),
+        summaryBlock,
         people,
         h('div', { class: 'lc-actions' }, buttons),
+        sharePreviewPanel(c),
         confirm);
     }
 
@@ -474,10 +826,19 @@
     function renderBlock(leagueId) {
       if (!enabled() || !leagueId) return null;
       var off = offline();
-      if (state.leagueId !== String(leagueId)) {
-        if (off) return null;
+      var acct = ctx.getAccount();
+      var gen = ctx.getSessionGen();
+      var ownerChanged = !!state.account && (state.account !== acct || state.sessionGen !== gen);
+      if (state.leagueId !== String(leagueId) || ownerChanged) {
+        if (off) {
+          if (ownerChanged) resetState();
+          else clearShare();
+          return null;
+        }
         resetState();
         state.leagueId = String(leagueId);
+        state.account = acct;
+        state.sessionGen = gen;
         load();
       }
       if (off && state.status !== 'ready') return null;
@@ -519,6 +880,8 @@
     create: create,
     perWeekText: perWeekText,
     targetChoices: targetChoices,
+    challengeSummary: challengeSummary,
+    buildShareText: buildShareText,
     OFFLINE_HINT: OFFLINE_HINT,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

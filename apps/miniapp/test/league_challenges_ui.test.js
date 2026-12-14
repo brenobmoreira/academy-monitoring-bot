@@ -38,9 +38,9 @@ function challenge(over = {}) {
   }, over);
 }
 
-async function bootChallenges({ feature = true, onLine = true, inTelegram = false, list = [challenge()], replies = {} } = {}) {
+async function bootChallenges({ feature = true, onLine = true, inTelegram = false, list = [challenge()], replies = {}, navigatorExtras = {} } = {}) {
   const calls = [];
-  const navigator = { onLine };
+  const navigator = Object.assign({ onLine }, navigatorExtras);
   const windowListeners = {};
   let challenges = list.slice();
   const mine = (c, done) => c.participants.concat([{ displayName: 'Luan', isMe: true, done, completed: false }]);
@@ -481,4 +481,324 @@ test('session: 403 forbidden stays on the screen, any other 401/403 locks the ap
   await expired.openLeague();
   await expired.click('Entrar');
   assert.ok(expired.$('standalone-code'), 'locked: sign in again');
+});
+
+test('personal summary shows progress, remaining days, states and group count without nominal ranking or compensatory advice', async () => {
+  const list = [
+    challenge({
+      id: 'c-up',
+      status: 'upcoming',
+      joined: true,
+      target: 4,
+      participants: [
+        { displayName: 'Luan', isMe: true, done: 0, completed: false },
+        { displayName: 'Breno', isMe: false, done: 0, completed: false },
+      ],
+    }),
+    challenge({
+      id: 'c-act',
+      status: 'active',
+      joined: true,
+      target: 5,
+      participants: [
+        { displayName: 'Luan', isMe: true, done: 2, completed: false },
+        { displayName: 'Breno', isMe: false, done: 5, completed: true },
+        { displayName: 'Ana', isMe: false, done: 1, completed: false },
+      ],
+    }),
+    challenge({
+      id: 'c-done',
+      status: 'active',
+      joined: true,
+      target: 4,
+      participants: [
+        { displayName: 'Luan', isMe: true, done: 4, completed: true },
+        { displayName: 'Breno', isMe: false, done: 4, completed: true },
+      ],
+    }),
+    challenge({
+      id: 'c-end',
+      status: 'ended',
+      joined: true,
+      target: 4,
+      participants: [
+        { displayName: 'Luan', isMe: true, done: 3, completed: false },
+        { displayName: 'Breno', isMe: false, done: 4, completed: true },
+      ],
+    }),
+  ];
+  const t = await bootChallenges({ list });
+  await t.openLeague();
+  const summaries = t.block().querySelectorAll('.lc-summary');
+  assert.equal(summaries.length, 4);
+
+  assert.equal(summaries[0].getAttribute('data-state'), 'upcoming');
+  assert.match(summaries[0].textContent, /começa amanhã/);
+  assert.match(summaries[0].textContent, /faltam 4 dias para a meta/);
+  assert.match(summaries[0].textContent, /0 de 2 participantes atingiram a meta/);
+
+  assert.equal(summaries[1].getAttribute('data-state'), 'active');
+  assert.match(summaries[1].textContent, /Seu progresso: 2\/5/);
+  assert.match(summaries[1].textContent, /faltam 3 dias para a meta/);
+  assert.match(summaries[1].textContent, /1 de 3 participantes atingiu a meta/);
+
+  assert.equal(summaries[2].getAttribute('data-state'), 'completed');
+  assert.match(summaries[2].textContent, /Meta concluída: 4 dias de 4 dias/);
+  assert.match(summaries[2].textContent, /2 de 2 participantes atingiram a meta/);
+
+  assert.equal(summaries[3].getAttribute('data-state'), 'ended');
+  assert.match(summaries[3].textContent, /Desafio finalizado/);
+  assert.match(summaries[3].textContent, /faltou 1 dia/);
+  assert.match(summaries[3].textContent, /1 de 2 participantes atingiu a meta/);
+
+  const summaryAll = summaries.map((el) => el.textContent).join(' ');
+  assert.doesNotMatch(summaryAll, /Breno|Ana|Luan|1º|2º|ranking|dobrad|compens|recupere/i);
+  assert.equal(t.calls.filter((c) => c.url.includes('/challenges')).length, 1, 'calculated only from loaded data');
+});
+
+test('missing or malformed challenge fields do not crash or leak NaN/undefined', async () => {
+  const broken = challenge({
+    id: 'c-odd',
+    status: 'weird',
+    startDate: '',
+    endDate: null,
+    joined: true,
+    participants: [
+      null,
+      { displayName: '', isMe: true, done: -2, completed: false },
+      { displayName: 'Breno', isMe: false, done: NaN, completed: false },
+    ],
+  });
+  const t = await bootChallenges({ list: [broken] });
+  await t.openLeague();
+  const text = t.block().textContent;
+  assert.doesNotMatch(text, /NaN|undefined| ·  a /);
+  assert.match(text, /Seu progresso: 0\/4/);
+  assert.match(text, /0 de 2 participantes atingiram a meta/);
+});
+
+test('share preview is strictly generic pt-BR, gesture-only, uses no network and discards on close', async () => {
+  const shareCalls = [];
+  const copyCalls = [];
+  const joinedEnded = challenge({
+    id: 'c-priv',
+    kind: 'water_days',
+    target: 5,
+    durationDays: 7,
+    status: 'ended',
+    joined: true,
+    participants: [
+      { displayName: 'Luan', isMe: true, done: 5, completed: true },
+      { displayName: EVIL, isMe: false, done: 2, completed: false },
+      { displayName: 'Breno', isMe: false, done: 5, completed: true },
+    ],
+  });
+  const notJoined = challenge({ id: 'c-out', joined: false });
+  const t = await bootChallenges({
+    list: [joinedEnded, notJoined],
+    navigatorExtras: {
+      share: async (payload) => { shareCalls.push(payload); },
+      clipboard: { writeText: async (text) => { copyCalls.push(text); } },
+    },
+  });
+  await t.openLeague();
+  const callsBefore = t.calls.length;
+
+  assert.equal(t.block().querySelectorAll('.lc-share-open').length, 1, 'only joined challenge offers share');
+  assert.equal(t.block().querySelector('.lc-share-preview'), null);
+  assert.equal(shareCalls.length, 0);
+  assert.equal(copyCalls.length, 0);
+
+  await t.click('Compartilhar conquista');
+  assert.equal(shareCalls.length, 0, 'opening preview never calls Web Share');
+  assert.equal(copyCalls.length, 0, 'opening preview never copies automatically');
+  assert.equal(t.calls.length, callsBefore, 'no extra network request');
+
+  const preview = t.block().querySelector('.lc-share-preview');
+  assert.ok(preview);
+  const field = preview.querySelector('.lc-share-text');
+  assert.ok(field);
+  assert.equal(field.hasAttribute('readonly'), true);
+  const text = field.value;
+  assert.equal(text, 'Concluí minha meta no desafio de Dias na meta de água: 5 dias de 5 dias.');
+  assert.doesNotMatch(text, /Turma Shape|ABCD1234|Luan|Breno|onerror|15\/04|21\/04|2026|http|#|kcal|peso|kg|participante/i);
+
+  await t.click('Compartilhar agora');
+  assert.equal(shareCalls.length, 1);
+  assert.deepEqual(shareCalls[0], { text });
+  assert.match(t.block().textContent, /Texto enviado para compartilhamento\./);
+
+  await t.click('Copiar texto');
+  assert.equal(copyCalls.length, 1);
+  assert.equal(copyCalls[0], text);
+  assert.match(t.block().textContent, /Texto copiado\./);
+  assert.equal(t.block().querySelectorAll('[role="alert"], [role="status"]').length, 0);
+
+  await t.click('Fechar prévia');
+  assert.equal(t.block().querySelector('.lc-share-preview'), null, 'closing preview discards content');
+  assert.equal(t.block().querySelector('.lc-share-text'), null);
+  assert.equal(t.calls.length, callsBefore, 'sharing never hits the network');
+});
+
+test('share falls back cleanly to accessible manual copy when Web Share and clipboard are unavailable', async () => {
+  const activeJoined = challenge({
+    id: 'c-manual',
+    kind: 'workout_days',
+    target: 4,
+    joined: true,
+    participants: [{ displayName: 'Luan', isMe: true, done: 1, completed: false }],
+  });
+  const t = await bootChallenges({ list: [activeJoined] });
+  await t.openLeague();
+  await t.click('Compartilhar progresso');
+  assert.equal(t.block().querySelector('.lc-share-web'), null, 'no Web Share button when navigator.share is absent');
+  const field = t.block().querySelector('.lc-share-text');
+  assert.equal(field.value, 'Meu progresso no desafio de Dias de treino: 1 dia de 4 dias.');
+
+  await t.click('Copiar texto');
+  assert.match(t.block().textContent, /Selecione e copie o texto da prévia manualmente\./);
+  assert.match(t.announcer().textContent, /Selecione e copie o texto da prévia manualmente\./);
+  assert.equal(t.block().querySelector('.lc-share-text').value, field.value);
+});
+
+test('leaving a challenge discards any open share preview', async () => {
+  const joined = challenge({
+    id: 'c1',
+    joined: true,
+    participants: [{ displayName: 'Luan', isMe: true, done: 1, completed: false }],
+  });
+  const t = await bootChallenges({ list: [joined] });
+  await t.openLeague();
+  await t.click('Compartilhar progresso');
+  assert.ok(t.block().querySelector('.lc-share-preview'));
+  await t.click('Sair');
+  assert.equal(t.block().querySelector('.lc-share-preview'), null);
+  assert.equal(t.block().querySelector('.lc-share-open'), null);
+});
+
+test('account switch, league switch or closing preview invalidates pending share/copy actions', async () => {
+  let currentAccount = 'luan';
+  let currentGen = 1;
+  let rerenders = 0;
+  const announcements = [];
+  let resolveShare;
+  let resolveCopy;
+  let shareTriggered = 0;
+  let copyTriggered = 0;
+
+  const makeEl = (tag, attrs, ...children) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: {},
+      children: [],
+      listeners: {},
+      style: {},
+      value: '',
+      textContent: '',
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
+      click() { (this.listeners.click || []).forEach((fn) => fn({})); },
+      querySelectorAll(cls) {
+        const out = [];
+        const walk = (n) => n.children.forEach((c) => {
+          const list = String(c.attrs.class || '').split(/\s+/);
+          if (cls.startsWith('.') && list.includes(cls.slice(1))) out.push(c);
+          walk(c);
+        });
+        walk(this);
+        return out;
+      },
+      querySelector(cls) { return this.querySelectorAll(cls)[0] || null; },
+    };
+    Object.keys(attrs || {}).forEach((k) => {
+      const v = attrs[k];
+      if (v === undefined || v === null || v === false) return;
+      if (k === 'text') el.textContent = String(v);
+      else if (k === 'value') el.value = String(v);
+      else if (k.startsWith('on')) (el.listeners[k.slice(2)] = el.listeners[k.slice(2)] || []).push(v);
+      else el.attrs[k] = v === true ? '' : String(v);
+    });
+    const add = (c) => {
+      if (c === null || c === undefined || c === false) return;
+      if (Array.isArray(c)) { c.forEach(add); return; }
+      el.children.push(c);
+    };
+    children.forEach(add);
+    return el;
+  };
+
+  const cJoined = challenge({
+    id: 'c1',
+    joined: true,
+    participants: [{ displayName: 'Luan', isMe: true, done: 2, completed: false }],
+  });
+
+  const ui = L.create({
+    h: makeEl,
+    env: {
+      navigator: {
+        onLine: true,
+        share: () => {
+          shareTriggered++;
+          return new Promise((r) => { resolveShare = r; });
+        },
+        clipboard: {
+          writeText: () => {
+            copyTriggered++;
+            return new Promise((r) => { resolveCopy = r; });
+          },
+        },
+      },
+    },
+    hasFeature: () => true,
+    getAccount: () => currentAccount,
+    getSessionGen: () => currentGen,
+    standaloneRequest: async () => ({ challenges: [cJoined] }),
+    announce: (text, key) => { if (text) announcements.push({ key, text }); },
+    forgetAnnouncement: () => {},
+    rerender: () => { rerenders++; },
+  });
+
+  ui.renderBlock('lg-1');
+  await flush();
+  let tree = ui.renderBlock('lg-1');
+  tree.querySelector('.lc-share-open').click();
+  tree = ui.renderBlock('lg-1');
+  assert.ok(tree.querySelector('.lc-share-preview'));
+
+  // Start Web Share, then switch account before it resolves.
+  tree.querySelector('.lc-share-web').click();
+  await flush(2);
+  assert.equal(shareTriggered, 1);
+  currentAccount = 'breno';
+  currentGen = 2;
+  tree = ui.renderBlock('lg-1');
+  await flush();
+  tree = ui.renderBlock('lg-1');
+  assert.equal(tree.querySelector('.lc-share-preview'), null, 'preview discarded after account switch');
+
+  const rerendersBeforeStale = rerenders;
+  const announcementsBeforeStale = announcements.length;
+  resolveShare();
+  await flush();
+  assert.equal(rerenders, rerendersBeforeStale, 'stale Web Share resolution ignored after account switch');
+  assert.equal(announcements.length, announcementsBeforeStale);
+
+  // Open preview on lg-1, start copy, then switch league before clipboard resolves.
+  tree.querySelector('.lc-share-open').click();
+  tree = ui.renderBlock('lg-1');
+  tree.querySelector('.lc-share-copy').click();
+  await flush(2);
+  assert.equal(copyTriggered, 1);
+  ui.renderBlock('lg-2');
+  await flush();
+  tree = ui.renderBlock('lg-2');
+  assert.equal(tree.querySelector('.lc-share-preview'), null, 'preview discarded after league switch');
+
+  const rerendersBeforeCopy = rerenders;
+  const announcementsBeforeCopy = announcements.length;
+  resolveCopy();
+  await flush();
+  assert.equal(rerenders, rerendersBeforeCopy, 'stale copy resolution ignored after league switch');
+  assert.equal(announcements.length, announcementsBeforeCopy);
 });

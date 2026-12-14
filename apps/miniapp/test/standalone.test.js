@@ -4076,6 +4076,272 @@ test('remember login is opt-in and only offered by a compatible multi-account se
   }
 });
 
+async function webRestPage(letter, options = {}) {
+  const prelude = [['rest-delivery.js', `
+    window.sent = [];
+    window.notificationId = '${letter}'.repeat(32);
+    window.ShapeRestDelivery = {
+      native: () => false, available: key => key === 'testkey', makeId: () => window.notificationId,
+      send: async (item, key, req, current) => {
+        if (window.notificationId[0] === 'b') await new Promise(resolve => { window.resume = resolve; });
+        if (!current()) return false;
+        sent.push('post:' + item.id);
+        return true;
+      },
+      cancel: async item => { sent.push('stop:' + item.id); },
+    };
+    window.Notification = { permission: 'granted', requestPermission() { throw Error('asked'); } };
+    navigator.serviceWorker = { getRegistration: async () => ({ active: {}, showNotification() {} }) };
+  `]];
+  const storage = options.storage || storageWith();
+  if (!options.storage) {
+    storage.setItem('shape:rest-push:demo', 'on');
+    storage.setItem('shape:rest-notice:demo', 'on');
+  }
+  if (options.permission) prelude.push(['permission.js', 'window.Notification.permission = ' + JSON.stringify(options.permission)]);
+  return bootStandalone({ prelude, storage, sessionStorage: options.sessionStorage, now: options.now || 0,
+    fetch: async url => {
+      if (url === '/api/capabilities') {
+        if (options.capabilities) return options.capabilities;
+        return jsonRes(200, { authMode: 'multi', features: {}, restPushPublicKey: 'testkey' });
+      }
+      return jsonRes(200, { account: 'demo', catalog: workoutCatalog() });
+    },
+  });
+}
+
+test('rest delivery: replacing a closed tab cancels its different ID before the next subscription lookup', async () => {
+  const a = await webRestPage('a');
+  startMinuteRest(a);
+  await flush();
+  assert.deepEqual([...a.ctx.sent], ['post:' + a.ctx.notificationId]);
+  a.pageEvent('pagehide');
+  const b = await webRestPage('b', { storage: a.storage });
+  startMinuteRest(b);
+  await flush();
+  assert.deepEqual([...b.ctx.sent], ['stop:' + a.ctx.notificationId]);
+  restBar(b).querySelector('.rest-push').click();
+  await flush();
+  assert.equal(b.storage.getItem('shape:rest-delivery:v1:demo'), null);
+  assert.ok(b.ctx.sent.includes('stop:' + b.ctx.notificationId));
+  b.ctx.resume();
+  await flush();
+  assert.ok(!b.ctx.sent.some(entry => entry.startsWith('post:')));
+});
+
+test('rest delivery: reload keeps the active ID until the server confirms whether push is available', async () => {
+  for (const supported of [true, false]) {
+    const a = await webRestPage('a');
+    startMinuteRest(a);
+    await flush();
+    a.pageEvent('pagehide');
+    const storage = a.storage, sessionStorage = a.sessionStorage;
+    const savedId = () => JSON.parse(sessionStorage.getItem('shape-standalone:rest:v1')).deliveryId;
+    let finish;
+    const capabilities = new Promise(resolve => { finish = resolve; });
+    const b = await webRestPage('c', { storage, sessionStorage, capabilities, now: 500 });
+    assert.equal(savedId(), a.ctx.notificationId);
+    assert.deepEqual([...b.ctx.sent], []);
+    finish(jsonRes(200, { authMode: 'multi', features: {}, restPushPublicKey: supported ? 'testkey' : '' }));
+    await flush();
+    assert.equal(savedId(), supported ? a.ctx.notificationId : undefined);
+    assert.equal(b.ctx.sent.length, supported ? 0 : 1);
+    if (supported) {
+      assert.equal(restBar(b).querySelector('.rest-push').getAttribute('aria-pressed'), 'true');
+      restBar(b).querySelector('.rest-skip').click();
+      await flush();
+    }
+    assert.deepEqual([...b.ctx.sent], ['stop:' + a.ctx.notificationId]);
+  }
+});
+
+test('rest delivery: reset browser permission cancels a stored push on reload without prompting', async () => {
+  for (const permission of ['default', 'denied']) {
+    const a = await webRestPage('a');
+    startMinuteRest(a);
+    await flush();
+    a.pageEvent('pagehide');
+    const b = await webRestPage('c', { storage: a.storage, sessionStorage: a.sessionStorage, permission, now: 1000 });
+    assert.deepEqual([...b.ctx.sent], ['stop:' + a.ctx.notificationId]);
+    assert.equal(b.storage.getItem('shape:rest-delivery:v1:demo'), null);
+    assert.equal(JSON.parse(b.sessionStorage.getItem('shape-standalone:rest:v1')).deliveryId, undefined);
+    assert.equal(restBar(b).hidden, false, 'the in-app timer is still available');
+  }
+});
+
+test('rest delivery: pending native schedule survives reload and skip cancels without waiting for the acknowledgement', async () => {
+  const prelude = [['rest-delivery.js', `
+    window.sent = [];
+    window.ShapeRestDelivery = {
+      native: () => true, available: () => false, makeId: () => 'a'.repeat(32),
+      command: async () => true,
+      send: item => new Promise(resolve => { window.ack = resolve; sent.push('start:' + item.id); }),
+      cancel: async item => { sent.push('stop:' + item.id); },
+    };
+  `]];
+  const p = await restPilot({ prelude });
+  startMinuteRest(p);
+  restBar(p).querySelector('.rest-notice').click();
+  await flush();
+  const key = 'shape-standalone:rest:v1';
+  const saved = JSON.parse(p.sessionStorage.getItem(key));
+  assert.equal(saved.deliveryPending, true);
+  assert.equal(saved.deliveryId, 'a'.repeat(32));
+  assert.equal(p.ctx.sent[0], 'start:' + saved.deliveryId);
+  p.pageEvent('pagehide');
+  const next = await restPilot({ prelude, storage: p.storage, sessionStorage: p.sessionStorage, now: 1000 });
+  restBar(next).querySelector('.rest-skip').click();
+  await flush();
+  assert.deepEqual([...next.ctx.sent], ['stop:' + saved.deliveryId]);
+  p.ctx.ack(true);
+  await flush();
+  assert.equal(p.sessionStorage.getItem(key), null, 'a late reply must not restore the skipped timer');
+});
+
+test('rest delivery: a lost native acknowledgement cancels by ID, retaining the in-app clock', async () => {
+  const p = await restPilot({ prelude: [['rest-delivery.js', `
+    window.sent = [];
+    window.ShapeRestDelivery = {
+      native: () => true, available: () => false, makeId: () => 'b'.repeat(32), command: async () => true,
+      send: async item => { sent.push(item.id); return false; },
+      cancel: async item => { sent.push('cancel:' + item.id); },
+    };
+  `]] });
+  startMinuteRest(p);
+  restBar(p).querySelector('.rest-notice').click();
+  await flush();
+  assert.equal(p.ctx.sent[1], 'cancel:' + 'b'.repeat(32));
+  assert.equal(restBar(p).hidden, false);
+  assert.equal(JSON.parse(p.sessionStorage.getItem('shape-standalone:rest:v1')).deliveryId, undefined);
+});
+
+test('rest delivery: revocation from a second tab clears pending or confirmed push even without a storage event', async () => {
+  const prelude = [['rest-delivery.js', `
+    window.sent = [];
+    window.ShapeRestDelivery = {
+      native: () => false, available: () => true, makeId: () => 'd'.repeat(32),
+      subscribe: async () => true,
+      send: async (item, key, request, current) => {
+        await new Promise(r => { window.resume = r; });
+        if (!current()) return false;
+        sent.push('post:' + item.id); return true;
+      },
+      cancel: async item => { sent.push('stop:' + item.id); },
+    };
+    window.Notification = { permission: 'granted', requestPermission() { throw Error('asked'); } };
+    navigator.serviceWorker = { getRegistration: async () => ({ active: {}, showNotification() {} }) };
+  `]];
+  for (const pending of [true, false]) {
+    const p = await restPilot({ prelude });
+    const other = await restPilot({ prelude, storage: p.storage });
+    startMinuteRest(p);
+    startMinuteRest(other);
+    const tap = async (tab, q) => { restBar(tab).querySelector(q).click(); await flush(); };
+    await tap(p, '.rest-notice');
+    other.storageEvent('shape:rest-notice:luan');
+    await tap(p, '.rest-push');
+    const key = 'shape:rest-push:luan';
+    if (!pending) { p.ctx.resume(); await flush(); }
+    other.storageEvent(key);
+    assert.equal(restBar(other).querySelector('.rest-push').getAttribute('aria-pressed'), 'true');
+    await tap(other, '.rest-push');
+    assert.equal(p.storage.getItem(key), 'off');
+    assert.equal(p.storage.getItem('shape:rest-delivery:v1:luan'), null);
+    assert.deepEqual([...other.ctx.sent], ['stop:' + 'd'.repeat(32)]);
+    if (pending) { p.ctx.resume(); await flush(); }
+    assert.equal(p.ctx.sent.filter(s => s.startsWith('post:')).length, pending ? 0 : 1);
+    p.storageEvent(key);
+    await flush();
+    assert.equal(restBar(p).querySelector('.rest-push').getAttribute('aria-pressed'), 'false');
+    assert.equal(JSON.parse(p.sessionStorage.getItem('shape-standalone:rest:v1')).deliveryId, undefined);
+  }
+});
+
+test('native rest reminders require consent, replace a deadline and cancel a skipped timer by ID', async () => {
+  const p = await restPilot({ prelude: [['rest-delivery.js', `
+    window.sent = [];
+    window.ShapeRestDelivery = {
+      native: () => true, available: () => false,
+      makeId: () => (sent.length + 1).toString(16).padStart(32, '0'),
+      command: async action => { sent.push(action); return true; },
+      send: async item => { sent.push(['schedule', item.id, item.endAt]); return true; },
+      cancel: async item => { sent.push(['cancel', item.id]); }
+    };
+  `]] });
+  startMinuteRest(p);
+  const bar = restBar(p), sent = p.ctx.sent;
+  const notice = bar.querySelector('.rest-notice');
+  assert.equal(sent.length, 0);
+  notice.click();
+  await flush();
+  assert.equal(sent[0], 'enable');
+  assert.equal(sent[1][0], 'schedule');
+  const saved = JSON.parse(p.sessionStorage.getItem('shape-standalone:rest:v1'));
+  assert.equal(saved.deliveryId, sent[1][1]);
+  bar.querySelector('.rest-plus').click();
+  await flush();
+  assert.equal(sent[2][0], 'cancel');
+  assert.equal(sent[2][1], saved.deliveryId);
+  assert.equal(sent[3][2] - sent[1][2], 15000);
+  assert.notEqual(sent[3][1], saved.deliveryId);
+  bar.querySelector('.rest-skip').click();
+  await flush();
+  assert.equal(sent[4][0], 'cancel');
+  assert.equal(sent[4][1], sent[3][1]);
+  startMinuteRest(p);
+  await flush();
+  notice.click();
+  await flush();
+  assert.equal(sent.at(-1), 'disable');
+  assert.equal(notice.getAttribute('aria-pressed'), 'false');
+});
+
+test('an accepted Web Push still has local fallback, rapid adjustments coalesce, and displayed IDs do not buzz twice', async () => {
+  let displayed = [], currentId = 0;
+  const p = await bootStandalone({
+    prelude: [['rest-delivery.js', `
+      window.sent = [];
+      window.ShapeRestDelivery = {
+        native: () => false, available: key => key === 'synthetic', subscribe: async () => true,
+        makeId: () => (sent.length + 1).toString(16).padStart(32, '0'),
+        send: async item => { sent.push(['schedule', item.id]); return true; },
+        cancel: async item => { sent.push(['cancel', item.id]); }
+      };
+    `]],
+    fetch: async url => url === '/api/capabilities'
+      ? jsonRes(200, { authMode: 'multi', features: {}, restPushPublicKey: 'synthetic' })
+      : jsonRes(200, { account: 'demo', catalog: workoutCatalog() }),
+  });
+  p.ctx.Notification = { permission: 'granted', requestPermission() { throw Error('unexpected'); } };
+  p.ctx.navigator.serviceWorker = { async getRegistration() {
+    return { active: {}, showNotification: (title, opts) => displayed.push([title, opts]),
+      getNotifications: async () => currentId ? [{ data: { id: currentId } }] : [] };
+  } };
+  startMinuteRest(p);
+  const bar = restBar(p), sent = p.ctx.sent;
+  bar.querySelector('.rest-notice').click();
+  await flush();
+  assert.equal(sent.length, 0);
+  bar.querySelector('.rest-push').click();
+  await flush();
+  assert.equal(sent[0][0], 'schedule');
+  for (let i = 0; i < 3; i++) bar.querySelector('.rest-plus').click();
+  p.timers.run(500);
+  await flush();
+  assert.deepEqual(Array.from(sent, row => row[0]), ['schedule', 'cancel', 'schedule']);
+  p.timers.run(105000);
+  await flush();
+  assert.equal(displayed.length, 1);
+  assert.equal(displayed[0][1].tag, 'shape-rest');
+  assert.equal(displayed[0][1].data.id, sent[2][1]);
+  startMinuteRest(p);
+  await flush();
+  currentId = sent.at(-1)[1];
+  p.timers.run(61000);
+  await flush();
+  assert.equal(displayed.length, 1);
+});
+
 test('rest notices require a tap and permission, respect skip and never disclose the exercise', async () => {
   const p = await restPilot();
   const notifications = [];

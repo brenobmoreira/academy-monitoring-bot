@@ -55,7 +55,14 @@ def _login(client: TestClient, slug: str, code: str) -> dict[str, str]:
 
 
 def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    for name in ("TRANSCRIBE_API_KEY", "LLM_API_KEY", "VOICE_API_ENABLED"):
+    for name in (
+        "TRANSCRIBE_API_KEY",
+        "LLM_API_KEY",
+        "VOICE_API_ENABLED",
+        "SHAPE_COACH_PROFESSIONALS",
+        "SHAPE_PILOT_PRICE_CENTS",
+        "SHAPE_VAPID_PRIVATE_KEY",
+    ):
         monkeypatch.delenv(name, raising=False)  # features.voice is env-driven
     _make_sqlite_env(monkeypatch, tmp_path)
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
@@ -81,6 +88,11 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "changePassword": True,
                 "voice": False,
                 "foodPortions": True,
+                "foodTools": True,
+                "shapingWeek": True,
+                "pilotManagement": True,
+                "coaching": False,
+                "offerSurvey": False,
                 "photoMeal": False,
                 "progression": True,
                 "workoutImport": True,
@@ -120,6 +132,11 @@ def test_capabilities_sqlite_and_sheet_modes(monkeypatch: pytest.MonkeyPatch, tm
                 "changePassword": False,
                 "voice": False,
                 "foodPortions": False,
+                "foodTools": False,
+                "shapingWeek": False,
+                "pilotManagement": False,
+                "coaching": False,
+                "offerSurvey": False,
                 "photoMeal": False,
                 "progression": False,
                 "workoutImport": False,
@@ -364,6 +381,56 @@ def test_plan_and_exercises_crud_idempotency_catalog_and_history_preservation(
             headers={**headers, "Content-Type": "application/json"},
         )
         assert huge_res.status_code == 413
+
+
+def test_shaping_week_is_scoped_and_only_returns_synced_activity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    today = _today_sp()
+    path = "/api/shaping/week"
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert client.get(path).status_code == 401
+        headers = _login(client, "luan", LUAN_CODE)
+        uid = headers["X-Shape-Account"]
+        empty = client.get(path, headers=headers)
+        assert empty.headers["cache-control"] == "no-store"
+        assert empty.json()["days"] == [0] * 14
+        assert client.get(path, headers={**headers, "X-Shape-Account": "other"}).status_code == 409
+        with store.connect(write=True) as db:
+            db.execute("UPDATE profiles SET strength_per_week=4 WHERE user_id=?", (uid,))
+            for i, (offset, done, undone, source) in enumerate(
+                [
+                    (0, 1, None, "app"),
+                    (0, 1, None, "app"),
+                    (1, 0, None, "app"),
+                    (2, 1, 100, "app"),
+                    (3, 1, None, "hevy"),
+                    (13, 1, None, "app"),
+                    (14, 1, None, "app"),
+                    (-1, 1, None, "app"),
+                ]
+            ):
+                db.execute(
+                    "INSERT INTO workout_logs(user_id,submission_id,workout_date,session_name,complete,"
+                    "undone_at,created_at,source) VALUES(?,?,?,'private',?,?,100,?)",
+                    (uid, str(i), (today - timedelta(days=offset)).isoformat(), done, undone, source),
+                )
+            for i, days in enumerate((0, 0, 1, 7)):
+                db.execute(
+                    "INSERT INTO meal_logs(user_id,submission_id,meal_date,meal_name,items_json,created_at) "
+                    "VALUES(?,?,?,'private','[]',100)",
+                    (uid, str(i), (today - timedelta(days=days)).isoformat()),
+                )
+        assert client.get(path, headers=headers).json() == {
+            "today": today.isoformat(),
+            "strengthTarget": 4,
+            "days": [1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 6, 3],
+            "weekWorkouts": 2,
+        }
+        other = _login(client, "breno", BRENO_CODE)
+        assert client.get(path, headers=headers).status_code == 409
+        assert client.get(path, headers=other).json()["days"] == [0] * 14
 
 
 def test_progress_checkins_and_performance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

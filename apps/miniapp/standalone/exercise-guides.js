@@ -146,8 +146,9 @@
       bench(inclined ? [20,77] : [20,110], [81,110]);
       body(inclined ? [30,70] : [24,99], shoulder, hip);
       leg(hip,[113,99],[111,136],[125,136]);
-      hand = [shoulder[0] + (end ? 9 : 0), shoulder[1] - (end ? 14 : 44)];
-      arm(shoulder, end ? [hand[0],shoulder[1]+7] : [hand[0],shoulder[1]-22], hand);
+      // The forearm remains upright in this side projection. The upper arm moves out of plane.
+      hand = [shoulder[0] + 9 * Number(end), shoulder[1] - 44 + 30 * Number(end)];
+      arm(shoulder, [hand[0],hand[1] + 22 - Number(end)], hand);
       weight(hand);
     } else if (pose === 'row' || pose === 'hinge' || pose === 'curl' || pose === 'squat' || pose === 'calf') {
       var bent = pose === 'row' || (pose === 'hinge' && end);
@@ -238,6 +239,79 @@
       parts.join('') + '</svg>';
   }
 
+  function thumbnail(item, h) {
+    var row = find(item);
+    if (!row || !movements.has(row.slug)) return null;
+    var mini = h('span', { class: 'exercise-mini', 'aria-hidden': 'true' });
+    mini.innerHTML = frame(row, true); // Only trusted local drawing primitives, never catalog strings.
+    return mini;
+  }
+
+  function muscleLevels(row) {
+    var entries = [{ group: row.group, sets: 3 }].concat(row.secondary.map(function (g) { return { group: g, sets: 1 }; }));
+    return root.ShapeBody.levels(entries);
+  }
+
+  function muscleDetail(row, h) {
+    var images = [];
+    if (row.slug === 'supino-inclinado-barra') {
+      images.push(h('img', { class: 'guide-anatomy', src: 'assets/guide-supino-inclinado-barra.webp',
+        alt: 'Supino com barra no banco inclinado. Peitorais em destaque.', width: '720', height: '720' }));
+    }
+    if (root.ShapeBody) {
+      var levels = muscleLevels(row);
+      var viewer = root.ShapeMuscleView && root.ShapeMuscleView.create(levels);
+      images.push(viewer || root.ShapeBody.create(levels));
+    }
+    return h('div', { class: 'guide-muscles' }, h('p', {},
+      h('strong', { text: 'Principal · ' + row.group }),
+      row.secondary.length ? h('span', { text: 'Também trabalha ' + row.secondary.join(', ') }) : null), images);
+  }
+
+  // Only movements with a continuous path defined at the joints get a player.
+  function demo(row, h) {
+    var pose = movements.get(row.slug).pose;
+    if (pose !== 'bench' && pose !== 'incline' &&
+        !/^(supino-(reto|inclinado|declinado)-smith|rosca-punho(-inversa|-halter|-polia)?|prancha-copenhagen)$/.test(row.slug)) return null;
+    var display = h('div', { class: 'guide-animation', 'aria-hidden': 'true' });
+    var cycle = 0, last = 0, token = 0;
+    var length = row.slug === 'prancha-copenhagen' ? 5800 : 3600;
+    function stop() {
+      if (token) root.cancelAnimationFrame(token);
+      token = last = 0;
+      play.textContent = 'Reproduzir';
+    }
+    function draw(progress) {
+      display.innerHTML = frame(row, progress);
+      slider.value = Math.round(100 * progress);
+    }
+    function tick(now) {
+      if (!display.isConnected || !display.getClientRects().length || root.document.hidden) return stop();
+      if (last) cycle = Math.min(1, cycle + Math.min(100, now - last) / length);
+      last = now;
+      var descent = row.slug === 'prancha-copenhagen' ? 0.30 : 0.46;
+      var phase = Math.min(1, Math.min(cycle, 1 - cycle) / descent);
+      draw((1 - Math.cos(Math.PI * phase)) / 2);
+      if (cycle >= 1) return stop();
+      token = root.requestAnimationFrame(tick);
+    }
+    var play = h('button', { class: 'btn-text', type: 'button', text: 'Reproduzir', onclick: function () {
+      if (token) return stop();
+      if (cycle >= 1) cycle = 0;
+      play.textContent = 'Pausar';
+      token = root.requestAnimationFrame(tick);
+    } });
+    var slider = h('input', { type: 'range', min: '0', max: '100', value: '0', 'aria-label': 'Posição no movimento',
+      oninput: function () {
+        stop();
+        var progress = Number(slider.value) / 100;
+        cycle = Math.acos(1 - 2 * progress) / Math.PI * (row.slug === 'prancha-copenhagen' ? 0.30 : 0.46);
+        draw(progress);
+      } });
+    draw(0);
+    return h('div', { class: 'guide-player' }, display, h('div', { class: 'guide-playback' }, play, slider));
+  }
+
   function content(row, h) {
     var movement = movements.get(row.slug);
     var info = h('div', { class: 'exercise-info' },
@@ -245,14 +319,14 @@
         h('p', {}, 'Principal', h('strong', { text: row.group })),
         row.secondary.length ? h('p', {}, 'Também trabalha', h('strong', { text: row.secondary.join(', ') })) : null));
     if (root.ShapeBody) {
-      var entries = [{ group: row.group, sets: 3 }].concat(row.secondary.map(function (g) { return { group: g, sets: 1 }; }));
-      var map = root.ShapeBody.create(root.ShapeBody.levels(entries));
+      var map = root.ShapeBody.create(muscleLevels(row));
       map.setAttribute('aria-hidden', 'true'); // The adjacent text explains the two intensities.
       info.prepend(map);
     }
     if (!movement) return info;
     var poses = h('div', { class: 'exercise-poses' });
-    var isHold = ['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa'].includes(row.slug);
+    var isHold = ['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa',
+      'agachamento-isometrico', 'suspensao-na-barra', 'pinca-com-anilha', 'prancha-copenhagen'].includes(row.slug);
     var labels = isHold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'];
     labels.forEach(function (label, index) {
       var figure = h('figure');
@@ -276,13 +350,26 @@
       'agachamento-goblet': 'Segure o halter junto ao peito, na vertical.',
     }[row.slug];
     if (row.slug.endsWith('pegada-neutra')) grip = 'Mantenha as palmas voltadas uma para a outra.';
-    return h('div', {}, info, poses, h('ol', {}, movement.steps.map(function (step, i) {
+    var player = demo(row, h);
+    var switcher = null;
+    if (player) {
+      player.hidden = true;
+      switcher = h('button', { class: 'btn-text guide-demo-toggle', type: 'button', text: 'Ver movimento',
+        'aria-expanded': 'false', onclick: function () {
+          player.hidden = !player.hidden;
+          poses.hidden = !player.hidden;
+          switcher.textContent = player.hidden ? 'Ver movimento' : 'Comparar posições';
+          switcher.setAttribute('aria-expanded', String(!player.hidden));
+          if (!player.hidden) player.querySelector('button').focus({ preventScroll: true });
+        } });
+    }
+    return h('div', {}, info, poses, player, switcher, h('ol', {}, movement.steps.map(function (step, i) {
       return h('li', { text: !i && grip ? step + ' ' + grip : step });
     })));
   }
 
   root.ShapeExerciseGuides = {
-    library: rows, find: find, content: content,
+    library: rows, find: find, content: content, thumbnail: thumbnail, muscleDetail: muscleDetail, demo: demo,
     illustrated: function (row) { return movements.has(row.slug); },
   };
 })(window, /* CATALOG */[]);

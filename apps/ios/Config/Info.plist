@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>pt-BR</string>
+    <key>CFBundleDisplayName</key><string>Shape</string>
+    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>UILaunchScreen</key><dict/>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+        <key>UISceneConfigurations</key><dict/>
+    </dict>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>WKAppBoundDomains</key>
+    <array><string>$(SHAPE_HOST)</string></array>
+    <key>NSHealthShareUsageDescription</key>
+    <string>Veja os passos e a distância de caminhada e corrida de hoje na aba Atividade. A leitura fica só neste aparelho.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Use a câmera para ler códigos de barras ou tirar fotos de refeições e do progresso no Shape.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Use o microfone para registrar informações por voz no Shape.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Escolha fotos de refeições ou do progresso para enviar ao Shape.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Salve um cartão do Shape em Fotos quando escolher essa opção ao compartilhar.</string>
+</dict>
+</plist>

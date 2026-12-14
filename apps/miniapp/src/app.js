@@ -204,7 +204,10 @@
   }
   function writeRestPref(key, enabled) {
     if (!storage) return;
-    try { storage.setItem(key, enabled ? 'on' : 'off'); } catch (e) { /* ignore quota/private mode */ }
+    try { storage.setItem(key, enabled ? 'on' : 'off'); } catch (e) {
+      // Both delivery preferences default to off, including when quota is exhausted.
+      if (!enabled && /^shape:rest-(notice|push):/.test(key)) localWrite(key, null);
+    }
   }
   var restSoundEnabled = readRestPref(REST_SOUND_KEY, true);
   var restWakeLockEnabled = readRestPref(REST_WAKELOCK_KEY, false);
@@ -366,9 +369,10 @@
   // Resume from the account's existing drafts. No second copy of health data,
   // no background requests, and no shortcut that submits or changes a record.
   function openShaping() {
-    var owner = account, screen = S.screen, view = S.view;
+    var owner = account, screen = S.screen, view = S.view, generation = sessionGen;
+    var weekAvailable = S.catalog && hasFeature('shapingWeek') && hasFeature('progress') && window.ShapeWeek && !S.catalog.view;
     function available() {
-      return standalone && owner && owner === account && S.catalog && screen === S.screen && view === S.view &&
+      return standalone && owner && owner === account && generation === sessionGen && S.catalog && screen === S.screen && view === S.view &&
         !standaloneBusy && !pending && !nutritionSubmitting && !isVoiceActive() &&
         !isStrollActive() && reviewTimer === null && !rest.alertActive;
     }
@@ -435,7 +439,44 @@
       });
       if ($('meal-search')) action('Buscar alimento', function () { reveal($('meal-search')); });
       action('Ver saldo e água', function () { reveal($('daily-balance')); });
+    } else if (weekAvailable) {
+      line('Quer conferir o que ficou registrado na semana?');
     } else return false;
+    if (weekAvailable) action('Como foi minha semana?', function () {
+      var key = 'shape:week-focus:' + encodeURIComponent(owner);
+      var currentDraft = S.workout.forms[formKey(S.workout.date, S.workout.session)];
+      window.ShapeWeek.open({
+        h: h,
+        open: function (title, content) { openSheet(title, content); sheetOpener = els.shape; },
+        close: closeSheet, auth: handleSessionError,
+        current: function (node) {
+          return S.sheetOpen && isElementConnected(node) && available() && currentCatalogOwner(owner, generation);
+        },
+        fetch: function () {
+          if (navigator.onLine === false) return Promise.resolve(null);
+          return standaloneRequest('shaping/week', 'GET', undefined, owner);
+        },
+        read: function () { return localRead(key) || ''; },
+        write: function (topic) { localWrite(key, topic || null); return localRead(key) || ''; },
+        draft: {
+          training: !!(currentDraft && currentDraft.cards.some(function (c) { return !C.cardIsEmpty(c); })),
+          food: !!(S.food && S.food.items && S.food.items.length),
+        },
+        go: function (where) {
+          closeSheet();
+          if (!available()) return;
+          if (where === 'progress') {
+            if (S.screen !== 'progress') phase5.openProgressScreen();
+            else reveal($('progress-week'));
+            return;
+          }
+          if (S.screen !== 'form') showForm();
+          if (S.view !== (where === 'food' ? 'food' : 'workout')) $(where === 'food' ? 'tab-food' : 'tab-workout').click();
+          else if (where === 'food') reveal($('meal-plate-title') || $('meal-search'));
+          else reveal($('daily-entry'));
+        },
+      });
+    });
     if (screen !== 'form' || view !== 'workout') {
       var draft = S.workout.forms[formKey(S.workout.date, S.workout.session)];
       if (draft && draft.cards.some(function (c) { return !C.cardIsEmpty(c); })) {
@@ -716,14 +757,160 @@
     }
   }
 
+  var restDelivery = standalone && window.ShapeRestDelivery;
+  var restSending = Promise.resolve();
+  var restReschedule = null;
+
+  function nativeRest() { return !!(restDelivery && restDelivery.native()); }
+  function pushKey() { return standaloneCapabilities && standaloneCapabilities.restPushPublicKey; }
+  function pushEnabled() {
+    return restDelivery && restDelivery.available(pushKey()) && readRestPref('shape:rest-push:' + account, false);
+  }
+  function deliveryRevoked() {
+    // Permission and subscription preferences survive a reload. Capabilities
+    // are fetched after the timer is restored and can be absent while offline.
+    return !readRestPref('shape:rest-notice:' + account, false) || (!nativeRest() &&
+      (!readRestPref('shape:rest-push:' + account, false) ||
+       (window.Notification && window.Notification.permission !== 'granted') ||
+       (standaloneCapabilities && !pushKey())));
+  }
   function supportsRestNotice() {
-    return standalone && !!window.Notification && typeof window.Notification.requestPermission === 'function' &&
-      navigator.serviceWorker && typeof navigator.serviceWorker.getRegistration === 'function';
+    return nativeRest() || (standalone && !!window.Notification && typeof window.Notification.requestPermission === 'function' &&
+      navigator.serviceWorker && typeof navigator.serviceWorker.getRegistration === 'function');
   }
 
   function restNoticeEnabled() {
-    return supportsRestNotice() && window.Notification.permission === 'granted' &&
+    return supportsRestNotice() && (nativeRest() || window.Notification.permission === 'granted') &&
       readRestPref('shape:rest-notice:' + account, false);
+  }
+
+  // Per-tab snapshots survive reload. The opaque ID in localStorage also lets
+  // another tab withdraw the one remote reminder for this browser session.
+  function pushMarkerKey(owner) { return 'shape:rest-delivery:v1:' + owner; }
+  function sharedPush(owner) {
+    var marker = localRead(pushMarkerKey(owner));
+    return marker && marker.loginId === activeLoginId && typeof marker.id === 'string' &&
+      /^[0-9a-f]{32}$/.test(marker.id) ? marker : null;
+  }
+  function forgetPush(item) {
+    if (!item || item.native) return;
+    var marker = sharedPush(item.owner);
+    if (marker && marker.id === item.id) localWrite(pushMarkerKey(item.owner), null);
+  }
+  function cancelDeliveryItem(item) {
+    if (!item || !restDelivery) return;
+    forgetPush(item);
+    restDelivery.cancel(item, standaloneRequest).catch(function () { /* best effort, including offline */ });
+  }
+  function cancelRestDelivery() {
+    clearTimeout(restReschedule);
+    restReschedule = null;
+    var item = rest.delivery;
+    rest.delivery = null;
+    cancelDeliveryItem(item);
+  }
+  function withdrawRestDelivery() {
+    cancelRestDelivery();
+    if (account && !nativeRest() && restDelivery && ownsSnapshot(localRead(sessionKey))) {
+      var marker = sharedPush(account);
+      if (marker) cancelDeliveryItem({ id: marker.id, owner: account, native: false });
+    }
+    if (rest.active && !restPageSuspended) persistRest();
+  }
+
+  function scheduleRestDelivery(adjusted) {
+    cancelRestDelivery();
+    if (!rest.active || !restNoticeEnabled() || (!nativeRest() && !pushEnabled())) return;
+    if (adjusted && !nativeRest()) {
+      restReschedule = setTimeout(function () { scheduleRestDelivery(false); }, 450);
+      return;
+    }
+    var generation = sessionGen;
+    var item;
+    try {
+      item = { native: nativeRest(), id: restDelivery.makeId(), owner: account, endAt: rest.endAt };
+    } catch (e) { return; }
+    rest.delivery = item;
+    // Save the cancellation handle before dispatch, even when the acknowledgement
+    // will arrive only after a reload. Do not arm a timer we cannot later identify.
+    persistRest();
+    // There is only one worker slot per browser, even with a countdown per
+    // tab. Revoke the previous ID before we lose it to an unconfirmed request.
+    if (!item.native && ownsSnapshot(localRead(sessionKey))) {
+      var old = sharedPush(item.owner);
+      if (old && old.id !== item.id) cancelDeliveryItem({ id: old.id, owner: item.owner, native: false });
+    }
+    if (restWriteFailed || !ownsSnapshot(localRead(sessionKey)) ||
+        (!item.native && !localWrite(pushMarkerKey(item.owner), { id: item.id, loginId: activeLoginId }))) {
+      rest.delivery = null;
+      persistRest();
+      if (rest.noticeStatus) rest.noticeStatus.textContent = 'Sem acesso ao armazenamento. Use o relógio do Shape.';
+      return;
+    }
+    function current() {
+      // A newer document in this tab may have skipped or replaced this break.
+      var saved;
+      try { saved = JSON.parse(window.sessionStorage.getItem(restStorageKey)); } catch (e) { return false; }
+      if (!saved || saved.deliveryId !== item.id || saved.account !== item.owner) return false;
+      var marker = !item.native && sharedPush(item.owner);
+      return rest.delivery === item && generation === sessionGen && account === item.owner &&
+        (item.native || (pushEnabled() && marker && marker.id === item.id)) &&
+        ownsSnapshot(localRead(sessionKey)) && rest.active && rest.endAt === item.endAt && restNoticeEnabled();
+    }
+    // If adjustments arrive quickly only submit the latest deadline. A late acknowledgement
+    // is cancelled by its own ID and cannot cancel its replacement.
+    restSending = restSending.then(async function () {
+      var ok = false;
+      try { if (current()) ok = await restDelivery.send(item, pushKey(), standaloneRequest, current); } catch (e) { /* offline */ }
+      if (ok && current()) {
+        item.scheduled = true;
+        if (!restPageSuspended) persistRest();
+        return;
+      }
+      if (ok && rest.completed && rest.delivery === item) return;
+      if (rest.delivery === item) {
+        rest.delivery = null;
+        if (rest.active && !restPageSuspended) {
+          // Never put an obsolete break back after another page removed it.
+          var snapshot;
+          try { snapshot = JSON.parse(window.sessionStorage.getItem(restStorageKey)); } catch (e) { /* in memory only */ }
+          if (snapshot && snapshot.deliveryId === item.id) persistRest();
+        }
+        if (item.reconnect && generation === sessionGen && account === item.owner) {
+          writeRestPref('shape:rest-push:' + account, false);
+          syncRestToggleButtons();
+        }
+        if (rest.active && generation === sessionGen && rest.noticeStatus) {
+          rest.noticeStatus.textContent = item.reconnect ? 'Reconecte os avisos fora do app. O aviso local continua.' :
+            'Sem aviso externo nesta pausa. Acompanhe o relógio no Shape.';
+        }
+      }
+      // A missing native reply or a lost POST response does not imply failure.
+      cancelDeliveryItem(item);
+    }).catch(function () { /* never interrupt the in-app timer */ });
+  }
+
+  async function toggleRestPush() {
+    var owner = account, generation = sessionGen;
+    var key = 'shape:rest-push:' + owner;
+    rest.pushBtn.disabled = true;
+    try {
+      if (pushEnabled()) {
+        writeRestPref(key, false);
+        withdrawRestDelivery();
+      } else {
+        if (!await restDelivery.subscribe(pushKey())) throw new Error();
+        if (owner !== account || generation !== sessionGen || !restNoticeEnabled()) return;
+        writeRestPref(key, true);
+        if (!pushEnabled()) throw new Error();
+        scheduleRestDelivery();
+      }
+      syncRestToggleButtons();
+    } catch (e) {
+      if (generation === sessionGen) rest.noticeStatus.textContent = 'Não foi possível ativar fora do app. O aviso local continua.';
+    } finally {
+      rest.pushBtn.disabled = false;
+    }
   }
 
   async function toggleRestNotice() {
@@ -733,6 +920,18 @@
     try {
       if (restNoticeEnabled()) {
         writeRestPref(key, false);
+        writeRestPref('shape:rest-push:' + owner, false);
+        withdrawRestDelivery();
+        if (nativeRest()) await restDelivery.command('disable');
+        return;
+      }
+      if (nativeRest()) {
+        var accepted = await restDelivery.command('enable');
+        if (owner !== account || generation !== sessionGen) return;
+        if (!accepted) throw new Error();
+        writeRestPref(key, true);
+        if (!restNoticeEnabled()) throw new Error();
+        scheduleRestDelivery();
         return;
       }
       var permission = window.Notification.permission;
@@ -748,7 +947,7 @@
       writeRestPref(key, true);
       if (!restNoticeEnabled()) throw new Error();
     } catch (e) {
-      if (generation === sessionGen) rest.noticeStatus.textContent = 'Avisos indisponíveis neste navegador.';
+      if (generation === sessionGen) rest.noticeStatus.textContent = 'Avisos indisponíveis. Confira a permissão no aparelho.';
     } finally {
       rest.noticeBtn.disabled = false;
       syncRestToggleButtons();
@@ -756,15 +955,22 @@
   }
 
   async function notifyRestEnd() {
-    if (!restNoticeEnabled()) return;
-    var generation = sessionGen, deadline = rest.endAt;
+    if (!restNoticeEnabled() || nativeRest()) return;
+    var generation = sessionGen, deadline = rest.endAt, item = rest.delivery;
     try {
       var registration = await navigator.serviceWorker.getRegistration();
+      // Acknowledging a timer is not proof of delivery. A live page can still notify
+      // after a push service failure, using the worker's tag and opaque ID.
+      if (item && registration && registration.getNotifications) {
+        var notices = await registration.getNotifications({ tag: 'shape-rest' }).catch(function () { return []; });
+        if (notices.some(function (n) { return n.data && n.data.id === item.id; })) return;
+      }
       if (!registration || !registration.active || !rest.completed || !rest.alertActive ||
           generation !== sessionGen || !ownsSnapshot(localRead(sessionKey)) || !restNoticeEnabled() ||
           rest.endAt !== deadline || nowMs() - deadline > REST_STALE_ALERT_MS) return;
       await registration.showNotification('Shape', {
-        body: 'Descanso concluído. Hora da próxima série!', tag: 'shape-rest', silent: !restSoundEnabled,
+        body: 'Descanso concluído. Hora da próxima série!', tag: 'shape-rest',
+        data: item ? { id: item.id } : undefined, silent: !restSoundEnabled || document.visibilityState === 'visible',
       });
     } catch (e) { /* The in-app alert remains available without system notifications. */ }
   }
@@ -774,12 +980,22 @@
       var on = restNoticeEnabled();
       rest.noticeBtn.setAttribute('aria-pressed', String(on));
       rest.noticeBtn.textContent = on ? 'Avisos ✓' : 'Avisos';
-      if (on) rest.noticeStatus.textContent = 'Com o app suspenso, o aviso pode atrasar.';
+      var canPush = on && restDelivery && restDelivery.available(pushKey());
+      rest.pushBtn.hidden = !canPush;
+      if (canPush) {
+        var enabled = pushEnabled();
+        rest.pushBtn.textContent = enabled ? 'Fora do app ✓' : 'Ativar fora do app';
+        rest.pushBtn.setAttribute('aria-pressed', String(enabled));
+        rest.noticeStatus.textContent = enabled ? 'Pode atrasar. O som do aviso externo segue os ajustes do aparelho.' :
+          'Fora do app, o Shape envia ao servidor o tempo e o endereço de notificação deste navegador.';
+      } else if (on) rest.noticeStatus.textContent = nativeRest() ? 'Pode atrasar. O som do aviso segue os ajustes do aparelho.' :
+        'Com o app suspenso, o aviso pode atrasar.';
     }
     if (rest.soundBtn) {
       rest.soundBtn.setAttribute('aria-pressed', restSoundEnabled ? 'true' : 'false');
-      rest.soundBtn.setAttribute('aria-label', restSoundEnabled ? 'Som do descanso: ligado' : 'Som do descanso: desligado');
-      rest.soundBtn.replaceChildren(icon(restSoundEnabled ? 'volume' : 'volumeOff'), 'Som');
+      var soundLabel = nativeRest() || pushEnabled() ? 'Som no app' : 'Som';
+      rest.soundBtn.setAttribute('aria-label', soundLabel + (restSoundEnabled ? ' ligado' : ' desligado'));
+      rest.soundBtn.replaceChildren(icon(restSoundEnabled ? 'volume' : 'volumeOff'), soundLabel);
     }
     if (rest.wakeBtn) {
       rest.wakeBtn.setAttribute('aria-pressed', restWakeLockEnabled ? 'true' : 'false');
@@ -837,6 +1053,9 @@
     writeRestSnapshot({
       account: account, date: S.workout.date, session: S.workout.session, today: S.today,
       endAt: rest.endAt, totalMs: rest.totalMs, label: rest.label,
+      deliveryId: rest.delivery ? rest.delivery.id : undefined,
+      deliveryPending: rest.delivery && !rest.delivery.scheduled ? true : undefined,
+      loginId: activeLoginId,
     });
   }
 
@@ -856,12 +1075,16 @@
     if (raw === null) { stopRest(true); return; }
     var saved;
     try { saved = JSON.parse(raw); } catch (e) { stopRest(true); return; }
-    if (!saved || !canResumeRest() || saved.account !== account || saved.date !== S.workout.date ||
+    if (!saved || !canResumeRest() || saved.account !== account || saved.loginId !== activeLoginId || saved.date !== S.workout.date ||
         saved.session !== S.workout.session || saved.today !== S.today ||
         !Number.isFinite(saved.endAt) || !Number.isFinite(saved.totalMs) ||
         saved.totalMs <= 0 || saved.totalMs > C.REST_LIMITS.MAX * 1000 ||
         saved.endAt - nowMs() > C.REST_LIMITS.MAX * 1000 + 1000 ||
         typeof saved.label !== 'string') {
+      if (saved && saved.account === account && !rest.delivery && restDelivery &&
+          typeof saved.deliveryId === 'string' && /^[0-9a-f]{32}$/.test(saved.deliveryId)) {
+        rest.delivery = { native: nativeRest(), id: saved.deliveryId, owner: account };
+      }
       stopRest(true);
       return;
     }
@@ -870,6 +1093,14 @@
     rest.endAt = Math.min(saved.endAt, nowMs() + saved.totalMs);
     rest.totalMs = saved.totalMs;
     rest.label = saved.label;
+    if (/^[0-9a-f]{32}$/.test(saved.deliveryId) && typeof saved.deliveryId === 'string' && restDelivery) {
+      rest.delivery = { native: nativeRest(), id: saved.deliveryId, owner: account, endAt: rest.endAt,
+        scheduled: saved.deliveryPending !== true };
+      if (deliveryRevoked()) {
+        cancelRestDelivery();
+        persistRest();
+      }
+    }
     resumeRest();
   }
 
@@ -921,7 +1152,9 @@
             rest.noticeStatus.textContent = '';
             toggleRestNotice();
           } });
-        controls.push(rest.noticeBtn);
+        rest.pushBtn = h('button', { type: 'button', class: 'rest-btn rest-toggle rest-push', hidden: true,
+          onclick: toggleRestPush });
+        controls.push(rest.noticeBtn, rest.pushBtn);
       }
       if (supportsWakeLock()) {
         rest.wakeBtn = h('button', {
@@ -966,6 +1199,7 @@
     var lateMs = typeof overdueMs === 'number' ? overdueMs : Math.max(0, nowMs() - rest.endAt);
     rest.completed = true;
     rest.active = false;
+    forgetPush(rest.delivery);
     writeRestSnapshot(null);
     clearRestTimer();
     releaseRestWakeLock();
@@ -988,6 +1222,7 @@
   }
 
   function stopRest(silent) {
+    cancelRestDelivery();
     writeRestSnapshot(null);
     clearRestAlert();
     releaseRestWakeLock();
@@ -1050,6 +1285,7 @@
     rest.label = label || '';
     rest.warned10 = sec <= 10;
     rest.lastShownSec = sec;
+    scheduleRestDelivery();
     persistRest();
     wake();
     perch(null);
@@ -1070,11 +1306,13 @@
     var maxMs = C.REST_LIMITS.MAX * 1000;
     var nextRem = Math.min(maxMs, (rest.endAt - now) + deltaSec * 1000);
     if (nextRem <= 0) {
+      cancelRestDelivery();
       finishRest(0);
       return;
     }
     rest.endAt = now + nextRem;
     rest.totalMs = Math.max(rest.totalMs, nextRem);
+    scheduleRestDelivery(true);
     persistRest();
     if (nextRem > 10000) rest.warned10 = false;
     rest.lastShownSec = Math.ceil(nextRem / 1000);
@@ -1410,6 +1648,7 @@
   function foodSource() {
     if (!hasFeature('foodPortions')) return '';
     if (S.food.items.some(function (it) { return it && it.photo; })) return 'photo';
+    if (hasFeature('foodTools') && S.food.items.some(function (it) { return it && it.byCode; })) return 'barcode';
     return S.food.items.some(function (it) { return it && it.kind === 'food' && it.foodId; }) ? 'voice' : '';
   }
 
@@ -2571,7 +2810,8 @@
       !authV4ReducedMotion() ? {} : null;
     f.app.toggleAttribute('data-focus-rest', pause);
     var origin = f.face.isConnected ? f.face.getBoundingClientRect() : null;
-    var title = h('h2', { class: 'focus-title', tabindex: '-1', text: card.name });
+    var guideTitle = exerciseGuideButton(card, 'title');
+    var title = h('h2', { class: 'focus-title', tabindex: '-1', 'aria-label': card.name }, guideTitle || card.name);
     var meta = h('p', { class: 'focus-meta' });
     var exit = h('button', { type: 'button', class: 'focus-exit', text: 'Voltar à ficha',
       onclick: function () { leaveTrainingFocus(true); } });
@@ -2608,7 +2848,6 @@
         onclick: function () { leaveTrainingFocus(true); } }));
     } else {
       meta.textContent = reference(hint) ? (idx ? 'Referência · ' : 'Última sessão · ') + reference(hint) : card.p || 'Preencha a carga e as repetições.';
-      append(meta, exerciseGuideButton(card));
       var suggestion = idx === 0 ? focusSuggestionBox(f, card, set) : null;
       var error = h('p', { class: 'focus-error', role: 'alert' });
       function control(key, label, stepSize, min, max, unit) {
@@ -3669,7 +3908,40 @@
     }
   }
 
+  var labelReader = null;
+  function closeLabelReader() {
+    if (labelReader) labelReader();
+    labelReader = null;
+  }
+  var pilotCleanup = null;
+  function discardPilot() {
+    if (pilotCleanup) pilotCleanup();
+    pilotCleanup = null;
+  }
+  function openPilot() {
+    if (!window.ShapePilot || !hasFeature('pilotManagement') || !account || !S.catalog || S.catalog.view ||
+      standaloneBusy || profileSubmitting || nutritionSubmitting) return;
+    var owner = account;
+    var gen = sessionGen;
+    if (!currentCatalogOwner(owner, gen)) return;
+    pilotCleanup = window.ShapePilot.open({
+      h: h, coaching: hasFeature('coaching'), offer: hasFeature('offerSurvey'),
+      present: function (root) { openSheet('Permissões e pesquisa', root, root); },
+      close: closeSheet,
+      current: function (root) {
+        return S.sheetOpen && isElementConnected(root) && currentCatalogOwner(owner, gen);
+      },
+      request: function (path, method, data) {
+        return standaloneRequest(path, method, data === undefined ? undefined : JSON.stringify(data), owner);
+      },
+      authError: function (error) {
+        return (error.status === 401 || (error.status === 409 && error.code === 'account')) && handleSessionError(error);
+      },
+    });
+  }
   function openSheet(title, content, focusEl) {
+    discardPilot();
+    closeLabelReader();
     userInteractedSinceBoot = true;
     strollStop(true);
     resetExerciseHistoryState();
@@ -3701,6 +3973,8 @@
   }
   /** The state closes at once; the sheet and backdrop only finish sliding out (taps pass through). */
   function closeSheet() {
+    discardPilot();
+    closeLabelReader();
     resetExerciseHistoryState();
     clearTimeout(sheetFocusTimer);
     sheetFocusTimer = null;
@@ -3729,6 +4003,7 @@
   }
 
   function openExercisePicker() {
+    var resolveGuide = standalone && window.ShapeExerciseGuides && window.ShapeExerciseGuides.find;
     var present = cards().map(function (c) { return C.fold(c.name); });
     var options = [];
     var filters = { groups: [], equipment: [] };
@@ -3736,6 +4011,8 @@
     var visible = [];
     var drawn = PICKER_PAGE;
     var filterBox = h('div', { class: 'ex-picker-filters' });
+    var facetsOpen = '';
+    var facetToggles = {};
     var count = h('p', { class: 'ex-picker-count', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
     var clearBtn = h('button', {
       type: 'button', class: 'btn-text ex-picker-clear', hidden: true, text: 'Limpar filtros',
@@ -3764,11 +4041,26 @@
         }, h('span', { text: f.label }), tag);
         return { key: f.key, el: el, tag: tag };
       });
-      return chips[facet].length ? h('div', { class: 'ex-picker-chips', role: 'group', 'aria-label': label },
-        chips[facet].map(function (c) { return c.el; })) : null;
+      if (!chips[facet].length) return null;
+      var row = h('div', { class: 'ex-picker-chips', role: 'group', 'aria-label': label },
+        chips[facet].map(function (c) { return c.el; }));
+      if (!standalone) return row;
+      var toggle = h('button', { type: 'button', class: 'btn-soft ex-picker-facet',
+        onclick: function () { facetsOpen = facetsOpen === facet ? '' : facet; updateFacets(); } });
+      facetToggles[facet] = { row: row, toggle: toggle, title: facet === 'groups' ? 'Músculos' : 'Equipamento' };
+      return row;
+    }
+    function updateFacets() {
+      Object.keys(facetToggles).forEach(function (key) {
+        var facet = facetToggles[key], chosen = filters[key];
+        facet.row.hidden = facetsOpen !== key;
+        facet.toggle.setAttribute('aria-expanded', String(!facet.row.hidden));
+        facet.toggle.textContent = facet.title + (chosen.length ? ' · ' + chosen.length : '');
+        facet.toggle.setAttribute('aria-label', facet.toggle.textContent);
+      });
     }
     function build() {
-      options = C.pickerOptions(S.catalog.ex, knownExerciseLibrary())
+      options = C.pickerOptions(S.catalog.ex, knownExerciseLibrary(), resolveGuide)
         .filter(function (e) { return present.indexOf(C.fold(e.name)) < 0; });
       var facets = C.exerciseFacets(options);
       ['groups', 'equipment'].forEach(function (facet) {
@@ -3781,10 +4073,18 @@
       ['groups', 'equipment'].forEach(function (facet) {
         chips[facet].forEach(function (c) { if (c.el === active) refocus = { facet: facet, key: c.key }; });
       });
-      filterBox.replaceChildren.apply(filterBox, [
+      var activeFacet = Object.keys(facetToggles).find(function (key) { return facetToggles[key].toggle === active; });
+      facetToggles = {};
+      var rows = [
         facetRow('groups', 'Filtrar por grupo muscular', facets.groups),
         facetRow('equipment', 'Filtrar por equipamento', facets.equipment),
-      ].filter(Boolean));
+      ].filter(Boolean);
+      if (standalone && rows.length) {
+        rows.unshift(h('div', { class: 'ex-picker-toggles' },
+          Object.keys(facetToggles).map(function (key) { return facetToggles[key].toggle; })));
+      }
+      filterBox.replaceChildren.apply(filterBox, rows);
+      if (activeFacet && facetToggles[activeFacet]) facetToggles[activeFacet].toggle.focus({ preventScroll: true });
       if (refocus) {
         var again = chips[refocus.facet].filter(function (c) { return c.key === refocus.key; })[0];
         if (again) again.el.focus();
@@ -3817,6 +4117,7 @@
     }
     function fill() {
       var found = C.searchExercises(input.value, options);
+      updateFacets();
       var counts = C.facetCounts(found, filters);
       ['groups', 'equipment'].forEach(function (facet) {
         chips[facet].forEach(function (c) {
@@ -3857,7 +4158,7 @@
           motion('enter', el);
           scrollInto(el, 'center');
         },
-      }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })), exerciseGuideButton(e));
+      }, h('span', { text: e.name }), h('span', { class: 'tag', text: C.exerciseMeta(e) })), exerciseGuideButton(e, 'preview'));
     }
     build();
     fill();
@@ -3885,18 +4186,40 @@
     dialog.remove();
   }
 
-  function exerciseGuideButton(item) {
+  function exerciseGuideButton(item, kind) {
     var guides = window.ShapeExerciseGuides;
-    if (!standalone || !account || !guides || !window.HTMLDialogElement ||
+    if (!standalone || !account || !guides || !guides.find || !window.HTMLDialogElement ||
         !window.HTMLDialogElement.prototype.showModal) return null;
     var row = guides.find(item);
     if (!row) return null;
     var label = guides.illustrated(row) ? 'Ver execução' : 'Ver músculos';
+    var mini = kind === 'preview' && guides.thumbnail && guides.thumbnail(item, h);
     var button = h('button', {
-      type: 'button', class: 'exercise-guide-btn', text: label,
+      type: 'button', class: 'exercise-guide-btn' + (mini ? ' is-preview' : kind === 'title' ? ' is-title' : ''),
+      text: mini ? null : kind === 'title' ? item.name : label,
       'aria-haspopup': 'dialog', 'aria-label': label + ' de ' + item.name,
       onclick: function () {
         if (exerciseGuideDialog) return;
+        var execution = guides.content(row, h);
+        var panels = [{ label: 'Execução', content: execution }];
+        if (guides.muscleDetail) panels.push({ label: 'Músculos', make: function () { return guides.muscleDetail(row, h); } });
+        if (phase5 && phase5.guideHistory && hasFeature('progress')) {
+          panels.push({ label: 'Histórico', make: function () { return phase5.guideHistory(item, row); } });
+        }
+        var body = h('div', { class: 'guide-panel' }, execution);
+        var nav = h('div', { class: 'guide-nav', role: 'group', 'aria-label': 'Sobre o exercício' });
+        panels.forEach(function (pane, index) {
+          pane.button = h('button', { type: 'button', text: pane.label, 'aria-pressed': String(!index), onclick: function () {
+            if (pane.button.getAttribute('aria-pressed') === 'true') return;
+            panels.forEach(function (p) { p.button.setAttribute('aria-pressed', String(p === pane)); });
+            if (!pane.content) pane.content = pane.make();
+            // Keep a pending history result bound to this dialog, even on a tab switch.
+            if (!pane.content.parentNode) body.appendChild(pane.content);
+            panels.forEach(function (p) { if (p.content) p.content.hidden = p !== pane; });
+            dialog.querySelector('.exercise-guide-scroll').scrollTop = 0;
+          } });
+          nav.appendChild(pane.button);
+        });
         var dialog = h('dialog', { class: 'exercise-guide', 'aria-labelledby': 'exercise-guide-title',
           oncancel: function (event) { event.preventDefault(); closeExerciseGuide(); },
           onclick: function (event) { if (event.target === dialog) closeExerciseGuide(); },
@@ -3905,13 +4228,14 @@
             h('small', { text: C.exerciseMeta(row) }),
             h('h2', { id: 'exercise-guide-title', text: row.name })),
             h('button', { type: 'button', class: 'btn-text', text: 'Fechar', onclick: closeExerciseGuide })),
-          guides.content(row, h)));
+          panels.length > 1 ? nav : null, body));
         exerciseGuideDialog = dialog;
         button.focus({ preventScroll: true });
         document.body.appendChild(dialog);
         dialog.showModal();
       },
     });
+    if (mini) append(button, mini);
     return button;
   }
 
@@ -4310,7 +4634,7 @@
       plateTitle = mealSection(plateTitle);
     } else if (standalone) addTitle = mealSection(addTitle);
     var adding = [addTitle, renderPhotoBlock(), notice, panel];
-    var editing = [plateTitle, renderPhotoSeal(), plate, total, reset];
+    var editing = [plateTitle, renderPhotoSeal(), plate, total, plateToRecipe(f), reset];
     var foodNodes = [head, renderVoiceBanner('food'), savedStatus, meals, repeatMealButton()]
       .concat(plateFirst ? editing : [], adding, balanceBox, plateFirst ? [] : editing, credit)
       .filter(function (node) { return !!node; });
@@ -4361,6 +4685,47 @@
     return row;
   }
 
+  function selectLabeledFood(name) {
+    var c = S.food.compose, food = S.catalog.nutrition[C.foodKey(name)];
+    c.query = ''; c.food = name; c.byCode = true; c.manual = false;
+    c.qty = ''; c.measure = ''; c.unit = food ? food.baseUnit : '';
+    haptic('select');
+    renderFood();
+    focusQty();
+  }
+
+  function openLabelReader() {
+    if (!hasFeature('foodTools') || !window.ShapeFoodTools || !window.ShapeFoodScanner || isVoiceActive()) return;
+    var gen = sessionGen, owner = account, meal = S.food, compose = meal.compose;
+    labelReader = window.ShapeFoodTools.open({
+      h: h, open: openSheet, close: closeSheet,
+      isCurrent: function () {
+        return owner && account === owner && sessionGen === gen && S.sheetOpen && S.screen === 'form' &&
+          S.view === 'food' && S.food === meal && meal.compose === compose && !nutritionSubmitting;
+      },
+      find: function (key) { return S.catalog.foodBarcodes[key] || ''; },
+      confirm: function (code, name) {
+        closeSheet();
+        if (name) selectLabeledFood(name);
+        else phase5.openCustomFoodsScreen({ barcode: code });
+      },
+    });
+  }
+
+  function plateToRecipe(f) {
+    if (!hasFeature('foodTools') || !f.items.length || f.items.length > 25 ||
+        !f.items.every(function (item) { return item.kind === 'food' && C.foodNutrition(item, S.catalog); })) return null;
+    return h('button', {
+      type: 'button', id: 'plate-to-recipe', class: 'btn-text', text: 'Salvar como receita',
+      onclick: function () {
+        if (S.food !== f || S.screen !== 'form' || S.view !== 'food' || nutritionSubmitting || isVoiceActive()) return;
+        phase5.openCustomFoodsScreen({ items: f.items.map(function (item) {
+          return { food: item.food, qty: String(item.qty), unit: item.unit || '' };
+        }) });
+      },
+    });
+  }
+
   function composer() {
     var f = S.food, c = f.compose;
     if (f.mode === 'favorite') {
@@ -4370,7 +4735,7 @@
           return h('button', {
             type: 'button', class: 'chip fav',
             onclick: function () { addItem({ kind: 'favorite', favorite: name, portions: '1' }); },
-          }, icon('star'), name);
+          }, icon('star'), name, S.catalog.recipeMacros[name] ? ' · ' + Math.round(S.catalog.recipeMacros[name].kcal) + ' kcal' : '');
         })),
         h('p', { class: 'hint', text: 'Um toque põe 1 porção; ajuste as porções no prato.' }));
     }
@@ -4418,7 +4783,7 @@
       });
       var fillResults = function () {
         if (!c.query.trim()) {
-          results.replaceChildren(h('li', { class: 'hint', text: S.catalog.foods.length + ' alimentos no catálogo. Digite parte do nome.' }));
+          results.replaceChildren(h('li', { class: 'hint', text: plural(S.catalog.foods.length, 'alimento', 'alimentos') + ' no catálogo. Digite parte do nome.' }));
           return;
         }
         var found = C.search(c.query, S.catalog.foods, 7, null, {
@@ -4433,7 +4798,11 @@
         }) : [h('li', { class: 'hint', text: 'Não está no catálogo. Use "Sem cálculo" para registrar mesmo assim.' })]);
       };
       fillResults();
-      return h('div', {}, swap, h('label', { class: 'search' }, icon('search'), input), results,
+      var scan = hasFeature('foodTools') && window.ShapeFoodTools && window.ShapeFoodScanner ? h('button', {
+        type: 'button', id: 'open-label-reader', class: 'btn-soft', text: 'Código de barras', onclick: openLabelReader,
+      }) : null;
+      return h('div', {}, swap, h('div', { class: scan ? 'food-find' : '' },
+        h('label', { class: 'search' }, icon('search'), input), scan), results,
         S.catalog.freeFoods ? h('button', { type: 'button', class: 'btn-text', text: 'Digitar outro nome', onclick: function () { c.manual = true; renderFood(); } }) : null);
     }
 
@@ -4446,7 +4815,7 @@
       parts.push(nameInput, h('p', { class: 'hint warn', text: 'A lista de alimentos não coube no link. Escreva o nome como está na planilha: ela confere e sugere se errar.' }));
     } else {
       parts.push(h('div', { class: 'picked' }, h('span', { text: c.food }),
-        h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Trocar alimento', text: '×', onclick: function () { c.food = ''; renderFood(); } })));
+        h('button', { type: 'button', class: 'btn-x', 'aria-label': 'Trocar alimento', text: '×', onclick: function () { c.food = ''; c.byCode = false; renderFood(); } })));
       var portionRow = portionChips(c);
       if (portionRow) parts.push(h('p', { class: 'sub-label', text: 'Porções' }), portionRow);
     }
@@ -4464,6 +4833,7 @@
         type: 'button', class: 'btn-primary',
         onclick: function () {
           var item = { kind: 'food', food: c.food, qty: c.qty };
+          if (c.byCode) item.byCode = true;
           if (c.unit) item.unit = c.unit;
           if (c.measure) item.measure = c.measure;
           var at = c.replace ? S.food.items.indexOf(c.replace) : -1;
@@ -7710,6 +8080,13 @@
           else openProfileScreen();
         },
       }));
+      if (window.ShapePilot && hasFeature('pilotManagement') && (hasFeature('coaching') || hasFeature('offerSurvey'))) {
+        menuItems.push(h('button', {
+          type: 'button', class: 'account-menu-item', id: 'btn-pilot',
+          text: hasFeature('coaching') ? 'Acompanhamento' : 'Pesquisa do Shape',
+          onclick: function () { closeAccountMenu(true); openPilot(); },
+        }));
+      }
     }
     if (guides) {
       menuItems.push(h('button', {
@@ -8557,6 +8934,13 @@
         disabled: fieldsDisabled,
         text: 'Refazer guia com o Shaping',
         onclick: function () { openOnboardingScreen(true); },
+      }));
+    }
+    if (window.ShapePilot && hasFeature('pilotManagement')) {
+      // Keep withdrawal accessible even when enrollment or the survey has closed.
+      footerActions.push(h('button', {
+        type: 'button', class: 'btn-soft btn-block', text: 'Permissões e pesquisa',
+        onclick: openPilot,
       }));
     }
 
@@ -9919,6 +10303,7 @@
       exerciseGuideButton: exerciseGuideButton,
       reloadCatalogAfterPlanSave: reloadCatalogAfterPlanSave,
       invalidateNutritionCatalog: invalidateNutritionCatalog,
+      selectLabeledFood: selectLabeledFood,
     })
     : null;
 
@@ -10077,6 +10462,7 @@
       if (res && (res.authMode === 'multi' || res.authMode === 'single')) {
         standaloneCapabilities = {
           authMode: res.authMode,
+          restPushPublicKey: typeof res.restPushPublicKey === 'string' ? res.restPushPublicKey : '',
           features: (res.features && typeof res.features === 'object') ? res.features : {},
         };
         S.capabilities = standaloneCapabilities;
@@ -10593,6 +10979,8 @@
     detachSheetDrag();
     motion('clearToasts');
     // Discard all DOM and in-memory UI belonging to the old account.
+    discardPilot();
+    closeLabelReader();
     els.sheet.replaceChildren();
     els.sheet.hidden = true;
     els.backdrop.hidden = true;
@@ -11319,6 +11707,10 @@
   function logoutStandalone() {
     // A password change in flight must finish first (it rotates the session cookie).
     if (standaloneBusy || profileSubmitting || isPhase6Busy()) return;
+    if (nativeRest() && account) {
+      writeRestPref('shape:rest-notice:' + account, false);
+      restDelivery.command('disable').catch(function () {});
+    }
     saveDraft();
     clearProfileDraftLocal();
     clearPendingDismissLocal();
@@ -11435,12 +11827,20 @@
     } else restoreRest();
     if (!offline && navigator.onLine !== false && !catalog.view) {
       var bootOwner = account;
+      var bootGeneration = sessionGen;
       flushPendingOnboardingDismiss(bootOwner);
       fetchStandaloneProfile(bootOwner, true);
       if (!standaloneCapabilities) {
         fetchStandaloneCapabilities().then(function (caps) {
-          if (bootOwner !== account || !S.catalog || S.catalog.view) return;
+          if (bootOwner !== account || bootGeneration !== sessionGen || !S.catalog || S.catalog.view) return;
           S.capabilities = caps;
+          if (rest.active) {
+            if (rest.delivery && deliveryRevoked()) {
+              cancelRestDelivery();
+              persistRest();
+            }
+            syncRestToggleButtons();
+          }
           renderSessionControls();
           if (hasFeature('voice') && !voiceCtrl) initVoice();
           else syncVoiceDock();
@@ -11558,6 +11958,9 @@
         if (event.key === sessionKey || event.key === null) {
           var snapshot = localRead(sessionKey);
           if (!ownsSnapshot(snapshot)) lockStandalone('A sessão mudou. Entre para abrir sua ficha.', false);
+        } else if (event.key === 'shape:rest-notice:' + account || event.key === 'shape:rest-push:' + account) {
+          if (deliveryRevoked()) withdrawRestDelivery();
+          syncRestToggleButtons();
         } else if ((event.key === pendingKey() || event.key.indexOf(queuePrefix()) === 0) && !standaloneBusy) {
           if (lastSaved && lastSaved.status === 'confirming') lastSaved.status = 'saved';
           if (!event.newValue && pending && event.key === pendingStorageKey(pending)) {
@@ -12133,6 +12536,7 @@
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) refreshWorkoutDay();
       if (document.hidden) {
+        if (pilotCleanup) closeSheet();
         if (trainingFocus) trainingFocus.arrival = null;
         releaseRestWakeLock();
         if (voiceCtrl) voiceCtrl.hide();
@@ -12150,6 +12554,8 @@
         }
       });
       window.addEventListener('pagehide', function () {
+        mmOnStream(null); // Release the voice meter even if another cleanup fails.
+        if (pilotCleanup) closeSheet();
         if (standalone) suspendRest();
         else stopRest(true);
         releaseRestWakeLock();
@@ -12158,7 +12564,6 @@
         } else if (voiceCtrl) {
           voiceCtrl.hide();
         }
-        mmOnStream(null); // deterministic meter cleanup
       });
       if (standalone) window.addEventListener('pageshow', function () {
         if (!restPageSuspended) return;

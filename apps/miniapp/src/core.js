@@ -445,25 +445,36 @@
    * group win) enriched by the full `library`, then the rest of the library. Without a library
    * (offline, Telegram) it is just `base`.
    */
-  function pickerOptions(base, library) {
+  function pickerOptions(base, library, resolveGuide) {
     var full = Object.create(null);
     (library || []).forEach(function (e) { full[fold(e.name)] = e; });
+    var represented = new Set();
     var seen = Object.create(null);
     var out = [];
-    var add = function (e) {
+    var add = function (e, saved) {
       var key = fold(e.name);
-      if (!key || seen[key]) return;
+      if (!key || seen[key] || (!saved && represented.has(key))) return;
       seen[key] = true;
-      var known = full[key] || {};
+      var match = !full[key] && resolveGuide && resolveGuide({
+        name: e.name, group: e.group || e.muscleGroup, equipment: e.equipment,
+      });
+      // Each saved spelling has an independent history. Suppress only an extra public
+      // row when the difference is a connector, never infer equipment from a short alias.
+      if (match && key.replace(/\s+com\s+/g, ' ') === fold(match.name).replace(/\s+com\s+/g, ' ')) {
+        represented.add(fold(match.name));
+      } else {
+        match = null;
+      }
+      var known = full[key] || match || {};
       out.push({
         name: e.name,
         group: e.group || e.muscleGroup || known.group || '',
         equipment: known.equipment || '',
-        aliases: known.aliases || [],
+        aliases: match ? [match.name].concat(known.aliases || []) : known.aliases || [],
       });
     };
-    (base || []).forEach(add);
-    (library || []).forEach(add);
+    (base || []).forEach(function (row) { add(row, true); });
+    (library || []).forEach(function (row) { add(row, false); });
     return out;
   }
 
@@ -820,6 +831,8 @@
       vc: hasVoice ? raw.vc : '',
       vx: hasVoice ? raw.vx : null,
       nutrition: ownNutrition(raw.foods, raw.fv, raw.fu),
+      foodBarcodes: labelCodes(standalone && raw.foodBarcodes, raw.foods),
+      recipeMacros: recipeMacros(standalone && raw.recipeMacros, raw.fav),
       extras: foodExtras(raw.foods, raw.fx),
       freeFoods: !Array.isArray(raw.foods),
       tableStatus: raw.ft === 'taco4' ? 'loading' : '',
@@ -911,6 +924,29 @@
 
   /* meal arithmetic: Foods.key_, Units.convert and Foods.macros ------------------------------- */
 
+  function labelCodes(codes, names) {
+    var result = Object.create(null);
+    if (!codes || typeof codes !== 'object' || !Array.isArray(names)) return result;
+    var known = new Set(names);
+    Object.keys(codes).forEach(function (code) {
+      if (/^[0-9]{14}$/.test(code) && typeof codes[code] === 'string' && known.has(codes[code])) result[code] = codes[code];
+    });
+    return result;
+  }
+
+  function recipeMacros(data, names) {
+    var result = Object.create(null);
+    if (!data || typeof data !== 'object' || !Array.isArray(names)) return result;
+    names.forEach(function (name) {
+      if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(data, name)) return;
+      var row = data[name];
+      if (row && ['kcal', 'protein', 'carbs', 'fat'].every(function (k) {
+        return Number.isFinite(row[k]) && row[k] >= 0;
+      })) result[name] = row;
+    });
+    return result;
+  }
+
   function foodKey(name) {
     return String(name === null || name === undefined ? '' : name).normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
   }
@@ -993,6 +1029,14 @@
 
   /** Returns null whenever the sheet's calculation cannot be reproduced. Never uses search fold. */
   function foodNutrition(item, catalog) {
+    if (item && item.kind === 'favorite' && catalog.recipeMacros) {
+      var per = catalog.recipeMacros[item.favorite];
+      var count = blank(item.portions) ? 1 : parseDecimal(item.portions);
+      if (!per || !Number.isFinite(count) || count < LIMITS.PORTIONS_MIN || count > LIMITS.PORTIONS_MAX) return null;
+      var serving = {};
+      ['kcal', 'protein', 'carbs', 'fat'].forEach(function (k) { serving[k] = round(per[k] * count, 2); });
+      return Object.keys(serving).every(function (k) { return Number.isFinite(serving[k]); }) ? serving : null;
+    }
     if (!item || item.kind !== 'food') return null;
     var food = catalog.nutrition && catalog.nutrition[foodKey(item.food)];
     if (!food) return null;

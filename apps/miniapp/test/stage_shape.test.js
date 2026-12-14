@@ -40,7 +40,8 @@ function checkGuide(guides, row) {
   }
   guides.content(row, element);
   assert.equal(figures.length, 2, row.slug);
-  if (['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa'].includes(row.slug)) {
+  if (['abdominal-prancha', 'prancha-alta', 'prancha-lateral', 'abdominal-canoa',
+    'agachamento-isometrico', 'suspensao-na-barra', 'pinca-com-anilha', 'prancha-copenhagen'].includes(row.slug)) {
     assert.deepEqual(captions, ['Preparação', 'Sustentação'], row.slug);
   } else {
     assert.deepEqual(captions, ['Início', 'Movimento'], row.slug);
@@ -113,6 +114,8 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
       'manifest.webmanifest',
       'sw.js',
       'register.js',
+      'product-pilot.js', 'shaping-week.js', 'rest-delivery.js', 'muscle-view.js',
+      'ean-reader.js', 'food-scanner.js', 'food-tools.js', 'assets/guide-supino-inclinado-barra.webp',
       'assets/icon-192.png',
       'assets/icon-512.png',
       'assets/plus-jakarta-sans-latin.woff2',
@@ -156,7 +159,25 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.deepEqual(equipment.sort(), [...new Set(source.exercises.map(e => e.equipment))].sort());
     // Test the diagrams independently from the anatomy module, which requires a browser DOM.
     const illustrated = guides.library.filter(guides.illustrated);
-    assert.ok(illustrated.length >= 189, 'Um módulo de demonstrações ficou fora do pacote');
+    assert.deepEqual(guides.library.filter(row => !guides.illustrated(row)).map(row => row.slug).join(' '), '',
+      'Cada exercício precisa ter uma demonstração offline');
+    assert.equal(illustrated.length, source.count);
+    const aliases = ShapeCore.pickerOptions([
+      { name: 'Supino reto com barra', group: 'Peito' },
+      { name: 'Supino reto com barra', group: 'Peito' },
+    ], guides.library, guides.find);
+    assert.equal(aliases.length, source.count);
+    assert.equal(aliases[0].name, 'Supino reto com barra');
+    assert.equal(aliases[0].equipment, 'barra');
+    assert.ok(aliases[0].aliases.includes('Supino Reto Barra'));
+    assert.ok(aliases.some(e => e.name === 'Supino Reto Halter'));
+    const saved = ['Supino Reto Barra', 'Bench press', 'Supino reto com barra', 'Supino inclinado'];
+    const options = ShapeCore.pickerOptions(saved.map(name => ({ name, group: 'Peito' })), guides.library, guides.find);
+    assert.deepEqual(options.slice(0, saved.length).map(e => e.name), saved);
+    assert.equal(options[3].equipment, '', 'A grafia genérica não identifica o equipamento');
+    assert.ok(options.some(e => e.name === 'Supino Inclinado Barra'));
+    assert.equal(ShapeCore.pickerOptions([{ name: 'Supino reto com barra', group: 'Costas' }],
+      guides.library, guides.find).length, source.count + 1);
     for (const row of illustrated) checkGuide(guides, row);
     window.ShapeBody = ShapeBody;
     for (const exercise of source.exercises) {
@@ -177,7 +198,7 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
       const row = guides.find({ name });
       assert.ok(row && guides.illustrated(row), name);
     }
-    assert.equal(guides.illustrated(guides.find({ name: 'Supino Reto Smith' })), false);
+    assert.equal(guides.illustrated(guides.find({ name: 'Supino Reto Smith' })), true);
     const sample = JSON.parse(await readFile(new URL('../dev/sample-catalog.json', import.meta.url), 'utf8'));
     for (const { e: name, g: group } of sample.plan) {
       const row = guides.find({ name, group });

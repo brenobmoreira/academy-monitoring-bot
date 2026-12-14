@@ -16,7 +16,8 @@ export async function stageShape(destination) {
   let html = (await read('index.html')).toString('utf8');
   html = replaceRequired(html, /[ \t]*<script src="https:\/\/telegram\.org\/js\/telegram-web-app\.js"><\/script>\r?\n/, '');
   html = replaceRequired(html, /<script src="dev\/voice-stub\.js"><\/script>/,
-    '<script src="exercise-guides.js"></script>');
+    ['rest-delivery', 'ean-reader', 'food-scanner', 'food-tools', 'shaping-week', 'product-pilot', 'muscle-view', 'exercise-guides']
+      .map(name => '<script src="' + name + '.js"></script>').join('\n  '));
   html = replaceRequired(html, /<\/head>/, [
     '  <meta name="shape-mode" content="standalone">',
     '  <meta name="theme-color" content="#1c1917">',
@@ -43,6 +44,9 @@ export async function stageShape(destination) {
     ['lower', 'registerLowerGuides'],
     ['shoulders-biceps', 'registerShouldersBicepsGuides'],
     ['triceps-core', 'registerTricepsCoreGuides'],
+    ['torso-extra', 'registerTorsoExtraGuides'],
+    ['legs-extra', 'registerLegsExtraGuides'],
+    ['arms-extra', 'registerArmsExtraGuides'],
   ];
   const modules = await Promise.all(guideModules.map(async ([file, register]) => {
     const code = await read('standalone/exercise-guides-' + file + '.js');
@@ -51,10 +55,15 @@ export async function stageShape(destination) {
   const guides = replaceRequired(template, /\/\* GUIDE_MODULES \*\//, () => modules.join('\n'));
   publicFiles.set('exercise-guides.js', Buffer.from(replaceRequired(guides, /\/\* CATALOG \*\/\[\]/,
     () => JSON.stringify(dictionary))));
+  publicFiles.set('muscle-view.js', await read('standalone/muscle-view.js'));
+  publicFiles.set('rest-delivery.js', await read('standalone/rest-delivery.js'));
+  for (const name of ['ean-reader', 'food-scanner', 'food-tools', 'shaping-week', 'product-pilot']) {
+    publicFiles.set(name + '.js', await read('standalone/' + name + '.js'));
+  }
   const sourcePaths = [
     'styles.css', 'assets/shape.svg', 'assets/plus-jakarta-sans-latin.woff2', 'src/app.js',
     'assets/shaping-hello.webp', 'assets/shaping-hello-motion.webp',
-    'assets/shaping-cheer.webp', 'assets/shaping-cheer-motion.webp',
+    'assets/shaping-cheer.webp', 'assets/shaping-cheer-motion.webp', 'assets/guide-supino-inclinado-barra.webp',
     'src/avatar.js', 'src/body.js', 'src/core.js', 'src/guides.js', 'src/import.js', 'src/motion.js',
     'src/league-social.js', 'src/muscle-motion.js', 'src/phase5-ui.js', 'src/photo-meal.js', 'src/league-challenges.js', 'src/phase6-ui.js', 'src/plan-share.js', 'src/progress-photos.js', 'src/seg-pill.js', 'src/share-card.js', 'src/slide-confirm.js', 'src/stroll.js', 'src/voice.js'
   ];

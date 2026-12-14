@@ -62,8 +62,10 @@ from agent.photo_meal import build_messages as build_photo_messages
 from agent.plan_share import plan_payload as share_plan_payload
 from agent.plan_share import range_warnings
 from agent.progress_photos import PhotoStorage, ProgressPhotoError
+from agent.rest_push import ExpiredSubscription, RestPush
 from agent.settings import TranscribeSettings
 from agent.sheet_client import SheetClient, write_outcome
+from agent.storage import coaching, product_pilot
 from agent.storage.auth import hash_ip, validate_slug
 from agent.storage.exercise_match import EQUIPMENT, MAX_SECONDARY_MUSCLES
 from agent.storage.plan_templates import list_plan_templates
@@ -864,6 +866,9 @@ async def sign_out(request: Request) -> JSONResponse:
     if config.backend == "sqlite":
         raw_token = _raw_session_token(request)
         if raw_token is not None:
+            pushes = request.app.state.rest_push
+            if pushes:
+                pushes.cancel(request.app.state.store.session_token_hash(raw_token))
             await run_in_threadpool(request.app.state.store.logout, raw_token)
     else:
         token = _session(request, config)
@@ -1028,11 +1033,52 @@ async def healthz(_request: Request) -> JSONResponse:
     return _json({"ok": True})
 
 
+async def rest_reminder(request: Request) -> JSONResponse:
+    """One short-lived, generic alert per authenticated session. Never persist a subscription."""
+    _mutation(request, request.app.state.config)
+    pushes: RestPush | None = request.app.state.rest_push
+    if not _is_sqlite(request) or not pushes:
+        return _reject(404, "unavailable")
+    store, user = await _authorize_sqlite(request, check_account=True)
+    token = _raw_session_token(request)
+    if not token:
+        return _reject(401, "session")
+    owner = store.session_token_hash(token)
+    user_id = user.user_id
+    data = await _body(request, max_bytes=4096)
+    timer = data.get("id")
+    if not isinstance(timer, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", timer):
+        return _reject(422, "timer")
+    if request.method == "DELETE":
+        if set(data) != {"id"}:
+            return _reject(422, "timer")
+        pushes.cancel(owner, timer)
+        return _json({"status": "cancelled"})
+    if set(data) != {"id", "subscription", "seconds"} or not isinstance(data["subscription"], dict):
+        return _reject(422, "timer")
+
+    def still_valid() -> bool:
+        current = store.active_session_by_hash(owner)
+        return current is not None and current.user_id == user_id
+
+    try:
+        scheduled = pushes.schedule(owner, data["subscription"], timer, data["seconds"], still_valid)
+    except ExpiredSubscription:
+        return _reject(410, "subscription_expired")
+    except ValueError:
+        return _reject(422, "timer")
+    except OverflowError:
+        return _reject(429, "rate_limit")
+    return _json({"status": "scheduled" if scheduled else "cancelled"})
+
+
 async def capabilities(request: Request) -> JSONResponse:
     is_sqlite = _is_sqlite(request)
+    pushes = request.app.state.rest_push
     return _json(
         {
             "authMode": "multi" if is_sqlite else "single",
+            **({"restPushPublicKey": pushes.public_key} if pushes else {}),
             "features": {
                 "rememberLogin": is_sqlite,
                 "plan": is_sqlite,
@@ -1046,6 +1092,11 @@ async def capabilities(request: Request) -> JSONResponse:
                 "changePassword": is_sqlite,
                 "voice": is_sqlite and _voice_services(request).available,
                 "foodPortions": is_sqlite,
+                "foodTools": is_sqlite,
+                "shapingWeek": is_sqlite,
+                "pilotManagement": is_sqlite,
+                "coaching": is_sqlite and bool(request.app.state.professionals),
+                "offerSurvey": is_sqlite and request.app.state.offer_price is not None,
                 "photoMeal": is_sqlite and _photo_services(request).analyzer is not None,
                 "progression": is_sqlite,
                 "workoutImport": is_sqlite,
@@ -2299,6 +2350,8 @@ def _validate_custom_food_post(data: dict[str, Any]) -> tuple[dict[str, Any] | N
         "fiber",
         "altUnit",
         "altUnitQty",
+        "barcode",
+        "expectedId",
     }
     for key in data:
         if key not in allowed:
@@ -2365,6 +2418,8 @@ def _validate_custom_food_post(data: dict[str, Any]) -> tuple[dict[str, Any] | N
             "fiber": fiber,
             "altUnit": alt_unit,
             "altUnitQty": alt_qty,
+            **({"barcode": data["barcode"]} if "barcode" in data else {}),
+            **({"expectedId": data["expectedId"]} if "expectedId" in data else {}),
         },
         [],
     )
@@ -2373,8 +2428,12 @@ def _validate_custom_food_post(data: dict[str, Any]) -> tuple[dict[str, Any] | N
 def _validate_favorite_post(data: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
     errors: list[dict[str, str]] = []
     for key in data:
-        if key not in {"name", "items"}:
+        if key not in {"name", "items", "servings", "expectedId"}:
             errors.append({"path": key, "message": "unknown field"})
+
+    servings = data.get("servings")
+    if "servings" in data and (type(servings) is not int or not 1 <= servings <= 100):
+        errors.append({"path": "servings", "message": "expected an integer between 1 and 100"})
 
     name = _parse_text_strict(data.get("name"), 80)
     if name is None:
@@ -2412,7 +2471,12 @@ def _validate_favorite_post(data: dict[str, Any]) -> tuple[dict[str, Any] | None
 
     if errors or name is None:
         return None, errors
-    return {"name": name, "items": items_out}, []
+    return {
+        "name": name,
+        "items": items_out,
+        "servings": servings,
+        **({"expectedId": data["expectedId"]} if "expectedId" in data else {}),
+    }, []
 
 
 async def get_plan(request: Request) -> JSONResponse:
@@ -2489,6 +2553,62 @@ async def exercise_catalog(request: Request) -> Response:
     return response
 
 
+async def coaching_action(request: Request) -> JSONResponse:
+    """Invite credentials and private link IDs belong in the body, never in a URL."""
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    professionals = request.app.state.professionals
+    action = request.path_params["action"]
+    # An account can still discover and withdraw its consent if the pilot stops.
+    if not professionals and action not in {"overview", "revoke"}:
+        return _reject(404, "unavailable")
+    data = await _body(request, max_bytes=2048)
+
+    def execute() -> dict[str, Any]:
+        with store.connect() as db:
+            return coaching.run(
+                db, user.user_id, action, data, professionals=professionals, now=int(time.time())
+            )
+
+    try:
+        return _json(await run_in_threadpool(execute))
+    except coaching.CoachingError as exc:
+        return _reject(exc.status, exc.code)
+
+
+async def pilot_interest(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    write = request.method in {"PUT", "DELETE"}
+    if write:
+        _mutation(request, request.app.state.config)
+    store, user = await _authorize_sqlite(request, check_account=True)
+    price = request.app.state.offer_price
+    if not price and request.method == "PUT":
+        return _reject(404, "unavailable")
+    data = await _body(request, max_bytes=1024) if request.method == "PUT" else {}
+
+    def execute() -> dict[str, Any]:
+        with store.connect(write=write) as db:
+            return product_pilot.interest(
+                db, user.user_id, request.method, data, price=price, now=int(time.time())
+            )
+
+    try:
+        return _json(await run_in_threadpool(execute))
+    except ValueError:
+        return _reject(422, "invalid_interest")
+
+
+async def get_shaping_week(request: Request) -> JSONResponse:
+    if not _is_sqlite(request):
+        return _unsupported_sqlite_only()
+    store, user = await _authorize_sqlite(request, check_account=True)
+    return _json(await run_in_threadpool(store.get_week_summary, user.user_id))
+
+
 async def get_progress(request: Request) -> JSONResponse:
     if not _is_sqlite(request):
         return _unsupported_sqlite_only()
@@ -2553,9 +2673,12 @@ async def post_custom_food(request: Request) -> JSONResponse:
     food_payload, errors = _validate_custom_food_post(data)
     if food_payload is None:
         return _json({"status": "rejected", "code": "invalid_food", "errors": errors}, 422)
-    created, food_obj = await run_in_threadpool(
-        store.save_custom_food, user.user_id, food_payload, now=int(time.time())
-    )
+    try:
+        created, food_obj = await run_in_threadpool(
+            store.save_custom_food, user.user_id, food_payload, now=int(time.time())
+        )
+    except FoodValidationError as exc:
+        return _json({"status": "rejected", "code": "invalid_food", "errors": exc.errors}, 422)
     return _json({"food": food_obj, "created": created}, 201 if created else 200)
 
 
@@ -4310,12 +4433,20 @@ async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
         config.photo, backend=config.backend, completion=overrides.get("photo_completion")
     )
     app.state.progress_photos = None
+    app.state.rest_push = None
+    app.state.professionals = product_pilot.professionals(os.getenv("SHAPE_COACH_PROFESSIONALS", ""))
+    app.state.offer_price = product_pilot.price_cents(os.getenv("SHAPE_PILOT_PRICE_CENTS", ""))
     if config.backend == "sqlite":
         app.state.store = await run_in_threadpool(SqliteShapeStore, config.db, config.session_pepper)
         app.state.progress_photos = await run_in_threadpool(progress_photos.start, app.state.store)
         app.state.journal = None
         app.state.sheet = None
-        yield
+        app.state.rest_push = RestPush.from_env()
+        try:
+            yield
+        finally:
+            if app.state.rest_push:
+                await app.state.rest_push.close()
         return
     journal = await run_in_threadpool(Journal, config.db, config.sheet_url)
     async with httpx.AsyncClient() as http:
@@ -4331,6 +4462,7 @@ def _routes() -> list[Route]:
     return [
         Route("/api/healthz", healthz, methods=["GET"]),
         Route("/api/capabilities", capabilities, methods=["GET"]),
+        Route("/api/rest/reminder", rest_reminder, methods=["POST", "DELETE"]),
         Route("/api/session", sign_in, methods=["POST"]),
         Route("/api/session", sign_out, methods=["DELETE"]),
         Route("/api/signup", sign_up, methods=["POST"]),
@@ -4378,6 +4510,9 @@ def _routes() -> list[Route]:
         Route("/api/exercises", create_exercise, methods=["POST"]),
         Route("/api/exercises/catalog", exercise_catalog, methods=["GET"]),
         Route("/api/progress", get_progress, methods=["GET"]),
+        Route("/api/shaping/week", get_shaping_week, methods=["GET"]),
+        Route("/api/coaching/{action}", coaching_action, methods=["POST"]),
+        Route("/api/pilot/interest", pilot_interest, methods=["GET", "PUT", "DELETE"]),
         Route("/api/progress/photos", progress_photo_list, methods=["GET"]),
         Route("/api/progress/photos", progress_photo_upload, methods=["POST"]),
         Route("/api/progress/photos", progress_photo_delete_all, methods=["DELETE"]),

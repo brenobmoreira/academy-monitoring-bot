@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">Shape</string>
+    <string name="activity_tab">Atividade</string>
+    <string name="network_error">Não foi possível abrir o Shape. Confira sua conexão e tente de novo.</string>
+    <string name="retry">Tentar de novo</string>
+    <string name="allow">Permitir</string>
+    <string name="deny">Agora não</string>
+    <string name="media_title">Acesso durante o uso</string>
+    <string name="camera_consent">Permitir que %1$s use a câmera agora?</string>
+    <string name="audio_consent">Permitir que %1$s use o microfone agora?</string>
+    <string name="rest_channel">Fim do descanso</string>
+    <string name="rest_finished">O descanso terminou.</string>
+    <string name="rest_consent">Receber um aviso local mesmo com o Shape em segundo plano? O Android pode atrasar o aviso para poupar bateria.</string>
+    <string name="today">Atividade de hoje</string>
+    <string name="privacy_copy">Escolha o que consultar no Health Connect desde a meia-noite local. O Shape mostra os totais apenas nesta tela, sem gravá-los ou enviá-los à sua conta ou à página web.</string>
+    <string name="shared">Os dados pertencem ao perfil Android deste aparelho. Quem conhece o bloqueio pode consultá-los. Em aparelho compartilhado, use um perfil separado.</string>
+    <string name="steps">Passos</string>
+    <string name="distance">Distância</string>
+    <string name="read">Consultar no Health Connect</string>
+    <string name="hide">Ocultar resultados</string>
+    <string name="privacy">Permissões e privacidade</string>
+    <string name="revoke">Para revogar o acesso, abra Health Connect → Permissões do app → Shape e desative os dados desejados. Para câmera, microfone ou avisos, abra Configurações → Apps → Shape.</string>
+    <string name="no_provider">Health Connect indisponível neste aparelho ou perfil. Você ainda pode usar a aba Shape.</string>
+    <string name="update_provider">Instale ou atualize o Health Connect pela Play Store no Android 9 a 13. No Android 14 ou superior, confira as atualizações do sistema.</string>
+    <string name="choose">Selecione passos, distância ou ambos.</string>
+    <string name="granted">Permissão concedida. Toque em Consultar para confirmar seu bloqueio e ver os totais.</string>
+    <string name="denied">Falta permissão. Desmarque o dado recusado ou altere as permissões no Health Connect.</string>
+    <string name="need_lock">Configure um PIN, senha ou padrão de tela antes de consultar.</string>
+    <string name="confirm">Confirme o bloqueio para ver os dados deste perfil Android.</string>
+    <string name="canceled">Consulta cancelada. Nenhum dado foi exibido.</string>
+    <string name="loading">Consultando…</string>
+    <string name="failed">O Health Connect não respondeu. Confira as permissões e tente de novo.</string>
+    <string name="empty">Sem registros hoje</string>
+    <string name="metric">%1$s · %2$s</string>
+    <string name="kms">%1$s km</string>
+    <string name="close">Fechar</string>
+</resources>

@@ -1,0 +1,44 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/root" android:orientation="vertical"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:background="#FFFFFF">
+        <Button android:id="@+id/shape" style="@style/Secondary" android:layout_width="0dp"
+            android:layout_weight="1" android:text="@string/app_name" />
+        <Button android:id="@+id/activity_tab" style="@style/Secondary" android:layout_width="0dp"
+            android:layout_weight="1" android:text="@string/activity_tab" />
+    </LinearLayout>
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+        <WebView android:id="@+id/web" android:layout_width="match_parent"
+            android:layout_height="match_parent" android:saveEnabled="false" />
+        <LinearLayout android:id="@+id/error" android:layout_width="match_parent"
+            android:layout_height="match_parent" android:orientation="vertical"
+            android:gravity="center" android:padding="24dp" android:visibility="gone">
+            <TextView style="@style/Copy" android:text="@string/network_error" android:gravity="center" />
+            <Button android:id="@+id/retry" style="@style/Action" android:text="@string/retry" />
+        </LinearLayout>
+        <ScrollView android:id="@+id/health" android:layout_width="match_parent"
+            android:layout_height="match_parent" android:visibility="gone" android:saveEnabled="false">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:padding="24dp" android:orientation="vertical">
+                <TextView style="@style/Heading" android:text="@string/today" />
+                <TextView style="@style/Copy" android:text="@string/privacy_copy" />
+                <CheckBox style="@style/Copy" android:id="@+id/steps" android:minHeight="48dp"
+                    android:text="@string/steps" android:saveEnabled="false" />
+                <CheckBox style="@style/Copy" android:id="@+id/distance" android:minHeight="48dp"
+                    android:text="@string/distance" android:saveEnabled="false" />
+                <Button style="@style/Action" android:id="@+id/read" android:text="@string/read"
+                    android:filterTouchesWhenObscured="true" />
+                <TextView style="@style/Copy" android:id="@+id/status" android:layout_marginTop="12dp"
+                    android:accessibilityLiveRegion="polite" android:textStyle="bold" android:textSize="19sp"
+                    android:saveEnabled="false" android:importantForAutofill="no"
+                    android:importantForContentCapture="no" tools:targetApi="30" />
+                <Button style="@style/Secondary" android:id="@+id/hide" android:text="@string/hide"
+                    android:visibility="gone" />
+                <TextView style="@style/Copy" android:text="@string/shared" />
+                <TextView style="@style/Copy" android:text="@string/revoke" />
+            </LinearLayout>
+        </ScrollView>
+    </FrameLayout>
+</LinearLayout>

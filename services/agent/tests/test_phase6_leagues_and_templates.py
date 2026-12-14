@@ -72,7 +72,14 @@ def _collect_keys(obj: Any) -> set[str]:
 def test_capabilities_and_sheet_mode_501_for_phase6_routes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    for name in ("TRANSCRIBE_API_KEY", "LLM_API_KEY", "VOICE_API_ENABLED"):
+    for name in (
+        "TRANSCRIBE_API_KEY",
+        "LLM_API_KEY",
+        "VOICE_API_ENABLED",
+        "SHAPE_COACH_PROFESSIONALS",
+        "SHAPE_PILOT_PRICE_CENTS",
+        "SHAPE_VAPID_PRIVATE_KEY",
+    ):
         monkeypatch.delenv(name, raising=False)  # features.voice is env-driven
     _make_sqlite_env(monkeypatch, tmp_path)
     with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
@@ -93,6 +100,11 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "changePassword": True,
                 "voice": False,
                 "foodPortions": True,
+                "foodTools": True,
+                "shapingWeek": True,
+                "pilotManagement": True,
+                "coaching": False,
+                "offerSurvey": False,
                 "photoMeal": False,
                 "progression": True,
                 "workoutImport": True,
@@ -132,6 +144,11 @@ def test_capabilities_and_sheet_mode_501_for_phase6_routes(
                 "changePassword": False,
                 "voice": False,
                 "foodPortions": False,
+                "foodTools": False,
+                "shapingWeek": False,
+                "pilotManagement": False,
+                "coaching": False,
+                "offerSurvey": False,
                 "photoMeal": False,
                 "progression": False,
                 "workoutImport": False,

@@ -32,6 +32,7 @@ from agent.plan_share import (
     normalize_code,
     privacy_warnings,
 )
+from agent.storage import coaching, product_pilot
 from agent.storage.auth import (
     hash_ip,
     hash_secret,
@@ -43,7 +44,7 @@ from agent.storage.auth import (
 from agent.storage.exercise_match import ExerciseEntry, ExerciseMatch, match_name
 from agent.workout_csv_import import ParsedImport, build_exercise
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 PLAN_SHARE_CODE_LEN = 12
 PLAN_SHARE_TTL_SECONDS = 30 * 24 * 60 * 60
 PLAN_SHARE_MAX_ACTIVE = 5
@@ -593,6 +594,38 @@ def food_norm(name: str) -> str:
     return " ".join(unicodedata.normalize("NFC", name).lower().split())
 
 
+def _check_food_edit(payload: dict[str, Any], existing: sqlite3.Row | None) -> None:
+    # Legacy clients upsert by name. Explicit creation (0) must never replace a
+    # matching row; editing must still target the same record in this account.
+    if "expectedId" in payload:
+        expected = payload["expectedId"]
+        if type(expected) is not int or expected != (existing["id"] if existing else 0):
+            raise FoodValidationError("record changed or name already in use", path="expectedId")
+
+
+def _canonical_barcode(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise FoodValidationError("expected a GTIN string", path="barcode")
+    digits = value.replace(" ", "").replace("-", "")
+    if len(digits) not in (8, 12, 13, 14) or not digits.isascii() or not digits.isdigit():
+        raise FoodValidationError("expected 8, 12, 13 or 14 GTIN digits", path="barcode")
+    # Count from the check digit, which has weight 1 for every GTIN length.
+    checksum = sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(reversed(digits)))
+    if not checksum or checksum % 10:
+        raise FoodValidationError("invalid GTIN or check digit", path="barcode")
+    return digits.zfill(14)
+
+
+def _check_food_name(db: sqlite3.Connection, user_id: str, name_norm: str) -> None:
+    if db.execute(
+        "SELECT 1 FROM food_favorites WHERE user_id = ? AND name_norm = ? AND servings IS NOT NULL",
+        (user_id, name_norm),
+    ).fetchone():
+        raise FoodValidationError("name already used by a recipe", path="name")
+
+
 def _fmt_num(val: int | float) -> str:
     if isinstance(val, float) and val.is_integer():
         return str(int(val))
@@ -812,6 +845,51 @@ def _clean_portions(raw: Any) -> str:
             raise ValueError("invalid portion grams")
         out.append({"label": label.strip(), "g": grams})
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+def _custom_food_object(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "baseUnit": row["base_unit"],
+        "baseQty": _clean_num(row["base_qty"]),
+        "kcal": _clean_num(row["kcal"]),
+        "protein": _clean_num(row["protein_g"]),
+        "carbs": _clean_num(row["carbs_g"]),
+        "fat": _clean_num(row["fat_g"]),
+        "fiber": _clean_num(row["fiber_g"]),
+        "altUnit": row["household_unit"],
+        "altUnitQty": _clean_num(row["per_household"]),
+        **({"barcode": row["barcode"]} if row["barcode"] else {}),
+    }
+
+
+def _favorite_portions(row: sqlite3.Row, portions: float) -> tuple[float, float, float, float, float]:
+    # Scale the full batch once. Rounding a single serving first would accumulate errors.
+    scale = portions / (row["servings"] or 1)
+    result = (
+        row["kcal"] * scale,
+        row["protein_g"] * scale,
+        row["carbs_g"] * scale,
+        row["fat_g"] * scale,
+        (row["fiber_g"] or 0.0) * scale,
+    )
+    if not all(math.isfinite(v) for v in result):
+        raise FoodValidationError("calculated nutrition totals must be finite", path="items")
+    return result
+
+
+def _favorite_object(row: sqlite3.Row) -> dict[str, Any]:
+    obj: dict[str, Any] = {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "items": json.loads(row["items_json"]),
+    }
+    if row["servings"] is not None:
+        obj["servings"] = row["servings"]
+        keys = ("kcal", "protein", "carbs", "fat", "fiber")
+        obj["perServing"] = dict(zip(keys, _favorite_portions(row, 1), strict=True))
+    return obj
 
 
 def _item_snapshot(
@@ -1543,8 +1621,28 @@ class SqliteShapeStore:
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(workout_exercises)")}
                 if "superset_with" not in columns:
                     db.execute("ALTER TABLE workout_exercises ADD COLUMN superset_with TEXT")
+            if version < 14:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(user_foods)")}
+                if "barcode" not in columns:
+                    db.execute("ALTER TABLE user_foods ADD COLUMN barcode TEXT")
+                db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_foods_barcode "
+                    "ON user_foods(user_id, barcode) WHERE barcode IS NOT NULL"
+                )
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(food_favorites)")}
+                if "servings" not in columns:
+                    db.execute(
+                        "ALTER TABLE food_favorites ADD COLUMN servings INTEGER "
+                        "CHECK (servings BETWEEN 1 AND 100)"
+                    )
+                if "fiber_g" not in columns:
+                    db.execute("ALTER TABLE food_favorites ADD COLUMN fiber_g REAL")
+            if version < 15:
+                coaching.migrate(db)
+                product_pilot.migrate(db)
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            product_pilot.prune(db, int(time.time()))
             _prune_import_jobs(db, int(time.time()))  # no preview outlives its 24 h over a restart
             taco_count = db.execute("SELECT COUNT(*) FROM taco_foods").fetchone()[0]
             if taco_count == 0:
@@ -1823,9 +1921,13 @@ class SqliteShapeStore:
     def active_session(self, token: str, *, now: int | None = None) -> SessionUser | None:
         if not isinstance(token, str) or not token:
             return None
+        return self.active_session_by_hash(self.session_token_hash(token), now=now)
+
+    def active_session_by_hash(self, token_hash: str, *, now: int | None = None) -> SessionUser | None:
+        """Recheck a server-side session without retaining the raw cookie for a delayed alert."""
         ts = int(time.time()) if now is None else now
-        token_hash = hash_session_token(token, self._pepper)
         with self.connect() as db:
+            product_pilot.prune_if_due(db, ts)
             row = db.execute(
                 """
                 SELECT u.id, u.slug, u.display_name, u.timezone
@@ -2465,6 +2567,8 @@ class SqliteShapeStore:
                 "plan": plan_items,
             }
 
+            barcodes: dict[str, str] = {}
+            recipes: dict[str, dict[str, float]] = {}
             if include_nutrition:
                 # Build food names & foodTable (TACO + user_foods, deduplicated by food_norm)
                 taco_rows = db.execute(
@@ -2474,11 +2578,12 @@ class SqliteShapeStore:
                 ).fetchall()
                 user_food_rows = db.execute(
                     "SELECT name, name_norm, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g, "
-                    "household_unit, per_household "
+                    "household_unit, per_household, barcode "
                     "FROM user_foods WHERE user_id = ? ORDER BY id ASC",
                     (user_id,),
                 ).fetchall()
                 user_by_norm = {r["name_norm"]: r for r in user_food_rows}
+                barcodes = {r["barcode"]: r["name"] for r in user_food_rows if r["barcode"]}
                 foods_names: list[str] = []
                 food_table: list[list[Any]] = []
                 food_extras: list[list[Any]] = []
@@ -2538,13 +2643,19 @@ class SqliteShapeStore:
                         ]
                     )
 
-                fav_names = [
-                    r["name"]
-                    for r in db.execute(
-                        "SELECT name FROM food_favorites WHERE user_id = ? ORDER BY id ASC",
-                        (user_id,),
-                    ).fetchall()
-                ]
+                fav_rows = db.execute(
+                    "SELECT name, servings, kcal, protein_g, carbs_g, fat_g, fiber_g "
+                    "FROM food_favorites WHERE user_id = ? ORDER BY id ASC",
+                    (user_id,),
+                ).fetchall()
+                fav_names = [r["name"] for r in fav_rows]
+                # Provide per-serving totals only. Ingredients stay in the dedicated editor.
+                nutrient_names = ("kcal", "protein", "carbs", "fat", "fiber")
+                recipes = {
+                    r["name"]: dict(zip(nutrient_names, _favorite_portions(r, 1), strict=True))
+                    for r in fav_rows
+                    if r["servings"] is not None
+                }
 
                 # Active goal for today
                 goal_row = db.execute(
@@ -2602,7 +2713,12 @@ class SqliteShapeStore:
 
         allowed = NUTRITION_CATALOG_KEYS if include_nutrition else WORKOUT_CATALOG_KEYS
         compact = catalog_v1(raw_result, inline_foods=include_nutrition)
-        return {k: v for k, v in compact.items() if k in allowed}
+        result = {k: v for k, v in compact.items() if k in allowed}
+        if barcodes:
+            result["foodBarcodes"] = barcodes
+        if recipes:
+            result["recipeMacros"] = recipes
+        return result
 
     @staticmethod
     def _compute_day_water(db: sqlite3.Connection, user_id: str, day_str: str) -> float:
@@ -3408,7 +3524,7 @@ class SqliteShapeStore:
         fn = food_norm(name)
         fav = db.execute(
             """
-            SELECT items_json, kcal, protein_g, carbs_g, fat_g
+            SELECT items_json, kcal, protein_g, carbs_g, fat_g, fiber_g, servings
             FROM food_favorites
             WHERE user_id = ? AND name_norm = ?
             """,
@@ -3416,18 +3532,11 @@ class SqliteShapeStore:
         ).fetchone()
         if fav is None:
             return None
-        if any(float(fav[k]) > 0 for k in ("kcal", "protein_g", "carbs_g", "fat_g")):
-            result = (
-                float(fav["kcal"]) * portions,
-                float(fav["protein_g"]) * portions,
-                float(fav["carbs_g"]) * portions,
-                float(fav["fat_g"]) * portions,
-                0.0,
-            )
-            if not all(math.isfinite(v) for v in result):
-                raise FoodValidationError("calculated nutrition totals must be finite", path="items")
-            return result
-        # Fallback: compute from favorite's ingredient list
+        if fav["servings"] is not None or any(
+            fav[k] for k in ("kcal", "protein_g", "carbs_g", "fat_g", "fiber_g")
+        ):
+            return _favorite_portions(fav, portions)
+        # Legacy favorites can be imported with ingredients alone.
         k = p = c = f = fib = 0.0
         for ing in json.loads(fav["items_json"]):
             if isinstance(ing, dict) and ing.get("food") and isinstance(ing.get("qty"), (int, float)):
@@ -4443,6 +4552,57 @@ class SqliteShapeStore:
             )
         return True
 
+    def get_week_summary(self, user_id: str, *, today: date | None = None) -> dict[str, Any]:
+        """Fourteen days in the account timezone. No weights, food names or personal measurements."""
+        with self.connect() as db:
+            owner = db.execute(
+                "SELECT u.timezone, p.strength_per_week FROM users u "
+                "LEFT JOIN profiles p ON p.user_id = u.id "
+                "WHERE u.id = ? AND u.is_active = 1",
+                (user_id,),
+            ).fetchone()
+            if owner is None:
+                raise KeyError("inactive account")
+            end = _today_for_tz(owner["timezone"], today)
+            start = end - timedelta(days=13)
+            params = (user_id, start.isoformat(), end.isoformat())
+            # A single statement gives both series the same read snapshot.
+            rows = db.execute(
+                """
+                SELECT workout_date AS day, SUM(complete = 1) AS finished,
+                       SUM(complete = 0) AS partial, 0 AS meal
+                FROM workout_logs
+                WHERE user_id = ? AND workout_date BETWEEN ? AND ? AND source = 'app'
+                      AND import_id IS NULL AND undone_at IS NULL
+                GROUP BY workout_date
+                UNION ALL
+                SELECT meal_date AS day, 0, 0, 1 FROM meal_logs
+                WHERE user_id = ? AND meal_date BETWEEN ? AND ? GROUP BY meal_date
+                """,
+                params + params,
+            ).fetchall()
+
+        days = {(start + timedelta(days=n)).isoformat(): 0 for n in range(14)}
+        monday = (end - timedelta(days=end.weekday())).isoformat()
+        session_count = 0
+        for row in rows:
+            if row["day"] not in days:
+                continue
+            if row["finished"]:
+                days[row["day"]] |= 1
+                if row["day"] >= monday:
+                    session_count += row["finished"]
+            if row["meal"]:
+                days[row["day"]] |= 2
+            if row["partial"]:
+                days[row["day"]] |= 4
+        return {
+            "today": end.isoformat(),
+            "days": list(days.values()),
+            "strengthTarget": owner["strength_per_week"],
+            "weekWorkouts": session_count,
+        }
+
     def get_progress(
         self,
         user_id: str,
@@ -4876,43 +5036,16 @@ class SqliteShapeStore:
     def list_custom_foods_and_favorites(self, user_id: str) -> dict[str, Any]:
         with self.connect() as db:
             foods = [
-                {
-                    "id": int(r["id"]),
-                    "name": r["name"],
-                    "baseUnit": r["base_unit"],
-                    "baseQty": _clean_num(r["base_qty"]),
-                    "kcal": _clean_num(r["kcal"]),
-                    "protein": _clean_num(r["protein_g"]),
-                    "carbs": _clean_num(r["carbs_g"]),
-                    "fat": _clean_num(r["fat_g"]),
-                    "fiber": _clean_num(r["fiber_g"]),
-                    "altUnit": r["household_unit"],
-                    "altUnitQty": _clean_num(r["per_household"]),
-                }
+                _custom_food_object(r)
                 for r in db.execute(
-                    """
-                    SELECT id, name, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g,
-                           fiber_g, household_unit, per_household
-                    FROM user_foods
-                    WHERE user_id = ?
-                    ORDER BY id ASC
-                    """,
+                    "SELECT * FROM user_foods WHERE user_id = ? ORDER BY id ASC",
                     (user_id,),
                 ).fetchall()
             ]
             favorites = [
-                {
-                    "id": int(r["id"]),
-                    "name": r["name"],
-                    "items": json.loads(r["items_json"]),
-                }
+                _favorite_object(r)
                 for r in db.execute(
-                    """
-                    SELECT id, name, items_json
-                    FROM food_favorites
-                    WHERE user_id = ?
-                    ORDER BY id ASC
-                    """,
+                    "SELECT * FROM food_favorites WHERE user_id = ? ORDER BY id ASC",
                     (user_id,),
                 ).fetchall()
             ]
@@ -4930,17 +5063,33 @@ class SqliteShapeStore:
         fn = food_norm(clean_name)
         with self.connect(write=True) as db:
             existing = db.execute(
-                "SELECT id FROM user_foods WHERE user_id = ? AND name_norm = ?",
+                "SELECT id, barcode FROM user_foods WHERE user_id = ? AND name_norm = ?",
                 (user_id, fn),
             ).fetchone()
+            _check_food_edit(payload, existing)
             created = existing is None
+            _check_food_name(db, user_id, fn)
+            barcode = existing["barcode"] if existing else None
+            if "barcode" in payload:
+                new_code = _canonical_barcode(payload["barcode"])
+                if new_code:
+                    if barcode and barcode != new_code:
+                        raise FoodValidationError("clear the existing barcode first", path="barcode")
+                    if db.execute("SELECT 1 FROM taco_foods WHERE name_norm = ?", (fn,)).fetchone():
+                        raise FoodValidationError("name already used by a catalog food", path="name")
+                    if db.execute(
+                        "SELECT 1 FROM user_foods WHERE user_id = ? AND barcode = ? AND name_norm <> ?",
+                        (user_id, new_code, fn),
+                    ).fetchone():
+                        raise FoodValidationError("barcode already linked to another food", path="barcode")
+                barcode = new_code
             db.execute(
                 """
                 INSERT INTO user_foods (
                     user_id, name, name_norm, base_unit, base_qty,
                     kcal, protein_g, carbs_g, fat_g, fiber_g,
-                    household_unit, per_household, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    household_unit, per_household, created_at, barcode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, name_norm) DO UPDATE SET
                     name = excluded.name,
                     base_unit = excluded.base_unit,
@@ -4951,7 +5100,8 @@ class SqliteShapeStore:
                     fat_g = excluded.fat_g,
                     fiber_g = excluded.fiber_g,
                     household_unit = excluded.household_unit,
-                    per_household = excluded.per_household
+                    per_household = excluded.per_household,
+                    barcode = excluded.barcode
                 """,
                 (
                     user_id,
@@ -4967,31 +5117,14 @@ class SqliteShapeStore:
                     payload.get("altUnit"),
                     payload.get("altUnitQty"),
                     ts,
+                    barcode,
                 ),
             )
             row = db.execute(
-                """
-                SELECT id, name, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g,
-                       fiber_g, household_unit, per_household
-                FROM user_foods
-                WHERE user_id = ? AND name_norm = ?
-                """,
+                "SELECT * FROM user_foods WHERE user_id = ? AND name_norm = ?",
                 (user_id, fn),
             ).fetchone()
-            food_obj = {
-                "id": int(row["id"]),
-                "name": row["name"],
-                "baseUnit": row["base_unit"],
-                "baseQty": _clean_num(row["base_qty"]),
-                "kcal": _clean_num(row["kcal"]),
-                "protein": _clean_num(row["protein_g"]),
-                "carbs": _clean_num(row["carbs_g"]),
-                "fat": _clean_num(row["fat_g"]),
-                "fiber": _clean_num(row["fiber_g"]),
-                "altUnit": row["household_unit"],
-                "altUnitQty": _clean_num(row["per_household"]),
-            }
-            return created, food_obj
+            return created, _custom_food_object(row)
 
     def delete_custom_food(self, user_id: str, food_id: int) -> bool:
         with self.connect(write=True) as db:
@@ -5012,12 +5145,25 @@ class SqliteShapeStore:
         clean_name = str(payload["name"]).strip()
         fn = food_norm(clean_name)
         items = payload["items"]
+        servings = payload.get("servings")
         with self.connect(write=True) as db:
             existing = db.execute(
-                "SELECT id FROM food_favorites WHERE user_id = ? AND name_norm = ?",
+                "SELECT id, servings FROM food_favorites WHERE user_id = ? AND name_norm = ?",
                 (user_id, fn),
             ).fetchone()
+            _check_food_edit(payload, existing)
             created = existing is None
+            if existing and existing["servings"] is not None and servings is None:
+                raise FoodValidationError("servings required to edit a recipe", path="servings")
+            if (
+                servings is not None
+                and db.execute(
+                    "SELECT 1 FROM taco_foods WHERE name_norm = ? "
+                    "UNION ALL SELECT 1 FROM user_foods WHERE user_id = ? AND name_norm = ?",
+                    (fn, user_id, fn),
+                ).fetchone()
+            ):
+                raise FoodValidationError("name already used by a food", path="name")
             k = p = c = f = fib = 0.0
             ingredient_errors: list[dict[str, str]] = []
             for idx, ing in enumerate(items):
@@ -5048,38 +5194,38 @@ class SqliteShapeStore:
             db.execute(
                 """
                 INSERT INTO food_favorites
-                    (user_id, name, name_norm, items_json, kcal, protein_g, carbs_g, fat_g, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (user_id, name, name_norm, items_json, kcal, protein_g, carbs_g, fat_g,
+                     fiber_g, servings, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, name_norm) DO UPDATE SET
                     name = excluded.name,
                     items_json = excluded.items_json,
                     kcal = excluded.kcal,
                     protein_g = excluded.protein_g,
                     carbs_g = excluded.carbs_g,
-                    fat_g = excluded.fat_g
+                    fat_g = excluded.fat_g,
+                    fiber_g = excluded.fiber_g,
+                    servings = excluded.servings
                 """,
                 (
                     user_id,
                     clean_name,
                     fn,
                     json.dumps(items, ensure_ascii=False),
-                    round(k, 2),
-                    round(p, 2),
-                    round(c, 2),
-                    round(f, 2),
+                    k,
+                    p,
+                    c,
+                    f,
+                    fib,
+                    servings,
                     ts,
                 ),
             )
             row = db.execute(
-                "SELECT id, name, items_json FROM food_favorites WHERE user_id = ? AND name_norm = ?",
+                "SELECT * FROM food_favorites WHERE user_id = ? AND name_norm = ?",
                 (user_id, fn),
             ).fetchone()
-            fav_obj = {
-                "id": int(row["id"]),
-                "name": row["name"],
-                "items": json.loads(row["items_json"]),
-            }
-            return created, fav_obj
+            return created, _favorite_object(row)
 
     def delete_food_favorite(self, user_id: str, favorite_id: int) -> bool:
         with self.connect(write=True) as db:
@@ -6682,6 +6828,7 @@ class SqliteShapeStore:
         clean_name = name.strip()
         fn = food_norm(clean_name)
         with self.connect(write=True) as db:
+            _check_food_name(db, user_id, fn)
             db.execute(
                 """
                 INSERT INTO user_foods (
@@ -6747,7 +6894,9 @@ class SqliteShapeStore:
                     kcal = excluded.kcal,
                     protein_g = excluded.protein_g,
                     carbs_g = excluded.carbs_g,
-                    fat_g = excluded.fat_g
+                    fat_g = excluded.fat_g,
+                    fiber_g = NULL
+                WHERE food_favorites.servings IS NULL
                 """,
                 (
                     user_id,
@@ -6950,7 +7099,7 @@ class SqliteShapeStore:
                 for r in db.execute(
                     """
                     SELECT name, base_unit, base_qty, kcal, protein_g, carbs_g, fat_g,
-                           household_unit, per_household, created_at
+                           household_unit, per_household, barcode, created_at
                     FROM user_foods WHERE user_id = ? ORDER BY id ASC
                     """,
                     (user_id,),
@@ -6964,11 +7113,13 @@ class SqliteShapeStore:
                     "protein_g": r["protein_g"],
                     "carbs_g": r["carbs_g"],
                     "fat_g": r["fat_g"],
+                    "servings": r["servings"],
+                    "fiber_g": r["fiber_g"],
                     "created_at": r["created_at"],
                 }
                 for r in db.execute(
                     """
-                    SELECT name, items_json, kcal, protein_g, carbs_g, fat_g, created_at
+                    SELECT name, items_json, kcal, protein_g, carbs_g, fat_g, servings, fiber_g, created_at
                     FROM food_favorites WHERE user_id = ? ORDER BY id ASC
                     """,
                     (user_id,),

@@ -153,6 +153,7 @@
     function freshFoodDraft() {
       return {
         name: '',
+        barcode: '',
         baseUnit: 'g',
         baseQty: '100',
         kcal: '',
@@ -168,6 +169,7 @@
     function freshFavDraft() {
       return {
         name: '',
+        servings: '1',
         items: [{ food: '', qty: '100', unit: 'g' }],
       };
     }
@@ -220,6 +222,9 @@
       var shared = C && typeof C.apiErrorText === 'function' ? C.apiErrorText(err) : '';
       if (shared) return shared;
       if (err.status === 422 && Array.isArray(err.errors) && err.errors.length) {
+        if (err.errors.some(function (item) { return item && item.path === 'expectedId'; })) {
+          return 'Este nome já existe ou o cadastro mudou. Abra o item na lista para editar.';
+        }
         var parts = err.errors.slice(0, 3).map(function (item) {
           var p = item && item.path ? String(item.path) : '';
           var m = item && item.message ? String(item.message) : '';
@@ -639,7 +644,8 @@
       }
       function refresh() {
         options = C.pickerOptions(planState.exercisesCatalog,
-          typeof ctx.getExerciseLibrary === 'function' ? ctx.getExerciseLibrary() : null);
+          typeof ctx.getExerciseLibrary === 'function' ? ctx.getExerciseLibrary() : null,
+          root.ShapeExerciseGuides && root.ShapeExerciseGuides.find);
         var facets = C.exerciseFacets(options);
         choices(group, facets.groups, 'Músculos', planState.pickerGroup);
         choices(gear, facets.equipment, 'Equipamento', planState.pickerEquipment);
@@ -657,7 +663,7 @@
           h('span', { class: 'p5-picker-group', text: C.exerciseMeta(item) }));
           if (!first) first = add;
           resultsList.appendChild(h('div', { role: 'listitem', class: 'p5-picker-entry' }, add,
-            ctx.exerciseGuideButton ? ctx.exerciseGuideButton(item) : null));
+            ctx.exerciseGuideButton ? ctx.exerciseGuideButton(item, 'preview') : null));
           offset++;
         });
         if (offset < found.length) {
@@ -1984,6 +1990,33 @@
       ].filter(Boolean);
     }
 
+    function guideHistory(item, row) {
+      var owner = ctx.getAccount(), gen = currentGen();
+      var body = h('div', { class: 'guide-history', 'aria-live': 'polite' });
+      function load() {
+        if (!owner || !isCurrentSession(gen, owner)) return;
+        body.setAttribute('aria-busy', 'true');
+        body.replaceChildren(h('p', { class: 'p5-muted', text: 'Buscando suas sessões…' }));
+        var path = 'exercises/history?name=' + encodeURIComponent(item.name) + '&limit=' + PR_HISTORY_LIMIT;
+        apiRequest(path, 'GET', undefined, owner, gen).then(function (res) {
+          if (res.stale || res.handledAuth || !body.isConnected) return;
+          body.removeAttribute('aria-busy');
+          if (res.ok && res.data && Array.isArray(res.data.sessions)) {
+            var assisted = item.assisted || res.data.assisted || C.assistedMovement(row.name) || C.assistedMovement(item.name);
+            var today = (progressState.data && progressState.data.today) || (S.catalog && S.catalog.today) || S.today;
+            body.replaceChildren.apply(body, evolutionContent(res.data, today, assisted));
+          } else if (res.err && res.err.status === 404) {
+            body.replaceChildren(h('p', { text: 'Você ainda não tem sessões para este exercício.' }));
+          } else {
+            body.replaceChildren(h('p', { text: 'Não foi possível consultar o histórico. O guia continua disponível.' }),
+              h('button', { type: 'button', class: 'btn-soft', text: 'Tentar de novo', onclick: load }));
+          }
+        });
+      }
+      load();
+      return body;
+    }
+
     function openPrEvolution(pr, today) {
       var owner = ctx.getAccount();
       if (!owner) return;
@@ -2044,8 +2077,22 @@
     // 3. CUSTOM FOODS & FAVORITES (S.screen === 'custom_foods')
     // =========================================================================
 
-    function openCustomFoodsScreen() {
+    function openCustomFoodsScreen(seed) {
       if (!ctx.hasFeature('customFoods') || !ctx.getAccount()) return;
+      if (ctx.hasFeature('foodTools') && seed && !foodsState.foodBusy && !foodsState.favBusy) {
+        if (seed.barcode) {
+          foodsState.foodDraft = Object.assign(freshFoodDraft(), { barcode: seed.barcode });
+          foodsState.foodFormOpen = true;
+          foodsState.foodError = foodsState.foodNotice = '';
+          foodsState.savedCode = '';
+          foodsState.favFormOpen = false;
+        } else if (Array.isArray(seed.items) && seed.items.length) {
+          foodsState.favDraft = { name: '', servings: '1', items: seed.items };
+          foodsState.favFormOpen = true;
+          foodsState.favError = foodsState.favNotice = '';
+          foodsState.foodFormOpen = false;
+        }
+      }
       enterScreen('custom_foods');
       loadCustomFoods();
     }
@@ -2157,6 +2204,19 @@
         fat: fat,
       };
       if (fiber !== null) payload.fiber = fiber;
+      if (ctx.hasFeature('foodTools')) {
+        payload.expectedId = d.editId || 0;
+        var code = String(d.barcode || '').trim();
+        if (code) {
+          payload.barcode = window.ShapeFoodScanner && window.ShapeFoodScanner.normalize(code);
+          if (!payload.barcode) {
+            forget('foodError');
+            foodsState.foodError = 'Confira o código de barras, incluindo o último dígito.';
+            renderCustomFoods();
+            return;
+          }
+        } else if (d.originalCode) payload.barcode = '';
+      }
       if (altUnit || altUnitQty !== null) {
         payload.altUnit = altUnit;
         payload.altUnitQty = altUnitQty;
@@ -2177,9 +2237,12 @@
           return;
         }
         foodsState.foodFormOpen = false;
+        foodsState.savedCode = payload.barcode ? window.ShapeFoodScanner.key(payload.barcode) : '';
         foodsState.foodDraft = freshFoodDraft();
         forget('foodNotice');
-        foodsState.foodNotice = 'Alimento salvo!';
+        foodsState.foodNotice = d.editId && ctx.hasFeature('foodTools')
+          ? 'Rótulo salvo. Para atualizar as receitas que usam este alimento, abra e salve cada uma.'
+          : 'Alimento salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
@@ -2230,12 +2293,24 @@
         return;
       }
 
+      var payload = { name: name, items: items };
+      if (ctx.hasFeature('foodTools')) {
+        payload.expectedId = d.editId || 0;
+        payload.servings = parseIntVal(d.servings);
+        if (!payload.servings || payload.servings < 1 || payload.servings > 100) {
+          forget('favError');
+          foodsState.favError = 'Informe um rendimento de 1 a 100 porções inteiras.';
+          renderCustomFoods();
+          return;
+        }
+        if (d.legacyCombo && payload.servings === 1) delete payload.servings;
+      }
       foodsState.favBusy = true;
       foodsState.favError = '';
       foodsState.favNotice = '';
       renderCustomFoods();
 
-      apiRequest('foods/favorites', 'POST', JSON.stringify({ name: name, items: items }), owner, gen).then(function (res) {
+      apiRequest('foods/favorites', 'POST', JSON.stringify(payload), owner, gen).then(function (res) {
         if (res.stale || res.handledAuth || !isCurrentSession(gen, owner)) return;
         foodsState.favBusy = false;
         if (!res.ok) {
@@ -2247,7 +2322,7 @@
         foodsState.favFormOpen = false;
         foodsState.favDraft = freshFavDraft();
         forget('favNotice');
-        foodsState.favNotice = 'Combo favorito salvo!';
+        foodsState.favNotice = payload.servings ? 'Receita salva em Favoritas.' : 'Combo favorito salvo!';
         syncNutritionCatalogAfterMutation(owner, gen);
         loadCustomFoods();
       });
@@ -2298,10 +2373,11 @@
 
     function renderCustomFoods() {
       if (S.screen !== 'custom_foods') return;
+      var tools = ctx.hasFeature('foodTools');
       var header = h('div', { class: 'p5-head' },
         h('div', {},
           h('h1', { class: 'view-title', text: 'Meus alimentos' }),
-          h('p', { class: 'view-sub', text: 'Cadastre alimentos próprios e combos favoritos.' })),
+          h('p', { class: 'view-sub', text: tools ? 'Seus rótulos e receitas por porção.' : 'Cadastre alimentos próprios e combos favoritos.' })),
         h('button', {
           type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
           onclick: function () { ctx.showForm(); },
@@ -2367,7 +2443,24 @@
           return h('li', { class: 'p5-list-item' },
             h('div', { class: 'p5-list-main' },
               h('strong', { text: food.name }),
-              h('span', { class: 'p5-muted', text: macroLine })),
+              h('span', { class: 'p5-muted', text: macroLine }),
+              tools && food.barcode ? h('span', { class: 'p5-muted', text: 'GTIN ' + food.barcode }) : null,
+              tools && !confirming && !foodsState.foodBusy ? h('button', {
+                type: 'button', class: 'btn-text', text: 'Editar rótulo',
+                onclick: function () {
+                  var draft = freshFoodDraft();
+                  Object.keys(draft).forEach(function (k) {
+                    if (food[k] != null) draft[k] = String(food[k]);
+                  });
+                  draft.originalCode = draft.barcode;
+                  draft.editId = food.id;
+                  foodsState.foodDraft = draft;
+                  foodsState.savedCode = foodsState.foodError = foodsState.foodNotice = '';
+                  foodsState.foodFormOpen = true;
+                  renderCustomFoods();
+                  focusById('p5-food-name');
+                },
+              }) : null),
             actions);
         }))
         : h('p', { class: 'p5-muted', text: 'Nenhum alimento próprio cadastrado ainda.' });
@@ -2375,7 +2468,8 @@
       var foodForm = null;
       if (foodsState.foodFormOpen) {
         var fd = foodsState.foodDraft;
-        var fName = h('input', { id: 'p5-food-name', type: 'text', class: 'text-input', maxlength: '80', placeholder: 'Ex.: Whey isolado', value: fd.name, oninput: function () { fd.name = fName.value; } });
+        var fName = h('input', { id: 'p5-food-name', type: 'text', class: 'text-input', maxlength: '80', readonly: !!fd.editId,
+          placeholder: 'Ex.: Whey isolado', value: fd.name, oninput: function () { if (!fd.editId) fd.name = fName.value; } });
         var fUnit = h('select', { id: 'p5-food-unit', class: 'p5-select', onchange: function () { fd.baseUnit = fUnit.value; } },
           CUSTOM_FOOD_UNITS.map(function (u) {
             var opt = h('option', { value: u, text: u });
@@ -2392,8 +2486,16 @@
         var fAltU = h('input', { id: 'p5-food-alt-unit', type: 'text', class: 'text-input', maxlength: '20', placeholder: 'Ex.: scoop', value: fd.altUnit, oninput: function () { fd.altUnit = fAltU.value; } });
         var fAltQ = h('input', { id: 'p5-food-alt-qty', type: 'text', inputmode: 'decimal', class: 'text-input', placeholder: 'Ex.: 30', value: fd.altUnitQty, oninput: function () { fd.altUnitQty = fAltQ.value; } });
 
+        var fCode = tools ? h('input', { id: 'p5-food-code', type: 'text', inputmode: 'numeric',
+          autocomplete: 'off', class: 'text-input', maxlength: '22', value: fd.barcode,
+          oninput: function () { fd.barcode = fCode.value; } }) : null;
         foodForm = h('div', { class: 'p5-subpanel mt-12' },
           h('label', { class: 'field-label', for: 'p5-food-name', text: 'Nome do alimento' }), fName,
+          fd.editId ? h('p', { class: 'hint', text: 'O nome identifica o alimento e fica fixo na edição.' }) : null,
+          tools ? h('label', { class: 'field-label mt-8', for: 'p5-food-code', text: 'Código de barras (opcional)' }) : null, fCode,
+          tools ? h('p', { class: 'hint', text: fd.originalCode
+            ? 'Para trocar o código, apague o atual e salve antes de vincular outro.'
+            : 'Copie os valores da mesma coluna do rótulo. Confira a unidade e o tamanho da porção.' }) : null,
           h('div', { class: 'p5-grid-2 mt-8' },
             h('label', { class: 'p5-mini-field', for: 'p5-food-unit' }, h('span', { text: 'Unidade base' }), fUnit),
             h('label', { class: 'p5-mini-field', for: 'p5-food-qty' }, h('span', { text: 'Qtd base' }), fQty)),
@@ -2415,7 +2517,7 @@
             }),
             h('button', {
               type: 'button', class: 'btn-text', text: 'Cancelar',
-              onclick: function () { foodsState.foodFormOpen = false; foodsState.foodError = ''; renderCustomFoods(); },
+              onclick: function () { foodsState.foodDraft = freshFoodDraft(); foodsState.foodFormOpen = false; foodsState.foodError = ''; renderCustomFoods(); },
             })));
       }
 
@@ -2428,8 +2530,19 @@
           }) : null),
         foodsState.foodNotice ? h('p', { class: 'p5-notice', text: foodsState.foodNotice }) : null,
         !foodsState.foodFormOpen && foodsState.foodError ? h('p', { class: 'p5-error', text: foodsState.foodError }) : null,
-        foodsList,
-        foodForm);
+        tools && foodsState.savedCode && !foodsState.catalogReloadBusy && !foodsState.catalogReloadWarning &&
+          S.catalog.foodBarcodes[foodsState.savedCode] && S.view === 'food' && !foodsState.foodFormOpen ? h('button', {
+            type: 'button', id: 'use-saved-label', class: 'btn-soft', text: 'Usar na refeição',
+            onclick: function () {
+              var name = S.catalog.foodBarcodes[foodsState.savedCode];
+              if (!name || S.screen !== 'custom_foods') return;
+              foodsState.savedCode = '';
+              ctx.showForm();
+              ctx.selectLabeledFood(name);
+            },
+          }) : null,
+        foodForm,
+        foodsList);
 
       // ---- Section 2: Favorite Combos ----
       var datalist = h('datalist', { id: 'p5-foods-datalist' },
@@ -2442,6 +2555,10 @@
           var summary = Array.isArray(fav.items) ? fav.items.map(function (it) {
             return it.food + ' (' + fmtNum(Number(it.qty)) + (it.unit ? ' ' + it.unit : '') + ')';
           }).join(' + ') : '';
+          if (tools && fav.perServing) {
+            summary = 'Rende ' + fav.servings + (fav.servings === 1 ? ' porção' : ' porções') +
+              ' · ' + fmtNum(fav.perServing.kcal) + ' kcal por porção · ' + summary;
+          }
           var actions = confirming
             ? h('div', { class: 'p5-confirm-row has-slide' },
               slideConfirm({
@@ -2474,7 +2591,23 @@
           return h('li', { class: 'p5-list-item' },
             h('div', { class: 'p5-list-main' },
               h('strong', { text: fav.name }),
-              h('span', { class: 'p5-muted', text: summary })),
+              h('span', { class: 'p5-muted', text: summary }),
+              tools && !confirming && !foodsState.favBusy ? h('button', {
+                type: 'button', class: 'btn-text', text: 'Editar receita',
+                onclick: function () {
+                  foodsState.favDraft = {
+                    name: fav.name, editId: fav.id, legacyCombo: !fav.servings, servings: String(fav.servings || 1),
+                    savedServing: fav.perServing || null,
+                    items: fav.items.map(function (item) {
+                      return { food: item.food, qty: String(item.qty), unit: item.unit || '' };
+                    }),
+                  };
+                  foodsState.favFormOpen = true;
+                  foodsState.favError = foodsState.favNotice = '';
+                  renderCustomFoods();
+                  focusById('p5-fav-name');
+                },
+              }) : null),
             actions);
         }))
         : h('p', { class: 'p5-muted', text: 'Nenhum combo favorito cadastrado ainda.' });
@@ -2482,29 +2615,48 @@
       var favForm = null;
       if (foodsState.favFormOpen) {
         var favD = foodsState.favDraft;
+        var estimate = h('p', { class: 'recipe-summary', id: 'recipe-preview', role: 'status' });
+        function previewServing() {
+          if (!tools) return;
+          var count = parseIntVal(favD.servings);
+          var total = C.mealNutrition(favD.items.map(function (it) {
+            return { kind: 'food', food: it.food, qty: it.qty, unit: it.unit };
+          }), S.catalog);
+          if (!count || count < 1 || count > 100 || !total.included || total.excluded) {
+            estimate.textContent = 'Complete o rendimento, os alimentos e as medidas para estimar cada porção.';
+            return;
+          }
+          ['kcal', 'protein', 'carbs', 'fat'].forEach(function (key) { total[key] /= count; });
+          estimate.textContent = (favD.savedServing ? 'Prévia por porção · ' : 'Por porção · ') + C.nutritionText(total);
+        }
+        var yieldInput = h('input', {
+          type: 'text', class: 'text-input', inputmode: 'numeric', id: 'p5-fav-servings', maxlength: '3',
+          value: favD.servings, oninput: function () { favD.servings = yieldInput.value; previewServing(); },
+        });
+        previewServing();
         var favNameIn = h('input', {
           id: 'p5-fav-name', type: 'text', class: 'text-input', maxlength: '80',
-          placeholder: 'Ex.: Café reforçado', value: favD.name,
-          oninput: function () { favD.name = favNameIn.value; },
+          placeholder: 'Ex.: Café reforçado', value: favD.name, readonly: !!favD.editId,
+          oninput: function () { if (!favD.editId) favD.name = favNameIn.value; },
         });
         var ingRows = favD.items.map(function (it, idx) {
           var foodIn = h('input', {
             type: 'text', class: 'text-input p5-fav-food', list: 'p5-foods-datalist',
             'aria-label': 'Alimento do ingrediente ' + (idx + 1),
             placeholder: 'Nome do alimento', value: it.food,
-            oninput: function () { it.food = foodIn.value; },
+            oninput: function () { it.food = foodIn.value; previewServing(); },
           });
           var qtyIn = h('input', {
             type: 'text', inputmode: 'decimal', class: 'text-input p5-fav-qty',
             'aria-label': 'Quantidade do ingrediente ' + (idx + 1),
             placeholder: '100', value: it.qty,
-            oninput: function () { it.qty = qtyIn.value; },
+            oninput: function () { it.qty = qtyIn.value; previewServing(); },
           });
           var unitIn = h('input', {
             type: 'text', class: 'text-input p5-fav-unit',
             'aria-label': 'Unidade do ingrediente ' + (idx + 1),
             placeholder: 'g', maxlength: '20', value: it.unit,
-            oninput: function () { it.unit = unitIn.value; },
+            oninput: function () { it.unit = unitIn.value; previewServing(); },
           });
           return h('div', { class: 'p5-fav-ing-row' },
             foodIn, qtyIn, unitIn,
@@ -2515,7 +2667,12 @@
             }) : null);
         });
         favForm = h('div', { class: 'p5-subpanel mt-12' },
-          h('label', { class: 'field-label', for: 'p5-fav-name', text: 'Nome do combo' }), favNameIn,
+          h('label', { class: 'field-label', for: 'p5-fav-name', text: tools ? 'Nome da receita' : 'Nome do combo' }), favNameIn,
+          favD.editId ? h('p', { class: 'hint', text: 'O nome fica fixo na edição.' +
+            (favD.legacyCombo ? ' Com mais de 1 porção o favorito vira receita.' : '') }) : null,
+          tools ? h('label', { class: 'field-label mt-8', for: 'p5-fav-servings', text: 'Quantas porções rende?' }) : null,
+          tools ? yieldInput : null,
+          tools ? h('p', { class: 'hint', text: 'Use as quantidades da receita inteira. Para um prato individual, deixe 1 porção.' }) : null,
           h('div', { class: 'p5-stack mt-8' }, ingRows),
           h('button', {
             type: 'button', class: 'btn-soft mt-8',
@@ -2523,6 +2680,11 @@
             text: '+ Adicionar ingrediente',
             onclick: function () { favD.items.push({ food: '', qty: '100', unit: 'g' }); renderCustomFoods(); },
           }),
+          tools ? estimate : null,
+          tools && favD.savedServing ? h('p', { class: 'hint recipe-saved-serving',
+            text: 'Salva por porção · ' + C.nutritionText(Object.assign({ included: 1 }, favD.savedServing)) +
+              '. A prévia usa os rótulos atuais. Salvar atualiza os próximos registros e mantém as refeições anteriores.',
+          }) : null,
           foodsState.favError ? h('p', { class: 'p5-error mt-8', text: foodsState.favError }) : null,
           h('div', { class: 'p5-row-actions mt-12' },
             h('button', {
@@ -2532,21 +2694,21 @@
             }),
             h('button', {
               type: 'button', class: 'btn-text', text: 'Cancelar',
-              onclick: function () { foodsState.favFormOpen = false; foodsState.favError = ''; renderCustomFoods(); },
+              onclick: function () { foodsState.favDraft = freshFavDraft(); foodsState.favFormOpen = false; foodsState.favError = ''; renderCustomFoods(); },
             })));
       }
 
       var favsCard = h('section', { class: 'p5-card' },
         h('div', { class: 'p5-card-head' },
-          h('h2', { class: 'p5-section-title', text: 'Combos favoritos' }),
+          h('h2', { class: 'p5-section-title', text: tools ? 'Receitas e favoritos' : 'Combos favoritos' }),
           !foodsState.favFormOpen ? h('button', {
-            type: 'button', id: 'p5-open-fav-form', class: 'btn-soft p5-btn-compact', text: '+ Novo favorito',
+            type: 'button', id: 'p5-open-fav-form', class: 'btn-soft p5-btn-compact', text: tools ? '+ Nova receita' : '+ Novo favorito',
             onclick: function () { foodsState.favFormOpen = true; foodsState.favError = ''; foodsState.favNotice = ''; renderCustomFoods(); },
           }) : null),
         foodsState.favNotice ? h('p', { class: 'p5-notice', text: foodsState.favNotice }) : null,
         !foodsState.favFormOpen && foodsState.favError ? h('p', { class: 'p5-error', text: foodsState.favError }) : null,
-        favsList,
-        favForm);
+        favForm,
+        favsList);
 
       var catalogReloadBanner = foodsState.catalogReloadWarning
         ? h('section', { class: 'p5-card p5-state is-error' },
@@ -2559,7 +2721,8 @@
           }))
         : null;
 
-      els.view.replaceChildren.apply(els.view, [header, catalogReloadBanner, datalist, customFoodsCard, favsCard].filter(Boolean));
+      var panels = foodsState.favFormOpen && !foodsState.foodFormOpen ? [favsCard, customFoodsCard] : [customFoodsCard, favsCard];
+      els.view.replaceChildren.apply(els.view, [header, catalogReloadBanner, datalist].concat(panels).filter(Boolean));
     }
 
     return {
@@ -2572,6 +2735,7 @@
       openCustomFoodsScreen: openCustomFoodsScreen,
       renderPlanEditor: renderPlanEditor,
       renderProgress: renderProgress,
+      guideHistory: guideHistory,
       renderCustomFoods: renderCustomFoods,
     };
   }

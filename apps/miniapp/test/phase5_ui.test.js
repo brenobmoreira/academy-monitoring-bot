@@ -42,6 +42,494 @@ function baseCatalog(overrides = {}) {
 const findBtn = (root, text) => root.querySelectorAll('button').find((b) => b.textContent.trim() === text);
 const findBtnByAria = (root, label) => root.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === label);
 
+const pilotToken = 'a_B-12345678901234567890';
+const pilotLink = {
+  id: 'Zx0012345678901234567890', name: 'Exemplo', side: 'student', scope: 'training',
+  expiresAt: 1814492400, lastViewedAt: null,
+};
+const pilotWeeks = [
+  { start: '2026-11-16', end: '2026-11-22', count: 0 }, { start: '2026-11-23', end: '2026-11-29', count: 2 },
+  { start: '2026-11-30', end: '2026-12-06', count: 2 }, { start: '2026-12-07', end: '2026-12-13', count: 1 },
+];
+
+async function bootPilot(handler, overrides = {}) {
+  const requests = [];
+  const storage = storageWith();
+  const opts = { modules: ['product-pilot.js'], storage, fetch: async (url, init) => {
+    if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: {
+      pilotManagement: true, coaching: true, offerSurvey: true, ...overrides,
+    } });
+    if (url === '/api/profile') return jsonRes(404, { error: 'missing' });
+    if (url === '/api/catalog' || url === '/api/catalog?include=nutrition') {
+      return jsonRes(200, { account: 'demo', catalog: baseCatalog() });
+    }
+    if (url.startsWith('/api/coaching/') || url === '/api/pilot/interest') {
+      const route = url.split('/').pop();
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ url, route, method: init.method, owner: init.headers['X-Shape-Account'], cache: init.cache, body });
+      return handler(route, body, init.method);
+    }
+    throw Error('unexpected ' + url);
+  } };
+  const app = await bootPhase5(opts);
+  const sheet = app.doc.getElementById('sheet');
+  const click = async text => {
+    const button = findBtn(sheet, text);
+    assert.ok(button, 'missing ' + text + ' in ' + sheet.textContent);
+    button.click();
+    await flush();
+  };
+  const launch = async () => { app.doc.getElementById('btn-pilot').click(); await flush(); };
+  return { ...app, requests, sheet, click, launch, storage };
+}
+
+test('pilot: a preview is not consent, grant echoes the reviewed fields and revoke takes two gestures', async () => {
+  let linked = false;
+  const p = await bootPilot((route) => {
+    if (route === 'overview') return jsonRes(200, { role: null, links: linked ? [pilotLink] : [] });
+    if (route === 'preview') return jsonRes(200, { name: 'Exemplo', scope: 'training', expiresAt: 1814492400 });
+    if (route === 'grant') { linked = true; return jsonRes(200, pilotLink); }
+    if (route === 'detail') return jsonRes(200, { link: pilotLink, weeks: pilotWeeks, checkins: [] });
+    if (route === 'revoke') { linked = false; return jsonRes(200, { ok: true }); }
+    throw Error('unexpected ' + route);
+  });
+  assert.deepEqual(p.requests, []);
+  await p.launch();
+  assert.equal(findBtn(p.sheet, 'Criar convite de treino'), undefined);
+  await p.click('Tenho um convite');
+  await p.click('Conferir código');
+  assert.equal(p.requests.length, 1);
+  p.sheet.querySelector('.pilot-code').value = '  ' + pilotToken;
+  await p.click('Conferir código');
+  assert.match(p.sheet.textContent, /Treino com Exemplo/);
+  assert.match(p.sheet.textContent, /inclusive antes de hoje/);
+  assert.deepEqual(p.requests.at(-1).body, { code: pilotToken });
+  p.sheet.querySelector('.pilot-alias').value = '  Lua ';
+  await p.click('Autorizar acompanhamento');
+  assert.equal(p.requests.length, 2);
+  p.sheet.querySelector('.pilot-consent').checked = true;
+  const submit = findBtn(p.sheet, 'Autorizar acompanhamento');
+  submit.click(); submit.click();
+  await flush();
+  assert.deepEqual(p.requests[2].body, { name: 'Exemplo', code: pilotToken, scope: 'training', alias: 'Lua', consent: true });
+  assert.equal(p.requests.filter(r => r.route === 'grant').length, 1);
+  await p.click('Treino · Exemplo');
+  assert.match(p.sheet.textContent, /07\/12 a 13\/12/);
+  await p.click('Encerrar acesso');
+  assert.equal(linked, true);
+  await p.click('Confirmar encerramento');
+  assert.equal(linked, false);
+  assert.deepEqual(p.requests.filter(r => r.route === 'revoke').map(r => r.body), [{ id: pilotLink.id }]);
+  assert.ok(p.requests.every(r => r.owner === 'demo' && r.cache === 'no-store' && r.method === 'POST' &&
+    !r.url.includes(pilotLink.id) && !r.url.includes(pilotToken)));
+});
+
+test('pilot: professional invitation, review and student feedback are explicit, scoped and structured', async () => {
+  for (const side of ['professional', 'student']) {
+    const professional = side === 'professional';
+    const link = { ...pilotLink, side, scope: 'nutrition' };
+    const report = { week: '2026-11-30', obstacle: 'routine', decision: professional ? null : 'discuss', outcome: null };
+    const p = await bootPilot(route => {
+      if (route === 'overview') return jsonRes(200, { role: professional ? 'nutrition' : null, links: [link] });
+      if (route === 'invite') return jsonRes(200, { code: pilotToken, expiresAt: 1814492400 });
+      if (route === 'detail') return jsonRes(200, { link, weeks: pilotWeeks, checkins: [report] });
+      if (['checkin', 'review', 'outcome'].includes(route)) return jsonRes(200, report);
+      throw Error('unexpected ' + route);
+    });
+    await p.launch();
+    if (professional) {
+      await p.click('Criar convite de alimentação');
+      assert.equal(p.requests.length, 1);
+      await p.click('Gerar código');
+      assert.equal(p.sheet.querySelector('input').value, pilotToken);
+      await p.click('Voltar');
+      assert.equal(p.sheet.querySelector('input'), null);
+    }
+    await p.click(professional ? 'Alimentação · Exemplo · aluno #Zx001234' : 'Alimentação · Exemplo');
+    assert.match(p.sheet.textContent, /#Zx001234/);
+    assert.match(p.sheet.textContent, /dias com refeições/);
+    assert.equal(!!findBtn(p.sheet, 'Enviar relato semanal'), !professional);
+    if (professional) {
+      p.sheet.querySelector('.pilot-row').querySelector('select').value = 'keep';
+      await p.click('Enviar orientação');
+      assert.deepEqual(p.requests.at(-2).body, { id: link.id, decision: 'keep', week: report.week });
+    } else {
+      p.sheet.querySelector('select').value = 'question';
+      await p.click('Enviar relato semanal');
+      assert.deepEqual(p.requests.at(-2).body, { id: link.id, obstacle: 'question' });
+      p.sheet.querySelector('.pilot-row').querySelector('select').value = 'helped';
+      await p.click('Enviar retorno');
+      assert.deepEqual(p.requests.at(-2).body, { id: link.id, outcome: 'helped', week: report.week });
+    }
+  }
+});
+
+test('pilot: professionals can disambiguate matching aliases before a review or removal', async () => {
+  const links = ['F0000000', 'F0000001'].map(id => ({ ...pilotLink, id: id + 'X'.repeat(16), side: 'professional' }));
+  const p = await bootPilot((route, body) => {
+    if (route === 'overview') return jsonRes(200, { role: 'training', links });
+    if (route === 'detail') return jsonRes(200, { link: links.find(l => l.id === body.id), weeks: pilotWeeks, checkins: [] });
+    throw Error('unexpected ' + route);
+  });
+  await p.launch();
+  assert.ok(findBtn(p.sheet, 'Treino · Exemplo · aluno #F0000000'));
+  await p.click('Treino · Exemplo · aluno #F0000001');
+  assert.equal(p.requests.at(-1).body.id, links[1].id);
+  assert.match(p.sheet.textContent, /#F0000001/);
+  await p.click('Encerrar acesso');
+  assert.match(p.sheet.textContent, /#F0000001/);
+  assert.doesNotMatch(p.sheet.textContent, /#F0000000|XXXXXXXX/);
+});
+
+test('pilot: price and consent are required, a private answer can be withdrawn after the survey closes', async () => {
+  let response = null;
+  const p = await bootPilot((route, body, method) => {
+    if (route === 'overview') return jsonRes(200, { role: null, links: [] });
+    if (method === 'PUT') response = { ...body, expiresAt: 1814492400 };
+    if (method === 'DELETE') response = null;
+    return jsonRes(200, { priceCents: response ? null : 1990, response });
+  });
+  await p.launch();
+  await p.click('Pesquisa de assinatura');
+  assert.match(p.sheet.textContent, /R\$ 19,90/);
+  await p.click('Enviar resposta');
+  assert.equal(response, null);
+  p.sheet.querySelector('select').value = 'free';
+  await p.click('Enviar resposta');
+  assert.equal(response, null);
+  p.sheet.querySelector('.pilot-consent').checked = true;
+  await p.click('Enviar resposta');
+  assert.deepEqual(p.requests.at(-2).body, { choice: 'free', channel: 'skip', consent: true, priceCents: 1990 });
+  await p.click('Pesquisa de assinatura');
+  assert.match(p.sheet.textContent, /pausada/);
+  await p.click('Apagar minha resposta');
+  assert.ok(response);
+  await p.click('Confirmar exclusão');
+  assert.equal(response, null);
+  assert.deepEqual(p.requests.filter(r => r.route === 'interest').map(r => r.method), ['GET', 'PUT', 'GET', 'DELETE']);
+});
+
+test('pilot: close and account change invalidate late replies and detached controls', async () => {
+  for (const change of [false, true]) {
+    let send;
+    const p = await bootPilot(route => {
+      if (route === 'overview') return jsonRes(200, { role: 'training', links: [] });
+      return new Promise(resolve => { send = resolve; });
+    });
+    await p.launch();
+    await p.click('Criar convite de treino');
+    const generate = findBtn(p.sheet, 'Gerar código');
+    await p.click('Gerar código');
+    if (change) p.storage.setItem('shape-standalone:session:v1', JSON.stringify({ account: 'other', catalog: baseCatalog() }));
+    else await p.click('Fechar');
+    send(jsonRes(200, { code: pilotToken, expiresAt: 1814492400 }));
+    await flush();
+    generate.click();
+    await flush();
+    assert.ok(!p.sheet.querySelector('.pilot'), 'pilot removed on ' + (change ? 'account change' : 'close'));
+    assert.equal(p.requests.length, 2);
+    if (change) assert.equal(JSON.parse(p.storage.getItem('shape-standalone:session:v1')).account, 'other');
+  }
+});
+
+test('pilot: paused links can be withdrawn and business 403 does not log out the student', async () => {
+  const p = await bootPilot(route => {
+    if (route === 'overview') return jsonRes(200, { links: [], paused: [{ id: pilotLink.id, scope: 'training' }] });
+    return jsonRes(403, { code: 'wrong_side' });
+  }, { coaching: false });
+  await p.launch();
+  assert.equal(findBtn(p.sheet, 'Tenho um convite'), undefined);
+  await p.click('Treino · acesso pausado');
+  await p.click('Confirmar encerramento');
+  assert.equal(p.requests.at(-1).route, 'revoke');
+  assert.match(p.sheet.textContent, /Não foi possível confirmar/);
+  assert.equal(JSON.parse(p.storage.getItem('shape-standalone:session:v1')).account, 'demo');
+});
+
+async function bootWeek(weeks, opts = {}) {
+  const owner = opts.owner || 'demo';
+  const app = await bootPhase5({
+    ...opts, modules: ['shaping-week.js'],
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { progress: true, shapingWeek: true } });
+      if (url === '/api/profile') return jsonRes(404, { error: 'missing' });
+      if (url === '/api/catalog' || url === '/api/catalog?include=nutrition') return jsonRes(200, { account: owner, catalog: baseCatalog() });
+      if (url === '/api/shaping/week') return weeks(init);
+      throw Error('unexpected ' + url);
+    },
+  });
+  const sheet = app.doc.getElementById('sheet');
+  const launch = () => app.doc.getElementById('shape').click();
+  const ask = () => findBtn(sheet, 'Como foi minha semana?').click();
+  return { ...app, sheet, launch, ask };
+}
+
+const weekReply = { today: '2026-12-13', days: [0,0,0,0,0,0,1,0,0,0,3,2,4,1], strengthTarget: 3, weekWorkouts: 2 };
+
+test('shaping week: opens only on request, remembers only an explicit preference per account, can forget', async () => {
+  const storage = storageWith(), key = 'shape:week-focus:demo';
+  let requests = 0;
+  const get = (init) => {
+    requests++;
+    assert.equal(init.cache, 'no-store');
+    assert.equal(init.headers['X-Shape-Account'], 'demo');
+    return jsonRes(200, weekReply);
+  };
+  const p = await bootWeek(get, { storage });
+  p.launch();
+  assert.equal(requests, 0);
+  p.ask();
+  await flush();
+  assert.equal(requests, 1);
+  assert.match(p.sheet.textContent, /4\/7/);
+  findBtn(p.sheet, 'Treino').click();
+  assert.match(p.sheet.textContent, /1 dia a mais/);
+  assert.match(p.sheet.textContent, /concluiu 2 treinos/);
+  assert.match(p.sheet.textContent, /registros parciais em 1 dia/);
+  assert.equal(storage.getItem(key), null);
+  findBtn(p.sheet, 'Lembrar este foco').click();
+  assert.equal(storage.getItem(key), '"training"');
+  findBtn(p.sheet, 'Fechar').click();
+  p.launch();
+  p.ask();
+  await flush();
+  assert.equal(findBtn(p.sheet, 'Treino').getAttribute('aria-pressed'), 'true');
+  findBtn(p.sheet, 'Esquecer meu foco').click();
+  assert.equal(storage.getItem(key), null);
+  assert.ok(!p.calls.some(c => c.method !== 'GET'));
+});
+
+test('shaping week: a partial workout alone counts as a record, never as a completed training day', async () => {
+  const p = await bootWeek(() => jsonRes(200, { ...weekReply, days: [...Array(13).fill(0), 4], weekWorkouts: 0 }));
+  p.launch();
+  p.ask();
+  await flush();
+  assert.match(p.sheet.textContent, /houve registros em 1 dia/);
+  assert.match(p.sheet.textContent, /treino parcial em 1 dia/);
+  assert.doesNotMatch(p.sheet.textContent, /0 vezes|treino e refeição no mesmo dia/);
+  findBtn(p.sheet, 'Treino').click();
+  assert.match(p.sheet.textContent, /concluiu 0 treinos/);
+});
+
+test('shaping week: a late reply after closing or changing account cannot reopen the old summary', async () => {
+  for (const change of [false, true]) {
+    const storage = storageWith();
+    let send;
+    const p = await bootWeek(() => new Promise(r => { send = r; }), { storage });
+    p.launch(); p.ask();
+    await flush();
+    if (change) {
+      storage.setItem('shape-standalone:session:v1', JSON.stringify({ account: 'other', catalog: baseCatalog() }));
+    } else {
+      findBtn(p.sheet, 'Fechar').click();
+    }
+    send(jsonRes(200, weekReply));
+    await flush();
+    assert.doesNotMatch(p.sheet.textContent, /4\/7/);
+    if (change) assert.equal(JSON.parse(storage.getItem('shape-standalone:session:v1')).account, 'other');
+  }
+});
+
+test('shaping week: invalid data and offline fallback allow retry without inventing a pattern', async () => {
+  let calls = 0;
+  const p = await bootWeek(() => jsonRes(200, ++calls === 1 ? { ...weekReply, days: [8] } : { ...weekReply, days: Array(14).fill(0), weekWorkouts: 0 }));
+  p.launch();
+  p.ctx.navigator.onLine = false;
+  p.ask();
+  await flush();
+  assert.equal(calls, 0);
+  p.ctx.navigator.onLine = true;
+  findBtn(p.sheet, 'Tentar de novo').click();
+  await flush();
+  assert.match(p.sheet.textContent, /indisponível/);
+  findBtn(p.sheet, 'Tentar de novo').click();
+  await flush();
+  assert.match(p.sheet.textContent, /Ainda não há/);
+  findBtn(p.sheet, 'Refeições').click();
+  findBtn(p.sheet, 'Abrir Refeição').click();
+  await flush();
+  assert.ok(p.doc.getElementById('meal-search'));
+});
+
+async function bootLabels(known = true, initialFavorites = []) {
+  const code = '00036000291452';
+  const label = { id: 7, name: 'Bebida teste', barcode: code, baseUnit: 'ml', baseQty: 100, kcal: 120, protein: 20, carbs: 6, fat: 2 };
+  let foods = known ? [label] : [];
+  let favorites = initialFavorites;
+  const p = await bootPhase5({
+    modules: ['ean-reader.js', 'food-scanner.js', 'food-tools.js'],
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { foodTools: true, foodPortions: true, customFoods: true } });
+      if (url === '/api/profile') return jsonRes(404, { error: 'not_found' });
+      if (url === '/api/catalog') return jsonRes(200, { account: 'teste', catalog: baseCatalog() });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'teste', catalog: baseCatalog({
+        foods: ['Teste', ...foods.map(f => f.name)], fu: ['ml'], fv: foods.length ? [[1, 0, 100, 120, 20, 6, 2, null, null]] : [],
+        units: ['g', 'ml'], foodBarcodes: foods.length ? { [code]: label.name } : {},
+        fav: favorites.map(f => f.name), recipeMacros: Object.fromEntries(favorites.map(f => [f.name, f.perServing])),
+      }) });
+      if (url === '/api/foods/custom' && init.method === 'POST') {
+        foods = [{ ...JSON.parse(init.body), barcode: code, id: 7 }];
+        return jsonRes(201, { food: foods[0], created: true });
+      }
+      if (url === '/api/foods/custom') return jsonRes(200, { foods, favorites });
+      if (url === '/api/foods/favorites' && init.method === 'POST') {
+        favorites = [{ ...JSON.parse(init.body), id: 4, perServing: { kcal: 60, protein: 10, carbs: 3, fat: 1, fiber: 0 } }];
+        return jsonRes(201, { favorite: favorites[0], created: true });
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  const id = name => p.doc.getElementById(name);
+  id('tab-food').click();
+  await flush();
+  return { ...p, id, writes: () => p.calls.filter(call => call.method === 'POST').map(c => JSON.parse(c.body)) };
+}
+
+test('food tools: code lookup keeps leading zeros, stays local, and waits for quantity and confirmation', async () => {
+  const { id, calls, writes, view } = await bootLabels();
+  const before = calls.length;
+  id('open-label-reader').click();
+  id('meal-camera').click();
+  await flush();
+  assert.match(id('sheet').textContent, /manualmente/);
+  id('meal-barcode').input('036000291451');
+  id('meal-code-find').click();
+  assert.match(id('sheet').textContent, /inválido/);
+  assert.equal(id('meal-code-confirm'), null);
+  id('meal-barcode').input('036000291452');
+  id('meal-code-find').click();
+  assert.match(id('sheet').textContent, /Bebida teste/);
+  assert.equal(calls.length, before);
+  id('meal-code-confirm').click();
+  assert.equal(id('meal-barcode').value, '');
+  assert.equal(view.querySelector('.plate'), null);
+  const qty = view.querySelector('.qty-row').querySelector('input');
+  assert.equal(qty.value, '');
+  qty.input('100');
+  findBtn(view, 'Pôr no prato').click();
+  assert.match(id('meal-nutrition').textContent, /120 kcal/);
+  assert.deepEqual(writes(), []);
+});
+
+test('food tools: unrecognized code opens the label editor and returns to the plate only by choice', async () => {
+  const { id, view, writes } = await bootLabels(false);
+  id('open-label-reader').click();
+  id('meal-barcode').input('036000291452');
+  id('meal-code-find').click();
+  id('meal-code-confirm').click();
+  await flush();
+  assert.equal(id('p5-food-code').value, '036000291452');
+  assert.deepEqual(writes(), []);
+  id('p5-food-name').input('Bebida teste');
+  for (const [field, value] of Object.entries({ kcal: '120', protein: '20', carbs: '6', fat: '2' })) id('p5-food-' + field).input(value);
+  const unit = id('p5-food-unit');
+  unit.value = 'ml';
+  unit.dispatchEvent({ type: 'change' });
+  id('p5-food-code').input('1234');
+  id('p5-submit-food').click();
+  assert.match(view.textContent, /último dígito/);
+  assert.deepEqual(writes(), []);
+  id('p5-food-code').input('036000291452');
+  id('p5-submit-food').click();
+  await flush();
+  assert.equal(writes()[0].barcode, '036000291452');
+  assert.equal(writes()[0].baseUnit, 'ml');
+  id('use-saved-label').click();
+  assert.match(view.textContent, /Bebida teste/);
+  assert.equal(view.querySelector('.plate'), null);
+  assert.equal(writes().length, 1);
+});
+
+test('food tools: save a copy of the plate as a recipe, edit yield and reuse half without changing the plate', async () => {
+  const { id, view, writes } = await bootLabels();
+  id('open-label-reader').click();
+  id('meal-barcode').input('036000291452');
+  id('meal-code-find').click();
+  id('meal-code-confirm').click();
+  view.querySelector('.qty-row').querySelector('input').input('100');
+  findBtn(view, 'Pôr no prato').click();
+  id('plate-to-recipe').click();
+  await flush();
+  assert.equal(view.querySelector('.p5-fav-unit').value, 'ml');
+  id('p5-fav-name').input('Minhas porções');
+  id('p5-fav-servings').input('1,5');
+  id('p5-submit-fav').click();
+  assert.match(view.textContent, /porções inteiras/);
+  assert.deepEqual(writes(), []);
+  id('p5-fav-servings').input('2');
+  assert.match(id('recipe-preview').textContent, /60 kcal/);
+  id('p5-submit-fav').click();
+  await flush();
+  assert.deepEqual(writes(), [{ name: 'Minhas porções', expectedId: 0, items: [{ food: 'Bebida teste', qty: 100, unit: 'ml' }], servings: 2 }]);
+  findBtn(view, 'Voltar').click();
+  assert.match(id('meal-nutrition').textContent, /120 kcal/);
+  findBtn(view, 'Favorita').click();
+  view.querySelector('.fav').click();
+  assert.match(id('meal-nutrition').textContent, /180 kcal/);
+  findBtnByAria(view, 'Menos meia porção').click();
+  assert.match(id('meal-nutrition').textContent, /150 kcal/);
+});
+
+test('food tools: label changes clearly distinguish saved servings from current ingredients until the recipe is saved', async () => {
+  const { id, view, writes } = await bootLabels(true, [
+    { id: 1, name: 'Bebida em porções', servings: 2, items: [{ food: 'Bebida teste', qty: 100, unit: 'ml' }],
+      perServing: { kcal: 120, protein: 20, carbs: 6, fat: 2, fiber: 0 } },
+  ]);
+  id('btn-custom-foods').click();
+  await flush();
+  findBtn(view, 'Editar receita').click();
+  assert.match(id('recipe-preview').textContent, /Prévia por porção · 60 kcal/);
+  const saved = view.querySelector('.recipe-saved-serving');
+  assert.match(saved.textContent, /Salva por porção · 120 kcal/);
+  assert.match(saved.textContent, /rótulos atuais/);
+  assert.deepEqual(writes(), []);
+});
+
+test('food tools: editing keeps the name and legacy combo semantics, and cancelling resets creation', async () => {
+  const { id, view, writes } = await bootLabels(true, [
+    { id: 15, name: 'Combo anterior', items: [{ food: 'Bebida teste', qty: 100, unit: 'ml' }] },
+  ]);
+  id('btn-custom-foods').click();
+  await flush();
+  findBtn(view, 'Editar rótulo').click();
+  assert.notEqual(id('p5-food-name').getAttribute('readonly'), null);
+  id('p5-food-name').input('Novo nome');
+  id('p5-submit-food').click();
+  await flush();
+  assert.equal(writes()[0].name, 'Bebida teste');
+  assert.equal(writes()[0].expectedId, 7);
+  assert.match(view.textContent, /atualizar as receitas/);
+  findBtn(view, 'Editar receita').click();
+  assert.notEqual(id('p5-fav-name').getAttribute('readonly'), null);
+  id('p5-fav-name').input('Novo nome');
+  id('p5-submit-fav').click();
+  await flush();
+  assert.equal(writes()[1].name, 'Combo anterior');
+  assert.equal(writes()[1].expectedId, 15);
+  assert.equal('servings' in writes()[1], false);
+  findBtn(view, 'Editar rótulo').click();
+  findBtn(view, 'Cancelar').click();
+  id('p5-open-food-form').click();
+  assert.equal(id('p5-food-name').value, '');
+});
+
+test('food tools: closing the reader stops the camera and ignores a late frame', async () => {
+  const { id, ctx, view } = await bootLabels();
+  let receive, stopped = 0;
+  ctx.ShapeFoodScanner = { ...ctx.ShapeFoodScanner, start(_video, onResult, _error, options) {
+    assert.equal(options.createDetector, ctx.ShapeEanReader.create);
+    receive = onResult;
+    return () => { stopped++; };
+  } };
+  id('open-label-reader').click();
+  id('meal-camera').click();
+  findBtn(id('sheet'), 'Fechar').click();
+  assert.equal(stopped, 1);
+  receive('036000291452');
+  assert.equal(id('meal-code-confirm'), null);
+  assert.equal(view.querySelector('.qty-row'), null);
+});
+
 async function bootPhase5(opts = {}) {
   const calls = [];
   const storage = opts.storage || storageWith();
@@ -278,6 +766,9 @@ async function bootPhase5(opts = {}) {
   vm.createContext(ctx);
   vm.runInContext(SLIDE, ctx, { filename: 'slide-confirm.js' });
   vm.runInContext(SEGPILL, ctx, { filename: 'seg-pill.js' });
+  for (const name of opts.modules || []) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'standalone', name), 'utf8'), ctx, { filename: name });
+  }
   vm.runInContext(PHASE5, ctx, { filename: 'phase5-ui.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   await flush(16);

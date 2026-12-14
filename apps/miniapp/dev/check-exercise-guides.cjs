@@ -301,23 +301,37 @@ async function guideVariants(page, env) {
     ['chin up', 'barra-fixa-supinada'], ['glute bridge', 'ponte-de-gluteo'],
     ['arnold press', 'desenvolvimento-arnold'], ['dumbbell preacher curl', 'rosca-scott-halter'],
     ['rope pushdown', 'triceps-pulley-corda'], ['side plank', 'prancha-lateral'], ['hollow hold', 'abdominal-canoa'],
-    ['butterfly sit up', 'abdominal-borboleta'], ['supino reto smith', 'supino-reto-smith']]) {
+    ['butterfly sit up', 'abdominal-borboleta'], ['supino reto smith', 'supino-reto-smith'],
+    ['rosca punho', 'rosca-punho'], ['prancha copenhagen', 'prancha-copenhagen'],
+    ['agachamento pêndulo', 'agachamento-pendulo'], ['suspensão na barra', 'suspensao-na-barra']]) {
     const row = dictionary.find(item => item.slug === slug);
     await search.fill(term);
     const opener = guideButton(sheet, row.name);
     await opener.click();
     const dialog = page.getByRole('dialog', { name: row.name, exact: true });
     await dialog.waitFor();
-    if (slug === 'supino-reto-smith') {
-      assert.equal(await dialog.locator('.exercise-poses').count(), 0);
-    } else {
-      await inspectGuide(page, row.name, term);
-      const hold = slug === 'prancha-lateral' || slug === 'abdominal-canoa';
-      assert.deepEqual(await dialog.locator('.exercise-poses figcaption').allInnerTexts(),
-        hold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'], row.name);
-      if (slug === 'barra-fixa-supinada') assert.match(await dialog.innerText(), /palmas para você/);
-      assert.equal(await dialog.locator('.exercise-poses [stroke="var(--accent)"]').count(), 0);
-      assert.ok(await dialog.locator('.exercise-info').isVisible(), 'Mapa visível sem abrir outros controles');
+    await inspectGuide(page, row.name, term);
+    const hold = ['prancha-lateral', 'abdominal-canoa', 'prancha-copenhagen', 'suspensao-na-barra'].includes(slug);
+    assert.deepEqual(await dialog.locator('.exercise-poses figcaption').allInnerTexts(),
+      hold ? ['Preparação', 'Sustentação'] : ['Início', 'Movimento'], row.name);
+    if (slug === 'barra-fixa-supinada') assert.match(await dialog.innerText(), /palmas para você/);
+    assert.equal(await dialog.locator('.exercise-poses [stroke="var(--accent)"]').count(), 0);
+    assert.ok(await dialog.locator('.exercise-info').isVisible(), 'Mapa visível sem abrir outros controles');
+    if (['rosca-punho', 'prancha-copenhagen', 'supino-reto-smith'].includes(slug)) {
+      await env.shot(slug);
+      await dialog.getByRole('button', { name: 'Ver movimento' }).click();
+      const frame = dialog.locator('.guide-animation');
+      const start = await frame.innerHTML();
+      const slider = dialog.getByRole('slider');
+      await slider.fill('50');
+      const mid = await frame.innerHTML();
+      await slider.fill('100');
+      const end = await frame.innerHTML();
+      assert.equal(new Set([start, mid, end]).size, 3, slug + ' tem uma trajetória contínua');
+      assert.doesNotMatch(mid + end, /NaN|Infinity|undefined/);
+      await dialog.getByRole('button', { name: 'Reproduzir' }).click();
+      await dialog.getByRole('button', { name: 'Pausar' }).click();
+      await dialog.getByRole('button', { name: 'Comparar posições' }).click();
     }
     await dialog.locator('.shape-body').waitFor();
     if (slug === 'supino-inclinado-barra') {
@@ -327,6 +341,16 @@ async function guideVariants(page, env) {
       }
       assert.equal(await dialog.locator('.muscle-key strong').first().innerText(), 'Peito');
       await env.shot('supino');
+      await dialog.getByRole('button', { name: 'Músculos', exact: true }).click();
+      await dialog.locator('.guide-anatomy').evaluate(img => img.decode());
+      const viewer = dialog.locator('.shape-mv');
+      await viewer.locator('canvas').waitFor();
+      await checkWidth(page, 'anatomia');
+      await env.shot('anatomia');
+      await viewer.getByRole('button', { name: 'Costas' }).click();
+      await viewer.getByRole('button', { name: 'Costas' }).and(viewer.locator('[aria-pressed="true"]')).waitFor();
+      await viewer.getByRole('button', { name: 'Frente' }).click();
+      await dialog.getByRole('button', { name: 'Execução', exact: true }).click();
     }
     assert.match(await dialog.innerText(), new RegExp(literal(row.group)));
     await page.keyboard.press('Escape');
@@ -668,6 +692,183 @@ async function personalRecords(page, env) {
   await assertFocus(page, opener, 'Saída dos recordes');
 }
 
+async function guideHistory(page, env) {
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { plan: true, progress: true } };
+  env.api['/api/exercises/history'] = {
+    name: 'Supino Reto Barra', sessions: [{ date: '2026-12-01', work: [{ kg: 35, reps: 9 }] }],
+  };
+  await boot(page);
+  await page.locator('.card.is-open .focus-enter').first().click();
+  const focus = page.locator('dialog.training-focus');
+  const weight = focus.locator('.focus-set .step-input').first();
+  await weight.fill('42');
+  await env.shot('foco');
+  await focus.locator('.focus-title button').click();
+  const guide = page.locator('dialog.exercise-guide');
+  assert.equal(env.historyHits || 0, 0, 'Sem tráfego de histórico até o toque');
+  await guide.getByRole('button', { name: 'Histórico', exact: true }).click();
+  await guide.locator('.p5-evo-list').waitFor();
+  assert.match(await guide.locator('.p5-evo-list').innerText(), /35.*9/);
+  await checkWidth(page, 'histórico no guia');
+  await env.shot('historico');
+  await guide.getByRole('button', { name: 'Execução', exact: true }).click();
+  await guide.locator('.exercise-poses').waitFor();
+  await guide.getByRole('button', { name: 'Histórico', exact: true }).click();
+  assert.equal(env.historyHits, 1);
+  await page.keyboard.press('Escape');
+  assert.equal(await weight.inputValue(), '42');
+  await focus.locator('.focus-exit').click();
+  await page.locator('.add-ex').click();
+  const sheet = page.locator('#sheet');
+  const groups = sheet.getByRole('button', { name: 'Músculos', exact: true });
+  await groups.click();
+  await sheet.locator('.ex-picker-chips:visible .chip').filter({ hasText: /Peito/ }).first().click();
+  await sheet.getByRole('button', { name: /Músculos · 1/ }).click();
+  await sheet.locator('.ex-picker-row .exercise-mini').first().waitFor();
+  assert.equal(await sheet.getByText('Supino Reto Barra', { exact: true }).count(), 0, 'Já está na ficha pelo apelido');
+  await env.shot('busca');
+  assert.equal(await sheet.locator('.ex-picker-chips:visible').count(), 0);
+  await sheet.locator('.ex-picker-row .exercise-guide-btn').first().click();
+  await guide.getByRole('button', { name: 'Músculos', exact: true }).click();
+  await guide.locator('.shape-mv canvas').waitFor();
+  await env.shot('mapa');
+  await page.keyboard.press('Escape');
+  assert.ok(await sheet.getByRole('button', { name: /Músculos · 1/ }).isVisible());
+  assert.deepEqual(env.writes, []);
+}
+
+async function coachingPilot(page, env) {
+  env.api['/api/capabilities'] = { authMode: 'multi', storage: 'sqlite', features: {
+    pilotManagement: true, coaching: true, offerSurvey: true,
+  } };
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, view: '' } };
+  const sheet = page.locator('#sheet');
+  const click = text => sheet.getByRole('button', { name: text, exact: true }).click();
+  const code = 'Abcdefghij1234567890_X-y';
+  const link = { name: 'Dani Exemplo', scope: 'training', id: 'ficticio', side: 'student', expiresAt: 1814492400 };
+  env.pilot = { calls: [], responses: {
+    '/api/coaching/overview': { role: null, links: [] },
+    '/api/coaching/preview': { name: link.name, scope: link.scope, expiresAt: 1814492400 },
+    '/api/coaching/grant': link,
+    '/api/coaching/revoke': { ok: true },
+    '/api/coaching/detail': { link, checkins: [], weeks: [
+      { start: '2026-11-16', end: '2026-11-22', count: 0 }, { start: '2026-11-23', end: '2026-11-29', count: 2 },
+      { start: '2026-11-30', end: '2026-12-06', count: 2 }, { start: '2026-12-07', end: '2026-12-13', count: 1 },
+    ] },
+  } };
+  env.api['/api/pilot/interest'] = { response: null, priceCents: 1990 };
+  await boot(page);
+  assert.deepEqual(env.pilot.calls, []);
+  await page.locator('.account-avatar').click();
+  await page.locator('#btn-pilot').click();
+  await click('Tenho um convite');
+  await sheet.locator('.pilot-code').fill(code);
+  await click('Conferir código');
+  await sheet.locator('.pilot-alias').waitFor();
+  await checkWidth(page, 'Autorização individual');
+  await sheet.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)));
+  await env.shot('consentimento');
+  await sheet.locator('.pilot-alias').fill('Aluno');
+  await click('Autorizar acompanhamento');
+  assert.equal(env.pilot.calls.length, 2);
+  await sheet.locator('.pilot-consent').check();
+  env.pilot.responses['/api/coaching/overview'].links = [link];
+  await click('Autorizar acompanhamento');
+  await click('Treino · Dani Exemplo');
+  await sheet.locator('.pilot-weeks').waitFor();
+  assert.deepEqual(env.pilot.calls[2].body, { code, name: link.name, scope: link.scope, alias: 'Aluno', consent: true });
+  await checkWidth(page, 'Contagens do acompanhamento');
+  await env.shot('acesso');
+  await click('Encerrar acesso');
+  env.pilot.responses['/api/coaching/overview'].links = [];
+  await click('Confirmar encerramento');
+  await click('Pesquisa de assinatura');
+  await sheet.locator('.pilot-consent').waitFor();
+  await checkWidth(page, 'Pesquisa de assinatura');
+  await env.shot('pesquisa');
+  await click('Fechar');
+  assert.equal(await sheet.locator('.pilot-alias').count(), 0);
+  assert.ok(await page.evaluate(token => !JSON.stringify(localStorage).includes(token), code));
+  assert.deepEqual(env.pilot.calls.map(c => c.name), ['overview', 'preview', 'grant', 'overview', 'detail', 'revoke', 'overview']);
+  assert.ok(env.pilot.calls.every(c => c.owner === 'demo'));
+}
+
+async function shapingWeek(page, env) {
+  env.api['/api/capabilities'] = { authMode: 'multi', storage: 'sqlite', features: { shapingWeek: true, progress: true } };
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, view: '' } };
+  env.api['/api/shaping/week'] = {
+    today: '2026-12-13', days: [0, 1, 0, 2, 0, 0, 0, 2, 3, 2, 0, 1, 0, 0], strengthTarget: 3, weekWorkouts: 2,
+  };
+  await boot(page);
+  await page.locator('#shape').click();
+  assert.ok(!env.weekHits);
+  const sheet = page.locator('#sheet');
+  await sheet.getByText('Como foi minha semana?').click();
+  const segment = sheet.locator('.week-focus');
+  await segment.getByText('Treino', { exact: true }).click();
+  assert.equal(env.weekHits, 1);
+  assert.match(await sheet.innerText(), /2 treinos/);
+  await checkWidth(page, 'Semana em treino');
+  await sheet.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)));
+  await env.shot('treino');
+  await sheet.getByText('Lembrar este foco').click();
+  await sheet.getByText('Fechar').click();
+  await page.locator('#shape').click();
+  await sheet.getByText('Como foi minha semana?').click();
+  await segment.waitFor();
+  assert.equal(await segment.locator('[aria-pressed=true]').innerText(), 'Treino');
+  await sheet.getByText('Esquecer meu foco').click();
+  await segment.getByText('Refeições', { exact: true }).click();
+  await sheet.locator('summary').click();
+  await checkWidth(page, 'Semana em refeições');
+  await env.shot('origem');
+  await sheet.getByText('Abrir Refeição').click();
+  await page.locator('#meal-search').waitFor();
+}
+
+async function labelRecipe(page, env) {
+  env.api['/api/capabilities'] = { authMode: 'multi', storage: 'sqlite', features: { customFoods: true, foodTools: true, foodPortions: true } };
+  env.api['/api/catalog'] = { account: 'demo', catalog: {
+    ...sample, view: '', foods: ['Bebida de teste'], units: ['g', 'ml'], fu: ['ml'],
+    fv: [[0, 0, 100, 120, 20, 6, 2, null, null]], foodBarcodes: { '00036000291452': 'Bebida de teste' },
+    fav: ['Bolo de teste'], recipeMacros: { 'Bolo de teste': { kcal: 70, protein: 1, carbs: 12, fat: 2 } },
+  } };
+  env.api['/api/foods/custom'] = { foods: [], favorites: [] };
+  await boot(page);
+  await page.locator('#tab-food').click();
+  const trigger = page.locator('#open-label-reader');
+  await trigger.waitFor();
+  await checkWidth(page, 'Refeição');
+  await env.shot('prato');
+  await trigger.click();
+  const code = page.locator('#meal-barcode');
+  await code.fill('036000291452');
+  await code.press('Enter');
+  await page.locator('#meal-code-confirm').waitFor();
+  assert.match(await page.locator('#sheet').innerText(), /Bebida de teste/);
+  await checkWidth(page, 'Código de barras');
+  await page.locator('#sheet').evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)));
+  await env.shot('leitor');
+  await page.locator('#meal-code-confirm').click();
+  const qty = page.locator('.qty-row input');
+  await qty.fill('100');
+  await page.getByRole('button', { name: 'Pôr no prato' }).click();
+  assert.match(await page.locator('#meal-nutrition').innerText(), /120 kcal/);
+  await page.locator('#plate-to-recipe').click();
+  await page.locator('#p5-fav-servings').fill('2');
+  await page.locator('#p5-fav-name').fill('Receita de teste');
+  assert.match(await page.locator('#recipe-preview').innerText(), /60 kcal/);
+  await checkWidth(page, 'Receita');
+  await env.shot('receita');
+  await page.locator('.p5-back-btn').click();
+  await page.getByRole('button', { name: 'Favorita', exact: true }).click();
+  await page.locator('button.fav').click();
+  await page.getByRole('button', { name: 'Menos meia porção' }).click();
+  assert.match(await page.locator('#meal-nutrition').innerText(), /155 kcal/);
+  await checkWidth(page, 'Meia porção');
+  await env.shot('meia');
+}
+
 async function run(browser, screen, scenario) {
   const { width, height, colorScheme, reducedMotion } = screen;
   const tag = `${width}-${colorScheme}`;
@@ -710,11 +911,17 @@ function serve(route, env) {
   if (url.origin !== origin) return route.abort();
   const p = url.pathname.startsWith(base) ? url.pathname.slice(base.length - 1) : url.pathname;
   if (p.startsWith('/api/')) {
+    if (env.pilot && request.method() === 'POST' && env.pilot.responses[p] && !url.search) {
+      env.pilot.calls.push({ name: p.split('/').pop(), body: request.postDataJSON(), owner: request.headers()['x-shape-account'] });
+      return route.fulfill({ json: env.pilot.responses[p] });
+    }
     if (request.method() !== 'GET') {
       env.writes.push(request.method() + ' ' + p);
       return route.fulfill({ json: {} });
     }
     if (p === '/api/exercises/catalog') env.catalogHits++;
+    if (p === '/api/exercises/history') env.historyHits = (env.historyHits || 0) + 1;
+    if (p === '/api/shaping/week') env.weekHits = (env.weekHits || 0) + 1;
     if (env.signedOut && p === '/api/catalog') return route.fulfill({ status: 401, json: { code: 'session' } });
     return route.fulfill({ json: env.api[p] || {} });
   }
@@ -730,7 +937,7 @@ function serve(route, env) {
 async function main() {
   if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
   const scenarios = [workoutControls, progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
-    guideVariants, lateWorkoutCatalog, latePlanCatalog, rememberDevice]
+        guideVariants, guideHistory, lateWorkoutCatalog, latePlanCatalog, rememberDevice, labelRecipe, shapingWeek, coachingPilot]
     .filter(s => !only || s.name === only);
   assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));

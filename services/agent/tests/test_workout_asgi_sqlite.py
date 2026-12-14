@@ -74,6 +74,51 @@ def sqlite_env(monkeypatch, tmp_path):
     return {"db": db_path, "luan": luan, "breno": breno}
 
 
+def test_rest_delivery_is_bound_to_login_and_off_by_default(sqlite_env, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    path = "/api/rest/reminder"
+    event = {"id": "synthetic_alert_42", "subscription": {"endpoint": "not-sent"}, "seconds": 45}
+    headers = {"Origin": ORIGIN, "X-Shape-Account": sqlite_env["luan"].id}
+    monkeypatch.setattr(workout_asgi.RestPush, "from_env", lambda: None)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert "restPushPublicKey" not in client.get("/api/capabilities").json()
+        assert client.post(path, json=event, headers=headers).status_code == 404
+    service = Mock(public_key="public", close=AsyncMock())
+    monkeypatch.setattr(workout_asgi.RestPush, "from_env", lambda: service)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        assert client.get("/api/capabilities").json()["restPushPublicKey"] == "public"
+        assert client.post(path, json=event, headers=headers).status_code == 401
+        assert _login(client, {"user": "luan", "code": LUAN_CODE}).status_code == 200
+        assert client.post(path, json=event).status_code == 403
+        other = {**headers, "X-Shape-Account": sqlite_env["breno"].id}
+        assert client.post(path, json=event, headers=other).status_code == 409
+        for bad in ({"note": "private"}, {"id": 4}, {"subscription": None}):
+            assert client.post(path, json={**event, **bad}, headers=headers).status_code == 422
+        service.schedule.assert_not_called()
+        response = client.post(path, json=event, headers=headers)
+        assert response.json() == {"status": "scheduled"}
+        assert response.headers["Cache-Control"] == "no-store"
+        owner, sub, timer, seconds, valid = service.schedule.call_args.args
+        assert len(owner) == 64 and valid()
+        assert (sub, timer, seconds) == (event["subscription"], event["id"], 45)
+        service.schedule.return_value = False
+        assert client.post(path, json=event, headers=headers).json() == {"status": "cancelled"}
+        service.schedule.side_effect = ValueError
+        assert client.post(path, json=event, headers=headers).status_code == 422
+        service.schedule.side_effect = OverflowError
+        assert client.post(path, json=event, headers=headers).status_code == 429
+        service.schedule.side_effect = workout_asgi.ExpiredSubscription
+        assert client.post(path, json=event, headers=headers).status_code == 410
+        assert client.request("DELETE", path, json={"id": timer}, headers=other).status_code == 409
+        assert client.request("DELETE", path, json={"id": timer}, headers=headers).status_code == 200
+        service.cancel.assert_called_once_with(owner, timer)
+        assert client.delete("/api/session", headers=headers).status_code == 200
+        service.cancel.assert_called_with(owner)
+        assert not valid()
+    service.close.assert_awaited_once()
+
+
 def _login(client: TestClient, payload: dict[str, Any], ip: str = "203.0.113.1") -> Any:
     return client.post(
         "/api/session",

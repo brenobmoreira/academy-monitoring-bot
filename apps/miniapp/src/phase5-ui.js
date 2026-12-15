@@ -71,7 +71,6 @@
 
     // Monotonic request sequence counters (never reset on logout/resetState)
     var planReqSeq = 0;
-    var progressReqSeq = 0;
     var foodsReqSeq = 0;
     var prReqSeq = 0;
 
@@ -79,6 +78,7 @@
     // Isolated in-memory state (cleared 100% on logout or account switch)
     // -------------------------------------------------------------------------
     var planState = makeEmptyPlanState();
+    var pendingProgress = null;
     var progressState = makeEmptyProgressState();
     var foodsState = makeEmptyFoodsState();
 
@@ -175,6 +175,7 @@
     }
 
     function resetState() {
+      pendingProgress = null;
       planState = makeEmptyPlanState();
       progressState = makeEmptyProgressState();
       foodsState = makeEmptyFoodsState();
@@ -240,7 +241,8 @@
     }
 
     function isCurrentSession(gen, owner) {
-      return !!owner && gen === currentGen() && owner === ctx.getAccount();
+      return !!owner && gen === currentGen() && owner === ctx.getAccount() &&
+        (typeof ctx.currentCatalogOwner !== 'function' || ctx.currentCatalogOwner(owner, gen));
     }
 
     function handleAuthOrAccountError(err, owner, gen) {
@@ -251,14 +253,18 @@
       return typeof ctx.handleSessionError === 'function' && !!ctx.handleSessionError(err);
     }
 
-    function apiRequest(path, method, body, owner, gen) {
+    function apiRequest(path, method, body, owner, gen, isRelevant) {
+      // A superseded read must not trigger session handling, even on a 401.
+      function stale() {
+        return (isRelevant && !isRelevant()) || !isCurrentSession(gen, owner);
+      }
       return ctx.standaloneRequest(path, method, body, owner).then(function (data) {
-        if (!isCurrentSession(gen, owner)) {
+        if (stale()) {
           return { ok: false, stale: true, handledAuth: false };
         }
         return { ok: true, stale: false, handledAuth: false, data: data };
       }, function (err) {
-        if (!isCurrentSession(gen, owner)) {
+        if (stale()) {
           return { ok: false, stale: true, handledAuth: false };
         }
         if (handleAuthOrAccountError(err, owner, gen)) {
@@ -325,11 +331,13 @@
 
     function openPlanEditor(opts) {
       if (!ctx.hasFeature('plan') || !ctx.getAccount()) return;
-      enterScreen('plan_editor');
       var p6 = typeof ctx.getPhase6 === 'function' ? ctx.getPhase6() : null;
-      if (opts && opts.openTemplates && p6 && ctx.hasFeature('planTemplates')) {
-        p6.openTemplatesPanel();
-      }
+      var templates = !!(opts && opts.openTemplates && p6 && ctx.hasFeature('planTemplates'));
+      // Back leaves the previous panel in memory. Close it before opening a different editor.
+      if (!templates && p6 && p6.isTemplatesOpen()) p6.toggleTemplatesPanel();
+      enterScreen('plan_editor');
+      planState.firstSession = !!(opts && opts.firstSession && !templates);
+      if (templates) p6.openTemplatesPanel();
       loadPlan();
     }
 
@@ -402,7 +410,13 @@
         }
         planState.submitId = '';
         planState.status = 'ready';
-        if (S.screen === 'plan_editor') renderPlanEditor();
+        if (S.screen !== 'plan_editor') return;
+        // Only start from scratch after the real plan is returned. Template previews
+        // and edits of existing sessions must never acquire a phantom session.
+        if (planState.firstSession && !planState.sessions.length) {
+          planState.sessions.push({ name: nextSessionName(), exercises: [] });
+          openPlanPicker(0, false);
+        } else renderPlanEditor();
       });
     }
 
@@ -464,6 +478,22 @@
       renderPlanEditor();
     }
 
+    function openPlanPicker(index, focus) {
+      planState.pickerSessionIdx = index;
+      planState.pickerQuery = '';
+      planState.pickerGroup = planState.pickerEquipment = '';
+      planState.newExOpen = false;
+      planState.newExError = '';
+      renderPlanEditor();
+      var field = els.view.querySelector('.p5-picker-search');
+      if (focus && field) field.focus();
+      if (typeof ctx.loadExerciseLibrary !== 'function') return;
+      var opened = planState;
+      ctx.loadExerciseLibrary().then(function (library) {
+        if (library && opened === planState && opened.refillPicker && S.screen === 'plan_editor') opened.refillPicker();
+      });
+    }
+
     function appendCatalogExercise(sIdx, ex) {
       var sess = planState.sessions[sIdx];
       if (!sess || sess.exercises.length >= 30) return;
@@ -485,6 +515,9 @@
       planState.newExOpen = false;
       markPlanDirty();
       renderPlanEditor();
+      var row = els.view.querySelectorAll('.p5-session-card')[sIdx];
+      var summaries = row && row.querySelectorAll('.p5-ex-summary');
+      if (summaries && summaries.length) summaries[summaries.length - 1].focus();
     }
 
     function createCustomExerciseForSession(sIdx) {
@@ -576,9 +609,6 @@
           planState.catalogReloadError = '';
           ctx.showForm();
           ctx.say('happy', 'Ficha salva e atualizada!');
-          if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
-            root.ShapeMotion.toast('Ficha salva!');
-          }
           return;
         }
         var reloadErr = reloadRes.err || { status: reloadRes.status, code: reloadRes.code, message: reloadRes.message };
@@ -696,7 +726,7 @@
       var searchInput = h('input', {
         type: 'search',
         class: 'text-input p5-picker-search',
-        placeholder: 'Buscar exercício ou músculo…',
+        placeholder: 'Buscar exercício…',
         'aria-label': 'Buscar exercício no catálogo',
         value: planState.pickerQuery,
         oninput: function () {
@@ -779,6 +809,16 @@
     }
 
     function renderPlanExerciseRow(sIdx, eIdx, ex, total) {
+      var prescription = h('span', { class: 'p5-ex-prescription' });
+      function syncPrescription() {
+        var reps = ex.repsMin + (ex.repsMax && ex.repsMax !== ex.repsMin ? '–' + ex.repsMax : '');
+        var line = ex.setsTarget && ex.repsMin ? ex.setsTarget + ' × ' + reps :
+          ex.legacyPrescription ? ex.prescription : 'Ajustar séries e repetições';
+        if (ex.rirTarget !== '') line += ' · RIR ' + ex.rirTarget;
+        if (ex.restSeconds !== '') line += ' · ' + ex.restSeconds + ' s';
+        prescription.textContent = line;
+      }
+      syncPrescription();
       var groupSelect = h('select', {
         class: 'p5-select',
         'aria-label': 'Grupo muscular de ' + ex.name,
@@ -796,27 +836,27 @@
       var setsIn = h('input', {
         type: 'text', inputmode: 'numeric', class: 'text-input p5-num',
         'aria-label': 'Séries de ' + ex.name, placeholder: '3', value: ex.setsTarget,
-        oninput: function () { ex.setsTarget = setsIn.value; markPlanDirty(); },
+        oninput: function () { ex.setsTarget = setsIn.value; markPlanDirty(); syncPrescription(); },
       });
       var rminIn = h('input', {
         type: 'text', inputmode: 'numeric', class: 'text-input p5-num',
         'aria-label': 'Reps mínimas de ' + ex.name, placeholder: '8', value: ex.repsMin,
-        oninput: function () { ex.repsMin = rminIn.value; markPlanDirty(); },
+        oninput: function () { ex.repsMin = rminIn.value; markPlanDirty(); syncPrescription(); },
       });
       var rmaxIn = h('input', {
         type: 'text', inputmode: 'numeric', class: 'text-input p5-num',
         'aria-label': 'Reps máximas de ' + ex.name, placeholder: '12', value: ex.repsMax,
-        oninput: function () { ex.repsMax = rmaxIn.value; markPlanDirty(); },
+        oninput: function () { ex.repsMax = rmaxIn.value; markPlanDirty(); syncPrescription(); },
       });
       var rirIn = h('input', {
         type: 'text', inputmode: 'decimal', class: 'text-input p5-num',
         'aria-label': 'RIR alvo de ' + ex.name, placeholder: 'opc.', value: ex.rirTarget,
-        oninput: function () { ex.rirTarget = rirIn.value; markPlanDirty(); },
+        oninput: function () { ex.rirTarget = rirIn.value; markPlanDirty(); syncPrescription(); },
       });
       var restIn = h('input', {
         type: 'text', inputmode: 'numeric', class: 'text-input p5-num',
         'aria-label': 'Descanso em segundos de ' + ex.name, placeholder: '90', value: ex.restSeconds,
-        oninput: function () { ex.restSeconds = restIn.value; markPlanDirty(); },
+        oninput: function () { ex.restSeconds = restIn.value; markPlanDirty(); syncPrescription(); },
       });
       var altIn = h('input', {
         type: 'text', class: 'text-input',
@@ -835,19 +875,26 @@
         return h('button', {
           type: 'button',
           class: 'p5-mini-chip' + (String(sec) === String(ex.restSeconds).trim() ? ' is-active' : ''),
+          'aria-pressed': String(String(sec) === String(ex.restSeconds).trim()),
           text: sec + 's',
           onclick: function () {
             ex.restSeconds = String(sec);
             restIn.value = String(sec);
             markPlanDirty();
-            renderPlanEditor();
+            syncPrescription();
+            Array.prototype.forEach.call(restChips.querySelectorAll('button'), function (btn) {
+              btn.classList.toggle('is-active', btn.textContent === sec + 's');
+              btn.setAttribute('aria-pressed', String(btn.textContent === sec + 's'));
+            });
           },
         });
       }));
 
-      return h('div', { class: 'p5-ex-card' },
+      var detail = h('details', { class: 'p5-ex-card' },
+        h('summary', { class: 'p5-ex-summary' },
+          h('span', {}, h('strong', { class: 'p5-ex-name', text: ex.name }), prescription)),
         h('div', { class: 'p5-ex-head' },
-          h('strong', { class: 'p5-ex-name', text: ex.name }),
+          h('span', { class: 'p5-muted', text: 'Ordem' }),
           h('div', { class: 'p5-order-btns' },
             h('button', {
               type: 'button', class: 'p5-icon-btn', 'aria-label': 'Mover exercício para cima',
@@ -874,6 +921,9 @@
           h('label', { class: 'p5-mini-field' }, h('span', { text: 'Desc. (s)' }), restIn)),
         restChips,
         h('div', { class: 'mt-8' }, altIn));
+      detail.open = !!ex.expanded;
+      detail.addEventListener('toggle', function () { ex.expanded = detail.open; });
+      return detail;
     }
 
     function renderPlanEditor() {
@@ -894,10 +944,8 @@
         type: 'button', class: 'btn-text p5-back-btn', text: 'Voltar',
         onclick: function () { if (!planState.saving && !planState.catalogReloadBusy) ctx.showForm(); },
       });
-      var header = h('div', { class: 'p5-head' },
-        h('div', {},
-          h('h1', { class: 'view-title', text: 'Editar ficha' }),
-          h('p', { class: 'view-sub', text: 'Monte suas sessões e exercícios sem sair do app.' })),
+      var header = h('div', { class: 'p5-head p5-plan-heading' },
+        h('h1', { class: 'view-title', text: planState.firstSession ? 'Criar ficha' : 'Editar ficha' }),
         tplBtn ? h('div', { class: 'p6-head-actions' }, tplBtn, backBtn) : backBtn);
 
       announce('planError', planState.status === 'error' ? planState.error : '');
@@ -963,7 +1011,7 @@
           var exList = h('div', { class: 'p5-ex-list' },
             sess.exercises.length
               ? sess.exercises.map(function (ex, eIdx) { return renderPlanExerciseRow(sIdx, eIdx, ex, sess.exercises.length); })
-              : [h('p', { class: 'p5-muted', text: 'Sem exercícios nesta sessão.' })]);
+              : planState.pickerSessionIdx === sIdx ? [] : [h('p', { class: 'p5-muted', text: 'Sem exercícios nesta sessão.' })]);
 
           var addExArea = planState.pickerSessionIdx === sIdx
             ? renderExercisePicker(sIdx)
@@ -972,19 +1020,7 @@
               class: 'btn-soft btn-block mt-8',
               disabled: sess.exercises.length >= 30,
               text: '+ Adicionar exercício',
-              onclick: function () {
-                planState.pickerSessionIdx = sIdx;
-                planState.pickerQuery = '';
-                planState.pickerGroup = planState.pickerEquipment = '';
-                planState.newExOpen = false;
-                planState.newExError = '';
-                renderPlanEditor();
-                if (typeof ctx.loadExerciseLibrary !== 'function') return;
-                var opened = planState;
-                ctx.loadExerciseLibrary().then(function (library) {
-                  if (library && opened === planState && opened.refillPicker && S.screen === 'plan_editor') opened.refillPicker();
-                });
-              },
+              onclick: function () { openPlanPicker(sIdx, true); },
             });
 
           sessionsBox.appendChild(h('section', { class: 'p5-card p5-session-card' }, sessHead, exList, addExArea));
@@ -1015,7 +1051,15 @@
         : null;
 
       var busy = planState.saving || planState.catalogReloadBusy;
-      var footer = h('div', { class: 'p5-footer-actions' },
+      var templatesPanel = (p6 && p6.isTemplatesOpen()) ? p6.renderTemplatesPanel() : null;
+      var templateNotice = messageEl('templateNotice', 'p6-notice', planState.templateNotice);
+      var picking = planState.pickerSessionIdx !== -1;
+      var starting = planState.firstSession && planState.sessions.length === 1 && !planState.sessions[0].exercises.length;
+      // Keep the exercise search above the fold. The name is already filled in.
+      if (starting && picking) nameCard.hidden = true;
+      var footer = h('div', { class: 'p5-footer-actions p5-plan-actions',
+        hidden: !!templatesPanel || picking || starting || planState.catalogReloadPending },
+        saveErr,
         h('button', {
           type: 'button',
           class: 'btn-primary',
@@ -1023,19 +1067,9 @@
           disabled: busy,
           text: planState.saving ? 'Salvando…' : (planState.catalogReloadBusy ? 'Atualizando…' : 'Salvar ficha'),
           onclick: savePlan,
-        }),
-        h('button', {
-          type: 'button',
-          class: 'btn-text',
-          disabled: busy,
-          text: 'Voltar',
-          onclick: function () { ctx.showForm(); },
         }));
 
-      var templatesPanel = (p6 && p6.isTemplatesOpen()) ? p6.renderTemplatesPanel() : null;
-      var templateNotice = messageEl('templateNotice', 'p6-notice', planState.templateNotice);
-
-      els.view.replaceChildren.apply(els.view, [header, templatesPanel, templateNotice, nameCard, sessionsBox, addSessBtn, saveErr, reloadBanner, footer].filter(Boolean));
+      els.view.replaceChildren.apply(els.view, [header, templatesPanel, templateNotice, nameCard, sessionsBox, addSessBtn, reloadBanner, footer].filter(Boolean));
     }
 
     // =========================================================================
@@ -1045,7 +1079,27 @@
     function openProgressScreen() {
       if (!ctx.hasFeature('progress') || !ctx.getAccount()) return;
       enterScreen('progress');
+      // Only navigation may reuse a read. A confirmed write invalidates it.
+      if (pendingProgress && isCurrentSession(pendingProgress.gen, pendingProgress.owner) &&
+          pendingProgress.weeks === progressState.weeks && currentProgressSource(pendingProgress)) {
+        renderProgress();
+        return;
+      }
       loadProgress(progressState.weeks || 12);
+    }
+
+    function currentProgressSource(request) {
+      return request.catalog === S.catalog && request.today === S.today &&
+        request.water === (S.catalog && S.catalog.day && S.catalog.day.water);
+    }
+
+    // A confirmed write can precede the catalog refresh. Keep the period and check-in draft.
+    function invalidateProgress() {
+      pendingProgress = null;
+      progressState.data = null;
+      progressState.status = 'idle';
+      progressState.error = '';
+      if (S.screen === 'progress' && ctx.hasFeature('progress')) loadProgress(progressState.weeks);
     }
 
     function loadProgress(weeks) {
@@ -1054,12 +1108,23 @@
       var gen = currentGen();
       var w = Number(weeks) || 12;
       progressState.weeks = w;
-      var reqId = ++progressReqSeq;
+      var request = { owner: owner, gen: gen, weeks: w, catalog: S.catalog, today: S.today,
+        water: S.catalog && S.catalog.day && S.catalog.day.water };
+      pendingProgress = request;
       progressState.status = 'loading';
       progressState.error = '';
       renderProgress();
-      apiRequest('progress?weeks=' + encodeURIComponent(String(w)), 'GET', undefined, owner, gen).then(function (res) {
-        if (res.stale || res.handledAuth || reqId !== progressReqSeq || !isCurrentSession(gen, owner)) return;
+      function currentRead() {
+        return pendingProgress === request && currentProgressSource(request);
+      }
+      apiRequest('progress?weeks=' + encodeURIComponent(String(w)), 'GET', undefined, owner, gen, currentRead).then(function (res) {
+        if (pendingProgress !== request) return;
+        pendingProgress = null;
+        if (res.handledAuth || !isCurrentSession(gen, owner)) return;
+        if (res.stale || !currentProgressSource(request)) {
+          if (S.screen === 'progress') loadProgress(w);
+          return;
+        }
         if (!res.ok) {
           progressState.status = 'error';
           progressState.error = formatApiError(res.err, 'Não foi possível carregar seu progresso agora.');
@@ -1152,7 +1217,7 @@
         if (root.ShapeMotion && typeof root.ShapeMotion.toast === 'function') {
           root.ShapeMotion.toast('Check-in registrado!');
         }
-        loadProgress(progressState.weeks);
+        invalidateProgress();
       });
     }
 
@@ -2732,6 +2797,7 @@
       isPlanBusy: isPlanBusy,
       applyTemplate: applyTemplate,
       openProgressScreen: openProgressScreen,
+      invalidateProgress: invalidateProgress,
       openCustomFoodsScreen: openCustomFoodsScreen,
       renderPlanEditor: renderPlanEditor,
       renderProgress: renderProgress,

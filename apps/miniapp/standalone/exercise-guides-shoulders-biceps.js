@@ -67,8 +67,7 @@ function registerShouldersBicepsGuides(teach) {
   function standFront(d, k) {
     k = k || 1;
     var hip = round(135 - 64 * k), y = round(hip - TORSO * k);
-    d.body([75, round(y - NECK * k)], [75, y], [75, hip]);
-    d.line([[63, y], [87, y]], 14, d.ink);
+    d.body([75, round(y - NECK * k)], [75, y], [75, hip], true);
     [-1, 1].forEach(function (s) {
       d.leg(side(s, 6, hip), side(s, 6 + 8 * k, hip + 32 * k), side(s, 6 + 9 * k, 135), side(s, 16 + 9 * k, 136));
     });
@@ -77,8 +76,7 @@ function registerShouldersBicepsGuides(teach) {
   // Sentado num banco, de frente.
   function seatFront(d, y) {
     d.bench([49, 111], [101, 111]);
-    d.body([75, y - NECK], [75, y], [75, y + TORSO]);
-    d.line([[63, y], [87, y]], 14, d.ink);
+    d.body([75, y - NECK], [75, y], [75, y + TORSO], true);
     [-1, 1].forEach(function (s) {
       d.leg(side(s, 6, y + 39), side(s, 14, y + 42), side(s, 15, 135), side(s, 25, 136));
     });
@@ -236,8 +234,7 @@ function registerShouldersBicepsGuides(teach) {
     d.line([[114, seat[1]], [114, 136]], 4, d.steel);
     d.arm(bottom, joint(bottom, rest, UPPER, FORE, 1), rest);
     d.leg(at(hip, 6, up + 180), joint(at(hip, 6, up + 180), [108, 135], THIGH, SHIN, -1), [108, 135], [118, 136]);
-    d.body(at(mid, NECK, lean), mid, hip);
-    d.line([bottom, top], 14, d.ink);
+    d.body(at(mid, NECK, lean), mid, hip, true);
     d.leg(at(hip, 6, up), joint(at(hip, 6, up), [124, 135], THIGH, SHIN, -1), [124, 135], [134, 136]);
     d.arm(top, elbow, hand);
     d.weight(hand);
@@ -394,8 +391,7 @@ function registerShouldersBicepsGuides(teach) {
     var elbow = [66, y - 12], hand = end ? [66, y - 34] : [66, y + 9];
     d.arm(bottom, [23, 133], [6, 131]);
     d.leg([83, y + 6], [110, y + 8], [136, y + 10], [140, y + 11]);
-    d.body([26, y - 2], mid, hip);
-    d.line([top, bottom], 14, d.ink);
+    d.body([26, y - 2], mid, hip, true);
     d.leg([83, y - 6], [110, y - 4], [136, y - 2], [140, y - 1]);
     d.arm(top, elbow, hand);
     d.weight(hand);
@@ -500,8 +496,7 @@ function registerShouldersBicepsGuides(teach) {
     'Dobre o cotovelo e leve a pegada em direção ao ombro, mantendo o cotovelo atrás do tronco.',
     'Desça devagar até estender o braço atrás do corpo e troque de lado ao fim da série.');
 
-  // Banco Scott de perfil: braço apoiado na almofada inclinada. load: barra, halter, polia,
-  // maquina ou martelo.
+  // The side view hides the bar shape. Show a front detail above the pad.
   function preacher(load) {
     return function (d, end) {
       var hip = [44, 100], shoulder = at(hip, TORSO, -78), slope = 42;
@@ -523,12 +518,29 @@ function registerShouldersBicepsGuides(teach) {
       if (load === 'martelo') hammer(d, elbow, hand);
       else if (load === 'polia' || load === 'maquina') handle(d, hand);
       else d.weight(hand);
+      if (load === 'barra' || load === 'barra-w') {
+        var bent = load === 'barra-w';
+        var bar = bent ? [[77,19],[90,19],[102,12],[112,19],[122,12],[134,19],[145,19]]
+          : [[77,19],[145,19]];
+        d.line(bar, 3, d.steel);
+        [83,139].forEach(function (x) {
+          d.line([[x,12],[x,26]], 5, d.ink);
+        });
+        // The grip follows the diagonal sections of the EZ bar.
+        var grip = 'var(--guide-copper, #bd7446)';
+        d.line(bent ? [[93,17],[99,14]] : [[93,19],[99,19]], 6, grip);
+        d.line(bent ? [[125,14],[131,17]] : [[125,19],[131,19]], 6, grip);
+      }
     };
   }
   teach('rosca-scott-barra', preacher('barra'),
-    'Sente-se no banco Scott com as axilas junto ao topo da almofada e a parte de trás dos braços apoiada nela. Segure a barra com as palmas para cima, na largura dos ombros.',
+    'Sente-se no banco Scott com as axilas junto ao topo da almofada e a parte de trás dos braços apoiada nela. Segure a barra reta com as palmas para cima, na largura dos ombros.',
     'Dobre os cotovelos e leve a barra em direção aos ombros, sem tirar os braços da almofada.',
     'Desça devagar até quase estender os cotovelos, sem soltar o peso no final.');
+  teach('rosca-scott-barra-w', preacher('barra-w'),
+    'Apoie os braços no banco Scott. Segure a barra W nas curvas, com as palmas inclinadas para cima e os punhos alinhados.',
+    'Dobre os cotovelos e aproxime a barra dos ombros. Mantenha os braços apoiados e os ombros baixos.',
+    'Volte devagar, sem travar os cotovelos nem deixar o peso puxar os braços no fim da descida.');
   teach('rosca-scott-halter', preacher('halter'),
     'Apoie a parte de trás de um braço na almofada do banco Scott, com a axila junto ao topo. Segure o halter com a palma para cima.',
     'Dobre o cotovelo e leve o halter em direção ao ombro, sem tirar o braço da almofada.',

@@ -101,6 +101,88 @@ def test_v6_to_v7_keeps_legacy_rows_and_history_and_is_idempotent(tmp_path: Path
     assert globals_count == [(CATALOG_SIZE + 1,)]
 
 
+def test_equipment_variants_seed_on_reopen_without_moving_saved_history(tmp_path: Path) -> None:
+    path = tmp_path / "variants.sqlite3"
+    store, user_id = _store(path)
+    other = store.create_user("segundo", "Segundo", "another-test-code-0123456789").id
+    dumbbell = "Agachamento Búlgaro"
+    barbell = "Agachamento Búlgaro com Barra"
+    old_id = store.match_exercise(user_id, dumbbell).exercise_id
+    assert old_id is not None
+    # Simulate the previous public catalog, with one new variant still missing.
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "DELETE FROM exercises_catalog WHERE user_id IS NULL AND slug = 'agachamento-bulgaro-barra'"
+        )
+        db.execute("UPDATE exercises_catalog SET aliases = 'bulgaro' WHERE slug = 'agachamento-bulgaro'")
+    db.close()
+    _workout(store, user_id, 1, dumbbell, sets=1)
+    saved = store.exercise_history(user_id, dumbbell, 5)
+    assert saved is not None and len(saved["sessions"]) == 1
+
+    store = SqliteShapeStore(path, PEPPER)
+    assert store.match_exercise(user_id, "búlgaro com halteres").exercise_id == old_id
+    new_id = store.match_exercise(user_id, "búlgaro com barra").exercise_id
+    assert new_id is not None and new_id != old_id
+    payload = {
+        "date": TODAY.isoformat(),
+        "session": "Treino B",
+        "complete": True,
+        "exercises": [{"name": barbell, "work": [{"kg": 40, "reps": 8}]}],
+    }
+    assert store.upsert_workout(user_id, "a" * 32, "d2", payload, now=1002).status == "saved"
+    reopened = SqliteShapeStore(path, PEPPER)
+    assert reopened.match_exercise(user_id, barbell).exercise_id == new_id
+    assert reopened.exercise_history(user_id, dumbbell, 5) == saved
+    history = reopened.exercise_history(user_id, barbell, 5)
+    assert history is not None and len(history["sessions"]) == 1
+    assert history["sessions"][0]["work"][0]["kg"] == 40
+    for name in (barbell, dumbbell):
+        private = reopened.exercise_history(other, name, 5)
+        assert private is None or private["sessions"] == []
+
+
+@pytest.mark.parametrize(
+    ("saved_name", "old_slug", "new_slug"),
+    [
+        ("Passada com barra", "afundo-barra", "passada-barra"),
+        ("military press", "desenvolvimento-barra", "desenvolvimento-em-pe-barra"),
+        ("Smith Machine RDL", "stiff-smith", "terra-romeno-smith"),
+        ("Rosca Scott Barra W", "rosca-scott-barra", "rosca-scott-barra-w"),
+    ],
+)
+def test_moved_alias_keeps_history_by_saved_name(
+    tmp_path: Path, saved_name: str, old_slug: str, new_slug: str
+) -> None:
+    path = tmp_path / "aliases.sqlite3"
+    store, user_id = _store(path)
+    other = store.create_user("segundo", "Segundo", "another-test-code-0123456789").id
+    # Before the equipment split the alias referred to an older public exercise.
+    with store.connect(write=True) as db:
+        db.execute("DELETE FROM exercises_catalog WHERE user_id IS NULL AND slug = ?", (new_slug,))
+        db.execute("UPDATE exercises_catalog SET aliases = ? WHERE slug = ?", (saved_name.lower(), old_slug))
+        old_name = db.execute("SELECT name FROM exercises_catalog WHERE slug = ?", (old_slug,)).fetchone()[0]
+    assert store.match_exercise(user_id, saved_name).name == old_name
+    _workout(store, user_id, 1, saved_name, sets=1)
+    history = store.exercise_history(user_id, saved_name, 5)
+    assert history is not None and len(history["sessions"]) == 1
+
+    reopened = SqliteShapeStore(path, PEPPER)
+    new_name = _rows(reopened, "SELECT name FROM exercises_catalog WHERE slug = ?", new_slug)[0][0]
+    # The user-specific spelling wins over catalog aliases, even after the
+    # public alias moved. A different account can use its new destination.
+    personal = reopened.match_exercise(user_id, saved_name)
+    assert (personal.name, personal.method) == (saved_name, "name")
+    public = reopened.match_exercise(other, saved_name)
+    assert (public.name, public.method) == (new_name, "alias")
+    private = reopened.exercise_history(other, saved_name, 5)
+    assert private is None or private["sessions"] == []
+    assert reopened.exercise_history(user_id, saved_name, 5) == history
+    for canonical in (old_name, new_name):
+        other = reopened.exercise_history(user_id, canonical, 5)
+        assert other is None or other["sessions"] == []
+
+
 def test_global_slug_is_unique(tmp_path: Path) -> None:
     store, _ = _store(tmp_path / "shape.sqlite3")
     with pytest.raises(sqlite3.IntegrityError), store.connect(write=True) as db:
@@ -119,6 +201,12 @@ def test_global_slug_is_unique(tmp_path: Path) -> None:
         ("Pulley Frente", "Puxada Alta Pronada", "alias"),
         ("Bench Press (Barbell)", "Supino Reto Barra", "alias"),
         ("Bench Press (Dumbbell)", "Supino Reto Halter", "alias"),
+        ("passada com barra", "Passada Andando com Barra", "alias"),
+        ("afundo parado com barra", "Afundo Barra", "alias"),
+        ("military press", "Desenvolvimento em Pé com Barra", "alias"),
+        ("desenvolvimento sentado barra", "Desenvolvimento Barra", "alias"),
+        ("floor press (dumbbell)", "Supino no Chão com Halteres", "alias"),
+        ("floor press (barbell)", "Supino no Chão com Barra", "alias"),
     ],
 )
 def test_match_exercise_order(tmp_path: Path, raw: str, expected: str, method: str) -> None:

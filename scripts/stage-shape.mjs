@@ -47,6 +47,9 @@ export async function stageShape(destination) {
     ['torso-extra', 'registerTorsoExtraGuides'],
     ['legs-extra', 'registerLegsExtraGuides'],
     ['arms-extra', 'registerArmsExtraGuides'],
+    ['variants-legs', 'registerVariantsLegsGuides'],
+    ['variants-torso', 'registerVariantsTorsoGuides'],
+    ['variants-arms', 'registerVariantsArmsGuides'],
   ];
   const modules = await Promise.all(guideModules.map(async ([file, register]) => {
     const code = await read('standalone/exercise-guides-' + file + '.js');

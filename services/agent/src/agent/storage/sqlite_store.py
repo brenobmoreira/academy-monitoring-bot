@@ -2082,8 +2082,8 @@ class SqliteShapeStore:
 
     def create_beta_invite(
         self,
-        max_uses: int = 10,
-        expires_in_days: int | None = 30,
+        max_uses: int = 1,
+        expires_in_days: int | None = 7,
         note: str = "",
         custom_code: str | None = None,
         *,
@@ -2210,6 +2210,9 @@ class SqliteShapeStore:
             )
             return cur.rowcount > 0
 
+    def signup_session_seconds(self, remember: bool) -> int:
+        return REMEMBERED_SESSION_SECONDS if remember else self.session_seconds
+
     def redeem_beta_invite_and_create_user(
         self,
         invite_code: str,
@@ -2219,6 +2222,7 @@ class SqliteShapeStore:
         tz: str = "America/Sao_Paulo",
         *,
         now: int | None = None,
+        remember: bool = False,
     ) -> tuple[UserRecord, str]:
         """Atomically redeem a beta invite, create the user and its first web session.
 
@@ -2314,10 +2318,11 @@ class SqliteShapeStore:
                 raise BetaInviteError("invalid or unavailable beta invite", code="invalid_invite")
 
             token = secrets.token_urlsafe(32)
+            expires_at = ts + self.signup_session_seconds(remember)
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (ts,))
             db.execute(
                 "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-                (hash_session_token(token, self._pepper), user_id, ts + self.session_seconds, ts),
+                (hash_session_token(token, self._pepper), user_id, expires_at, ts),
             )
 
         record = UserRecord(

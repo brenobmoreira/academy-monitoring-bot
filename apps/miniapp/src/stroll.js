@@ -6,7 +6,8 @@
  * One body, one continuous path. When the last planned set of an exercise is done, ONE Ember (the
  * avatar's flying body, lent by ShapeAvatar.borrowBody) walks along the finished card while it rolls
  * up into its head, stamps it, steps into a word-by-word "Agora: [Ember] <next>" sentence, dives onto
- * the next card's head and drags it up into place while the card unrolls under it, then perches.
+ * the next card's head and drags it up into place while the card unrolls under it, then returns
+ * to the coach in the standalone workout or perches on the card elsewhere.
  *
  * Rules
  *   - The app commits the FINAL layout on frame 0 (spec.commit). What plays is ghosts + transforms
@@ -408,6 +409,9 @@
       chipR = rect(chip);
     }
     var cardR = rect(card);
+    // Stay clear of the daily workout chevron, including the handoff on skip.
+    var daily = spec.root && spec.root.hasAttribute && spec.root.hasAttribute('data-daily-workout');
+    function landingX(box) { return daily ? box.cx : box.right - 22; }
     var midAfter = mid.map(rect), afterAfter = after.map(rect);
     var cardBody = card.querySelector ? card.querySelector('.card-body') : null;
     var rows = cardBody ? Array.prototype.slice.call(cardBody.children || [], 0, 10) : [];
@@ -431,7 +435,7 @@
       detach(layer);
       if (body && avatar && avatar.releaseBody) {
         var cr = rect(card);
-        avatar.releaseBody(card, cr.width ? { x: cr.right - 22, y: cr.top - 2, size: PERCH } : null);
+        avatar.releaseBody(card, cr.width ? { x: landingX(cr), y: cr.top - 2, size: PERCH } : null);
       }
       if (run === r) run = null;
       try { if (spec.onSettle) spec.onSettle(how || 'end'); } catch (e) { /* ignore */ }
@@ -495,7 +499,7 @@
     var o = { x: body.x, y: body.y, s: body.size };
     var fromPerch = Math.abs(o.y - (oldR.top - 2)) < 8 && Math.abs(o.x - (oldR.right - 22)) < 40 && Math.abs(oldR.top - chipR.top) < 1;
     var w2x = Math.max(slotR.cx + 28, chipR.left + 48);
-    var perchX = cardR.right - 22, perchY = cardR.top - 2;
+    var perchX = landingX(cardR), perchY = cardR.top - 2;
     var itemX = clamp(slotR.cx + 60, cardR.left + 40, Math.max(cardR.left + 40, perchX - 90));
     var zero = { x: 0, y: 0, s: 0 };
     var wps = [

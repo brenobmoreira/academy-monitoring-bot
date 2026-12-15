@@ -1,10 +1,11 @@
 'use strict';
 
 // node apps/miniapp/dev/check-exercise-guides.cjs [playwright] [existing screenshot directory] [scenario]
-// Builds the Shape PWA with stageShape into a new temporary directory and opens it in local Chrome.
+// Builds the Shape PWA with stageShape into a new temporary directory and opens it in local Chrome or WebKit.
+// SHAPE_TEST_BROWSER=webkit selects the Playwright WebKit build; use comma-separated scenario names.
+// SHAPE_TEST_SCREENS=375x667xlight,320x680xdark overrides the two default viewports.
 // Files and API are answered in memory: no account, real network, service worker or server write.
 // Each scenario runs on its own context and reports alone, so a missing piece does not hide the rest.
-const { chromium } = require(process.argv[2] || 'playwright');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -13,8 +14,6 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const repo = path.resolve(__dirname, '..', '..', '..');
-const out = process.argv[3];
-const only = process.argv[4];
 const origin = 'https://shape.test';
 const base = '/shape/';
 const query = 'rosca martelo halter';
@@ -40,10 +39,10 @@ const api = {
     muscleGroups: [...new Set(sample.ex.map(([, group]) => group))],
   },
 };
-const screens = [
-  { width: 320, height: 680, colorScheme: 'dark', reducedMotion: 'reduce' },
-  { width: 390, height: 844, colorScheme: 'light', reducedMotion: 'no-preference' },
-];
+
+function workoutLimits() {
+  return { sets: 20, exercises: 30, bytes: 65536, techniques: true };
+}
 
 function checkPackage(root) {
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
@@ -230,11 +229,12 @@ async function workoutPicker(page, env) {
   await boot(page);
   const cards = page.locator('#view .card');
   const total = await cards.count();
-  const loaded = catalogResponse(page);
-  await page.locator('.add-ex').click();
   const sheet = page.locator('#sheet');
+  await Promise.all([
+    catalogResponse(page),
+    page.locator('.add-ex').click(),
+  ]);
   await sheet.waitFor();
-  await loaded;
   assert.ok(env.catalogHits > 0, 'Adicionar exercício deve consultar /api/exercises/catalog');
   const search = sheet.locator('input[type="search"]');
   await search.fill(query);
@@ -261,6 +261,104 @@ async function workoutPicker(page, env) {
   await checkWidth(page, 'exercício adicionado');
 }
 
+async function variationJourney(page, env) {
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { plan: true, progress: true } };
+  env.api['/api/exercises/history'] = { sessions: [] };
+  const histories = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/exercises/history') histories.push(url.searchParams.get('name'));
+  });
+  await boot(page);
+  const cards = page.locator('#view .card');
+  const before = await cards.locator('.card-name').allTextContents();
+  await Promise.all([
+    catalogResponse(page),
+    page.locator('.add-ex').click(),
+  ]);
+  const sheet = page.locator('#sheet');
+  const input = sheet.locator('input[type=search]');
+  await input.fill('búlgaro com halteres');
+  const opener = guideButton(sheet, 'Agachamento Búlgaro');
+  const dialog = page.locator('dialog.exercise-guide[open]');
+  const variants = dialog.locator('.guide-variants');
+  const variant = 'Agachamento Búlgaro com Barra';
+  const previewBar = async () => {
+    await opener.click();
+    await variants.click();
+    assert.equal(await variants.getAttribute('aria-expanded'), 'true');
+    assert.equal(await dialog.locator('.guide-variant').count(), 3);
+    const bar = dialog.getByRole('button', { name: 'Ver ' + variant, exact: true });
+    await bar.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    await checkWidth(page, 'lista de variações');
+    await env.shot('variacoes');
+    await bar.click();
+    await inspectGuide(page, variant, 'variação com barra');
+    await assertFocus(page, dialog.locator('h2'), 'troca de variação');
+    await env.shot('barra');
+  };
+  await previewBar();
+  assert.deepEqual(histories, [], 'Ver outras variações não consulta o histórico');
+  await dialog.getByRole('button', { name: 'Histórico', exact: true }).click();
+  await dialog.locator('.guide-history:not([aria-busy])').waitFor();
+  assert.deepEqual(histories, [variant], 'Histórico da variação escolhida');
+  await page.keyboard.press('Escape');
+  assert.equal(await input.inputValue(), 'búlgaro com halteres');
+  assert.deepEqual(await cards.locator('.card-name').allTextContents(), before);
+  await assertFocus(page, opener, 'fechar após comparar');
+  await previewBar();
+  await dialog.getByRole('button', { name: 'Mostrar na busca' }).click();
+  assert.equal(await input.inputValue(), variant);
+  const first = sheet.locator('.result').first();
+  await assertFocus(page, first, 'voltar à busca com a variação escolhida');
+  assert.equal(await first.locator('span').first().textContent(), variant);
+  assert.deepEqual(await cards.locator('.card-name').allTextContents(), before);
+  await first.click();
+  await sheet.waitFor({ state: 'hidden' });
+  assert.deepEqual(await cards.locator('.card-name').allTextContents(), [...before, variant]);
+}
+
+async function savedVariantHistory(page, env) {
+  const alternatives = ['Supino reto com halteres', 'Supino Reto Halter'];
+  const saved = page.viewportSize().width < 360 ? alternatives : [...alternatives].reverse();
+  const ex = sample.ex.filter(([name]) => !/supino reto.*halter/i.test(name));
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, view: 'workout',
+    ex: [...ex, ...saved.map(name => [name, 'Peito'])] } };
+  env.api['/api/capabilities'] = { ...api['/api/capabilities'], features: { plan: true, progress: true } };
+  env.api['/api/exercises/history'] = { sessions: [] };
+  const history = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/exercises/history') history.push(url.searchParams.get('name'));
+  });
+  await boot(page);
+  await Promise.all([
+    catalogResponse(page),
+    page.locator('.add-ex').click(),
+  ]);
+  const sheet = page.locator('#sheet'), input = sheet.locator('input[type=search]');
+  const dialog = page.locator('dialog.exercise-guide[open]');
+  for (const name of alternatives) {
+    await input.fill('supino reto smith');
+    await guideButton(sheet, 'Supino Reto Smith').click();
+    await dialog.locator('.guide-variants').click();
+    const choices = dialog.locator('.guide-variant').filter({ hasText: /^Supino reto (com halteres|halter)Halter/i });
+    assert.deepEqual(await choices.locator(':scope > span:last-child').evaluateAll(nodes => nodes.map(n => n.firstChild.textContent)),
+      [...alternatives].reverse(), 'Oferecer as duas grafias, primeiro a canônica');
+    await dialog.getByRole('button', { name: 'Ver ' + name, exact: true }).click();
+    assert.equal(await dialog.locator('h2').textContent(), name);
+    await dialog.getByRole('button', { name: 'Histórico', exact: true }).click();
+    await dialog.locator('.guide-history:not([aria-busy])').waitFor();
+    assert.equal(history.at(-1), name);
+    await dialog.locator('.guide-locate').click();
+    assert.equal(await input.inputValue(), name);
+    const first = sheet.locator('.result').first();
+    assert.equal(await first.locator('span').first().textContent(), name);
+    await assertFocus(page, first, 'mesma grafia para busca e histórico');
+  }
+  assert.deepEqual(history, alternatives);
+}
+
 async function planEditor(page, env) {
   await boot(page);
   await page.locator('#btn-edit-plan').click();
@@ -269,9 +367,10 @@ async function planEditor(page, env) {
   const rows = session.locator('.p5-ex-name');
   const before = await rows.allInnerTexts();
   assert.deepEqual(before, superiorA.map(row => row.e), 'Ficha simulada carregada no editor');
-  const loaded = catalogResponse(page);
-  await session.getByRole('button', { name: '+ Adicionar exercício', exact: true }).click();
-  await loaded;
+  await Promise.all([
+    catalogResponse(page),
+    session.getByRole('button', { name: '+ Adicionar exercício', exact: true }).click(),
+  ]);
   const search = session.locator('.p5-picker-search');
   await search.fill(query);
   const list = session.locator('.p5-picker-list');
@@ -292,9 +391,10 @@ async function planEditor(page, env) {
 
 async function guideVariants(page, env) {
   await boot(page);
-  const loaded = catalogResponse(page);
-  await page.locator('.add-ex').click();
-  await loaded;
+  await Promise.all([
+    catalogResponse(page),
+    page.locator('.add-ex').click(),
+  ]);
   const sheet = page.locator('#sheet');
   const search = sheet.locator('input[type="search"]');
   for (const [term, slug] of [['supino inclinado barra', 'supino-inclinado-barra'],
@@ -500,10 +600,108 @@ async function rememberDevice(page, env) {
   await checkbox.uncheck();
 }
 
+async function longSeries(page, env) {
+  const plan = sample.plan.map(row => ({ ...row, l: '', p: '1×8' }));
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today: trainingDay(), workoutLimits: workoutLimits(), plan, view: 'workout' } };
+  await boot(page);
+  const card = page.locator('.workout-card').first();
+  const row = card.locator('.work-row:visible');
+  const pills = card.locator('.set-pill');
+  const confirm = card.locator('.confirm-set-btn');
+  const isInTrail = async which => {
+    await which.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    return which.evaluate(el => {
+      const box = el.getBoundingClientRect(), frame = el.parentElement.getBoundingClientRect();
+      return box.left >= frame.left - 1 && box.right <= frame.right + 1 &&
+        box.width >= 43 && box.height >= 43;
+    });
+  };
+  await row.locator('.series-extra summary').click();
+  await row.locator('.drop-count').selectOption('19');
+  assert.equal(await pills.count(), 20);
+  await checkWidth(page, 'vinte séries');
+  await pills.last().click();
+  assert.equal(await row.getAttribute('aria-label'), 'Série 20 de 20');
+  await assertFocus(page, row.locator('.step-input').first(), 'editar série 20');
+  await row.locator('.step-input').first().fill('5');
+  await row.locator('.step-input').nth(1).fill('8');
+  assert.equal(await isInTrail(pills.last()), true, 'S20 deve continuar à vista durante a edição');
+  assert.equal(await confirm.textContent(), 'Voltar à série 1');
+  await env.shot('editar-vinte');
+  await confirm.click();
+  assert.equal(await isInTrail(pills.first()), true, 'a série atual precisa reaparecer após voltar');
+  assert.equal(await row.getAttribute('aria-label'), 'Série 1 de 20');
+  assert.equal(await card.locator('.set-pill.is-done').count(), 0);
+  for (let i = 0; i < 19; i++) {
+    assert.equal(await row.count(), 1);
+    await row.locator('.step-input').first().fill(String(40 - i));
+    await row.locator('.step-input').nth(1).fill('8');
+    await confirm.click();
+    assert.equal(await isInTrail(pills.nth(i + 1)), true, 'após S' + (i + 1) + ' a próxima precisa ficar visível');
+    assert.equal(await card.locator('.set-pill.is-done').count(), i + 1);
+    assert.equal(await page.locator('#rest-bar').isVisible(), false);
+  }
+  assert.equal(await row.locator('.step-input').first().inputValue(), '5');
+  assert.equal(await row.locator('.step-input').nth(1).inputValue(), '8');
+  await checkWidth(page, 'último drop');
+  await env.shot('ultimo-drop');
+  await confirm.click();
+  const final = await page.evaluate(() => {
+    const key = Object.keys(localStorage).find(k => k.startsWith('shape-miniapp:v2:w:'));
+    return JSON.parse(localStorage.getItem(key)).cards[0].sets;
+  });
+  assert.equal(final.length, 20);
+  assert.ok(final.every(set => set._v3Confirmed === true), 'Confirmar o último drop conclui as vinte séries');
+  assert.equal(final[19].kg, '5');
+  assert.deepEqual(env.writes, []);
+}
+
+// The short iPhone viewport revealed a dock overlap with the real-world
+// combination of a long prescription, previous load, techniques and a guide.
+async function firstScreen(page, env) {
+  const plan = sample.plan.map((row, index) => index ? row : {
+    ...row, e: 'Agachamento livre', g: 'Quadríceps', p: '2×6–10 · RIR 0–1 · 150 s', l: '45 kg × 7',
+  });
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today: trainingDay(), workoutLimits: workoutLimits(), plan, view: 'workout' } };
+  await boot(page);
+  await page.evaluate(() => document.fonts.ready);
+  const controls = await page.evaluate(() => {
+    const dock = document.querySelector('#dock').getBoundingClientRect();
+    return ['#daily-entry button', '#today-summary', '.card.is-open .confirm-set-btn'].map(selector => {
+      const el = document.querySelector(selector);
+      const box = el.getBoundingClientRect();
+      const accessible = [box.left + 4, box.left + box.width / 2, box.right - 4].every(x =>
+        el.contains(document.elementFromPoint(x, box.top + box.height / 2)));
+      return { selector, accessible, height: box.height, clearance: dock.top - box.bottom };
+    });
+  });
+  for (const { selector, accessible, height, clearance } of controls) {
+    assert.ok(height >= 44, selector + ' mede ' + height + ' px');
+    assert.ok(clearance >= 4, selector + ' a ' + clearance + ' px do rodapé');
+    assert.ok(accessible, selector + ' não pode ficar coberto');
+  }
+  await checkWidth(page, 'primeira série');
+  await env.shot('inicio');
+  const card = page.locator('.card.is-open').first();
+  const row = card.locator('.work-row:visible');
+  const confirm = card.locator('.confirm-set-btn');
+  await card.locator('.set-pill').nth(1).tap();
+  await row.locator('.step-input').first().fill('40');
+  await row.locator('.step-input').nth(1).fill('8');
+  assert.equal(await confirm.textContent(), 'Voltar à série 1');
+  await confirm.tap();
+  assert.equal(await row.getAttribute('aria-label'), 'Série 1 de 2');
+  await confirm.tap();
+  assert.equal(await card.locator('.set-pill.is-done').count(), 1);
+  assert.equal(await row.getAttribute('aria-label'), 'Série 2 de 2');
+  assert.equal(await row.locator('.step-input').first().inputValue(), '40');
+  assert.equal(await page.locator('#rest-bar').isVisible(), true);
+  await env.shot('pendente');
+}
+
 async function workoutControls(page, env) {
-  const workoutLimits = { sets: 20, exercises: 30, bytes: 65536, techniques: true };
   const plan = sample.plan.map(row => ({ ...row, l: '', p: '2×8' }));
-  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today: trainingDay(), workoutLimits, plan, view: 'workout' } };
+  env.api['/api/catalog'] = { account: 'demo', catalog: { ...sample, today: trainingDay(), workoutLimits: workoutLimits(), plan, view: 'workout' } };
   await boot(page);
   const card = page.locator('.card').first();
   const options = card.locator('.work-extras');
@@ -555,7 +753,7 @@ async function progression(page, env, techniques = false) {
   const next = { kg: 62.5, reps: 8, kind: 'load', why: '10 reps com RIR 2 nas duas últimas sessões' };
   const plan = sample.plan.map((row, i) => i ? row : { ...row, lastWork: { date, next } });
   const catalog = { ...sample, today, plan, view: 'workout' };
-  if (techniques) catalog.workoutLimits = { sets: 20, exercises: 30, bytes: 65536, techniques: true };
+  if (techniques) catalog.workoutLimits = workoutLimits();
   env.api['/api/catalog'] = { account: 'demo', catalog };
   await boot(page);
   const card = page.locator('.card.is-open').first();
@@ -869,7 +1067,81 @@ async function labelRecipe(page, env) {
   await env.shot('meia');
 }
 
-async function run(browser, screen, scenario) {
+// Two actual documents share storage and one login. The server reply is held
+// in the second document until storage events have delivered the first edit.
+async function sharedDraft(page, env) {
+  const sessionKey = 'shape-standalone:session:v1';
+  const snapshot = {
+    account: 'demo', loginId: 'same-login',
+    catalog: { ...sample, today: trainingDay(), view: 'workout' },
+  };
+  const init = ({ sessionKey, snapshot }) => {
+    if (location.protocol !== 'https:') return;
+    if (!localStorage.getItem(sessionKey)) localStorage.setItem(sessionKey, JSON.stringify(snapshot));
+    window.mockConnected = false;
+    Object.defineProperty(navigator, 'onLine', { get: () => window.mockConnected });
+    const real = window.fetch;
+    window.fetch = (url, init) => url !== '/api/catalog' ? real.call(window, url, init)
+      : new Promise(resolve => {
+        window.finishCatalog = status => resolve(new Response(JSON.stringify(status === 200 ? snapshot : { code: 'session' }),
+          { status, headers: { 'Content-Type': 'application/json' } }));
+      });
+    window.nextDraft = '';
+    window.addEventListener('storage', event => {
+      if (event.key && event.key.startsWith('shape-miniapp:v2:w:')) window.nextDraft = event.newValue;
+    });
+  };
+  await page.addInitScript(init, { sessionKey, snapshot });
+  await boot(page);
+  const weight = page.locator('.card.is-open .step-input').first();
+  const inspect = () => page.evaluate(() => {
+    const keys = Object.keys(localStorage).filter(key => key.startsWith('shape-miniapp:v2:w:'));
+    if (keys.length === 1) return localStorage.getItem(keys[0]);
+    return null;
+  });
+  for (const [status, kg] of [[200, '21'], [401, '59']]) {
+    if (status === 401) {
+      const card = page.locator('.card.is-open').first();
+      await card.locator('.work-row .step-input').nth(1).fill('8');
+      await card.locator('.confirm-set-btn').click();
+      await page.locator('#rest-bar .rest-skip').click();
+      await card.locator('.set-pill').first().click();
+    }
+    const other = await page.context().newPage();
+    await other.addInitScript(init, { sessionKey, snapshot });
+    await boot(other);
+    const old = await other.locator('.card.is-open .step-input').first().inputValue();
+    assert.equal(old, status === 200 ? '' : '21');
+    await other.evaluate(() => {
+      window.mockConnected = true;
+      window.dispatchEvent(new Event('online'));
+    });
+    await other.waitForFunction(() => !!window.finishCatalog);
+    await weight.fill(kg);
+    const expected = await inspect();
+    assert.equal(JSON.parse(expected).cards[0].sets[0].kg, kg);
+    await other.waitForFunction(s => window.nextDraft === s, expected);
+    if (status === 401) {
+      await other.getByRole('button', { name: 'Ajustar série 2', exact: true }).first().tap();
+      const shown = other.locator('.card.is-open .work-row:visible').first();
+      assert.match(await shown.getAttribute('aria-label'), /^Série 2/);
+      assert.equal(await inspect(), expected, 'Só abrir a segunda série sobrescreveu a carga de outra aba');
+    }
+    await other.evaluate(code => window.finishCatalog(code), status);
+    if (status === 200) {
+      await other.locator('.account-avatar:not(.is-offline)').waitFor();
+      await other.locator('#tab-food').click();
+      await other.locator('#tab-workout').click();
+    } else {
+      await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).locked === true, sessionKey);
+      await page.locator('.card.is-open').waitFor({ state: 'detached' });
+    }
+    await other.close();
+    assert.equal(await inspect(), expected, 'Autenticação ou navegação da outra aba alterou o rascunho');
+  }
+}
+
+async function run(browser, screen, scenario, root = staged) {
   const { width, height, colorScheme, reducedMotion } = screen;
   const tag = `${width}-${colorScheme}`;
   const context = await browser.newContext({
@@ -877,18 +1149,18 @@ async function run(browser, screen, scenario) {
     serviceWorkers: 'block', locale: 'pt-BR',
   });
   const env = { api: { ...api }, writes: [], errors: [], missing: [], catalogHits: 0, shot: async () => {} };
+  context.setDefaultTimeout(12000);
+  context.on('weberror', event => env.errors.push(event.error().stack || event.error().message));
+  context.on('console', message => {
+    if (message.type() !== 'error') return;
+    if (env.signedOut && message.location().url === origin + '/api/catalog' &&
+        message.text().includes('401 (Unauthorized)')) return;
+    env.errors.push(message.text());
+  });
   const page = await context.newPage();
   try {
     if (context.routeWebSocket) await context.routeWebSocket(/.*/, socket => socket.close());
-    await context.route('**/*', route => serve(route, env));
-    page.setDefaultTimeout(12000);
-    page.on('pageerror', error => env.errors.push(error.stack || error.message));
-    page.on('console', message => {
-      if (message.type() !== 'error') return;
-      if (env.signedOut && message.location().url === origin + '/api/catalog' &&
-          message.text().includes('401 (Unauthorized)')) return;
-      env.errors.push(message.text());
-    });
+    await context.route('**/*', route => serve(route, env, root));
     if (out) env.shot = name => page.screenshot({ path: path.join(out, `${tag}-${scenario.name}-${name.replace(/\s+/g, '-')}.png`) });
     await scenario(page, env);
     assert.deepEqual(env.missing, [], 'Arquivos ausentes no pacote');
@@ -905,7 +1177,8 @@ async function run(browser, screen, scenario) {
 }
 
 let staged;
-function serve(route, env) {
+let out = '';
+function serve(route, env, root) {
   const request = route.request();
   const url = new URL(request.url());
   if (url.origin !== origin) return route.abort();
@@ -925,8 +1198,8 @@ function serve(route, env) {
     if (env.signedOut && p === '/api/catalog') return route.fulfill({ status: 401, json: { code: 'session' } });
     return route.fulfill({ json: env.api[p] || {} });
   }
-  const file = path.resolve(staged, p === '/' ? 'index.html' : decodeURIComponent(p.slice(1)));
-  if (!url.pathname.startsWith(base) || !file.startsWith(staged + path.sep) ||
+  const file = path.resolve(root, p === '/' ? 'index.html' : decodeURIComponent(p.slice(1)));
+  if (!url.pathname.startsWith(base) || !file.startsWith(root + path.sep) ||
       !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
     if (url.pathname !== '/favicon.ico') env.missing.push(url.pathname);
     return route.fulfill({ status: 404, body: '' });
@@ -935,10 +1208,21 @@ function serve(route, env) {
 }
 
 async function main() {
+  const playwright = require(process.argv[2] || 'playwright');
+  out = process.argv[3] || '';
+  const only = process.argv[4];
+  const screens = process.env.SHAPE_TEST_SCREENS ? process.env.SHAPE_TEST_SCREENS.split(',').map(value => {
+    const match = /^(\d{3,4})x(\d{3,4})x(light|dark)$/.exec(value);
+    assert.ok(match, 'Tela inválida: ' + value);
+    return { width: Number(match[1]), height: Number(match[2]), colorScheme: match[3], reducedMotion: 'reduce' };
+  }) : [
+    { width: 320, height: 680, colorScheme: 'dark', reducedMotion: 'reduce' },
+    { width: 390, height: 844, colorScheme: 'light', reducedMotion: 'no-preference' },
+  ];
   if (out) assert.ok(fs.statSync(out, { throwIfNoEntry: false })?.isDirectory(), 'Informe uma pasta de capturas existente');
-  const scenarios = [workoutControls, progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
-        guideVariants, guideHistory, lateWorkoutCatalog, latePlanCatalog, rememberDevice, labelRecipe, shapingWeek, coachingPilot]
-    .filter(s => !only || s.name === only);
+  const scenarios = [sharedDraft, firstScreen, workoutControls, longSeries, progression, progressionWithTechniques, confirmButtonGuards, progressInsights, personalRecords, openCard, trainingFocus, workoutPicker, planEditor,
+        guideVariants, variationJourney, savedVariantHistory, guideHistory, lateWorkoutCatalog, latePlanCatalog, rememberDevice, labelRecipe, shapingWeek, coachingPilot]
+    .filter(s => !only || only.split(',').includes(s.name));
   assert.ok(scenarios.length, 'Cenário desconhecido: ' + only);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shape-guias-'));
   staged = path.join(temp, 'shape');
@@ -949,7 +1233,10 @@ async function main() {
     const release = await stageShape(staged);
     checkPackage(staged);
     console.log('PWA', release.slice(0, 12), 'com guias e dicionário de', dictionary.length, 'exercícios');
-    browser = await chromium.launch({ channel: 'chrome' });
+    const engine = process.env.SHAPE_TEST_BROWSER || 'chromium';
+    assert.ok(engine === 'chromium' || engine === 'webkit', 'Use chromium ou webkit');
+    browser = await playwright[engine].launch(engine === 'chromium' ? { channel: 'chrome' } : {});
+    console.log(engine, browser.version());
     for (const screen of screens) {
       for (const scenario of scenarios) {
         const label = `${scenario.name} ${screen.width}x${screen.height} ${screen.colorScheme}`;
@@ -971,7 +1258,11 @@ async function main() {
   if (failures.length) process.exitCode = 1;
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+} else {
+  module.exports = { run, sample, trainingDay, workoutLimits, origin, base };
+}

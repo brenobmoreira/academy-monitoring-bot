@@ -188,6 +188,15 @@ test('buttons, slider and horizontal drag rotate; reduced motion jumps', () => {
   assert.match(canvas.getAttribute('aria-label'), /vista: costas/);
   assert.equal(dom.rafQueue.length, 0);
 
+  for (const end of ['-180', '180']) {
+    input.value = end;
+    input.dispatch('input');
+    flush(dom);
+    assert.equal(input.value, end, 'Home and End keep their respective ends of the range');
+    assert.equal(h.state().yaw, Number(end));
+    assert.equal(back.getAttribute('aria-pressed'), 'true');
+    assert.ok(input.getAttribute('aria-valuetext').includes(end + '°'));
+  }
   input.value = '90';
   input.dispatch('input');
   flush(dom);
@@ -337,4 +346,133 @@ test('palette follows theme tokens, including translucent and dark ones', () => 
   assert.deepEqual(MV.parseColor('#abc'), [170, 187, 204, 1]);
   assert.deepEqual(MV.parseColor('rgb(1 2 3 / 50%)'), [1, 2, 3, 0.5]);
   assert.equal(MV.parseColor('nonsense'), null);
+});
+
+/* ---------- raster output and mobile interaction ---------- */
+// A real RGBA buffer, without requiring a browser or third-party canvas.
+function raster(yaw, levels, dark, dpr = 1) {
+  const pal = MV.palette({ matchMedia: () => ({ matches: dark }) }, {}, null);
+  const fr = MV.frame(yaw, W, H);
+  let image, left;
+  MV.render({
+    createImageData(width, height) {
+      return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+    },
+    putImageData(pixels, x, y) { image = pixels; left = x; assert.equal(y, 0); }
+  }, fr, pal, levels, dpr);
+  assert.ok(image && left > 0 && image.width < W * dpr, 'bounded pixel buffer');
+  assert.equal(image.height, H * dpr);
+  function sample(point) {
+    const [x, y] = MV.project(yaw, W, H, point);
+    const offset = (Math.floor(y * dpr) * image.width + Math.floor(x * dpr) - left) * 4;
+    return Array.from(image.data.slice(offset, offset + 4));
+  }
+  return { image, sample, fr };
+}
+
+test('all 14 groups are visible in the opening view after depth testing', () => {
+  for (const key of KEYS) {
+    const levels = { [key]: 3 };
+    const { image } = raster(MV.initialYaw(levels), levels, false);
+    let highlighted = 0;
+    for (let i = 0; i < image.data.length; i += 4) {
+      if (image.data[i] - image.data[i + 2] > 75) highlighted++;
+    }
+    assert.ok(highlighted > 300, key + ' visible pixels ' + highlighted);
+  }
+});
+
+test('incline press and squat have distinct, localised highlights in either theme', () => {
+  const press = B.levels([{ group: 'Peito', sets: 3 }, { group: 'Ombros', sets: 1 }, { group: 'Tríceps', sets: 1 }]);
+  const squat = B.levels([{ group: 'Quadríceps', sets: 3 }, { group: 'Glúteos', sets: 1 }, { group: 'Posteriores', sets: 1 }]);
+  assert.equal(MV.viewName(MV.initialYaw({ ...squat, panturrilhas: 1, lombar: 1 })), 'Frente');
+  assert.equal(MV.viewName(MV.initialYaw({ costas: 3, biceps: 2, antebracos: 2 })), 'Costas');
+  const warm = ([r, , b, a]) => { assert.equal(a, 255); return r - b; };
+  for (const dark of [false, true]) {
+    const chest = raster(0, press, dark, 2);
+    const legs = raster(0, squat, dark, 2);
+    for (const side of [-1, 1]) {
+      const pec = [side * 8, 132, 12], quad = [side * 11, 70, 8], shoulder = [side * 22, 138, 6];
+      assert.ok(warm(chest.sample(pec)) > 110);
+      assert.ok(warm(chest.sample(shoulder)) > 10);
+      assert.ok(warm(chest.sample(pec)) > warm(chest.sample(shoulder)) * 2);
+      assert.ok(warm(chest.sample(quad)) < 10);
+      assert.ok(warm(legs.sample(pec)) < 10);
+      assert.ok(warm(legs.sample(quad)) > 110);
+      assert.ok(warm(legs.sample([side * 11, 50, 7])) < 10, 'neutral patella');
+    }
+    const back = raster(180, { peito: 3, gluteos: 3 }, dark);
+    assert.ok(warm(back.sample([8, 92, -11])) > 100);
+    assert.ok(warm(back.sample([8, 132, -10])) < 10, 'chest hidden from behind');
+  }
+});
+
+test('smooth shading, tapered quadriceps and neutral joints survive rasterisation', () => {
+  const { image, fr } = raster(0, { quadriceps: 3 }, false, 2);
+  const { width, data } = image;
+  const reds = new Set();
+  function widthAt(height) {
+    const y = Math.floor(MV.project(0, W, H, [10, height, 8])[1] * 2);
+    let count = 0;
+    for (let x = width / 2; x < width; x++) {
+      const i = 4 * (y * width + x);
+      if (data[i] - data[i + 2] > 80) count++;
+    }
+    return count;
+  }
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] - data[i + 2] > 80) reds.add(data[i]);
+  }
+  assert.ok(reds.size > 75, 'continuous lighting across the thigh');
+  assert.ok(widthAt(69) > widthAt(87) * 1.4, 'taper toward hip');
+  assert.ok(widthAt(69) > widthAt(55) * 1.4, 'taper toward knee');
+  assert.equal(widthAt(49), 0);
+  const heads = new Set(fr.polys.filter(({ f }) => f.key === 'quadriceps').map(({ f }) => f.tag));
+  assert.deepEqual(heads, new Set(['quadriceps.r', 'quadriceps.m', 'quadriceps.l']));
+});
+
+test('hands, thumbs, fingers and feet remain inside the mobile canvas throughout a turn', () => {
+  const mesh = MV.model();
+  function extent(part, axis) {
+    const values = mesh.faces.filter(f => f.part === part && f.c[0] > 0)
+      .flatMap(f => f.v.map(i => mesh.pos[3 * i + axis]));
+    return Math.max(...values) - Math.min(...values);
+  }
+  assert.ok(extent('hand', 0) > 5);
+  assert.ok(extent('finger', 1) > 7 && extent('finger', 0) > 5);
+  assert.ok(extent('thumb', 1) > 5);
+  assert.ok(extent('foot', 2) > 22);
+  for (let yaw = -180; yaw < 180; yaw += 30) {
+    const { S } = MV.frame(yaw, 280, 314);
+    for (let i = 0; i < S.length; i += 2) {
+      assert.ok(S[i] > 1 && S[i] < 279 && S[i + 1] > 1 && S[i + 1] < 313, 'clipping at ' + yaw);
+    }
+  }
+});
+
+test('controls precede the figure, drag coalesces frames and release restores full resolution', () => {
+  const dom = fakeDom({ width: 280 });
+  const el = withDom(dom, () => MV.create({ quadriceps: 3 }));
+  const nodes = el.all(), canvas = nodes.find(n => n.tagName === 'CANVAS');
+  for (const n of nodes.filter(n => ['BUTTON', 'INPUT'].includes(n.tagName))) {
+    assert.ok(nodes.indexOf(n) < nodes.indexOf(canvas));
+  }
+  flush(dom);
+  canvas.dispatch('pointerdown', { pointerId: 1, clientX: 10 });
+  for (let i = 0; i < 10; i++) canvas.dispatch('pointermove', { pointerId: 1, clientX: 20 + i });
+  assert.equal(flush(dom), 1);
+  assert.equal(canvas.width, 280);
+  canvas.dispatch('pointercancel', { pointerId: 1 });
+  assert.equal(flush(dom), 1);
+  assert.equal(canvas.width, 560);
+  assert.equal(dom.rafQueue.length, 0);
+});
+
+test('a restricted canvas can still draw when pixel access fails', () => {
+  const ctx = fakeCtx();
+  ctx.createImageData = () => { throw Error('unavailable'); };
+  ctx.putImageData = () => assert.fail('no image');
+  const fr = MV.frame(25, W, H);
+  MV.render(ctx, fr, MV.palette(null, null, null), { peito: 3 }, 1);
+  assert.equal(ctx.calls.fill, fr.polys.length + 1);
 });

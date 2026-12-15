@@ -42,8 +42,7 @@ function registerLegsExtraGuides(teach) {
     return f;
   }
   function front(d, head, shoulder, hip) {
-    d.body(head, shoulder, hip);
-    d.line([[shoulder[0] - 12, shoulder[1]], [shoulder[0] + 12, shoulder[1]]], 14, d.ink);
+    d.body(head, shoulder, hip, true);
   }
   function kettlebell(d, p) {
     d.line([[p[0] - 4, p[1] - 4], [p[0] + 4, p[1] - 4]], 3, d.ink);

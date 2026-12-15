@@ -294,9 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.set_defaults(func=cmd_export_user)
 
     p_create_inv = sub.add_parser("create-invite", parents=[common], help="Create a closed-beta invite code")
-    p_create_inv.add_argument("--max-uses", type=int, default=10, help="Maximum redemptions (1-1000)")
     p_create_inv.add_argument(
-        "--days", type=int, default=30, help="Expiration in days (default: 30, 0 for no expiration)"
+        "--max-uses", type=int, default=1, help="Maximum redemptions (1-1000, default: %(default)s)"
+    )
+    p_create_inv.add_argument(
+        "--days", type=int, default=7, help="Expiration in days (default: %(default)s, 0 for no expiration)"
     )
     p_create_inv.add_argument("--note", default="", help="Optional admin note (up to 80 chars)")
     p_create_inv.add_argument("--code", default=None, help="Optional custom code (10-32 [A-Z0-9_-])")

@@ -12,14 +12,10 @@
  *   palette(view, el, ctx) / levelColors(pal, levels) / CSS
  *                        pure helpers exposed for tests.
  *
- * Geometry is original: a torso lofted from superelliptic cross-sections plus
- * capsule-like limbs, each a grid of quads. Every quad gets an anatomical region
- * from its position (height or limb parameter t, angle th around the axis:
- * 0 = front, +90 = lateral). Rendering is Canvas 2D: rotation, mild perspective,
- * back-face culling, painter's sort by depth, Lambert + soft specular + rim light,
- * and thin lines where regions meet. Paints only on demand (drag, slider, buttons,
- * resize); the only animation is a finite ~360 ms turn for the buttons, skipped
- * with prefers-reduced-motion. Listeners live on the component's own elements.
+ * Sections and raised muscle surfaces form a single rotatable mesh. A small
+ * depth buffer resolves intersections and interpolates vertex lighting. Plain
+ * Canvas paths remain available on contexts without pixel access. Repaints
+ * only on demand, with a finite, reduced-motion-aware turn for the buttons.
  */
 (function (root) {
   'use strict';
@@ -33,22 +29,18 @@
   };
   var BACK_KEYS = ['costas', 'triceps', 'trapezio', 'lombar', 'posteriores', 'gluteos', 'panturrilhas'];
   var D2R = Math.PI / 180;
-  var PITCH = 8;      // degrees, camera slightly above
+  var PITCH = 5;      // degrees, camera slightly above
   var CAM = 430;      // cm, perspective distance
-  var PIVOT_Y = 89;   // cm, rotation centre height
-  var LEVEL_MIX = [0, 0.4, 0.7, 1];
+  var PIVOT_Y = 88.3;// cm, rotation centre height
+  var LEVEL_MIX = [0, 0.28, 0.54, 1];
 
   /* ---------- small math ---------- */
   function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
   function lerp(a, b, t) { return a + (b - a) * t; }
-  function bump(u) { return u > 0 && u < 1 ? Math.sin(Math.PI * u) : 0; }
-  function sexp(v, n) { return (v < 0 ? -1 : 1) * Math.pow(Math.abs(v), 2 / n); }
   function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
   function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
   function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
   function unit(a) { var l = Math.sqrt(dot(a, a)); return l > 1e-9 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0]; }
-  function lin(a, b, n) { var out = []; for (var i = 0; i < n; i++) out.push(a + (b - a) * i / (n - 1)); return out; }
-  function cosSpace(n) { var out = []; for (var i = 0; i < n; i++) out.push((1 - Math.cos(Math.PI * i / (n - 1))) / 2); return out; }
   function wrapDeg(a) {
     a = ((a + 180) % 360 + 360) % 360 - 180;
     return a === -180 ? 180 : a;
@@ -58,250 +50,229 @@
     return 0.5 * (2 * p1 + (p2 - p0) * f + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f2 + (3 * p1 - p0 - 3 * p2 + p3) * f3);
   }
 
-  /* ---------- torso: superelliptic cross-sections ---------- */
-  // y, half width, front depth, back depth, centre z  (cm; height ~177)
-  var TORSO = [
-    [148, 6.2, 5, 5.6, -1.2],
-    [146, 11, 6.2, 7, -1],
-    [143.5, 16.5, 7.6, 8.6, -0.6],
-    [141, 18.4, 9.2, 9.6, -0.3],
-    [137, 18.6, 11, 10.2, 0],
-    [132, 18, 11.8, 10.6, 0.3],
-    [127, 17, 11.6, 10.6, 0.3],
-    [121, 15.6, 10.8, 10.2, 0.2],
-    [114, 14.2, 9.8, 9.2, 0],
-    [107, 14.6, 9.6, 8.8, 0.2],
-    [100, 16, 9.4, 10.2, 0],
-    [94, 16.8, 9.2, 12, -0.4],
-    [89, 15.8, 8.6, 11.4, -0.6],
-    [85, 12.5, 7.2, 8.8, -0.6]
+  /* ---------- anatomy in centimetres ---------- */
+  // Horizontal sections: height, lateral and sagittal centre, half width,
+  // anterior and (optionally) posterior depth. Continuous through elbows/knees.
+  var TRUNK = [
+    [159, 0, -1, 5.1, 5, 5], [153, 0, -.8, 5.1, 6, 5.6], [150, 0, -.8, 5.6, 6, 5.9], [148, 0, -.6, 7, 6, 6.3], [145, 0, -1, 13, 6.5, 7],
+    [143, 0, -.6, 19, 7.5, 8], [140, 0, 0, 20, 9, 9], [136, 0, 0, 19.5, 10, 10],
+    [131, 0, 0, 18.4, 11, 10], [126, 0, 0, 17.4, 11, 10], [121, 0, 0, 15.8, 10.6, 9.7],
+    [114, 0, 0, 13.6, 9.7, 8.9], [109, 0, .4, 13, 9.5, 8.4], [104, 0, .4, 13.9, 9.5, 8.5],
+    [99, 0, 0, 15.6, 9.4, 9.5], [94, 0, -.4, 16.5, 9, 10], [90, 0, -.6, 16.6, 8.6, 10],
+    [86, 0, -.6, 15, 8, 9], [83, 0, 0, 10, 6, 6], [81, 0, .4, 3, 3, 3], [80, 0, 0, 0, 0]
   ];
-  var T_TOP = TORSO[0][0];
-  var T_BOT = TORSO[TORSO.length - 1][0];
-
-  function torsoRow(y) {
-    var s = 1, yy = y;
-    if (y > T_TOP) { s = Math.sqrt(Math.max(0, 1 - Math.pow((y - T_TOP) / 2.2, 2))); yy = T_TOP; }
-    else if (y < T_BOT) { s = Math.sqrt(Math.max(0, 1 - Math.pow((T_BOT - y) / 2.8, 2))); yy = T_BOT; }
-    var n = TORSO.length, i = 0;
-    while (i < n - 2 && yy < TORSO[i + 1][0]) i++;
-    var r0 = TORSO[Math.max(0, i - 1)], r1 = TORSO[i], r2 = TORSO[i + 1], r3 = TORSO[Math.min(n - 1, i + 2)];
-    var f = clamp((r1[0] - yy) / (r1[0] - r2[0]), 0, 1);
-    function c(k) { return catmull(r0[k], r1[k], r2[k], r3[k], f); }
-    return { a: c(1) * s, bf: c(2) * s, bb: c(3) * s, cz: c(4), s: s };
-  }
-
-  function torsoPoint(y, th) {
-    var r = torsoRow(y), sn = Math.sin(th * D2R), cs = Math.cos(th * D2R);
-    var x = r.a * sexp(sn, 2.6);
-    var front = cs >= 0;
-    var z = r.cz + (front ? r.bf : r.bb) * sexp(cs, 2.6);
-    var ax = Math.abs(x);
-    if (front) {
-      z += 1.2 * bump((y - 122.5) / 19) * bump((ax + 1) / 19) * r.s;   // pectoral mass
-      z -= 0.7 * Math.exp(-ax * ax / 4) * bump((y - 100) / 42) * r.s;   // sternum / linea alba
-    } else {
-      z += 0.9 * Math.exp(-ax * ax / 5) * bump((y - 96) / 48) * r.s;    // spinal groove
-      z -= 1.6 * bump((y - 83) / 15) * bump((ax - 0.5) / 16) * r.s;      // gluteal mass
-    }
-    return [x, y, z];
-  }
-
-  function torsoTag(y, th, p) {
-    var a = Math.abs(th), px = Math.abs(p[0]);
-    if (a >= 96 && Math.pow((px - 8.2) / 8.4, 2) + Math.pow((y - 90.5) / 7.6, 2) < 1) return 'gluteos';
-    if (y < 84.6) return null;
-    if (y > 143.6) return a > 28 ? 'trapezio' : null;
-    if (a < 74) {
-      var pecLow = 124.5 + Math.max(0, a - 30) * 0.22;
-      if (y >= pecLow && y < 141.2 && a < 70) return 'peito';
-      if (y >= 100 && y < 123.5 && a < 28) return 'abdomen.' + (y >= 118.5 ? 1 : y >= 113 ? 2 : y >= 107 ? 3 : 4);
-      if (y >= 99 && y < 123 && a >= 28) return 'abdomen.o';
-      return null;
-    }
-    if (a < 104) {
-      if (y >= 111 && y < 137 && a >= 88) return 'costas';
-      if (y >= 99 && y < 122) return 'abdomen.o';
-      return null;
-    }
-    if (y >= 120 && px < Math.min(13.5, (y - 117.5) * 0.75)) return 'trapezio';
-    if (y >= 106.5 && y < 141.5) return 'costas';
-    if (y >= 97 && y < 106.5 && px < 10.5) return 'lombar';
-    return null;
-  }
-
-  function torsoTs() {
-    var ts = [T_TOP + 2.2, T_TOP + 1.9, T_TOP + 1.1];
-    ts = ts.concat(lin(T_TOP, T_BOT, 46));
-    return ts.concat([T_BOT - 1.2, T_BOT - 2.2, T_BOT - 2.8]);
-  }
-
-  /* ---------- limbs: capsules with anatomical bulges ---------- */
-  function limb(name, spec) {
-    var c0 = spec.c0, c1 = spec.c1, d = unit(sub(c1, c0));
-    var u = cross([0, 0, 1], d);
-    if (dot(u, u) < 0.25) u = cross([0, 1, 0], d);
-    u = unit(u);
-    var v = unit(cross(d, u));
-    function capLen(t) { var r = spec.rad(t, 0); return (r[0] + r[1]) / 2 * 0.85; }
-    var capA = capLen(0), capB = capLen(1);
-    function at(t) {
-      var tt = clamp(t, 0, 1), off = 0, s = 1, b;
-      if (t < 0) { b = -t * Math.PI / 2; s = Math.cos(b); off = -Math.sin(b) * capA; }
-      else if (t > 1) { b = (t - 1) * Math.PI / 2; s = Math.cos(b); off = Math.sin(b) * capB; }
-      return {
-        c: [lerp(c0[0], c1[0], tt) + d[0] * off, lerp(c0[1], c1[1], tt) + d[1] * off, lerp(c0[2], c1[2], tt) + d[2] * off],
-        s: Math.max(0, s), tt: tt
-      };
-    }
-    var ts = spec.ellipsoid ? cosSpace(spec.n) : lin(0, 1, spec.n);
-    if (spec.caps) ts = [-1, -0.68, -0.36].concat(ts, [1.36, 1.68, 2]);
-    return {
-      name: name, mirror: !!spec.mirror, na: spec.na, ts: ts, tag: spec.tag || null,
-      axis: function (t) { return at(t).c; },
-      point: function (t, th) {
-        var A = at(t), r = spec.rad(A.tt, th), sn = Math.sin(th * D2R), cs = Math.cos(th * D2R);
-        var a = r[0] * sn * A.s, b = r[1] * cs * A.s;
-        return [A.c[0] + u[0] * a + v[0] * b, A.c[1] + u[1] * a + v[1] * b, A.c[2] + u[2] * a + v[2] * b];
-      }
-    };
-  }
-
-  function ell(t) { return Math.sqrt(Math.max(0, 1 - Math.pow(2 * t - 1, 2))); }
-  function fwd(th) { return Math.max(0, Math.cos(th * D2R)); }
-  function back(th) { return Math.max(0, -Math.cos(th * D2R)); }
-  function side(th) { return Math.abs(Math.sin(th * D2R)); }
-
-  var PARTS = [
-    { name: 'torso', mirror: false, na: 40, ts: torsoTs(), point: torsoPoint, tag: torsoTag,
-      axis: function (y) { return [0, y, torsoRow(y).cz]; } },
-    limb('neck', { c0: [0, 158, -1.6], c1: [0, 144.5, -0.9], n: 5, na: 16,
-      rad: function () { return [5.2, 4.9]; },
-      tag: function (t, th) { return t > 0.3 && Math.abs(th) > 105 ? 'trapezio' : null; } }),
-    limb('head', { c0: [0, 176, 0.4], c1: [0, 151.6, 1], n: 13, na: 20, ellipsoid: true,
-      rad: function (t) {
-        var e = ell(t), jaw = t > 0.66 ? 1 - (t - 0.66) * 0.4 : 1;
-        return [8.6 * e * jaw, 10 * e];
-      } }),
-    limb('deltoid', { c0: [20.4, 144.6, -0.4], c1: [22.6, 129.2, 0.2], n: 10, na: 16, ellipsoid: true, mirror: true,
-      rad: function (t) { var e = ell(t) * (t > 0.5 ? 1 - (t - 0.5) * 0.7 : 1); return [5.4 * e, 6.4 * e]; },
-      tag: function (t, th) { return th >= -120 && th < 22 ? 'ombros.a' : th >= 22 && th < 112 ? 'ombros.m' : 'ombros.p'; } }),
-    limb('upperArm', { c0: [20.9, 140.2, -0.6], c1: [25.7, 112.4, -1.8], n: 14, na: 16, caps: true, mirror: true,
-      rad: function (t, th) {
-        var r = lerp(5.6, 4.1, t) + 1.4 * bump((t - 0.22) / 0.68) * Math.pow(fwd(th), 1.5) + 1.2 * bump((t - 0.1) / 0.7) * Math.pow(back(th), 1.3);
-        return [r * 0.92, r];
-      },
-      tag: function (t, th) {
-        var a = Math.abs(th);
-        if (t < 0 || t > 0.92) return null;
-        if (t < 0.3) return 'ombros.m';
-        if (a < 78 && t <= 0.9) return 'biceps';
-        if (a > 100 && t >= 0.18) return 'triceps';
-        if (th > 0 && t < 0.72) return 'triceps.l';
-        return null;
-      } }),
-    limb('forearm', { c0: [25.7, 112.4, -1.8], c1: [28.7, 88.2, 2.2], n: 12, na: 14, caps: true, mirror: true,
-      rad: function (t) { var r = lerp(4.2, 2.5, t) + 1 * bump(t / 0.6); return [r * 1.08, r * 0.92]; },
-      tag: function (t) { return t >= 0.06 && t <= 0.8 ? 'antebracos' : null; } }),
-    limb('hand', { c0: [28.9, 86.4, 2.4], c1: [29.9, 75.6, 3.4], n: 6, na: 12, caps: true, mirror: true,
-      rad: function (t) { return [1.3 * lerp(1, 0.85, t), 2.9 * lerp(1, 0.8, t)]; } }),
-    limb('thigh', { c0: [8.9, 90.5, 0.2], c1: [10.4, 50.5, 0.8], n: 16, na: 18, caps: true, mirror: true,
-      rad: function (t, th) {
-        var r = lerp(7.7, 5, Math.pow(t, 0.9)) +
-          1.1 * bump((t - 0.1) / 0.8) * fwd(th) +
-          0.9 * bump((t - 0.55) / 0.4) * fwd(th) * Math.max(0, -Math.sin(th * D2R)) +
-          0.7 * bump((t - 0.1) / 0.8) * back(th);
-        return [r, r * 1.02];
-      },
-      tag: function (t, th) {
-        var a = Math.abs(th);
-        if (t < 0 || t > 1) return null;
-        if (th > -140 && th < -45) return t > 0.03 && t < 0.62 ? 'adutores' : null;
-        if (th >= -45 && th <= 108 && t > 0.05 && t < 0.88) {
-          if (th < -12) return t < 0.5 ? 'adutores' : 'quadriceps.m';
-          return th < 40 ? 'quadriceps.r' : 'quadriceps.l';
-        }
-        if (a >= 115 && t >= 0.06 && t < 0.9) return th > 0 ? 'posteriores.l' : 'posteriores.m';
-        return null;
-      } }),
-    limb('shin', { c0: [10.4, 50.5, 0.8], c1: [10.9, 8.6, -1.2], n: 16, na: 16, caps: true, mirror: true,
-      rad: function (t, th) {
-        var calf = Math.pow(bump((t - 0.02) / 0.58), 0.8);
-        var r = lerp(4.8, 2.7, t) + 2.4 * calf * Math.pow(back(th), 1.2) + 0.8 * calf * side(th);
-        return [r, r * 0.95];
-      },
-      tag: function (t, th) {
-        var a = Math.abs(th);
-        if (a > 100 && t >= 0.06 && t <= 0.58) return th > 0 ? 'panturrilhas.l' : 'panturrilhas.m';
-        if (a > 72 && a <= 100 && t >= 0.15 && t <= 0.62) return 'panturrilhas.s';
-        return null;
-      } }),
-    limb('foot', { c0: [10.9, 4.2, -3.6], c1: [12.3, 2.8, 13.6], n: 7, na: 12, caps: true, mirror: true,
-      rad: function (t) { return [lerp(2.6, 3.7, t), lerp(3, 1.5, t)]; } })
+  var ARM = [
+    [144.3, 19.2, -.4, 0, 0], [143.7, 19.7, -.4, 3, 3.4], [142, 20, -.3, 4.4, 5],
+    [139, 20.5, 0, 5.4, 6], [136, 21.1, 0, 5.4, 6.1], [132, 22, -.3, 5, 5.4],
+    [128, 22.8, -.6, 4.7, 5], [124, 23.7, -1, 4.6, 4.9], [119, 24.6, -1.4, 4.2, 4.6],
+    [115, 25.1, -1.8, 3.7, 3.9], [112, 25.7, -1.9, 3.8, 3.8, 4.3],
+    [110, 26.1, -1.8, 3.9, 4.1], [106, 26.8, -1.2, 4.1, 4.2],
+    [102, 27.6, -.5, 3.8, 3.8], [97, 28.5, .6, 3.2, 3.2], [91, 29.6, 1.9, 2.6, 2.5],
+    [87, 30.4, 2.8, 2.5, 2.1], [85, 30.8, 3.2, 2.6, 2.1]
+  ];
+  var LEG = [
+    [98, 8, -1, 0, 0], [95, 8.4, -1, 6, 6], [92, 8.5, -.8, 7.6, 8],
+    [88, 8.7, -.5, 8.3, 8.6], [84, 8.8, 0, 8.4, 8.6, 9], [80, 9, .2, 8, 8.5],
+    [75, 9.5, .5, 7.5, 8.2], [70, 10, .8, 7, 7.6], [64, 10.5, 1.1, 6.3, 6.9],
+    [58, 10.8, 1.4, 5.4, 6.1], [54, 11, 1.6, 4.7, 5.5], [51, 11.1, 1.7, 4.8, 5.6],
+    [49, 11.3, 1.7, 4.6, 5.4], [46, 11.6, 1.2, 4.4, 5],
+    [42, 11.9, .3, 4.8, 5, 5.7], [38, 12, -.5, 5.1, 5, 6.1], [34, 12.2, -1.1, 5, 4.8, 6],
+    [29, 12.4, -1.5, 4.5, 4.4, 5.2], [24, 12.6, -1.7, 3.7, 3.9, 4.4],
+    [18, 12.8, -1.7, 2.9, 3.4], [12, 13, -1.7, 2.5, 3.3],
+    [9, 13.1, -1.6, 2.9, 3.5], [6, 13.2, -1.5, 2.6, 3.1], [3, 13.3, -1.6, 2, 2]
+  ];
+  var HEAD = [
+    [176, 0, 0, 0, 0], [175.4, 0, 0, 3.7, 4.4], [174, 0, 0, 5.9, 7],
+    [172, 0, 0, 7.1, 8.5], [169, 0, 0, 7.8, 9.4], [166, 0, 0, 7.9, 9.8, 10],
+    [164, 0, 0, 7.6, 9.6, 10], [162.5, 0, 0, 7.5, 9, 9.6], [161, 0, .2, 7.4, 9, 9.2],
+    [159.5, 0, .7, 7.1, 8.7, 8.3], [158.4, 0, 1.2, 6.8, 8, 7.8], [157, 0, 2, 6.5, 7.6, 7],
+    [155, 0, 3.2, 5.9, 6, 5.8], [153, 0, 5.7, 4.2, 3.8, 4.4],
+    [151.8, 0, 6, 2.2, 2.3], [151.5, 0, 6, 0, 0]
   ];
 
-  /* ---------- mesh ---------- */
+  function section(rows, y) {
+    var i = 0;
+    while (i < rows.length - 2 && rows[i + 1][0] > y) i++;
+    var a = rows[i], b = rows[i + 1], t = clamp((a[0] - y) / (a[0] - b[0]), 0, 1);
+    return [y, lerp(a[1], b[1], t), lerp(a[2], b[2], t), lerp(a[3], b[3], t),
+      lerp(a[4], b[4], t), lerp(a[5] || a[4], b[5] || b[4], t)];
+  }
+
+  // Zero degrees faces forward. Relief follows the underlying section around
+  // the limb, so the belly and insertion stay attached through a full turn.
+  function surface(rows, r, angle, rise) {
+    var a = Math.sin(angle * D2R), b = Math.cos(angle * D2R);
+    var x = r[1] + a * (r[3] + (rows === TRUNK ? 0 : rise));
+    var depth = b < 0 && r[5] != null ? r[5] : r[4];
+    if (rows === TRUNK) depth *= 1 + .26 * a * a;
+    if (rows === HEAD && b > 0) {
+      var nose = Math.max(0, 1 - Math.abs(r[0] - 159.5) / (r[0] > 159.5 ? 5 : 1.1));
+      depth += 2 * nose * Math.max(0, 1 - Math.abs(angle) / 13);
+    }
+    return [x, r[0], r[2] + b * (depth + rise)];
+  }
+
   function buildModel() {
-    var V = [], F = [];
-    for (var pi = 0; pi < PARTS.length; pi++) {
-      var part = PARTS[pi];
-      var sides = part.mirror ? [1, -1] : [1];
-      for (var si = 0; si < sides.length; si++) {
-        var sx = sides[si], ts = part.ts, na = part.na, nt = ts.length;
-        var base = V.length / 3, axes = [], i, j;
-        for (i = 0; i < nt; i++) {
-          var ax = part.axis(ts[i]);
-          axes.push([ax[0] * sx, ax[1], ax[2]]);
-          for (j = 0; j < na; j++) {
-            var p = part.point(ts[i], -180 + 360 * j / na);
-            V.push(p[0] * sx, p[1], p[2]);
+    var V = [], F = [], normals = [], shade = [];
+
+    // Rings share the seam. Open strips have separate edge normals and a
+    // little occlusion where the muscle turns into the surrounding fascia.
+    function grid(part, tag, rows, cols, closed, mirrored, sample) {
+      var stride = closed ? cols : cols + 1;
+      for (var side = 1; side >= (mirrored ? -1 : 1); side -= 2) {
+        var base = V.length / 3;
+        for (var i = 0; i <= rows; i++) {
+          for (var j = 0; j < stride; j++) {
+            var pt = sample(i, j / cols);
+            V.push(side * pt[0], pt[1], pt[2]);
+            normals.push([0, 0, 0]);
+            shade.push(pt[3] == null ? 1 : pt[3]);
           }
         }
-        var first = F.length;
-        for (i = 0; i < nt - 1; i++) {
-          for (j = 0; j < na; j++) {
-            var jn = (j + 1) % na;
-            var idx = [base + i * na + j, base + i * na + jn, base + (i + 1) * na + jn, base + (i + 1) * na + j];
-            var P = idx.map(function (k) { return [V[k * 3], V[k * 3 + 1], V[k * 3 + 2]]; });
-            var cen = [(P[0][0] + P[1][0] + P[2][0] + P[3][0]) / 4, (P[0][1] + P[1][1] + P[2][1] + P[3][1]) / 4, (P[0][2] + P[1][2] + P[2][2] + P[3][2]) / 4];
-            var tm = (ts[i] + ts[i + 1]) / 2, thm = -180 + 360 * (j + 0.5) / na;
-            var tag = part.tag ? part.tag(tm, thm, [cen[0] * sx, cen[1], cen[2]]) : null;
-            var sideTag = part.mirror ? (sx > 0 ? 'R' : 'L') : (Math.sin(thm * D2R) >= 0 ? 'R' : 'L');
-            var axm = [(axes[i][0] + axes[i + 1][0]) / 2, (axes[i][1] + axes[i + 1][1]) / 2, (axes[i][2] + axes[i + 1][2]) / 2];
-            var out = sub(cen, axm);
-            var n = cross(sub(P[2], P[0]), sub(P[3], P[1]));
-            if (dot(n, out) < 0) n = [-n[0], -n[1], -n[2]];
-            n = unit(n);
-            if (!n[0] && !n[1] && !n[2]) n = unit(out);
-            var key = tag ? tag.split('.')[0] : null, mk = null;
-            if (part.tag) {   // corner samples: boundary quads blend colours instead of stair-stepping
-              var tc = [ts[i], ts[i], ts[i + 1], ts[i + 1]], thc = [j, j + 1, j + 1, j];
-              var keys = [key, key];
+        for (i = 0; i < rows; i++) {
+          for (j = 0; j < cols; j++) {
+            var a = base + i * stride + j, b = base + i * stride + (j + 1) % stride;
+            var idx = [a, b, b + stride, a + stride];
+            var p = idx.map(function (v) { return [V[3 * v], V[3 * v + 1], V[3 * v + 2]]; });
+            var n = unit(cross(sub(p[3], p[1]), sub(p[2], p[0])));
+            if (!dot(n, n)) continue;
+            var centre = [0, 0, 0];
+            for (var k = 0; k < 3; k++) {
+              n[k] *= side;
               for (var q = 0; q < 4; q++) {
-                var ct = part.tag(tc[q], -180 + 360 * thc[q] / na, [P[q][0] * sx, P[q][1], P[q][2]]);
-                keys.push(ct ? ct.split('.')[0] : null);
+                normals[idx[q]][k] += n[k];
+                centre[k] += p[q][k] / 4;
               }
-              for (q = 2; q < 6; q++) if (keys[q] !== key) { mk = keys; break; }
             }
-            F.push({ v: idx, key: key, tag: tag, mk: mk, et: tag ? tag + '|' + sideTag : '', edges: 0, n: n, c: cen, part: part.name });
-          }
-        }
-        for (i = 0; i < nt - 1; i++) {
-          for (j = 0; j < na; j++) {
-            var f = F[first + i * na + j];
-            var nb = [
-              i > 0 ? F[first + (i - 1) * na + j] : null,
-              F[first + i * na + (j + 1) % na],
-              i < nt - 2 ? F[first + (i + 1) * na + j] : null,
-              F[first + i * na + (j + na - 1) % na]
-            ];
-            if (f.mk) continue;
-            for (var e = 0; e < 4; e++) if (nb[e] && !nb[e].mk && nb[e].et !== f.et) f.edges |= 1 << e;
+            F.push({ v: idx, key: tag ? tag.split('.')[0] : null, tag: tag, n: n, c: centre, part: part });
           }
         }
       }
     }
-    return { pos: new Float64Array(V), faces: F, count: V.length / 3 };
+
+    function core(name, rows, cols, mirrored, twist) {
+      grid(name, null, rows.length - 1, cols, true, mirrored, function (i, u) {
+        var r = rows[i], p = surface(rows, r, 360 * u - 180, 0);
+        if (twist) {
+          var x = p[0] - r[1], z = p[2] - r[2];
+          p[0] = r[1] + x * Math.cos(twist) - z * Math.sin(twist);
+          p[2] = r[2] + x * Math.sin(twist) + z * Math.cos(twist);
+        }
+        return p;
+      });
+    }
+    core('torso', TRUNK, 28, false);
+    core('head', HEAD, 24, false);
+    core('ear', [[164, 7.5, -.5, 0, 0], [163.2, 7.7, -.5, 1.1, 1.7],
+      [161, 7.7, -.3, 1, 1.6], [159, 7.4, 0, .7, 1], [158, 7, 0, 0, 0]], 8, true);
+    core('arm', ARM, 16, true);
+    core('leg', LEG, 18, true);
+    core('foot', [[11, 13, -1.4, 2.3, 3], [8, 13.3, -.3, 2.9, 5.2],
+      [6.4, 13.8, 1.8, 3.2, 8], [5, 14.5, 4.5, 3.8, 10.7],
+      [3.7, 15.1, 6, 4.5, 12.6], [2.2, 15.2, 6.6, 4.8, 13.3],
+      [.7, 15.2, 6.6, 4.6, 13.1], [.2, 15.2, 6.6, 3.8, 12], [.1, 15.2, 6.6, 0, 0]], 16, true, -.23);
+
+    // The palms face slightly inwards. Fingers flex toward the palm at
+    // different heights, across the same tilted row of knuckles.
+    core('hand', [[88, 30.2, 2.6, 2.3, 2], [85, 30.9, 3.4, 2.9, 2.1],
+      [82, 31.6, 4, 3.9, 1.9], [79, 32, 4.6, 4, 1.7], [77, 32.2, 5, 3.6, 1.4],
+      [76, 32.2, 5, 2.8, .6]], 12, true, -.67);
+    core('thumb', [[84, 29.5, 5.3, 0, 0], [82, 29.1, 6.2, 1.7, 1.4],
+      [79, 28.4, 7.8, 1.35, 1.25], [76.5, 28, 8.7, 1.05, 1], [75.5, 28, 8.9, 0, 0]], 8, true);
+    [70.1, 69.2, 70.2, 72].forEach(function (end, i) {
+      var x = 32.2 + (i - 1.5) * 1.54, z = 5 - (i - 1.5) * 1.19;
+      core('finger', [[78.6, x - .3, z - .5, 1.07, 1.06], [76.2, x, z, 1.02, 1],
+        [end + 3, x + .5, z + 1, .91, .92], [end + .8, x + .3, z + 2.1, .77, .79],
+        [end, x, z + 2.5, 0, 0]], 7, true);
+    });
+
+    // Each profile describes the actual outline of a paired muscle:
+    // [height, start angle, end angle, maximum relief, optional lateral lift].
+    // Interpolate the margins separately to shape each origin and tendon.
+    function belly(rows, part, tag, cols, profile) {
+      var last = profile.length - 1;
+      grid(part, tag, last * 2, cols, false, true, function (i, u) {
+        var t = i / 2, j = Math.min(last - 1, Math.floor(t));
+        function curve(k) {
+          return catmull(profile[Math.max(j - 1, 0)][k] || 0, profile[j][k] || 0,
+            profile[j + 1][k] || 0, profile[Math.min(j + 2, last)][k] || 0, t - j);
+        }
+        var y = curve(0) + curve(4) * u * u;
+        var arch = Math.pow(Math.max(0, Math.sin(Math.PI * u)), .72);
+        var strength = Math.min(1, t, last - t) * arch;
+        var p = surface(rows, section(rows, y), lerp(curve(1), curve(2), u), curve(3) * arch - .12 + .15 * strength);
+        p.push(.78 + .22 * Math.sqrt(strength));
+        return p;
+      });
+    }
+    function torso(tag, cols, profile) { belly(TRUNK, 'torso', tag, cols, profile); }
+    function arm(tag, cols, profile) { belly(ARM, 'arm', tag, cols, profile); }
+    function leg(tag, cols, profile) { belly(LEG, 'leg', tag, cols, profile); }
+
+    torso(null, 8, [[145, 29, 46, .03], [143, 14, 55, .62, 1],
+      [141, 5, 47, .65, 1.4], [140, 2, 13, .06, 1]]);
+    torso('peito', 12, [
+      [141, 11, 30, .15, .6], [140, 4, 50, 1, 1], [137, 1.8, 64, 2, 1.7],
+      [132, 1.4, 73, 2.7, 4], [127, 1.7, 64, 2.3, 6],
+      [124.8, 5, 48, 1.3, 2.7], [124, 13, 32, .1, .5]
+    ]);
+    for (var row = 0; row < 4; row++) {
+      var y = 123.5 - row * 5.8, low = row === 3 ? 94.5 : y - 5.7;
+      torso('abdomen.' + row, 6, [[y, 5, 18, .08, -.5], [y - 1, 2, 24, .88, -.7],
+        [lerp(y, low, .53), 1.5, 25 - row, 1.1, -.8], [low + 1, 2.5, row === 3 ? 14 : 21, .67, -.6],
+        [low, 5, row === 3 ? 8 : 14, .05, -.25]]);
+    }
+    torso('abdomen.o', 7, [[126, 52, 67, .1], [122, 32, 78, .8, 2], [115, 29, 86, 1.3, 3],
+      [107, 28, 78, 1.4, 3], [101, 23, 61, .8, 3], [96, 17, 26, .1, 1]]);
+    for (var rib = 0; rib < 3; rib++) {
+      var top = 127 - rib * 3;
+      torso('abdomen.s', 6, [[top, 60, 69, .06, .8], [top - 2, 46, 75, 1.3, 1.6],
+        [top - 4, 36, 62, 1.4, 2.3], [top - 6, 32, 40, .12, 1.2]]);
+    }
+    torso('trapezio', 9, [[149, 158, 177, .1], [145, 126, 178, 1.2], [142, 112, 179, 1.8],
+      [137, 130, 179, 2], [130, 151, 179, 1.9], [121, 168, 179, 1], [116, 176, 179, .05]]);
+    torso('costas', 9, [[140, 103, 116, .1], [136, 93, 133, 1.4], [130, 88, 150, 2],
+      [124, 87, 159, 2.6], [117, 94, 160, 2.2], [111, 106, 155, 1.5], [105, 138, 150, .08]]);
+    torso('lombar', 7, [[124, 164, 168, .1], [118, 161, 178, 1.1], [110, 156, 178, 1.6],
+      [103, 145, 178, 1.6], [99, 149, 178, 1.1], [96, 167, 178, .08]]);
+    torso('gluteos', 11, [[100, 124, 139, .12], [98, 110, 158, 1.4], [94, 98, 177, 3.2],
+      [89, 97, 179, 4.4], [85, 105, 178, 3.8], [83.5, 119, 170, 2.7], [82.3, 135, 155, .15]]);
+
+    arm('ombros', 16, [[144.25, -72, 158, .1], [142, -78, 208, 1], [138, -70, 219, 1.6],
+      [134, -34, 198, 1.65], [131, 10, 160, 1.3], [128, 59, 116, .7], [126, 82, 94, .03]]);
+    arm('biceps', 9, [[135, -55, -29, .1], [131, -72, 12, 1], [126, -76, 55, 1.7],
+      [121, -72, 58, 1.95], [117, -60, 39, 1.3], [113, -24, 10, .25], [111, -18, -11, .05]]);
+    arm('triceps', 10, [[135, 200, 226, .05], [130, 150, 246, .9], [126, 103, 249, 1.7],
+      [121, 92, 242, 1.65], [116, 112, 214, .9], [113, 151, 183, .05]]);
+    arm('antebracos.r', 9, [[118, 61, 82, .1], [113, 28, 104, .9], [108, -10, 107, 1.3],
+      [104, -28, 93, 1.4], [96, -45, 49, .75], [89, -38, -22, .05]]);
+    arm('antebracos.f', 7, [[111, -69, -39, .1], [108, -101, -13, .9],
+      [103, -115, -31, 1.1], [97, -112, -48, .68], [90, -77, -61, .08]]);
+    arm('antebracos.e', 9, [[113, 121, 136, .12], [109, 111, 213, .93],
+      [105, 100, 236, 1.16], [99, 80, 222, .95], [94, 63, 171, .62], [89, 58, 90, .04]]);
+
+    leg('quadriceps.r', 8, [[94, 23, 32, .04], [89, 6, 42, .8], [83, -8, 40, 1.6],
+      [75, -19, 31, 2.1], [68, -23, 20, 2], [61, -17, 10, .95], [55, -7, 1, .06]]);
+    leg('quadriceps.l', 8, [[90, 55, 73, .12], [84, 43, 95, 1.2], [76, 33, 106, 1.9],
+      [69, 22, 109, 2.1], [63, 14, 96, 1.6], [58, 10, 69, 1.1], [54, 18, 30, .09]]);
+    leg('quadriceps.m', 7, [[78, -31, -25, .04], [71, -47, -24, .9], [64, -63, -22, 1.6],
+      [59, -71, -13, 1.9], [55, -62, -8, 1.35], [52, -38, -23, .12]]);
+    leg('adutores', 9, [[86, -64, -39, .08], [83, -99, -13, .92], [78, -113, -19, 1.2],
+      [73, -111, -45, 1.4], [67, -100, -63, .86], [61, -84, -78, .1]]);
+    leg('posteriores.l', 8, [[87, 124, 153, .12], [82, 109, 173, 1.2], [74, 109, 177, 1.9],
+      [66, 114, 170, 1.8], [59, 116, 153, 1.2], [52, 121, 133, .1]]);
+    leg('posteriores.m', 8, [[86, 182, 208, .12], [81, 176, 235, 1.26], [73, 180, 245, 1.9],
+      [66, 178, 254, 1.7], [59, 198, 248, 1.1], [52, 226, 238, .1]]);
+    leg('panturrilhas.l', 8, [[48, 138, 156, .1], [44, 100, 173, 1.1], [39, 85, 174, 1.85],
+      [33, 86, 170, 1.52], [27, 110, 164, 1], [20, 155, 166, .08]]);
+    leg('panturrilhas.m', 8, [[48, 201, 218, .1], [43, 180, 251, 1.6], [37, 176, 264, 2.2],
+      [32, 175, 258, 1.93], [26, 175, 235, 1.2], [19, 179, 190, .08]]);
+    leg(null, 6, [[53, -24, 21, .1], [50, -31, 29, .7], [47, -10, 13, .07]]);
+    leg(null, 6, [[46, 22, 50, .05], [41, 14, 74, .75], [34, 10, 66, .84],
+      [22, 3, 41, .49], [11, 0, 10, .04]]);
+
+    return { pos: new Float64Array(V), faces: F, count: V.length / 3,
+      normals: normals.map(unit), shade: new Float32Array(shade) };
   }
 
   var MODEL = null;
@@ -312,7 +283,7 @@
     var y = yaw * D2R, p = PITCH * D2R;
     return {
       cy: Math.cos(y), sy: Math.sin(y), cp: Math.cos(p), sp: Math.sin(p),
-      scale: Math.min((h - 18) / 186, (w - 8) / 78), ox: w / 2, oy: h / 2
+      scale: Math.min((h - 16) / 185, (w - 8) / 78), ox: w / 2, oy: h / 2
     };
   }
   function toView(X, x, y, z, out) {
@@ -333,45 +304,55 @@
 
   function frame(yaw, w, h, mdl) {
     var M = mdl || model(), X = xform(yaw, w, h), n = M.count;
-    var S = new Float64Array(n * 2), Z = new Float64Array(n * 3), tmp = [0, 0, 0, 0, 0], i;
+    var S = new Float64Array(n * 2), Z = new Float32Array(n), light = new Float32Array(n * 2);
+    var tmp = [0, 0, 0, 0, 0], i;
     for (i = 0; i < n; i++) {
       toView(X, M.pos[i * 3], M.pos[i * 3 + 1], M.pos[i * 3 + 2], tmp);
-      S[i * 2] = tmp[0]; S[i * 2 + 1] = tmp[1];
-      Z[i * 3] = tmp[2]; Z[i * 3 + 1] = tmp[3]; Z[i * 3 + 2] = tmp[4];
+      S[i * 2] = tmp[0]; S[i * 2 + 1] = tmp[1]; Z[i] = tmp[4];
+      var normal = M.normals[i];
+      var x = normal[0] * X.cy + normal[2] * X.sy;
+      var depth = -normal[0] * X.sy + normal[2] * X.cy;
+      var y = normal[1] * X.cp - depth * X.sp, z = normal[1] * X.sp + depth * X.cp;
+      var diffuse = clamp((x * LIGHT[0] + y * LIGHT[1] + z * LIGHT[2] + .35) / 1.35, 0, 1);
+      var half = Math.max(0, x * HALF[0] + y * HALF[1] + z * HALF[2]);
+      var h2 = half * half, h4 = h2 * h2, rim = 1 - clamp(z, 0, 1);
+      light[2 * i] = (diffuse + .55) * M.shade[i] - .55;
+      light[2 * i + 1] = (h4 * h4 * h4 * h2 + .65 * rim * rim) * M.shade[i];
     }
+    // Inverse camera in model coordinates for back-face culling.
+    var ex = -X.sy * X.cp * CAM, ey = PIVOT_Y + X.sp * CAM, ez = X.cy * X.cp * CAM;
     var polys = [];
     for (i = 0; i < M.faces.length; i++) {
-      var f = M.faces[i], v = f.v, nn = f.n;
-      var nx = nn[0] * X.cy + nn[2] * X.sy, nz1 = -nn[0] * X.sy + nn[2] * X.cy;
-      var ny = nn[1] * X.cp - nz1 * X.sp, nz = nn[1] * X.sp + nz1 * X.cp;
-      var cx = (Z[v[0] * 3] + Z[v[1] * 3] + Z[v[2] * 3] + Z[v[3] * 3]) / 4;
-      var cyv = (Z[v[0] * 3 + 1] + Z[v[1] * 3 + 1] + Z[v[2] * 3 + 1] + Z[v[3] * 3 + 1]) / 4;
-      var cz = (Z[v[0] * 3 + 2] + Z[v[1] * 3 + 2] + Z[v[2] * 3 + 2] + Z[v[3] * 3 + 2]) / 4;
-      if (-nx * cx - ny * cyv + nz * (CAM - cz) <= 0) continue;   // back face
-      var lam = Math.max(0, nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
-      var spec = Math.pow(Math.max(0, nx * HALF[0] + ny * HALF[1] + nz * HALF[2]), 30);
-      polys.push({ f: f, z: cz, lam: lam, spec: spec, rim: Math.pow(1 - clamp(nz, 0, 1), 3) });
+      var f = M.faces[i], v = f.v, nn = f.n, c = f.c;
+      if (nn[0] * (ex - c[0]) + nn[1] * (ey - c[1]) + nn[2] * (ez - c[2]) <= 0) continue;
+      polys.push({ f: f, z: (Z[v[0]] + Z[v[1]] + Z[v[2]] + Z[v[3]]) * .25 });
     }
     polys.sort(function (a, b) { return a.z - b.z; });
     var floor = toView(X, 0, 1, 2, [0, 0, 0, 0, 0]);
-    return { polys: polys, S: S, w: w, h: h, yaw: yaw, scale: X.scale, floor: [floor[0], floor[1]] };
+    return { polys: polys, S: S, Z: Z, light: light, w: w, h: h, yaw: yaw, scale: X.scale, floor: [floor[0], floor[1]] };
   }
 
-  function inQuad(S, v, x, y) {
-    var inside = false;
-    for (var a = 0, b = 3; a < 4; b = a++) {
-      var xa = S[v[a] * 2], ya = S[v[a] * 2 + 1], xb = S[v[b] * 2], yb = S[v[b] * 2 + 1];
-      if ((ya > y) !== (yb > y) && x < (xb - xa) * (y - ya) / (yb - ya) + xa) inside = !inside;
-    }
-    return inside;
-  }
-  // Frontmost visible face under a screen point: { key, tag, part } or null.
+  // Test both projected triangles with the same depth interpolation used
+  // in the colour pass. Adjacent muscle bellies can overlap mid-quad.
   function pick(fr, x, y) {
-    for (var i = fr.polys.length - 1; i >= 0; i--) {
-      var f = fr.polys[i].f;
-      if (inQuad(fr.S, f.v, x, y)) return { key: f.key, tag: f.tag, part: f.part };
+    var S = fr.S, Z = fr.Z, hit = null, nearest = -Infinity;
+    for (var i = 0; i < fr.polys.length; i++) {
+      var f = fr.polys[i].f, v = f.v;
+      var a = v[0], ax = S[2 * a], ay = S[2 * a + 1];
+      for (var j = 1; j <= 2; j++) {
+        var b = v[j], c = v[j + 1];
+        var bx = S[2 * b] - ax, by = S[2 * b + 1] - ay;
+        var cx = S[2 * c] - ax, cy = S[2 * c + 1] - ay;
+        var area = bx * cy - by * cx;
+        if (Math.abs(area) < .00001) continue;
+        var u = ((x - ax) * cy - (y - ay) * cx) / area;
+        var t = ((y - ay) * bx - (x - ax) * by) / area;
+        if (u < -.00001 || t < -.00001 || u + t > 1.00001) continue;
+        var z = (1 - u - t) * Z[a] + u * Z[b] + t * Z[c];
+        if (z > nearest) { hit = f; nearest = z; }
+      }
     }
-    return null;
+    return hit && { key: hit.key, tag: hit.tag, part: hit.part };
   }
 
   /* ---------- colour ---------- */
@@ -417,18 +398,16 @@
     var accent = parseColor(raw('--accent'), ctx) || (dark ? [255, 106, 43, 1] : [224, 78, 20, 1]);
     var fill = parseColor(raw('--fill-strong'), ctx) || (dark ? [255, 255, 255, 0.12] : [28, 25, 23, 0.1]);
     var weight = clamp((fill[3] == null ? 1 : fill[3]) * 2.2, 0.18, 0.9);
-    var muscle = mix(surface, fill, weight);
+    var muscle = mix(mix(surface, fill, weight), dark ? [116, 128, 145] : [145, 155, 166], .4);
     return {
       dark: dark,
       surface: surface,
       accent: over(accent, surface),
       muscle: muscle,
-      skin: mix(muscle, surface, 0.1),
-      amb: dark ? 0.5 : 0.46,
-      diff: dark ? 0.7 : 0.68,
-      spec: dark ? 0.1 : 0.16,
-      rim: dark ? 0.16 : 0.06,
-      line: dark ? 'rgba(0,0,0,0.5)' : 'rgba(40,30,20,0.2)',
+      skin: mix(muscle, surface, 0.055),
+      amb: dark ? .63 : .42,
+      diff: dark ? .78 : .66,
+      spec: dark ? .21 : .12,
       shadow: dark ? 'rgba(0,0,0,0.35)' : 'rgba(28,25,23,0.1)'
     };
   }
@@ -456,11 +435,81 @@
     return 'rgb(' + Math.round(clamp(c[0], 0, 255)) + ',' + Math.round(clamp(c[1], 0, 255)) + ',' + Math.round(clamp(c[2], 0, 255)) + ')';
   }
 
-  var EDGE = [[0, 1], [1, 2], [2, 3], [3, 0]];
+  // Rasterise in the narrow column occupied by the figure. Each surface has
+  // one base colour. Interpolation only varies its light, never its group.
+  var buffers = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function pixels(ctx, fr, pal, cols, dpr) {
+    var w = Math.round(fr.w * dpr), h = Math.round(fr.h * dpr);
+    var left = Math.max(0, Math.floor(w / 2 - 41 * fr.scale * dpr));
+    w -= 2 * left;
+    var buf = buffers && buffers.get(ctx);
+    if (!buf || buf.image.width !== w || buf.image.height !== h) {
+      buf = { image: ctx.createImageData(w, h), depth: new Float32Array(w * h) };
+      if (buffers) buffers.set(ctx, buf);
+    }
+    var data = buf.image.data, depth = buf.depth;
+    depth.fill(-Infinity);
+    data.fill(0);
+    var S = fr.S, Z = fr.Z, light = fr.light;
+    var rx = 27 * fr.scale * dpr, ry = 4.5 * fr.scale * dpr;
+    var cx = fr.floor[0] * dpr - left, cy = fr.floor[1] * dpr;
+    for (var y = Math.max(0, Math.floor(cy - ry)); y < Math.min(h, cy + ry); y++) {
+      for (var x = Math.max(0, Math.floor(cx - rx)); x < Math.min(w, cx + rx); x++) {
+        var r = 1 - (x - cx) * (x - cx) / (rx * rx) - (y - cy) * (y - cy) / (ry * ry);
+        if (r > 0) data[4 * (y * w + x) + 3] = (pal.dark ? 130 : 47) * r * r;
+      }
+    }
+    function triangle(a, b, c, color) {
+      var ax = S[2 * a] * dpr - left - .5, ay = S[2 * a + 1] * dpr - .5;
+      var bx = S[2 * b] * dpr - left - .5, by = S[2 * b + 1] * dpr - .5;
+      var cx = S[2 * c] * dpr - left - .5, cy = S[2 * c + 1] * dpr - .5;
+      var area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+      if (Math.abs(area) < .00001) return;
+      var x0 = Math.max(0, Math.ceil(Math.min(ax, bx, cx))), x1 = Math.min(w - 1, Math.max(ax, bx, cx));
+      var y0 = Math.max(0, Math.ceil(Math.min(ay, by, cy))), y1 = Math.min(h - 1, Math.max(ay, by, cy));
+      // Keep vertex data out of the hot pixel loop.
+      var za = Z[a], zb = Z[b], zc = Z[c];
+      var ka = light[2 * a], kb = light[2 * b], kc = light[2 * c];
+      var sa = light[2 * a + 1], sb = light[2 * b + 1], sc = light[2 * c + 1];
+      var ux = (cy - ay) / area, uy = (ax - cx) / area;
+      var vx = (ay - by) / area, vy = (bx - ax) / area;
+      for (var y = y0; y <= y1; y++) {
+        var u = (x0 - ax) * ux + (y - ay) * uy, v = (x0 - ax) * vx + (y - ay) * vy;
+        for (var x = x0; x <= x1; x++, u += ux, v += vx) {
+          var t = 1 - u - v;
+          if (u < -.00001 || v < -.00001 || t < -.00001) continue;
+          var pos = y * w + x;
+          var z = t * za + u * zb + v * zc;
+          if (z <= depth[pos]) continue;
+          depth[pos] = z;
+          var k = t * ka + u * kb + v * kc;
+          var shine = t * sa + u * sb + v * sc;
+          var sp = pal.spec * shine;
+          k = (pal.amb + pal.diff * k) * (1 - sp);
+          var off = pos * 4;
+          data[off] = color[0] * k + 255 * sp;
+          data[off + 1] = color[1] * k + 255 * sp;
+          data[off + 2] = color[2] * k + 255 * sp;
+          data[off + 3] = 255;
+        }
+      }
+    }
+    for (var i = fr.polys.length - 1; i >= 0; i--) {
+      var f = fr.polys[i].f, v = f.v, color = f.key ? cols[f.key] : pal.skin;
+      triangle(v[0], v[1], v[2], color);
+      triangle(v[0], v[2], v[3], color);
+    }
+    ctx.putImageData(buf.image, left, 0);
+  }
+
   function render(ctx, fr, pal, levels, dpr) {
     var cols = levelColors(pal, levels), S = fr.S;
     if (ctx.setTransform) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (ctx.clearRect) ctx.clearRect(0, 0, fr.w, fr.h);
+    if (typeof ctx.createImageData === 'function' && typeof ctx.putImageData === 'function') {
+      try { return pixels(ctx, fr, pal, cols, dpr); }
+      catch (err) { /* Some embedded contexts expose but disable pixel access. */ }
+    }
     if (typeof ctx.ellipse === 'function') {
       ctx.beginPath();
       ctx.ellipse(fr.floor[0], fr.floor[1], 24 * fr.scale, 5 * fr.scale, 0, 0, Math.PI * 2);
@@ -471,14 +520,11 @@
     for (var i = 0; i < fr.polys.length; i++) {
       var p = fr.polys[i], f = p.f, v = f.v;
       var base = f.key ? cols[f.key] : pal.skin;
-      if (f.mk) {
-        base = [0, 0, 0];
-        for (var m = 0; m < 6; m++) {
-          var bc = f.mk[m] ? cols[f.mk[m]] : pal.skin;
-          base[0] += bc[0] / 6; base[1] += bc[1] / 6; base[2] += bc[2] / 6;
-        }
+      var k = pal.amb, sp = 0;
+      for (var j = 0; j < 4; j++) {
+        k += pal.diff * fr.light[2 * v[j]] * .25;
+        sp += pal.spec * fr.light[2 * v[j] + 1] * .25;
       }
-      var k = pal.amb + pal.diff * p.lam, sp = p.spec * pal.spec + p.rim * pal.rim;
       var c = [base[0] * k, base[1] * k, base[2] * k];
       c = [c[0] + (255 - c[0]) * sp, c[1] + (255 - c[1]) * sp, c[2] + (255 - c[2]) * sp];
       var col = rgb(c);
@@ -493,18 +539,6 @@
       ctx.strokeStyle = col;   // hides anti-aliasing seams between quads
       ctx.lineWidth = 0.7;
       ctx.stroke();
-      if (f.edges) {
-        ctx.beginPath();
-        for (var e = 0; e < 4; e++) {
-          if (!(f.edges & (1 << e))) continue;
-          var a = v[EDGE[e][0]], b = v[EDGE[e][1]];
-          ctx.moveTo(S[a * 2], S[a * 2 + 1]);
-          ctx.lineTo(S[b * 2], S[b * 2 + 1]);
-        }
-        ctx.strokeStyle = pal.line;
-        ctx.lineWidth = 0.9;
-        ctx.stroke();
-      }
     }
   }
 
@@ -535,6 +569,8 @@
     var front = 0, backSum = 0;
     for (var i = 0; i < MUSCLES.length; i++) {
       var n = levelOf(levels, MUSCLES[i]);
+      // The primary group determines the opening view, even with several helpers.
+      if (n === 3) n = MUSCLES.length * 2;
       if (BACK_KEYS.indexOf(MUSCLES[i]) !== -1) backSum += n; else front += n;
     }
     return backSum > front ? 164 : -16;
@@ -544,12 +580,12 @@
   var CSS = '.shape-mv{position:relative;width:100%;max-width:360px;margin:0 auto;color:var(--text,#1c1917);-webkit-tap-highlight-color:transparent}' +
     '.shape-mv .shape-mv-canvas{display:block;width:100%;height:auto;margin:0 auto;touch-action:pan-y;cursor:grab;-webkit-user-select:none;user-select:none}' +
     '.shape-mv .shape-mv-canvas:active{cursor:grabbing}' +
-    '.shape-mv .shape-mv-bar{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:8px 0 0}' +
-    '.shape-mv .shape-mv-btn{-webkit-appearance:none;appearance:none;min-width:88px;min-height:44px;padding:0 14px;border:1px solid var(--line,rgba(28,25,23,.12));border-radius:12px;background:transparent;color:inherit;font:inherit;font-size:14px;line-height:1;cursor:pointer}' +
+    '.shape-mv .shape-mv-bar{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:6px;margin:0 0 2px}' +
+    '.shape-mv .shape-mv-btn{-webkit-appearance:none;appearance:none;min-width:70px;min-height:44px;padding:0 10px;border:1px solid var(--line,rgba(28,25,23,.12));border-radius:12px;background:transparent;color:inherit;font:inherit;font-size:14px;line-height:1;cursor:pointer}' +
     '.shape-mv .shape-mv-btn[aria-pressed="true"]{background:var(--fill-strong,rgba(28,25,23,.1));font-weight:600}' +
     '.shape-mv .shape-mv-btn:focus-visible,.shape-mv .shape-mv-input:focus-visible{outline:2px solid var(--accent,#e04e14);outline-offset:2px}' +
-    '.shape-mv .shape-mv-range{display:flex;align-items:center;gap:10px;margin:4px 0 0;font-size:13px;color:var(--hint,#78716c)}' +
-    '.shape-mv .shape-mv-input{flex:1 1 auto;min-width:0;height:44px;margin:0;background:transparent;accent-color:var(--accent,#e04e14)}' +
+    '.shape-mv .shape-mv-range{display:flex;align-items:center;flex:1 1 116px;min-width:108px;gap:6px;margin:0 2px;font-size:13px;color:var(--hint,#78716c)}' +
+    '.shape-mv .shape-mv-input{flex:1 1 0;width:0;min-width:0;height:44px;margin:0;background:transparent;accent-color:var(--accent,#e04e14)}' +
     '.shape-mv .shape-mv-hint{margin:2px 0 0;font-size:12px;line-height:16px;color:var(--hint,#78716c);text-align:center}' +
     '@media (prefers-color-scheme:dark){.shape-mv{color:var(--text,#f5f5f4)}.shape-mv .shape-mv-btn{border-color:var(--line,rgba(255,255,255,.12))}}';
 
@@ -600,7 +636,8 @@
     input.setAttribute('aria-label', 'Girar o corpo');
     label.appendChild(labelText); label.appendChild(input);
     var hint = node('p', 'shape-mv-hint', '');
-    el.appendChild(canvas); el.appendChild(bar); el.appendChild(label); el.appendChild(hint);
+    bar.appendChild(label);
+    el.appendChild(bar); el.appendChild(canvas); el.appendChild(hint);
 
     var st = { yaw: 0, levels: cleanLevels(levels), pal: null, raf: 0, tween: 0, drag: null, name: '', frame: null };
 
@@ -616,11 +653,13 @@
         hint.textContent = 'Vista: ' + name.toLowerCase() + ' · arraste na horizontal para girar';
       }
     }
-    function paint() {
+    function paint(turning) {
       var w = Math.round(canvas.clientWidth || el.clientWidth || 0) || 280;
       w = clamp(w, 160, 480);
       var h = Math.round(clamp(w * 1.12, 230, 380));
-      var dpr = clamp(+view.devicePixelRatio || 1, 1, 2);
+      // Use one sample per CSS pixel during motion and refine once on release.
+      var moving = turning || (st.drag && st.drag.moved);
+      var dpr = moving ? 1 : clamp(+view.devicePixelRatio || 1, 1, 2);
       var bw = Math.round(w * dpr), bh = Math.round(h * dpr);
       if (canvas.width !== bw) canvas.width = bw;
       if (canvas.height !== bh) canvas.height = bh;
@@ -634,10 +673,11 @@
       if (typeof raf === 'function') st.raf = raf.call(view, function () { st.raf = 0; paint(); });
       else paint();
     }
-    function setYaw(y, now) {
-      st.yaw = wrapDeg(y);
+    function setYaw(y, turning) {
+      // Home and End look at the same side but must stay at opposite slider ends.
+      st.yaw = y === -180 ? -180 : wrapDeg(y);
       sync();
-      if (now) paint(); else schedule();
+      if (turning) paint(true); else schedule();
     }
     function stopTween() {
       if (st.tween && typeof view.cancelAnimationFrame === 'function') view.cancelAnimationFrame.call(view, st.tween);
@@ -656,7 +696,7 @@
         if (t0 === null) t0 = now;
         var p = clamp((now - t0) / 360, 0, 1), e = 1 - Math.pow(1 - p, 3);
         st.tween = 0;
-        setYaw(from + delta * e, true);
+        setYaw(p < 1 ? from + delta * e : target, p < 1);
         if (p < 1) st.tween = raf.call(view, step);
       }
       st.tween = raf.call(view, step);
@@ -671,9 +711,10 @@
     });
     canvas.addEventListener('pointerdown', function (e) {
       if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button)) return;
+      var interrupted = !!st.tween;
       stopTween();
       st.pal = null;
-      st.drag = { id: e.pointerId, x: e.clientX, yaw: st.yaw, moved: false };
+      st.drag = { id: e.pointerId, x: e.clientX, yaw: st.yaw, moved: false, interrupted: interrupted };
       if (e.pointerId != null && typeof canvas.setPointerCapture === 'function') {
         try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
       }
@@ -686,7 +727,11 @@
       d.moved = true;
       setYaw(d.yaw + dx * 0.75);
     });
-    function endDrag() { st.drag = null; }
+    function endDrag() {
+      var moved = st.drag && (st.drag.moved || st.drag.interrupted);
+      st.drag = null;
+      if (moved) schedule();
+    }
     canvas.addEventListener('pointerup', endDrag);
     canvas.addEventListener('pointercancel', endDrag);
     canvas.addEventListener('lostpointercapture', endDrag);

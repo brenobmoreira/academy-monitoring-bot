@@ -34,7 +34,8 @@
  *                                        (no fade) and returns `{ el, x, y, size }` in viewport px, or
  *                                        null when it cannot glide (reduced motion, intro, no rAF)
  *   ShapeAvatar.releaseBody(target, at)  take the body back at `at` `{ x, y, size }` and perch it on
- *                                        `target` (a card) or fly it home (null); true when perched
+ *                                        `target` or fly it home (null or standalone workout card);
+ *                                        true when perched
  *   ShapeAvatar.perchedBody()            the body element while it rests perched on a card, else null
  *   ShapeAvatar.setDozing(bool)          dim ember slits, zz and slow breathing; preserves mood
  *   ShapeAvatar.dozing()                 whether the header avatar is dozing
@@ -935,8 +936,16 @@
     }
   }
 
+  // In standalone workouts the corner perch crowds the collapse control.
+  // The stroll may still borrow the body, but its resting place is the coach.
+  function dailyCard(el) {
+    return el?.closest?.('#view')?.hasAttribute('data-daily-workout');
+  }
+
   function perch(targetEl, opts) {
     if (!host || flight.borrowed) return false;
+    var mode = (opts && opts.mode) || (targetEl && targetEl.classList && targetEl.classList.contains('shape') ? 'stage' : 'card');
+    if (mode === 'card' && dailyCard(targetEl)) return false;
     var doc = docOf(host);
     var w = winOf(doc);
     var canGlide = !!(w && typeof w.requestAnimationFrame === 'function' && doc && doc.body && !reducedMotion(host) && !introState);
@@ -945,7 +954,6 @@
       return false;
     }
 
-    var mode = (opts && opts.mode) || (targetEl && targetEl.classList && targetEl.classList.contains('shape') ? 'stage' : 'card');
     if (!targetEl || targetEl === host) {
       if (!flight.target && !flight.glider) return false;
       var fromAnchor = (flight.mode === 'stage' && flight.target) ? measureAnchor(flight.target, 'stage') : null;
@@ -1046,8 +1054,10 @@
   function releaseBody(targetEl, at) {
     if (!flight.borrowed) return false;
     flight.borrowed = false;
-    if (host) host.removeAttribute('data-handoff');
     if (!host || !flight.glider) { teardownFlight(); return false; }
+    // Keep the dashed placeholder suppressed until the return flight lands.
+    var returningToCoach = dailyCard(targetEl);
+    if (!returningToCoach) host.removeAttribute('data-handoff');
     if (at && isFinite(at.x) && isFinite(at.y) && isFinite(at.size)) {
       flight.x = at.x; flight.y = at.y; flight.size = at.size;
     }
@@ -1057,7 +1067,7 @@
     placeGlider(flight.x, flight.y, flight.size);
     flight.target = null;
     flight.mode = 'home';
-    if (targetEl && !reducedMotion(host) && measureAnchor(targetEl, 'card')) {
+    if (targetEl && !returningToCoach && !reducedMotion(host) && measureAnchor(targetEl, 'card')) {
       flight.target = targetEl;
       flight.mode = 'card';
     }
@@ -1373,7 +1383,7 @@
       return tile;
     }
 
-    let n = 0, tile, frame = null, last = null, t = 0, disposed = false, visible = true;
+    let n = 0, tile, frame = null, last = null, t = 0, disposed = false, visible = true, sized = false;
     let state = 'idle', aimX = 0, aimY = 0, blinkAt = 2.85, tapTimer = 0, jumpAt = -10, nodAt = -10, nod = 0;
     const pose = { yaw:0, pitch:0, tilt:0, happy:0, rest:0, focus:0, thinking:0 };
     const speed = { ...pose };
@@ -1489,12 +1499,12 @@
         || (app?.hasAttribute('data-training-focus') && !owner.closest('.training-focus'));
     }
     function invalidate() {
-      if (frame !== null || paused()) return;
+      if (frame !== null || !sized || paused()) return;
       frame = win.requestAnimationFrame(tick);
     }
     function tick(now) {
       frame = null;
-      if (!n || paused()) return;
+      if (!sized || paused()) return;
       // Limit expensive shadow passes to about 30 fps even on high refresh displays.
       still = reduced();
       if (last !== null && now - last < 32 && !still) return invalidate();
@@ -1508,10 +1518,21 @@
       if (paused()) return;
       const dpr = Math.min(2, win.devicePixelRatio || 1);
       const next = Math.min(512, Math.round(canvas.clientWidth * dpr));
-      if (!next || next === n) return;
-      n = next;
-      canvas.width = canvas.height = n;
-      tile = surface(Math.ceil(n*.78));
+      if (!next) {
+        // A hidden panel can lose its box before IntersectionObserver fires.
+        // Keep the cached lighting for when it reopens at the same size.
+        sized = false;
+        if (frame !== null) win.cancelAnimationFrame(frame);
+        frame = last = null;
+        return;
+      }
+      if (sized && next === n) return;
+      sized = true;
+      if (next !== n) {
+        n = next;
+        canvas.width = canvas.height = n;
+        tile = surface(Math.ceil(n*.78));
+      }
       still = reduced();
       paint(0);
       if (!still) invalidate();

@@ -303,6 +303,10 @@ async function bootLevel1(opts = {}) {
     return jsonRes(404, { code: 'not_found' });
   };
 
+  const listeners = new Map();
+  function dispatchWindow(type) {
+    for (const fn of listeners.get(type) || []) fn({ type });
+  }
   const win = {
     document: doc,
     location: locationObj,
@@ -329,8 +333,11 @@ async function bootLevel1(opts = {}) {
     clearTimeout,
     queueMicrotask,
     scrollTo() {},
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
   };
   if (opts.telegram) {
@@ -359,7 +366,7 @@ async function bootLevel1(opts = {}) {
   vm.runInContext(PHASE6, ctx, { filename: 'phase6-ui.js' });
   vm.runInContext(APP, ctx, { filename: 'app.js' });
   await flush(20);
-  return { doc, win, calls, toasts, replacedUrls, storage };
+  return { doc, win, calls, toasts, replacedUrls, storage, dispatchWindow };
 }
 
 test('feature gating: signup and changePassword hidden in Sheet mode and Telegram', async () => {
@@ -453,7 +460,7 @@ test('?invite=SHAPE-TEST1234 opens signup, cleans URL via replaceState, validate
   const errEl = env.doc.querySelector('form.standalone-signup .standalone-profile-error');
   assert.equal(errEl.textContent, 'As senhas não conferem.');
 
-  // Matching passwords submit POST /api/signup, open account, and toast
+  // Matching passwords take the visitor straight to the first screen.
   confirmInput.value = 'senha-forte-123';
   form.dispatchEvent({ type: 'submit' });
   await flush(24);
@@ -466,7 +473,9 @@ test('?invite=SHAPE-TEST1234 opens signup, cleans URL via replaceState, validate
     displayName: 'João Silva',
     password: 'senha-forte-123',
   });
-  assert.ok(env.toasts.includes('Conta criada! Bem-vindo ao Shape.'));
+  assert.ok(!env.doc.querySelector('form.standalone-signup'));
+  assert.ok(env.doc.querySelector('.onboarding-panel') || env.doc.querySelector('.card'));
+  assert.ok(!env.toasts.includes('Conta criada! Bem-vindo ao Shape.'), 'no toast covering the initial action');
 });
 
 test('Profile change password: 401 invalid_credentials keeps session, success clears memory/toasts/restores focus, logout resets', async () => {
@@ -542,11 +551,13 @@ test('Profile change password: 401 invalid_credentials keeps session, success cl
   assert.equal(env.doc.getElementById('p6-pw-confirm').value, '');
 
   // Logout clears state and returns to login screen
+  env.storage.setItem('shape.lastUser', 'luan');
   const logoutBtn = findBtn(env.doc.body, 'Sair');
   assert.ok(logoutBtn);
   logoutBtn.click();
   await flush(16);
   assert.ok(env.doc.querySelector('form.standalone-login'));
+  assert.equal(env.storage.getItem('shape.lastUser'), null);
 });
 
 const PROFILE_OK = {
@@ -694,22 +705,184 @@ test('signup 201 followed by a failed catalog load goes to Entrar with user fill
   assert.ok(!env.doc.body.textContent.includes('Não foi possível criar a conta'));
 });
 
-test('a pending invite is discarded once authenticated: logout shows Entrar with the session notice', async () => {
+test('an invite never opens a previous account or replays drafts until the visitor makes a choice', async () => {
+  const key = 'shape-standalone:session:v1';
+  const cached = JSON.stringify({ account: 'acc-luan', loginId: 'test-login', catalog: SAMPLE });
+  for (const choice of ['keep', 'switch', 'changed', 'failed']) {
+    const storage = storageWith();
+    storage.setItem(key, cached);
+    storage.setItem('shape.lastUser', 'luan');
+    let signedOut = false;
+    const env = await bootLevel1({
+      storage, hash: '#invite=SHAPE-TEST1234',
+      onFetch(url, method) {
+        if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+        if (url === '/api/catalog') return signedOut ? jsonRes(401, { code: 'session' })
+          : jsonRes(200, { account: 'acc-luan', catalog: SAMPLE });
+        if (url === '/api/profile') return jsonRes(200, PROFILE_OK);
+        if (url === '/api/session' && method === 'DELETE') {
+          if (choice === 'failed') return jsonRes(503, {});
+          signedOut = true;
+          return jsonRes(200, { status: 'signed_out' });
+        }
+        return jsonRes(404, {});
+      },
+    });
+    assert.equal(env.win.location.hash, '');
+    assert.ok(!env.doc.querySelector('.card'));
+    assert.doesNotMatch(env.doc.body.textContent, /SHAPE-TEST1234|acc-luan|Supino/i);
+    assert.equal(env.calls.some(c => c.url === '/api/profile' || c.method !== 'GET'), false);
+    assert.equal(storage.getItem(key), cached);
+    let cleared = 0;
+    env.win.ShapePlanShare = { consumeFromUrl() {}, clearPending() { cleared++; } };
+    if (choice === 'changed') storage.setItem(key, JSON.stringify({ account: 'another', loginId: 'fresh' }));
+    findBtn(env.doc.body, choice === 'keep' ? 'Continuar na conta atual' : 'Sair e usar convite').click();
+    await flush(24);
+    assert.equal(cleared, choice === 'switch' ? 1 : 0);
+    if (choice === 'keep') {
+      assert.ok(env.doc.querySelector('.card'));
+      assert.equal(signedOut, false);
+      findBtn(env.doc.body, 'Sair').click();
+      await flush(16);
+      assert.ok(!env.doc.querySelector('form.standalone-signup'));
+      assert.ok(env.doc.querySelector('form.standalone-login'));
+    } else if (choice === 'switch') {
+      assert.equal(signedOut, true);
+      assert.equal(JSON.parse(storage.getItem(key)).locked, true);
+      assert.equal(storage.getItem('shape.lastUser'), null);
+      assert.equal(env.doc.getElementById('standalone-invite').value, 'SHAPE-TEST1234');
+      assert.ok(!env.doc.querySelector('.card'));
+    } else {
+      assert.equal(signedOut, false);
+      assert.ok(!env.doc.querySelector('form.standalone-signup'));
+      assert.ok(!env.doc.querySelector('.card'));
+      if (choice === 'changed') {
+        assert.equal(JSON.parse(storage.getItem(key)).loginId, 'fresh');
+        assert.equal(env.calls.filter(c => c.method === 'DELETE').length, 0);
+      } else {
+        assert.equal(storage.getItem(key), cached);
+        assert.match(env.doc.body.textContent, /tente novamente/i);
+      }
+    }
+  }
+});
+
+test('invite links received in an open tab recheck the login and only switch with consent', async () => {
+  for (const mode of ['signed-out', 'cancel', 'switch', 'replaced']) {
+    let signedIn = mode !== 'signed-out';
+    const env = await bootLevel1({
+      onFetch(url, method) {
+        if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+        if (url === '/api/catalog') return signedIn
+          ? jsonRes(200, { account: 'acc-luan', catalog: SAMPLE })
+          : jsonRes(401, { code: 'session' });
+        if (url === '/api/profile') return jsonRes(200, PROFILE_OK);
+        if (url === '/api/session' && method === 'DELETE') {
+          signedIn = false;
+          return jsonRes(200, {});
+        }
+        return jsonRes(404, {});
+      },
+    });
+    let prompts = 0;
+    env.win.confirm = () => {
+      prompts++;
+      if (mode === 'replaced') {
+        env.storage.setItem('shape-standalone:session:v1', JSON.stringify({ account: 'another', loginId: 'new' }));
+      }
+      return mode !== 'cancel';
+    };
+    env.win.location.hash = '#invite=SHAPE-TEST1234';
+    env.dispatchWindow('hashchange');
+    await flush(24);
+    assert.equal(env.win.location.hash, '');
+    assert.equal(prompts, mode === 'signed-out' ? 0 : 1);
+    assert.equal(env.calls.filter(c => c.method === 'DELETE').length, mode === 'switch' ? 1 : 0);
+    if (mode === 'switch' || mode === 'signed-out') {
+      assert.equal(env.doc.getElementById('standalone-invite').value, 'SHAPE-TEST1234');
+      assert.ok(!env.doc.querySelector('.card'));
+    } else {
+      assert.ok(!env.doc.querySelector('form.standalone-signup'));
+      if (mode === 'cancel') assert.ok(env.doc.querySelector('.card'));
+      else assert.equal(JSON.parse(env.storage.getItem('shape-standalone:session:v1')).loginId, 'new');
+    }
+  }
+});
+
+test('a second invite during sign-out cannot replace the one being redeemed', async () => {
+  const signout = deferred();
+  let signedIn = true;
   const env = await bootLevel1({
-    hash: '#invite=SHAPE-TEST1234',
+    hash: '#invite=SHAPE-FIRST1234',
     onFetch(url, method) {
       if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
-      if (url === '/api/catalog') return jsonRes(200, { account: 'acc-luan', catalog: SAMPLE });
-      if (url === '/api/profile') return jsonRes(200, PROFILE_OK);
-      if (url === '/api/session' && method === 'DELETE') return jsonRes(200, { status: 'signed_out' });
+      if (url === '/api/catalog') return signedIn
+        ? jsonRes(200, { account: 'acc-luan', catalog: SAMPLE })
+        : jsonRes(401, { code: 'session' });
+      if (url === '/api/session' && method === 'DELETE') return signout.promise;
       return jsonRes(404, {});
     },
   });
-  findBtn(env.doc.body, 'Sair').click();
+  findBtn(env.doc.body, 'Sair e usar convite').click();
   await flush(16);
-  assert.equal(env.doc.querySelector('form.standalone-signup'), null);
+  assert.equal(env.calls.filter(c => c.method === 'DELETE').length, 1);
+  env.win.location.hash = '#invite=SHAPE-NEXT1234';
+  env.dispatchWindow('hashchange');
+  assert.equal(env.win.location.hash, '');
+  signedIn = false;
+  signout.resolve(jsonRes(200, {}));
+  await flush(20);
+  assert.ok(env.doc.querySelector('form.standalone-signup'));
+  assert.equal(env.doc.getElementById('standalone-invite').value, 'SHAPE-FIRST1234');
+  assert.equal(env.calls.filter(c => c.method !== 'GET').length, 1);
+});
+
+test('an invite during password rotation is discarded even when the session later expires', async () => {
+  const pending = deferred();
+  const env = await bootProfile(() => pending.promise);
+  await env.submitPw('senha-atual-ok', 'nova-senha-segura');
+  assert.equal(env.pwCalls().length, 1);
+  let prompts = 0;
+  env.win.confirm = () => { prompts++; return true; };
+  env.win.location.hash = '#invite=SHAPE-TEST1234';
+  env.dispatchWindow('hashchange');
+  assert.equal(env.win.location.hash, '');
+  assert.equal(prompts, 0);
+  pending.resolve(jsonRes(401, { status: 'rejected', code: 'session_revoked' }));
+  await flush(20);
   assert.ok(env.doc.querySelector('form.standalone-login'));
-  assert.equal(env.doc.querySelector('.standalone-panel .view-sub').textContent, 'Sessão encerrada neste dispositivo.');
+  assert.ok(!env.doc.querySelector('form.standalone-signup'));
+  assert.equal(env.calls.some(c => c.method === 'DELETE'), false);
+});
+
+test('signup offers seven days only when the new capability exists and only sends an explicit opt-in', async () => {
+  for (const [supported, optIn] of [[false, false], [true, false], [true, true]]) {
+    const caps = { ...SQLITE_CAPS, features: { ...SQLITE_CAPS.features, rememberLogin: true, rememberSignup: supported } };
+    const env = await bootLevel1({
+      hash: '#invite=SHAPE-TEST1234',
+      onFetch(url) {
+        if (url === '/api/capabilities') return jsonRes(200, caps);
+        if (url === '/api/catalog') return jsonRes(401, { code: 'session' });
+        if (url === '/api/signup') return jsonRes(403, { code: 'invalid_invite' });
+        return jsonRes(404, {});
+      },
+    });
+    const form = env.doc.querySelector('form.standalone-signup');
+    const input = form.querySelector('#standalone-remember-signup');
+    assert.equal(!!input, supported);
+    if (input) {
+      assert.equal(!!input.checked, false);
+      input.checked = optIn;
+    }
+    for (const [id, value] of [['signup-user', 'joao'], ['display-name', 'João'], ['password', 'senha-forte-123'],
+      ['password-confirm', 'senha-forte-123']]) env.doc.getElementById('standalone-' + id).value = value;
+    form.dispatchEvent({ type: 'submit' });
+    await flush(12);
+    const body = env.calls.find(c => c.url === '/api/signup').body;
+    assert.equal(body.remember, optIn ? true : undefined);
+    assert.equal(env.doc.getElementById('standalone-password').value, '');
+    assert.match(form.textContent, /inválido, expirado ou esgotado/);
+  }
 });
 
 test('password change in flight blocks Sair and the SW reload guard until it settles', async () => {

@@ -399,6 +399,9 @@ async function boot(opts = {}) {
   const deadline = Date.now() + 5000;
   const started = () => {
     if (opts.expectFatal) return !!doc.querySelector('#view .empty-plan');
+    // An account without a plan starts with its own CTA and no review button.
+    if (opts.standalone && doc.getElementById('dock-primary').hidden &&
+        doc.querySelector('.first-plan') && doc.getElementById('btn-build-plan')) return true;
     return tg ? !!tg.MainButton.params.text : doc.getElementById('dock-primary').textContent !== '';
   };
   while (!started() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 1));

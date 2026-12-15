@@ -27,6 +27,19 @@
     QTY_MIN: 0.001, QTY_MAX: 100000,
     PORTIONS_MIN: 0.01, PORTIONS_MAX: 50,
   };
+
+  // Extra words for search only. Never use them to link saved histories.
+  var EQUIPMENT_SEARCH = {
+    barra: 'barras barbell', halter: 'halteres halters dumbbell dumbbells', maquina: 'maquinas machine',
+    polia: 'polias cabo cabos cable cables', smith: 'smith machine', peso_corporal: 'sem peso sem carga bodyweight',
+    kettlebell: 'kettlebells kb', elastico: 'elasticos band bands', anilha: 'anilhas plate',
+  };
+
+  // Only compare explicit spellings. A bare "supino inclinado" must never
+  // stand in for a particular implement, even if it is a known nickname.
+  function exerciseSpelling(text) {
+    return fold(text).replace(/\s+com\s+/g, ' ').replace(/\bhalter(es|s)\b/g, 'halter');
+  }
   var MEASURES = ['Pesada', 'Rótulo', 'Estimada'];
   /** FoodLog.MEALS of the sheet; used only when the catalog has no `meals`. */
   var DEFAULT_MEALS = ['Café da manhã', 'Lanche da manhã', 'Almoço', 'Lanche', 'Pré-treino', 'Pós-treino', 'Jantar', 'Ceia', 'Outro'];
@@ -459,8 +472,8 @@
         name: e.name, group: e.group || e.muscleGroup, equipment: e.equipment,
       });
       // Each saved spelling has an independent history. Suppress only an extra public
-      // row when the difference is a connector, never infer equipment from a short alias.
-      if (match && key.replace(/\s+com\s+/g, ' ') === fold(match.name).replace(/\s+com\s+/g, ' ')) {
+      // row for a connector or plural, never infer equipment from a short alias.
+      if (match && exerciseSpelling(key) === exerciseSpelling(match.name)) {
         represented.add(fold(match.name));
       } else {
         match = null;
@@ -509,15 +522,20 @@
       var fa = fold(a);
       if (fa) folded.push(fa);
     });
-    var head = fold(str(e.name) + ' ' + str(e.group));
+    var nameKey = fold(e.name);
+    var head = (nameKey + ' ' + fold(e.group)).trim();
+    var gear = equipmentLabel(e.equipment);
     var entry = {
       name: e.name,
+      nameKey: nameKey,
+      spelling: exerciseSpelling(nameKey),
       groupSrc: e.group,
       equipment: e.equipment,
       aliasSrc: aliases.slice(),
       head: head,
       aliases: folded,
-      all: [head, fold(equipmentLabel(e.equipment))].concat(folded).join(' '),
+      aliasSpellings: folded.map(exerciseSpelling),
+      all: [head, fold(gear), gear && EQUIPMENT_SEARCH[e.equipment]].concat(folded).join(' '),
       group: fold(e.group),
     };
     if (exerciseTextCache) exerciseTextCache.set(e, entry);
@@ -525,11 +543,10 @@
   }
 
   /**
-   * Search of "Adicionar exercício": every word of the query, in any order, without accents or
-   * case, must appear in the name, group, equipment or an alias. Hits on "name group" rank first
-   * (exact, prefix, word start, anywhere: as `search`), each right before the same kind of hit on
-   * an alias, then words spread over several fields; ties keep the list order. The items
-   * themselves are returned, never copied nor renamed to the alias. No `limit`: every hit.
+   * Search names, muscles, equipment and aliases in any word order. Prefer the exact saved
+   * name, then an exact alias, then minor spelling variants, before partial matches. At the
+   * last tier allow connectors to be omitted ("rosca Scott com halteres"). Ties keep list
+   * order. The original objects are returned so using an alias never renames a saved entry.
    */
   function searchExercises(query, list, limit) {
     var items = Array.isArray(list) ? list : [];
@@ -537,17 +554,22 @@
     var q = fold(query);
     if (!q) return items.slice(0, max);
     var words = q.split(' ');
+    var spelling = exerciseSpelling(q);
+    var terms = words.filter(function (word) { return !/^(com|de|d[ao]s?|n[ao]s?)$/.test(word); });
+    if (!terms.length) terms = words;
     var hits = [];
     items.forEach(function (e, i) {
       if (!e || typeof e !== 'object') return;
       var t = exerciseText(e);
       var score = matchScore(t.head, q, words);
-      var best = score === null ? Infinity : score;
+      var best = t.nameKey === q ? -1 : score === null ? Infinity : score;
+      if (t.spelling === spelling) best = Math.min(best, 0.75);
+      if (t.aliasSpellings.indexOf(spelling) >= 0) best = Math.min(best, 0.875);
       t.aliases.forEach(function (fa) {
         var s = matchScore(fa, q, words);
         if (s !== null) best = Math.min(best, s + 0.5);
       });
-      if (best === Infinity && words.every(function (w) { return t.all.indexOf(w) >= 0; })) best = 4;
+      if (best === Infinity && terms.every(function (w) { return t.all.indexOf(w) >= 0; })) best = 4;
       if (best !== Infinity) hits.push({ item: e, score: best, i: i });
     });
     hits.sort(function (a, b) { return a.score - b.score || a.i - b.i; });
@@ -1775,7 +1797,7 @@
     var wKey = function (date, session) { return wPrefix + date + ':' + encodeURIComponent(session); };
     function get(k) { try { return storage ? JSON.parse(storage.getItem(k) || 'null') : null; } catch (e) { return null; } }
     function set(k, v) { try { if (storage) storage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-    function del(k) { try { if (storage) storage.removeItem(k); } catch (e) { /* ignore */ } }
+    function del(k) { try { if (storage) storage.removeItem(k); return true; } catch (e) { return false; } }
     function keys() {
       var out = [];
       try { for (var i = 0; storage && i < storage.length; i++) out.push(storage.key(i)); } catch (e) { /* ignore */ }
@@ -1793,10 +1815,9 @@
           var key = wKey(form.date, form.session);
           var saved = get(key);
           // An untouched empty form must not erase a draft skipped during recovery.
-          if (!saved || validWorkoutCards(saved.cards)) del(key);
-          return;
+          return !saved || (validWorkoutCards(saved.cards) && del(key));
         }
-        set(wKey(form.date, form.session), { v: 1, savedAt: form.savedAt || Date.now(), id: form.id, date: form.date, session: form.session, complete: !!form.complete, cards: form.cards });
+        return set(wKey(form.date, form.session), { v: 1, savedAt: form.savedAt || Date.now(), id: form.id, date: form.date, session: form.session, complete: !!form.complete, cards: form.cards });
       },
       /** Drafts still on an offered date (today or yesterday); stale ones are deleted. */
       loadWorkouts: function (today) {
@@ -1810,8 +1831,8 @@
       },
       clearWorkout: function (date, session) { del(wKey(date, session)); },
       saveFood: function (form) {
-        if (foodFormEmpty(form)) { del(fKey); return; }
-        set(fKey, { v: 1, savedAt: Date.now(), id: form.id, date: form.date, meal: form.meal || '', items: form.items || [] });
+        if (foodFormEmpty(form)) return del(fKey);
+        return set(fKey, { v: 1, savedAt: Date.now(), id: form.id, date: form.date, meal: form.meal || '', items: form.items || [] });
       },
       loadFood: function (today) {
         var d = get(fKey);
@@ -2755,6 +2776,7 @@
     loadFoodTable: loadFoodTable,
     muscleEntries: muscleEntries,
     exerciseLibrary: exerciseLibrary,
+    exerciseSpelling: exerciseSpelling,
     pickerOptions: pickerOptions,
     searchExercises: searchExercises,
     exerciseFacets: exerciseFacets,

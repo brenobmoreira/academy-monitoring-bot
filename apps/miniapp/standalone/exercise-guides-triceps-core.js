@@ -150,15 +150,17 @@ function registerTricepsCoreGuides(teach) {
   // O braço passa ao lado da cabeça: desenhado antes do corpo, a cabeça cobre o antebraço
   // quando a carga desce atrás dela.
   function overhead(back, free) {
-    return function (d, end) {
+    return function (d, end, row) {
       var shoulder = [46, 61], elbow = at(shoulder, UPPER, -68), hand = at(elbow, FORE, end ? 150 : -84);
       d.bench([28, 111], [74, 111]);
       if (back) d.line([[34, 72], [34, 108]], 6, d.steel);
       d.leg([46, 100], [78, 100], [78, 134], [92, 136]);
       if (free) rest(d, [shoulder, [49, 83], [66, 96]]);
+      var both = row.slug === 'triceps-frances-halter';
+      if (both) d.arm(at(shoulder, 5, 180), at(elbow, 6, 180), at(hand, 5, 180));
       d.arm(shoulder, elbow, hand);
       d.body([46, 43], shoulder, [46, 100]);
-      d.weight(hand);
+      d.weight(both ? [hand[0] - 2.5, hand[1] + 3] : hand);
     };
   }
   teach('triceps-frances-halter', overhead(true, false),
@@ -601,8 +603,7 @@ function registerTricepsCoreGuides(teach) {
     var ankleLow = at(hipLow, THIGH + SHIN, legDeg), ankleTop = at(ankleLow, 10, legDeg - 90);
     leg(d, hipTop, ankleTop, at(ankleTop, 6, legDeg + 50), at(hipTop, 30, legDeg - 90));
     d.leg(hipLow, at(hipLow, THIGH, legDeg), ankleLow, at(ankleLow, 6, legDeg + 50));
-    d.body(at(spine, NECK, deg + 180), spine, hip);
-    d.line([low, top], 14, d.ink);
+    d.body(at(spine, NECK, deg + 180), spine, hip, true);
     var hand = at(hipTop, 3, deg - 90);
     rest(d, [top, bend(top, hand, UPPER, FORE, at(top, 30, deg - 60)), hand]);
     d.arm(low, [33, 133], [27, 135]);
@@ -713,8 +714,7 @@ function registerTricepsCoreGuides(teach) {
     cable(d, pulley, hand);
     [-1, 1].forEach(function (s) { d.leg(side(s, 6, y + 39), side(s, 16, y + 70), side(s, 20, 135), side(s, 30, 136)); });
     // Ombros mais próximos: o tronco está girado para o lado da pegada.
-    d.body([end ? 78 : 72, y - NECK], [75, y], [75, y + TORSO]);
-    d.line([[68, y], [82, y]], 14, d.ink);
+    d.body([end ? 78 : 72, y - NECK], [75, y], [75, y + TORSO], true);
     [-1, 1].forEach(function (s) {
       var shoulder = side(s, 7, y), mid = [(shoulder[0] + hand[0]) / 2, (shoulder[1] + hand[1]) / 2];
       arm(d, shoulder, hand, end ? [mid[0] + 14, mid[1] - 10] : [mid[0] + (s < 0 ? -12 : 2), mid[1] + (s < 0 ? 8 : 16)]);
@@ -731,8 +731,7 @@ function registerTricepsCoreGuides(teach) {
     var shoulder = pt(TORSO, 0), right = pt(TORSO, 13), left = pt(TORSO, -13);
     var hand = [round(right[0] + 2), round(right[1] + 43)];
     standFront(d, 32);
-    d.body(at(shoulder, NECK, deg), shoulder, hip);
-    d.line([pt(TORSO, -12), pt(TORSO, 12)], 14, d.ink);
+    d.body(at(shoulder, NECK, deg), shoulder, hip, true);
     var waist = pt(9, -11);
     rest(d, [left, bend(left, waist, UPPER, 20, pt(22, -34)), waist]);
     arm(d, right, hand, [right[0] + 10, right[1] + 20]);

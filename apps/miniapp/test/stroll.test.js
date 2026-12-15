@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, SAMPLE } = require('./app_harness');
+const { boot, SAMPLE, today, storageWith } = require('./app_harness');
 const S = require('../src/stroll.js');
 
 const ROOT = path.join(__dirname, '..');
@@ -179,6 +179,84 @@ test('full motion: ONE body is borrowed from the avatar, walks the route and per
   assert.ok(isOpen(cardEls(app)[1]));
   assert.equal(isOpen(cardEls(app)[0]), false);
 });
+
+for (const skip of [false, true]) {
+  test(`standalone keeps one header Shaping while editing and after the stroll (${skip ? 'skip' : 'end'})`, async () => {
+    const frames = new Map();
+    let id = 0;
+    function flushFrames() {
+      for (let i = 0; frames.size && i < 80; i++) {
+        const batch = [...frames.values()];
+        frames.clear();
+        for (const fn of batch) fn(i * 16.67);
+      }
+      assert.equal(frames.size, 0);
+    }
+    const catalog = { ...shortCatalog(), view: 'workout', today: today() };
+    const app = await boot({
+      standalone: true, telegram: null, loadAvatar: true, loadStroll: true,
+      globals: {
+        URLSearchParams, AbortController, sessionStorage: storageWith(),
+        requestAnimationFrame(fn) { frames.set(++id, fn); return id; },
+        cancelAnimationFrame(key) { frames.delete(key); },
+      },
+      fetch: async url => {
+        const data = url === '/api/capabilities' ? { authMode: 'multi', features: {} }
+          : url.startsWith('/api/catalog') ? { account: 'test', catalog } : null;
+        return { ok: !!data, status: data ? 200 : 404, json: async () => data };
+      },
+    });
+    landIntro(app);
+    giveHostSize(app);
+    flushFrames(); // The tab indicator also schedules its initial measurement.
+    assert.ok(view(app).hasAttribute('data-daily-workout'));
+    const host = app.doc.getElementById('shape');
+    const art = host.querySelector('.dt-svg');
+    assert.ok(art);
+    const home = () => {
+      assert.equal(host.querySelector('.dt-svg'), art);
+      assert.equal(host.hasAttribute('data-vacant'), false);
+      assert.equal(host.hasAttribute('data-handoff'), false);
+      assert.equal(app.doc.querySelector('.orb-flight-layer'), null);
+      assert.equal(app.ctx.ShapeAvatar.perchedBody(), null);
+      assert.equal(frames.size, 0);
+    };
+    // Every re-rendered card must be a valid, visible perch for this regression.
+    const create = app.doc.createElement.bind(app.doc);
+    app.doc.createElement = tag => {
+      const el = create(tag);
+      if (tag === 'article') el._rect = { left: 12, top: 180, right: 378, bottom: 380, width: 366, height: 200 };
+      return el;
+    };
+    if (isOpen(cardEls(app)[0])) cardEls(app)[0].querySelector('.card-head').click();
+    openCard(app, 0);
+    home();
+    app.focus(cardEls(app)[0].querySelector('.step-input'));
+    fillSet(app, 0, 0, '60', '8');
+    home();
+    app.focus(null);
+    cardEls(app)[0].querySelector('.confirm-set-btn').click();
+    assert.ok(app.ctx.ShapeStroll.active());
+    assert.equal(host.getAttribute('data-handoff'), 'instant');
+    assert.equal(app.doc.querySelectorAll('.orb-glider').length, 1);
+    const body = app.doc.querySelector('.orb-glider');
+    const route = app.ctx.ShapeStroll.exercise.lastRoute;
+    const landing = route.pos(route.marks.tEnd);
+    assert.equal(landing.x, 195, 'the stroll ends above the middle of the card, clear of the chevron');
+    if (skip) skipLayer(app).click();
+    else playToEnd(app);
+    assert.equal(app.ctx.ShapeStroll.active(), false);
+    assert.ok(isOpen(cardEls(app)[1]));
+    assert.equal(app.doc.querySelector('.orb-glider'), body, 'same body flies home');
+    assert.match(body.style.transform, /^translate3d\(173px,156px,0\)/, 'return starts at the landing point');
+    assert.equal(host.getAttribute('data-handoff'), 'instant', 'no dashed ring on the way back');
+    flushFrames();
+    home();
+    app.doc.dispatchEvent({ type: 'scroll' });
+    app.timers.run(2500);
+    home();
+  });
+}
 
 test('reduced motion: 180ms cross-fades, Ember stays home, identical end state', async () => {
   const app = await boot({

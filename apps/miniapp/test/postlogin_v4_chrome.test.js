@@ -427,6 +427,13 @@ test('V4 Header & Account Avatar: compact #coach hosts circular avatar popover w
   doc.getElementById('view').click();
   assert.equal(menu.hidden, true);
 
+  // Safari can blur the previous button with no target before delivering a tap.
+  avatarBtn.click();
+  controls.dispatchEvent({ type: 'focusout', relatedTarget: null });
+  assert.equal(menu.hidden, false);
+  doc.dispatchEvent({ type: 'focusin', target: doc.getElementById('view') });
+  assert.equal(menu.hidden, true);
+
   // B2: Open again and close on focusout leaving .standalone-controls
   avatarBtn.click();
   assert.equal(menu.hidden, false);

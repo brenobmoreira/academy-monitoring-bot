@@ -167,6 +167,32 @@ test('focus falls back to a gradient if the auxiliary canvas is blocked', () => 
   orb.destroy();
 });
 
+test('a canvas with no layout does not request frames, even after a visible mount', () => {
+  for (const reduced of [false, true]) {
+    const { Avatar, canvas, frames, tiles, observers, rafs } = focusEnv({ reduced });
+    canvas.clientWidth = 0;
+    const orb = Avatar.mountFocus(canvas);
+    orb.mood('thinking');
+    orb.look(1, 0);
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [0, 0, 0]);
+
+    const resize = observers.get('ResizeObserver');
+    canvas.clientWidth = 48;
+    resize();
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [1, 1, reduced ? 0 : 1]);
+    canvas.clientWidth = 0;
+    resize();
+    orb.mood('rest');
+    observers.get('MutationObserver')();
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [1, 1, 0]);
+    canvas.clientWidth = 48;
+    resize();
+    assert.deepEqual([frames.length, tiles.length, rafs.size], [2, 1, reduced ? 0 : 1]);
+    orb.destroy();
+    assert.equal(rafs.size, 0);
+  }
+});
+
 test('focus caches lighting, caps DPR and cadence, pauses offscreen and destroys cleanly', () => {
   const { Avatar, doc, canvas, tiles, frames, rafs, observers, step, timers, mediaListeners } = focusEnv();
   const orb = Avatar.mountFocus(canvas);
@@ -953,6 +979,56 @@ test('perch() glides Shaping orb onto a visible card via spring rAF, mirrors sta
   assert.equal(Avatar.perch(card, { mode: 'card' }), false);
   assert.equal(doc.body.querySelector('.orb-flight-layer'), null);
   assert.equal(shape.hasAttribute('data-vacant'), false);
+});
+
+test('daily workout cards keep Shaping home without layout reads or flights, while the review stage still works', () => {
+  const { Avatar, doc, shape, sayEl, rafs, stepRaf } = avatarEnv();
+  Avatar.mount(shape, sayEl);
+  const view = doc.createElement('main');
+  view.id = 'view';
+  view.setAttribute('data-daily-workout', '');
+  doc.body.appendChild(view);
+  const card = doc.createElement('article');
+  view.appendChild(card);
+  card.getBoundingClientRect = () => assert.fail('no need to measure a daily card');
+  assert.equal(Avatar.perch(card), false);
+  assert.equal(Avatar.perch(card, { mode: 'card' }), false);
+  assert.equal(shape.hasAttribute('data-vacant'), false);
+  assert.equal(doc.querySelector('.orb-flight-layer'), null);
+  assert.equal(rafs.size, 0);
+
+  const stage = Avatar.create('idle');
+  stage._rect = { left: 96, top: 180, width: 72, height: 72 };
+  doc.body.appendChild(stage);
+  assert.equal(Avatar.perch(stage, { mode: 'stage' }), true);
+  assert.equal(stage.style.opacity, '0');
+  stepRaf(80);
+  assert.equal(stage.style.opacity, '');
+  assert.equal(shape.getAttribute('data-vacant'), 'true');
+  assert.equal(doc.querySelector('.orb-flight-layer'), null);
+  assert.equal(Avatar.perch(null), true);
+  stepRaf(80);
+  assert.equal(shape.hasAttribute('data-vacant'), false);
+  assert.equal(doc.querySelector('.orb-flight-layer'), null);
+  assert.equal(rafs.size, 0);
+});
+
+test('Telegram and preview still settle on the visible card after the stroll', () => {
+  const { Avatar, doc, shape, sayEl, rafs, stepRaf } = avatarEnv();
+  Avatar.mount(shape, sayEl);
+  const view = doc.createElement('main');
+  view.id = 'view';
+  doc.body.appendChild(view);
+  const card = doc.createElement('article');
+  card._rect = { left: 16, top: 180, right: 344, bottom: 320, width: 328, height: 140 };
+  view.appendChild(card);
+  const body = Avatar.borrowBody();
+  assert.equal(Avatar.releaseBody(card, { x: 322, y: 178, size: 32 }), true);
+  stepRaf(80);
+  assert.equal(Avatar.perchedBody(), body.el);
+  assert.equal(shape.getAttribute('data-vacant'), 'true');
+  assert.equal(shape.hasAttribute('data-handoff'), false);
+  assert.equal(rafs.size, 0);
 });
 
 test('stepFlight normalizes spring physics by dt (60Hz vs 120Hz equivalence, 32ms clamp, omitted ts)', () => {

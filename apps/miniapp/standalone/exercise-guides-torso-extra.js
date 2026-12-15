@@ -18,8 +18,7 @@ function registerTorsoExtraGuides(teach) {
   }
   function side(sign, x, y) { return [75 + sign * x, y]; }
   function front(d, y) {
-    d.body([75, y - NECK], [75, y], [75, y + TORSO]);
-    d.line([[63, y], [87, y]], 14, d.ink);
+    d.body([75, y - NECK], [75, y], [75, y + TORSO], true);
   }
   function grip(d, hand) { d.line([[hand[0], hand[1] - 6], [hand[0], hand[1] + 6]], 5, d.ink); }
   function plate(d, p, r) {

@@ -341,6 +341,64 @@ const restPilot = (opts = {}) => bootStandalone({
 
 const restBar = (page) => page.doc.getElementById('rest-bar');
 
+test('workout trail follows confirmation through typing, reloading and editing a previous set', async () => {
+  let page = await restPilot({ dialogs: true });
+  const card = () => page.view.querySelector('.card');
+  const pills = () => card().querySelectorAll('.set-pill');
+  const confirm = () => card().querySelector('.confirm-set-btn');
+  const check = (n) => {
+    const current = pills().filter(p => p.classList.contains('is-current'));
+    assert.equal(current.length, 1);
+    assert.equal(pills().indexOf(current[0]) + 1, n);
+    assert.equal(current[0].getAttribute('aria-current'), 'step');
+    assert.equal(current[0].classList.contains('is-done'), false);
+    assert.match(page.doc.getElementById('daily-entry').textContent, new RegExp('Série ' + n + ' de 2'));
+  };
+  typeInput(card().querySelectorAll('.step-input')[0], '32,5');
+  typeInput(card().querySelectorAll('.step-input')[1], '9');
+  assert.match(confirm().textContent, /^Confirmar série 1/);
+  check(1);
+  page.timers.run(900);
+  page = await restPilot({ dialogs: true, storage: page.storage });
+  check(1);
+  assert.equal(card().querySelector('.step-input').value, '32,5');
+  confirm().click();
+  restBar(page).querySelector('.rest-skip').click();
+  check(2);
+  assert.equal(pills()[0].classList.contains('is-done'), true);
+  assert.equal(card().querySelector('.set').hidden, true, 'a previous editor cannot masquerade as series 2');
+  assert.match(confirm().textContent, /^Repetir 32,5 kg × 9/);
+  pills()[0].click();
+  assert.equal(card().querySelector('.set').hidden, false);
+  assert.equal(confirm().textContent, 'Voltar à série 2');
+  typeInput(card().querySelector('.step-input'), '35');
+  confirm().click();
+  assert.equal(restBar(page).hidden, true, 'returning from an edit never confirms the next series');
+  assert.equal(card().querySelectorAll('.set').length, 1);
+  assert.match(confirm().textContent, /^Repetir 35 kg × 9/);
+  check(2);
+  pills()[1].click();
+  const rows = card().querySelectorAll('.set');
+  assert.equal(rows[0].hidden, true);
+  assert.equal(rows[1].hidden, false);
+  assert.equal(rows[1].querySelector('.step-input').getAttribute('placeholder'), '35');
+  assert.ok(page.doc.activeElement === rows[1].querySelector('.step-input'));
+  assert.deepEqual(queuedKeys(page.storage), []);
+  assert.equal(page.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('workout trail distinguishes a filled suggestion from a confirmed set', async () => {
+  const page = await suggestionPilot({ date: daysAgo(3), next: NEXT });
+  const first = () => page.view.querySelector('.card');
+  first().querySelector('.suggest-chip').click();
+  const row = first().querySelectorAll('.set-pill');
+  assert.equal(row[0].classList.contains('is-current'), true);
+  assert.equal(row[0].classList.contains('is-done'), false);
+  assert.equal(row[1].classList.contains('is-current'), false);
+  assert.match(first().querySelector('.confirm-set-btn').textContent, /^Confirmar série 1/);
+  assert.equal(restBar(page).hidden, true);
+});
+
 test('daily entry tracks confirmed sets, a restored break and account scope', async () => {
   const page = await restPilot({ dialogs: true });
   const entry = p => p.doc.getElementById('daily-entry');
@@ -977,6 +1035,654 @@ function notedCards(note) {
 }
 const noteOf = (json) => JSON.parse(json).args.exercises.find(e => e.note)?.note;
 
+const phase5Modules = [
+  ['phase5-ui.js', fs.readFileSync(path.join(__dirname, '..', 'src', 'phase5-ui.js'), 'utf8')],
+  ['exercise-guides.js', 'window.ShapeExerciseGuides = {library:[{name:"Puxada teste público",group:"Costas",equipment:"polia",aliases:[]}]}'],
+];
+const cachedWorkout = () => storageWith({
+  [SESSION_KEY]: { account: 'luan', loginId: 'test-login', catalog: workoutCatalog() },
+});
+
+test('offline recovery: a valid snapshot opens without a network timer, a locked one stays closed', async () => {
+  for (const locked of [false, true]) {
+    const storage = cachedWorkout();
+    if (locked) storage.setItem(SESSION_KEY, JSON.stringify({ ...JSON.parse(storage.getItem(SESSION_KEY)), locked }));
+    const p = await bootStandalone({ storage, online: false, fetch: () => new Promise(() => {}) });
+    assert.equal(p.calls.some(c => c.url === '/api/catalog'), false);
+    assert.equal(!!p.view.querySelector('.card'), !locked);
+    if (!locked) assert.match(p.doc.querySelector('.standalone-connection').textContent, /offline/);
+  }
+});
+
+test('offline recovery: reconnect once without replacing the field, draft, login or selection', async () => {
+  const storage = cachedWorkout();
+  let release;
+  const p = await bootStandalone({ storage, online: false, prelude: phase5Modules, fetch: async url => {
+    if (url === '/api/catalog') return new Promise(resolve => { release = resolve; });
+    if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { progress: true } });
+    return jsonRes(404, {});
+  } });
+  const kg = p.view.querySelector('.step-input');
+  assert.ok(kg);
+  kg.focus();
+  typeInput(kg, '37,5');
+  p.timers.run(600);
+  const draft = storage.getItem(DRAFT_KEY);
+  assert.ok(draft);
+  assert.ok(!p.doc.getElementById('btn-progress'));
+  p.ctx.navigator.onLine = true;
+  p.pageEvent('online');
+  p.pageEvent('online');
+  p.pageEvent('focus');
+  await flush();
+  assert.equal(p.calls.filter(c => c.url === '/api/catalog').length, 1);
+  assert.equal(p.calls.find(c => c.url === '/api/catalog').headers['X-Shape-Account'], 'luan');
+  assert.match(p.doc.querySelector('.standalone-connection').textContent, /offline/);
+  release(jsonRes(200, { account: 'luan', catalog: workoutCatalog() }));
+  await flush(12);
+  p.pageEvent('online');
+  await flush();
+  assert.equal(p.doc.querySelector('.standalone-connection').textContent, 'Treino');
+  assert.ok(p.doc.getElementById('btn-progress'));
+  for (const url of ['/api/catalog', '/api/profile', '/api/capabilities']) {
+    assert.equal(p.calls.filter(c => c.url === url).length, 1, url);
+  }
+  assert.ok(p.doc.activeElement === kg && p.view.querySelector('.step-input') === kg);
+  assert.equal(kg.value, '37,5');
+  assert.equal(storage.getItem(DRAFT_KEY), draft);
+  assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).loginId, 'test-login');
+  assert.equal(p.calls.some(c => c.method !== 'GET'), false);
+});
+
+test('offline recovery: failed refresh can be retried and a late reply cannot overwrite a new login', async () => {
+  for (const status of [200, 401]) {
+    const storage = cachedWorkout();
+    let tries = 0, release;
+    const p = await bootStandalone({ storage, online: false, fetch: async url => {
+      if (url !== '/api/catalog') return jsonRes(404, {});
+      if (++tries === 1) return jsonRes(503, {});
+      return new Promise(resolve => { release = resolve; });
+    } });
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush();
+    assert.match(p.doc.querySelector('.standalone-connection').textContent, /offline/);
+    p.pageEvent('focus');
+    await flush();
+    assert.equal(tries, 2);
+    const other = JSON.stringify({ account: status === 200 ? 'second' : 'luan', loginId: 'new', catalog: workoutCatalog() });
+    storage.setItem(SESSION_KEY, other);
+    release(jsonRes(status, { account: 'luan', catalog: workoutCatalog() }));
+    await flush(10);
+    assert.equal(storage.getItem(SESSION_KEY), other);
+    assert.ok(!p.view.querySelector('.card'));
+    assert.equal(p.calls.some(c => c.url === '/api/profile'), false);
+  }
+});
+
+test('offline recovery: account mismatch or expiration locks the old tab and preserves unsent edits', async () => {
+  for (const status of [200, 401, 409]) {
+    const storage = cachedWorkout();
+    const p = await bootStandalone({ storage, online: false, fetch: async url => url === '/api/catalog'
+      ? jsonRes(status, { account: 'other', catalog: workoutCatalog(), code: 'account' }) : jsonRes(404, {}) });
+    typeInput(p.view.querySelector('.step-input'), '51');
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush(10);
+    assert.ok(!p.view.querySelector('.card'));
+    assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].sets[0].kg, '51');
+    assert.notEqual(JSON.parse(storage.getItem(SESSION_KEY))?.account, 'other');
+    assert.equal(JSON.parse(storage.getItem(SESSION_KEY))?.locked, true, 'the previous login stays locked offline');
+    assert.equal(p.calls.some(c => c.url === '/api/profile'), false);
+  }
+});
+
+test('offline recovery: retry temporary capability failure once per connection without retrying a legacy 404', async () => {
+  for (const failure of [503, 404]) {
+    let requests = 0;
+    const p = await bootStandalone({ storage: cachedWorkout(), online: false, prelude: phase5Modules,
+      fetch: async url => {
+        if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+        if (url === '/api/capabilities') return ++requests === 1 ? jsonRes(failure, {}) :
+          jsonRes(200, { authMode: 'multi', features: { progress: true } });
+        return jsonRes(404, {});
+      } });
+    for (let i = 0; i < 2; i++) {
+      p.ctx.navigator.onLine = true;
+      p.pageEvent('online');
+      p.pageEvent('online');
+      await flush(10);
+      p.ctx.navigator.onLine = false;
+      p.pageEvent('offline');
+    }
+    assert.equal(requests, failure === 404 ? 1 : 2);
+    assert.equal(!!p.doc.getElementById('btn-progress'), failure !== 404);
+    assert.equal(p.calls.filter(c => c.url === '/api/profile').length, 1);
+  }
+});
+
+test('offline recovery: a removed session never becomes the target of a new workout, its draft stays separate', async () => {
+  for (const edited of [false, true]) {
+    const storage = cachedWorkout();
+    const catalog = workoutCatalog({ sessions: ['Novo plano'], next: 'Novo plano',
+      plan: [{ s: 'Novo plano', e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }] });
+    const p = await bootStandalone({ storage, online: false, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'luan', catalog }) : jsonRes(404, {}) });
+    if (edited) typeInput(p.view.querySelector('.step-input'), '51');
+    const draft = storage.getItem(DRAFT_KEY);
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush(12);
+    assert.match(p.view.textContent, /Novo plano/);
+    assert.match(p.view.textContent, /Prancha atual/);
+    assert.equal(p.view.querySelector('.step-input').value || '', '');
+    if (edited) assert.match(p.view.textContent, /rascunho/i);
+    typeInput(p.view.querySelector('.step-input'), '15');
+    assert.equal(storage.getItem(DRAFT_KEY), draft);
+    if (edited) assert.equal(JSON.parse(draft).cards[0].sets[0].kg, '51');
+  }
+});
+
+test('offline recovery: the old session keeps partial, linked and auxiliary sets readable after reopening', async () => {
+  const catalog = workoutCatalog({ sessions: ['Plano B'], next: 'Plano B',
+    plan: [{ s: 'Plano B', e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }] });
+  const cards = notedCards('Anotação anterior');
+  Object.assign(cards[0], { warmup: { kg: '0', reps: '8' }, pain: 0, supersetWith: 'Remada' });
+  cards[0].sets.push({ type: 'dropset', kg: '35,5', rir: '0' });
+  const storage = storageWith({ [SESSION_KEY]: { account: 'luan', loginId: 'login', catalog },
+    ...standaloneDraft('luan', today(), SAMPLE.next, { cards }) });
+  const draft = storage.getItem(DRAFT_KEY);
+  const p = await bootStandalone({ storage, online: false });
+  const old = p.view.querySelector('.previous-workout');
+  assert.ok(old && !old.open);
+  for (const line of ['Supersérie com Remada', 'Aquecimento · 0 kg · 8 reps', 'Série 1 · 60 kg · 8 reps · RIR 1',
+    'Série 2 · Drop set · 35,5 kg · RIR 0', 'Dor 0/10', 'Anotação anterior']) {
+    assert.ok(old.textContent.includes(line), line);
+  }
+  assert.equal(p.view.querySelector('.step-input').value || '', '');
+  assert.equal(storage.getItem(DRAFT_KEY), draft);
+});
+
+test('offline recovery: a plan updated under the same name replaces untouched exercises only', async () => {
+  for (const editing of [false, true]) {
+    const storage = cachedWorkout();
+    const catalog = workoutCatalog({ plan: [{ s: SAMPLE.next, e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }] });
+    const p = await bootStandalone({ storage, online: false, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'luan', catalog }) : jsonRes(404, {}) });
+    const input = p.view.querySelector('.step-input');
+    if (editing) { input.focus(); typeInput(input, '51'); }
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush(12);
+    if (editing) {
+      assert.ok(p.doc.activeElement === input && p.view.querySelector('.step-input') === input);
+      assert.equal(input.value, '51');
+    } else assert.match(p.view.textContent, /Prancha atual/);
+  }
+});
+
+test('offline recovery: replacing the plan during rest cannot recreate and erase the retired draft', async () => {
+  const storage = cachedWorkout();
+  const catalog = workoutCatalog({ sessions: ['Novo plano'], next: 'Novo plano',
+    plan: [{ s: 'Novo plano', e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }] });
+  const p = await bootStandalone({ storage, online: false, fetch: async url => url === '/api/catalog'
+    ? jsonRes(200, { account: 'luan', catalog }) : jsonRes(404, {}) });
+  typeInput(p.view.querySelector('.step-input'), '51');
+  startMinuteRest(p);
+  const before = storage.getItem(DRAFT_KEY);
+  assert.equal(JSON.parse(before).cards[0].sets[0].kg, '51');
+  p.ctx.navigator.onLine = true;
+  p.pageEvent('online');
+  await flush(12);
+  assert.ok(restBar(p).hidden);
+  assert.match(p.view.querySelector('.previous-workout').textContent, /51 kg/);
+  typeInput(p.view.querySelector('.step-input'), '15');
+  p.pageEvent('pagehide');
+  assert.equal(storage.getItem(DRAFT_KEY), before);
+  const reopen = await bootStandalone({ online: false, storage });
+  assert.match(reopen.view.querySelector('.previous-workout').textContent, /51 kg/);
+  assert.equal(reopen.view.querySelector('.step-input').value, '15');
+});
+
+test('offline recovery: account mismatch on food before the catalog keeps the old login locked on reopening', async () => {
+  for (const status of [409, 200]) {
+    const storage = cachedWorkout();
+    let release;
+    const p = await bootStandalone({ storage, online: false, fetch: async url => {
+      if (url === '/api/catalog') return new Promise(resolve => { release = resolve; });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(status, { account: 'other', catalog: nutritionCatalog(), code: 'account' });
+      return jsonRes(404, {});
+    } });
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    p.doc.getElementById('tab-food').click();
+    await flush(8);
+    assert.ok(p.view.querySelector('#standalone-code'));
+    release(jsonRes(200, { account: 'luan', catalog: workoutCatalog() }));
+    await flush(8);
+    assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).locked, true, 'food mismatch ' + status);
+    const reloaded = await bootStandalone({ storage, online: false });
+    assert.ok(!reloaded.view.querySelector('.card'));
+  }
+});
+
+test('offline recovery: compare untouched cards with the plan even after a second outage or a faster food read', async () => {
+  for (const order of ['offline', 'food', 'focus', 'blur', 'typed']) {
+    const storage = cachedWorkout();
+    const plan = [{ s: SAMPLE.next, e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }];
+    let release;
+    const p = await bootStandalone({ storage, online: false, fetch: async url => {
+      if (url === '/api/catalog') return new Promise(resolve => { release = resolve; });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'luan', catalog: nutritionCatalog({ plan }) });
+      return jsonRes(404, {});
+    } });
+    const finish = () => release(jsonRes(200, { account: 'luan', catalog: workoutCatalog({ plan }) }));
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush();
+    if (order !== 'offline') {
+      p.doc.getElementById('tab-food').click();
+      await flush();
+      p.doc.getElementById('tab-workout').click();
+    } else {
+      p.ctx.navigator.onLine = false;
+      p.pageEvent('offline');
+      finish();
+      await flush(8);
+      p.ctx.navigator.onLine = true;
+      p.pageEvent('online');
+      await flush();
+    }
+    const input = p.view.querySelector('.step-input');
+    const focused = ['focus', 'blur', 'typed'].includes(order);
+    if (focused) input.focus();
+    finish();
+    await flush(12);
+    if (focused) {
+      assert.ok(p.view.querySelector('.step-input') === input, 'keep the field while focused');
+      if (order === 'typed') typeInput(input, '65');
+      p.doc.activeElement = null;
+      if (order === 'focus') {
+        p.doc.getElementById('tab-food').click();
+        await flush();
+        p.doc.getElementById('tab-workout').click();
+      } else {
+        p.doc.dispatchEvent({ type: 'focusout', target: input });
+        p.timers.run(350);
+      }
+      if (order === 'typed') {
+        assert.equal(p.view.querySelector('.step-input').value, '65');
+        assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].sets[0].kg, '65');
+        continue;
+      }
+    }
+    assert.match(p.view.textContent, /Prancha atual/, order);
+    assert.equal(p.view.querySelectorAll('.card').length, 1, order);
+  }
+});
+
+test('shared draft: same-login reconnection and passive saves never overwrite another tab', async () => {
+  for (const status of [200, 401]) {
+    for (const withPrevious of [false, true]) {
+      const storage = cachedWorkout();
+      const a = await bootStandalone({ storage, online: false });
+      if (withPrevious) typeInput(a.view.querySelector('.step-input'), '21');
+      let finish;
+      const b = await bootStandalone({ storage, online: false, fetch: async url => {
+        if (url === '/api/catalog') return new Promise(resolve => { finish = resolve; });
+        return jsonRes(404, {});
+      } });
+      b.ctx.navigator.onLine = true;
+      b.pageEvent('online');
+      await flush();
+      typeInput(a.view.querySelector('.step-input'), '59');
+      const expected = storage.getItem(DRAFT_KEY);
+      assert.equal(JSON.parse(expected).cards[0].sets[0].kg, '59');
+      finish(jsonRes(status, status === 200 ? { account: 'luan', catalog: workoutCatalog() } : { code: 'session' }));
+      await flush(12);
+      if (status === 200) {
+        b.doc.getElementById('tab-food').click();
+        await flush();
+        b.doc.getElementById('tab-workout').click();
+      } else assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).locked, true);
+      b.pageEvent('pagehide');
+      assert.equal(storage.getItem(DRAFT_KEY), expected, 'status ' + status + ', old draft ' + withPrevious);
+    }
+  }
+});
+
+test('shared draft: clearing the last value deletes only the version edited by this tab', async () => {
+  for (const concurrent of [false, true]) {
+    const storage = cachedWorkout();
+    const a = await bootStandalone({ storage, online: false });
+    typeInput(a.view.querySelector('.step-input'), '21');
+    if (concurrent) {
+      const b = await bootStandalone({ storage, online: false });
+      typeInput(b.view.querySelector('.step-input'), '59');
+    }
+    typeInput(a.view.querySelector('.step-input'), '');
+    if (concurrent) assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).cards[0].sets[0].kg, '59');
+    else assert.equal(storage.getItem(DRAFT_KEY), null);
+  }
+});
+
+test('shared draft: a workout edit cannot erase or restore a stale meal from another tab', async () => {
+  const storage = cachedWorkout();
+  const store = C.draftStore(storage, 'standalone:luan');
+  const save = meal => store.saveFood({ id: '9'.repeat(32), date: today(), meal, items: [] });
+  const a = await bootStandalone({ storage, online: false });
+  save('Café da manhã');
+  typeInput(a.view.querySelector('.step-input'), '20');
+  assert.equal(store.loadFood(today())?.meal, 'Café da manhã');
+  const b = await bootStandalone({ storage, online: false });
+  save('Jantar');
+  typeInput(b.view.querySelector('.step-input'), '30');
+  assert.equal(store.loadFood(today())?.meal, 'Jantar');
+});
+
+test('shared draft: previewing S2 after S1 confirmation never rolls back an edit in another tab', async () => {
+  const storage = cachedWorkout();
+  const a = await bootStandalone({ storage, online: false });
+  const fields = a.view.querySelector('.work-row').querySelectorAll('.step-input');
+  typeInput(fields[0], '21');
+  typeInput(fields[1], '8');
+  a.view.querySelector('.confirm-set-btn').click();
+  restBar(a).querySelector('.rest-skip').click();
+  const b = await bootStandalone({ storage, online: false });
+  a.view.querySelector('.set-pill').click();
+  typeInput(a.view.querySelector('.work-row').querySelector('.step-input'), '59');
+  const saved = storage.getItem(DRAFT_KEY);
+  assert.equal(JSON.parse(saved).cards[0].sets[0].kg, '59');
+  const second = b.view.querySelectorAll('.set-pill')[1];
+  assert.match(second.getAttribute('aria-label'), /Ajustar série 2/);
+  second.click();
+  assert.equal(b.view.querySelectorAll('.work-row')[1].hidden, false);
+  assert.equal(storage.getItem(DRAFT_KEY), saved, 'opening S2 is navigation');
+  b.doc.getElementById('tab-food').click();
+  b.pageEvent('pagehide');
+  assert.equal(storage.getItem(DRAFT_KEY), saved, 'leaving the workout is navigation');
+});
+
+test('shared draft: updating food spelling cannot restore old quantities on navigation or lock', async () => {
+  for (const status of [200, 401]) {
+    const storage = cachedWorkout();
+    const store = C.draftStore(storage, 'standalone:luan');
+    const save = qty => store.saveFood({ id: '9'.repeat(32), date: today(), meal: 'Almoço',
+      items: [{ kind: 'food', food: 'Arroz branco cozido', qty, unit: 'g' }] });
+    save('120');
+    let finish;
+    const p = await bootStandalone({ storage, online: false, fetch: async url => {
+      if (url === '/api/catalog') return new Promise(resolve => { finish = resolve; });
+      if (url === '/api/catalog?include=nutrition') return jsonRes(200, { account: 'luan',
+        catalog: nutritionCatalog({ foods: ['Arroz Branco Cozido', 'Peito de frango grelhado', 'Aveia em flocos'] }) });
+      return jsonRes(404, {});
+    } });
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    p.doc.getElementById('tab-food').click();
+    await flush(12);
+    assert.match(p.view.textContent, /Arroz Branco Cozido/);
+    save('333');
+    const expected = storage.getItem(store.foodKey);
+    finish(jsonRes(status, status === 200 ? { account: 'luan', catalog: workoutCatalog() } : { code: 'session' }));
+    await flush(12);
+    if (status === 200) p.doc.getElementById('tab-workout').click();
+    else assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).locked, true);
+    assert.equal(storage.getItem(store.foodKey), expected, 'passive food save, status ' + status);
+  }
+});
+
+for (const leaving of ['blur', 'keyboard', 'pointer']) {
+  test('offline recovery: previewing S2 never pins a retired exercise on ' + leaving, async () => {
+    const storage = cachedWorkout();
+    const plan = [{ s: SAMPLE.next, e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }];
+    const p = await bootStandalone({ storage, online: false, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'luan', catalog: workoutCatalog({ plan }) }) : jsonRes(404, {}) });
+    startMinuteRest(p);
+    p.view.querySelectorAll('.set-pill')[1].click();
+    const input = p.view.querySelectorAll('.work-row')[1].querySelector('.step-input');
+    input.focus();
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush(12);
+    const button = p.view.querySelector('.confirm-set-btn');
+    if (leaving === 'pointer') p.doc.dispatchEvent({ type: 'pointerdown', target: button, pointerId: 7 });
+    if (leaving === 'blur') p.doc.activeElement = null;
+    else button.focus();
+    p.doc.dispatchEvent({ type: 'focusout', target: input });
+    p.timers.run(350);
+    if (leaving === 'pointer') {
+      assert.ok(p.view.querySelector('.confirm-set-btn') === button, 'do not detach the button mid-press');
+      p.doc.dispatchEvent({ type: 'pointercancel', target: button, pointerId: 7 });
+      p.timers.run(350);
+    }
+    assert.match(p.view.textContent, /Prancha atual/);
+    assert.ok(restBar(p).hidden);
+    assert.equal(storage.getItem(DRAFT_KEY), null);
+  });
+}
+
+test('offline recovery: a case-only name update preserves the rest deadline and the focus shortcut', async () => {
+  const storage = cachedWorkout();
+  const plan = SAMPLE.plan.map(row => ({ ...row, e: row.e.toUpperCase() }));
+  const key = 'shape-standalone:rest:v1';
+  const p = await bootStandalone({ dialogs: true, prelude: [FOCUS_PRELUDE], storage, online: false,
+    fetch: async url => url === '/api/catalog' ? jsonRes(200, { account: 'luan', catalog: workoutCatalog({ plan }) }) : jsonRes(404, {}) });
+  startMinuteRest(p);
+  const before = JSON.parse(p.sessionStorage.getItem(key));
+  p.ctx.navigator.onLine = true;
+  p.pageEvent('online');
+  await flush(12);
+  const after = JSON.parse(p.sessionStorage.getItem(key));
+  assert.deepEqual(after, { ...before, label: before.label.toUpperCase() });
+  assert.equal(restBar(p).querySelector('.rest-label').textContent, after.label);
+  assert.equal(restBar(p).hidden, false);
+  const entry = p.view.querySelector('#daily-entry');
+  assert.equal(entry.hidden, false);
+  entry.querySelector('button').click();
+  assert.ok(p.doc.querySelector('.training-focus'));
+});
+
+test('offline recovery: navigation alone never turns an untouched form into an edited draft', async () => {
+  for (const action of ['today', 'yesterday', 'session']) {
+    const storage = cachedWorkout();
+    const plan = [{ s: SAMPLE.next, e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }];
+    const p = await bootStandalone({ storage, online: false, fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'luan', catalog: workoutCatalog({ plan }) }) : jsonRes(404, {}) });
+    if (action === 'session') {
+      const change = name => {
+        p.view.querySelector('#btn-session-picker')?.click();
+        const choice = p.doc.getElementById('session-chips').querySelectorAll('.chip')
+          .find(btn => btn.textContent.startsWith(name));
+        assert.ok(choice, name);
+        choice.click();
+      };
+      change(SAMPLE.sessions.find(s => s !== SAMPLE.next));
+      change(SAMPLE.next);
+    } else {
+      if (action === 'yesterday') p.doc.querySelectorAll('.date-chip')[1].click();
+      p.doc.querySelectorAll('.date-chip')[0].click();
+    }
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush(12);
+    assert.match(p.view.textContent, /Prancha atual/, action);
+    assert.equal(storage.getItem(DRAFT_KEY), null);
+  }
+});
+
+test('offline recovery: replace only a removed exercise’s active rest, even under the same session name', async () => {
+  for (const removed of [true, false]) {
+    const storage = cachedWorkout();
+    const plan = removed ? [{ s: SAMPLE.next, e: 'Prancha atual', p: '2×8', g: 'Abdômen', l: '' }]
+      : SAMPLE.plan.map(row => ({ ...row, p: '3×10' }));
+    const p = await bootStandalone({ dialogs: true, prelude: [FOCUS_PRELUDE], storage, online: false,
+      fetch: async url => url === '/api/catalog'
+      ? jsonRes(200, { account: 'luan', catalog: workoutCatalog({ plan }) }) : jsonRes(404, {}) });
+    startMinuteRest(p);
+    p.ctx.navigator.onLine = true;
+    p.pageEvent('online');
+    await flush(12);
+    assert.equal(restBar(p).hidden, removed);
+    if (removed) {
+      assert.match(p.view.textContent, /Prancha atual/);
+      p.view.querySelector('.focus-enter').click();
+      assert.ok(p.doc.querySelector('.training-focus'));
+    }
+  }
+});
+
+test('offline recovery: a stale tab cannot discard or release either version on a new login', async () => {
+  for (const account of ['luan', 'other']) {
+    for (const choice of ['Manter só a versão da fila', 'Enviar esta versão também']) {
+      const posts = [];
+      const { storage, a, b } = await divergentTabs(savingFetch(posts));
+      submitWorkout(a);
+      submitWorkout(b);
+      const readQueue = () => queuedKeys(storage).map(k => [k, storage.getItem(k)]);
+      const original = readQueue();
+      assert.equal(original.length, 2);
+      const replaced = JSON.stringify({ account, loginId: 'new', catalog: workoutCatalog() });
+      storage.setItem(SESSION_KEY, replaced);
+      storage.setItem(DRAFT_KEY, JSON.stringify({ id: 'new' }));
+      button(b.view, choice).click();
+      await flush();
+      assert.deepEqual(readQueue(), original, choice);
+      assert.equal(storage.getItem(SESSION_KEY), replaced);
+      assert.equal(JSON.parse(storage.getItem(DRAFT_KEY)).id, 'new');
+      assert.deepEqual(posts, []);
+      assert.ok(b.view.querySelector('#standalone-code'));
+    }
+  }
+});
+
+test('offline recovery: a replaced login blocks queue replay before dispatch and before settling the response', async () => {
+  for (const when of ['before', 'microtask', 'during']) {
+    for (const account of ['luan', 'other']) {
+      const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+      let settle;
+      const p = await bootStandalone({ storage, online: false, fetch: async url => {
+        if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+        if (url === '/api/workouts') return new Promise(resolve => { settle = resolve; });
+        return jsonRes(404, {});
+      } });
+      submitWorkout(p);
+      const [key] = queuedKeys(storage);
+      assert.ok(key);
+      const queued = storage.getItem(key);
+      const replaced = JSON.stringify({ account, loginId: 'new', catalog: workoutCatalog() });
+      const switchLogin = () => storage.setItem(SESSION_KEY, replaced);
+      p.ctx.navigator.onLine = true;
+      if (when === 'before') switchLogin();
+      p.pageEvent('online');
+      if (when === 'microtask') switchLogin();
+      await flush();
+      assert.equal(p.calls.filter(c => c.method === 'POST').length, when === 'during' ? 1 : 0, when);
+      if (when === 'during') {
+        switchLogin();
+        settle(jsonRes(200, { status: 'saved' }));
+        await flush(10);
+      }
+      assert.equal(storage.getItem(key), queued, when);
+      assert.equal(storage.getItem(SESSION_KEY), replaced);
+      assert.ok(!p.view.querySelector('.card'));
+    }
+  }
+});
+
+test('navigation race: old progress errors cannot overwrite a draft from the next login in another tab', async () => {
+  const storage = storageWith();
+  let release;
+  const p = await bootStandalone({ storage, prelude: phase5Modules, fetch: async url => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { progress: true } });
+    if (url.startsWith('/api/progress?')) return new Promise(resolve => { release = resolve; });
+    return jsonRes(404, {});
+  } });
+  typeInput(p.view.querySelector('.step-input'), '30');
+  p.doc.getElementById('btn-progress').click();
+  await flush();
+  const replaced = JSON.stringify({ account: 'luan', loginId: 'new', catalog: workoutCatalog() });
+  storage.setItem(SESSION_KEY, replaced);
+  const draft = JSON.stringify(standaloneDraft('luan', today(), SAMPLE.next, { cards: notedCards('novo') })[DRAFT_KEY]);
+  storage.setItem(DRAFT_KEY, draft);
+  release(jsonRes(401, {}));
+  await flush(10);
+  assert.equal(storage.getItem(DRAFT_KEY), draft);
+  assert.equal(storage.getItem(SESSION_KEY), replaced);
+});
+
+test('navigation race: a saved workout retires progress and nutrition reads even before the new catalog arrives', async () => {
+  for (const tab of ['progress', 'food']) {
+    const storage = storageWith(standaloneDraft('luan', today(), SAMPLE.next));
+    const waiting = [];
+    let fresh, catalogs = 0;
+    const p = await bootStandalone({ storage, prelude: phase5Modules, fetch: async url => {
+      if (url === '/api/catalog') {
+        if (++catalogs === 1) return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+        return new Promise(resolve => { fresh = resolve; });
+      }
+      if (url === '/api/capabilities') return jsonRes(200, { authMode: 'multi', features: { progress: true } });
+      if (url === '/api/workouts') return jsonRes(200, { status: 'saved' });
+      if (url.startsWith('/api/progress?') || url === '/api/catalog?include=nutrition') {
+        return new Promise(resolve => waiting.push(resolve));
+      }
+      return jsonRes(404, {});
+    } });
+    const visit = () => p.doc.getElementById(tab === 'progress' ? 'btn-progress' : 'tab-food').click();
+    visit();
+    await flush();
+    assert.equal(waiting.length, 1);
+    p.doc.getElementById('tab-workout').click();
+    submitWorkout(p);
+    await flush(10);
+    button(p.view, 'Voltar à ficha').click();
+    const updated = jsonRes(200, { account: 'luan', catalog: workoutCatalog({ ex: ['FreshOnly'] }) });
+    if (tab === 'food') { fresh(updated); await flush(); }
+    visit();
+    await flush();
+    assert.equal(waiting.length, 2, tab);
+    if (tab === 'progress') {
+      waiting[0](jsonRes(401, {}));
+      await flush();
+      assert.ok(p.doc.getElementById('btn-progress'));
+      assert.ok(!p.doc.getElementById('standalone-code'));
+      fresh(updated);
+    } else {
+      waiting[1](jsonRes(200, { account: 'luan', catalog: { ...nutritionCatalog(), ex: ['FreshOnly'] } }));
+      await flush();
+      waiting[0](jsonRes(200, { account: 'luan', catalog: { ...nutritionCatalog(), ex: ['OldOnly'] } }));
+      await flush();
+      p.doc.getElementById('tab-workout').click();
+      p.view.querySelector('.add-ex').click();
+      const text = p.doc.getElementById('sheet').textContent;
+      assert.match(text, /FreshOnly/);
+      assert.doesNotMatch(text, /OldOnly/);
+    }
+  }
+});
+
+test('exercise picker: late capabilities populate an open search without changing its query or focus', async () => {
+  let release;
+  const p = await bootStandalone({ prelude: phase5Modules, fetch: async url => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/capabilities') return new Promise(resolve => { release = resolve; });
+    return jsonRes(404, {});
+  } });
+  p.view.querySelector('.add-ex').click();
+  p.timers.run(80);
+  const sheet = p.doc.getElementById('sheet');
+  const search = sheet.querySelector('input[type="search"]');
+  typeInput(search, 'teste publico');
+  assert.doesNotMatch(sheet.textContent, /Nada com esse nome/);
+  release(jsonRes(200, { authMode: 'multi', features: { plan: true } }));
+  await flush(10);
+  assert.match(sheet.textContent, /Puxada teste público/);
+  assert.equal(search.value, 'teste publico');
+  assert.ok(p.doc.activeElement === search && sheet.querySelector('input') === search);
+  assert.equal(p.calls.filter(c => c.url === '/api/exercises/catalog').length, 1);
+});
+
 test('only cached SQLite workouts can browse the public exercise dictionary on cold offline start', async () => {
   for (const flexible of [true, false]) {
     const catalog = workoutCatalog(flexible ? { workoutLimits: { sets: 20, exercises: 30, bytes: 65536 } } : {});
@@ -1474,6 +2180,32 @@ test('finishPending(saved) triggers best-effort GET /api/catalog refresh updatin
   assert.equal(p.doc.getElementById('standalone-title').textContent, 'Treino salvo');
   assert.equal(catalogCalls, 2, 'refreshed catalog after save');
   assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).catalog.next, SAMPLE.sessions[1]);
+  button(p.view, 'Voltar à ficha').click();
+  const picker = p.doc.getElementById('btn-session-picker');
+  assert.ok(picker && picker.textContent.includes(SAMPLE.sessions[1]), 'fresh rotation after explicit completion');
+});
+
+test('finishPending(saved) never jumps to another session after a partial record', async () => {
+  const acct = 'beta';
+  const cards = C.planCards(C.normalizeCatalog(workoutCatalog()), SAMPLE.next);
+  cards[0].sets = [{ kg: '27', reps: '8', rir: '' }];
+  const storage = storageWith(standaloneDraft(acct, today(), SAMPLE.next, { cards, complete: false }));
+  let reads = 0;
+  const p = await bootStandalone({ storage, fetch: async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, {
+      account: acct, catalog: workoutCatalog({ next: reads++ ? SAMPLE.sessions[1] : SAMPLE.next }),
+    });
+    if (url === '/api/workouts' && init.method === 'POST') return jsonRes(200, { status: 'saved' });
+    return jsonRes(404, {});
+  } });
+  p.press();
+  p.timers.run(1000);
+  assert.equal(p.doc.getElementById('dock-primary').textContent, 'Salvar parcial');
+  p.press();
+  await flush();
+  assert.equal(reads, 2);
+  button(p.view, 'Voltar à ficha').click();
+  assert.ok(p.doc.getElementById('btn-session-picker').textContent.includes(SAMPLE.next));
 });
 
 for (const status of [200, 401, 503]) test('cold start ignores an old catalog after another tab signs in: ' + status, async () => {
@@ -2622,6 +3354,29 @@ function addFoodOnTab(p, mealName, query, foodName, qty) {
   button(p.view, 'Pôr no prato').click();
 }
 
+test('standalone nutrition: fast reentry shares one pending read and releases it for retry', async () => {
+  const waiting = [];
+  const p = await bootStandalone({ fetch: async url => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'luan', catalog: workoutCatalog() });
+    if (url === '/api/catalog?include=nutrition') return new Promise(resolve => waiting.push(resolve));
+    return jsonRes(404, {});
+  } });
+  for (const tab of ['food', 'workout', 'food', 'workout', 'food']) {
+    p.doc.getElementById('tab-' + tab).click();
+    await flush();
+  }
+  assert.equal(waiting.length, 1);
+  waiting.shift()(jsonRes(502, {}));
+  await flush();
+  button(p.view, 'Tentar novamente').click();
+  await flush();
+  assert.equal(waiting.length, 1);
+  waiting.shift()(jsonRes(200, { account: 'luan', catalog: nutritionCatalog() }));
+  await flush();
+  assert.match(p.view.textContent, /600 \/ 2200 kcal/);
+  assert.equal(Object.hasOwn(JSON.parse(p.storage.getItem(SESSION_KEY)).catalog, 'foods'), false);
+});
+
 test('standalone nutrition: lazy-loads GET /api/catalog?include=nutrition on Refeição tab and caches in memory', async () => {
   const acct = 'luan';
   let nutFetches = 0;
@@ -3163,6 +3918,7 @@ test('standalone nutrition: 401, 403 and 409 account lock standalone and preserv
 
     assert.match(p.view.textContent, expectedMsg, `${label} locks standalone with expected message`);
     assert.ok(p.view.querySelector('#standalone-code'), `${label} shows login screen`);
+    assert.equal(JSON.parse(storage.getItem(SESSION_KEY)).locked, true, label + ' blocks offline restore');
 
     const foodDraftKey = `shape-miniapp:v2:f:${encodeURIComponent('standalone:' + acct)}`;
     const preserved = JSON.parse(storage.getItem(foodDraftKey));
@@ -3258,6 +4014,7 @@ test('standalone nutrition: catalog load error (offline / 502) allows retry and 
   await flush();
   assert.match(pMismatch.view.textContent, /outra conta/i);
   assert.ok(pMismatch.view.querySelector('#standalone-code'));
+  assert.equal(JSON.parse(pMismatch.storage.getItem(SESSION_KEY)).locked, true);
 });
 
 test('standalone nutrition: failed post-save silent refresh followed by refreshStandaloneCatalog never leaves Refeição empty or stuck', async () => {
@@ -3463,10 +4220,10 @@ test('standalone multi-user login: discovers capabilities, remembers lastUser, s
   button(p.doc.body, 'Sair').click();
   await flush(6);
 
-  // Last user should be pre-filled on the login screen
+  // An explicit sign-out on a shared device must not expose the last username
   const userInput2 = p.doc.getElementById('standalone-user');
   assert.ok(userInput2);
-  assert.equal(userInput2.value, 'luan');
+  assert.equal(userInput2.value, '');
 
   // Switch to Breno
   userInput2.value = 'breno';
@@ -4388,6 +5145,143 @@ test('denied notification permission leaves the in-app rest alert working', asyn
   p.timers.run(61000);
   assert.equal(requests, 0);
   assert.equal(p.doc.getElementById('rest-alert').hidden, false);
+});
+
+test('extended workout: adding a manual set after repeating one row still confirms them separately', async () => {
+  const plan = SAMPLE.plan.map(row => ({ ...row, p: '2×8', l: '45 kg × 7' }));
+  const storage = cachedWorkout();
+  storage.setItem(SESSION_KEY, JSON.stringify({ account: 'luan', loginId: 'test-login', catalog: workoutCatalog({ plan }) }));
+  const p = await bootStandalone({ storage, online: false });
+  const card = () => p.view.querySelector('.card');
+  card().querySelector('.repeat').click();
+  card().querySelectorAll('.set-pill')[1].click();
+  const next = card().querySelectorAll('.work-row')[1].querySelectorAll('.step-input');
+  typeInput(next[0], '40');
+  typeInput(next[1], '8');
+  const confirm = () => card().querySelector('.confirm-set-btn');
+  assert.equal(confirm().textContent, 'Voltar à série 1');
+  confirm().click();
+  assert.match(confirm().textContent, /Confirmar série 1/);
+  confirm().click();
+  assert.equal(card().querySelectorAll('.set-pill').filter(b => b.classList.contains('is-done')).length, 1);
+  assert.equal(card().querySelectorAll('.work-row')[1].hidden, false);
+});
+
+test('extended workout: entering a later set never advances past the unfinished first set', async () => {
+  const p = await extendedWorkout();
+  const card = () => p.view.querySelector('.card');
+  const rows = () => card().querySelectorAll('.work-row');
+  const confirm = () => card().querySelector('.confirm-set-btn');
+  card().querySelectorAll('.set-pill')[1].click();
+  const next = rows()[1].querySelectorAll('.step-input');
+  typeInput(next[0], '30');
+  typeInput(next[1], '9');
+  assert.equal(confirm().textContent, 'Voltar à série 1');
+  confirm().click();
+  assert.equal(rows()[0].hidden, false);
+  assert.equal(restBar(p).hidden, true);
+  const current = rows()[0].querySelectorAll('.step-input');
+  typeInput(current[0], '40');
+  typeInput(current[1], '8');
+  p.doc.activeElement = null;
+  p.timers.run(2000);
+  assert.match(confirm().textContent, /Confirmar série 1/);
+  assert.match(p.say(), /[Cc]onfirm.*série 1/);
+  confirm().click();
+  assert.equal(card().querySelectorAll('.set-pill').filter(b => b.classList.contains('is-done')).length, 1);
+  assert.equal(rows()[0].hidden, true, 'S1 is complete; only show the pending set');
+  assert.equal(rows()[1].querySelector('.step-input').value, '30');
+  assert.equal(rows()[1].hidden, false);
+});
+
+async function extendedWorkout(reps = 2) {
+  const catalog = workoutCatalog({ today: today(), next: 'A', sessions: ['A'],
+    workoutLimits: { sets: 20, exercises: 30, bytes: 65536, techniques: true },
+    plan: [{ s: 'A', e: 'Supino', g: 'Peito', p: reps + '×8', l: '' }] });
+  return bootStandalone({ dialogs: true, prelude: [FOCUS_PRELUDE],
+    fetch: async url => url === '/api/catalog' ? jsonRes(200, { account: 'demo', catalog }) : jsonRes(404, {}) });
+}
+
+test('extended workout: selecting a technique or adding drops never hides the row being edited', async () => {
+  const page = await extendedWorkout();
+  const first = () => page.view.querySelector('.card');
+  const rows = () => first().querySelectorAll('.work-row');
+  const second = selector => rows()[1].querySelector(selector);
+  const select = (control, value) => {
+    control.value = value;
+    control.dispatchEvent({ type: 'change', target: control });
+  };
+  first().querySelectorAll('.set-pill')[1].click();
+  assert.equal(rows()[1].hidden, false);
+  select(second('.set-technique'), 'failure');
+  assert.equal(rows()[1].hidden, false, 'the edited row must remain reachable after selecting a type');
+  assert.ok(page.doc.activeElement === second('.set-technique'));
+  select(second('.drop-count'), '2');
+  assert.equal(rows().length, 4);
+  assert.equal(rows()[1].hidden, false);
+  assert.equal(second('.series-extra').open, true);
+  assert.ok(page.doc.activeElement === second('.drop-count'));
+  assert.equal(first().querySelector('.confirm-set-btn').textContent, 'Voltar à série 1');
+  first().querySelector('.confirm-set-btn').click();
+  assert.equal(rows()[0].hidden, false);
+  assert.equal(rows()[1].hidden, true);
+  assert.equal(restBar(page).hidden, true);
+  assert.equal(first().querySelectorAll('.set-pill').some(b => b.classList.contains('is-done')), false);
+});
+
+test('extended workout: an extra partial set still needs a confirmation on the card and in focus', async () => {
+  const p = await extendedWorkout(1);
+  const card = () => p.view.querySelector('.card');
+  const rows = () => card().querySelectorAll('.work-row');
+  const field = (j, k) => rows()[j].querySelectorAll('.step-input')[k];
+  const confirm = () => card().querySelector('.confirm-set-btn');
+  button(card(), 'Série 2').click();
+  typeInput(field(1, 0), '20');
+  card().querySelectorAll('.set-pill')[0].click();
+  typeInput(field(0, 0), '40');
+  typeInput(field(0, 1), '8');
+  assert.match(confirm().textContent, /^Confirmar série 1/);
+  assert.equal(rows()[1].hidden, true);
+  confirm().click();
+  assert.equal(restBar(p).hidden, false);
+  restBar(p).querySelector('.rest-skip').click();
+  assert.equal(card().getAttribute('data-incomplete'), 'true');
+  assert.equal(rows()[1].hidden, false);
+  assert.equal(field(1, 0).value, '20');
+  assert.match(p.doc.getElementById('daily-entry').textContent, /Série 2 de 2/);
+  const dialog = openFocus(p);
+  assert.equal(inputOf(dialog, 'Carga da série 2').value, '20');
+  dialog.querySelector('.focus-exit').click();
+  typeInput(field(1, 1), '9');
+  assert.equal(confirm().textContent, 'Concluir exercício');
+  confirm().click();
+  assert.equal(card().getAttribute('data-incomplete'), null);
+  assert.equal(p.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('extended workout: new controls get focus even when another set is still pending', async () => {
+  const p = await extendedWorkout();
+  for (const [name, target] of [
+    ['Série 2', '.work-row'], ['Aquecimento', '.set-warmup'], ['Feeder', '.set-feeder'],
+    ['Dor', '.pain-row'], ['Nota', '.textarea'],
+  ]) {
+    button(p.view.querySelector('.work-extras'), name).click();
+    const rows = p.view.querySelectorAll(target), row = rows.at(-1);
+    assert.ok(row && !row.hidden, name);
+    assert.ok(p.doc.activeElement === (name === 'Nota' ? row : row.querySelector('.step-input')), name);
+  }
+  assert.equal(restBar(p).hidden, true);
+  assert.deepEqual(queuedKeys(p.storage), []);
+});
+
+test('extended workout: editing RIR keeps existing buttons and the correct series visible', async () => {
+  const p = await extendedWorkout();
+  const before = p.view.querySelectorAll('.set-pill');
+  typeInput(p.view.querySelector('.series-extra .step-input'), '2');
+  const after = p.view.querySelectorAll('.set-pill');
+  assert.equal(after.length, before.length);
+  assert.ok(after.every((pill, i) => pill === before[i]), 'no new DOM for unchanged trail labels');
+  assert.equal(after[0].getAttribute('aria-current'), 'step');
 });
 
 test('drop count picker keeps two drops after the final planned set and preserves entered values', async () => {

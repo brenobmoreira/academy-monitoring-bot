@@ -18,7 +18,15 @@ Li os cartões de exercício com nome, músculo e equipamento que estavam visív
 
 `supino-pegada-fechada`, `rosca-punho-atras`, `remada-apoiada-halter`, `gluteo-quatro-apoios`, `flexao-inclinada`, `triceps-testa-barra-reta`, `crucifixo-invertido-halter`, `triceps-testa-halter`, `flexora-em-pe`, `panturrilha-unilateral-halter`, `levantamento-turco`, `rosca-zottman`, `rosca-martelo-cruzada`.
 
-**Lacunas para validação de conteúdo.** Vale avaliar primeiro o supino no chão com barra, a prancha invertida, a tração escapular na barra e o salto de sapo. As outras lacunas da amostra são arremesso olímpico, elevação em alavanca frontal, puxada de clean, arranco em suspensão, mergulho nas argolas, agachamento com barra acima da cabeça, flexão de joelhos em banco GHD e agachamento Zercher. A prioridade sugerida considera a facilidade de demonstrar o movimento no app. A amostra não revela demanda. As variações incluem diferenças relevantes de carga, pegada, apoio e execução unilateral. Uma solução de busca não deve juntar seus históricos ou recordes automaticamente.
+**Lacunas para validação de conteúdo.** Em 13/12 as prioridades eram o supino no chão com barra, a prancha invertida, a tração escapular na barra e o salto de sapo. As outras lacunas da amostra são arremesso olímpico, elevação em alavanca frontal, puxada de clean, arranco em suspensão, mergulho nas argolas, agachamento com barra acima da cabeça, flexão de joelhos em banco GHD e agachamento Zercher. A prioridade sugerida considera a facilidade de demonstrar o movimento no app. A amostra não revela demanda. As variações incluem diferenças relevantes de carga, pegada, apoio e execução unilateral. Uma solução de busca não deve juntar seus históricos ou recordes automaticamente.
+
+## Ampliação de 14/12/2026
+
+A biblioteca local passou de 284 para **345 exercícios**. Há 61 novas entradas com guia, incluindo [supino no chão com barra](https://www.hevyapp.com/exercises/floor-press-barbell/) e com halteres, [terra com halteres](https://www.hevyapp.com/exercises/dumbbell-deadlift/), variações de agachamento e rosca Scott com barra reta ou W. O supino no chão com barra era uma das 12 lacunas registradas em 13/12. A tabela acima preserva a amostra e a classificação daquele dia.
+
+Em 74 famílias de movimentos, a pessoa pode conferir uma variação no guia antes de voltar à busca. Barra, halter, Smith e polia só aparecem quando há uma variação cadastrada. A escolha da grafia salva no guia também define o destino de “Mostrar na busca”. Isso preserva históricos diferentes sob nomes semelhantes.
+
+Em 71 [consultas de regressão](../apps/miniapp/test/exercise_variants.test.js) escolhidas para testar grafias e equipamentos, o primeiro resultado correspondeu ao esperado em 22 casos na base `460003c`, 62 com os dados novos e o algoritmo antigo e 71 com o algoritmo e os dados novos. É uma amostra dirigida. Esses números medem a busca local, sem estimar a cobertura do Hevy ou a taxa de sucesso de usuários reais. A verificação do catálogo completo continua dependendo de um arquivo autorizado.
 
 ## O que vale trazer para a experiência do Shape
 

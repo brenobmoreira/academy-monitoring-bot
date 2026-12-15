@@ -7,13 +7,60 @@ import { runInNewContext } from 'node:vm';
 import ShapeCore from '../src/core.js';
 import ShapeBody from '../src/body.js';
 
-// The renderer uses only round strokes and circles. Include the stroke radius so a
-// joint whose centre is inside the frame but whose outline is cropped fails here.
+// Only absolute M/L/Q/C/Z commands are emitted by the local drawing primitives.
+// A Bézier can leave the viewBox between two interior ends. Its control points
+// can also be outside while the whole visible curve stays inside.
+function checkPath(d, radius, point, slug) {
+  let start, from;
+  assert.ok(d.startsWith('M') && radius >= 0, slug);
+  for (const [, command, coords] of d.matchAll(/([MLQCZ])([^MLQCZ]*)/g)) {
+    const pairs = coords.trim() ? coords.trim().split(/\s+/).map(pair => pair.split(',').map(Number)) : [];
+    assert.equal(pairs.length, { M: 1, L: 1, Q: 2, C: 3, Z: 0 }[command], slug);
+    for (const pair of pairs) assert.ok(pair.length === 2 && pair.every(Number.isFinite), slug);
+    if (command === 'M') start = pairs[0];
+    const to = command === 'Z' ? start : pairs.at(-1);
+    point(...to, radius, true);
+    if (command === 'Q' || command === 'C') {
+      const quad = command === 'Q';
+      function evaluate(j, t) {
+        const u = 1 - t;
+        return quad ? u*u*from[j] + 2*u*t*pairs[0][j] + t*t*to[j] :
+          u*u*u*from[j] + 3*u*u*t*pairs[0][j] + 3*u*t*t*pairs[1][j] + t*t*t*to[j];
+      }
+      for (const j of [0, 1]) {
+        const p = from[j], q = pairs[0][j], r = pairs[1][j];
+        // Roots of the derivative on this axis, divided by the degree.
+        const a = quad ? 0 : -p + 3*q - 3*r + to[j];
+        const b = (quad ? 1 : 2) * (p - 2*q + r);
+        const c = q - p;
+        const disc = b*b - 4*a*c;
+        const roots = Math.abs(a) < 1e-9 ? (b ? [-c / b] : []) :
+          disc < 0 ? [] : [(-b - Math.sqrt(disc)) / (2*a), (-b + Math.sqrt(disc)) / (2*a)];
+        for (const t of roots) {
+          if (t > 0 && t < 1) point(evaluate(0, t), evaluate(1, t), radius, true);
+        }
+      }
+    }
+    from = to;
+  }
+}
+
+test('guide geometry catches clipped curves and stroke edges without rejecting harmless control points', () => {
+  const draw = d => checkDrawing('<svg viewBox="0 0 100 100">' +
+    '<polyline points="3,4 5,6" stroke-width="1"/>'.repeat(2) +
+    '<path d="' + d + '" stroke-width="2"/></svg>', 'probe');
+  draw('M10,50Q50,-40 90,50C110,50 90,0 30,40Z');
+  assert.throws(() => draw('M10,50Q50,-49 90,50'), /fora do quadro/);
+  assert.throws(() => draw('M20,12C-12,50 -30,70 40,90'), /fora do quadro/);
+  assert.throws(() => draw('M20,12L100,40'), /fora do quadro/);
+});
+
+// Include stroke radii and both axes of the plates, also in the small previews.
 function checkDrawing(svg, slug) {
   assert.doesNotMatch(svg, /undefined|NaN|Infinity/, slug);
   const [x, y, w, h] = svg.match(/viewBox="([^"]+)"/)[1].split(' ').map(Number);
-  function point(cx, cy, r) {
-    assert.ok(r > 0 && cx - r >= x && cx + r <= x + w && cy - r >= y && cy + r <= y + h,
+  function point(cx, cy, r, path = false) {
+    assert.ok((path ? r >= 0 : r > 0) && cx - r >= x && cx + r <= x + w && cy - r >= y && cy + r <= y + h,
       slug + ' fora do quadro em (' + cx + ', ' + cy + '), raio ' + r);
   }
   const lines = [...svg.matchAll(/<polyline points="([^"]+)"[^>]*stroke-width="([^"]+)"/g)];
@@ -26,6 +73,41 @@ function checkDrawing(svg, slug) {
   }
   for (const [, cx, cy, r] of svg.matchAll(/<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)"/g)) {
     point(Number(cx), Number(cy), Number(r));
+  }
+  for (const [, cx, cy, rx, ry] of svg.matchAll(/<ellipse cx="([^"]+)" cy="([^"]+)" rx="([^"]+)" ry="([^"]+)"/g)) {
+    assert.ok(cx - rx >= x && Number(cx) + Number(rx) <= x + w &&
+      cy - ry >= y && Number(cy) + Number(ry) <= y + h, slug + ' anilha cortada');
+  }
+  for (const [, d, attrs] of svg.matchAll(/<path d="([^"]+)"([^>]*)>/g)) {
+    const stroke = attrs.match(/stroke-width="([^"]+)"/);
+    checkPath(d, stroke ? Number(stroke[1]) / 2 : 0, point, slug);
+  }
+}
+
+function checkBarPath(guides, row) {
+  let display, slider;
+  guides.demo(row, (tag, attr) => {
+    if (attr.class === 'guide-animation') display = attr;
+    if (tag === 'input') slider = attr;
+    return attr;
+  });
+  const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const mid = (a, b) => a.map((v, i) => (v + b[i]) / 2);
+  for (let pct = 0; pct <= 100; pct++) {
+    slider.value = pct;
+    slider.oninput();
+    const svg = display.innerHTML, label = row.slug + ' ' + pct + '%';
+    checkDrawing(svg, label);
+    // Each tapered upper arm is drawn between two pairs of outline points.
+    // Measure the midlines in the actual SVG, including the turn of the elbow.
+    let arms = 0;
+    for (const [, path] of svg.matchAll(/<path d="([^"]+)"[^>]*stroke-width="1\.1"/g)) {
+      const pts = [...path.matchAll(/(-?[\d.]+),(-?[\d.]+)/g)].map(([, a, b]) => [+a, +b]);
+      if (pts.length !== 10 || Math.abs(distance(pts[0], pts[7]) - 11.4) > 0.2) continue;
+      arms++;
+      assert.ok(distance(mid(pts[0], pts[7]), mid(pts[2], pts[4])) >= 6, label + ' braço encurtado');
+    }
+    assert.equal(arms, 2, label);
   }
 }
 
@@ -48,12 +130,34 @@ function checkGuide(guides, row) {
   }
   assert.notEqual(figures[0].innerHTML, figures[1].innerHTML, row.slug);
   for (const figure of figures) checkDrawing(figure.innerHTML, row.slug);
+  const mini = guides.thumbnail(row, element).innerHTML;
+  checkDrawing(mini, row.slug + ' miniatura');
+  if (['supino-inclinado-barra', 'supino-reto-barra'].includes(row.slug)) checkBarPath(guides, row);
+  for (const { innerHTML: svg } of figures) {
+    if (['mesa-flexora', 'mesa-flexora-unilateral', 'superman', 'flexao-de-bracos', 'prancha-alta',
+      'abdominal-prancha', 'remada-renegada', 'supino-reto-barra'].includes(row.slug)) {
+      const head = Number(svg.match(/<polyline points="[^,]+,([\d.]+) [^"]+"[^>]*stroke-width="9"/)[1]);
+      const face = svg.match(/<path d="([^"]+)"[^>]*stroke-width="1\.2"/)[1];
+      const nose = Number(face.match(/L[^,]+,(-?[\d.]+)/)[1]);
+      assert.ok(row.slug === 'supino-reto-barra' ? nose < head : nose > head, row.slug + ' direção do perfil');
+    }
+    if (row.slug === 'triceps-frances-halter') {
+      const handle = svg.match(/<polyline points="([\d.]+),([\d.]+) ([\d.]+),([\d.]+)"[^>]*stroke-width="3"/);
+      assert.equal(handle[1], handle[3], 'halter vertical');
+      const hands = [...svg.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="4\.3"/g)];
+      assert.equal(hands.length, 2);
+      for (const [, x, y] of hands) {
+        assert.ok(Math.abs(x - handle[1]) <= 4 && Math.abs(y - handle[2]) <= 3, 'mãos junto ao disco superior');
+      }
+    }
+  }
   assert.equal(steps.length, 3, row.slug);
   assert.equal(new Set(steps).size, 3, row.slug);
   for (const step of steps) assert.ok(typeof step === 'string' && step.trim(), row.slug);
   if (row.slug === 'barra-fixa') assert.match(steps[0], /palmas para a frente/);
   if (row.slug === 'barra-fixa-supinada') assert.match(steps[0], /palmas para você/);
   if (row.slug === 'barra-fixa-neutra') assert.match(steps[0], /palmas voltadas uma para a outra/);
+  return { poses: figures.map(figure => figure.innerHTML), mini, steps };
 }
 
 import { stageShape } from '../../../scripts/stage-shape.mjs';
@@ -178,7 +282,51 @@ test('stageShape gera pacote standalone limpo com meta shape-mode e assets PWA',
     assert.ok(options.some(e => e.name === 'Supino Inclinado Barra'));
     assert.equal(ShapeCore.pickerOptions([{ name: 'Supino reto com barra', group: 'Costas' }],
       guides.library, guides.find).length, source.count + 1);
-    for (const row of illustrated) checkGuide(guides, row);
+    // Check the real staged dictionary, including reciprocal moves between
+    // previews. Names alone must never connect different angles or implements.
+    const previews = new Map();
+    const distinguish = [
+      ['remada-baixa-triangulo', 'remada-baixa-pegada-aberta'],
+      ['elevacao-pelvica', 'elevacao-pelvica-smith'],
+      ['rosca-scott-barra', 'rosca-scott-barra-w'],
+    ];
+    const watch = new Set(distinguish.flat());
+    const linked = new Set();
+    const groups = new Set();
+    for (const row of illustrated) {
+      const sample = checkGuide(guides, row);
+      if (watch.has(row.slug)) previews.set(row.slug, sample);
+      const related = Array.from(guides.variants(row));
+      if (!related.length) continue;
+      const family = [row, ...related];
+      const key = family.map(x => x.slug).sort().join(' ');
+      assert.equal(new Set(family).size, family.length, row.slug);
+      for (const alt of related) {
+        assert.equal(guides.find(alt), alt);
+        assert.equal([alt, ...guides.variants(alt)].map(x => x.slug).sort().join(' '), key, alt.slug);
+      }
+      linked.add(row.slug);
+      groups.add(key);
+    }
+    for (const [base, alt] of distinguish) {
+      const a = previews.get(base), b = previews.get(alt);
+      assert.ok(neighbors(base).includes(alt), base + ' ↔ ' + alt);
+      for (const i of [0, 1]) assert.notEqual(a.poses[i], b.poses[i], alt + ' pose ' + i);
+      assert.notEqual(a.mini, b.mini, alt + ' miniatura');
+      assert.notDeepEqual(a.steps, b.steps, alt + ' instruções');
+    }
+    assert.ok(linked.size >= 276 && groups.size >= 74);
+    function neighbors(slug) {
+      const row = guides.library.find(r => r.slug === slug);
+      return Array.from(guides.variants(row), alt => alt.slug);
+    }
+    assert.deepEqual(neighbors('agachamento-bulgaro'), [
+      'agachamento-bulgaro-barra', 'agachamento-bulgaro-smith', 'agachamento-bulgaro-peso-corporal',
+    ]);
+    assert.ok(neighbors('supino-inclinado-barra').includes('supino-inclinado-polia'));
+    assert.ok(!neighbors('supino-inclinado-barra').includes('supino-reto-polia'));
+    assert.ok(!neighbors('passada').includes('recuo-barra'));
+    assert.deepEqual(neighbors('prancha-copenhagen'), []);
     window.ShapeBody = ShapeBody;
     for (const exercise of source.exercises) {
       const row = guides.find(exercise);

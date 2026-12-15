@@ -63,7 +63,9 @@ Use **um processo ASGI** para a entrega em memória. Um novo pedido substitui o 
 
 ## Biblioteca, alimentação e acompanhamento
 
-A biblioteca da PWA inclui 284 guias próprios, busca com filtros, imagens e instruções em português. O pacote mantém os guias, as demonstrações disponíveis e o mapa anatômico utilizáveis sem rede. O mapa giratório é opcional e existe uma representação estática. O histórico pessoal é consultado sob demanda, separado por conta e grafia salva. Não faz parte do cache público. Veja [método e limites da comparação com o Hevy](shape-comparacao-hevy.md).
+A biblioteca da PWA inclui **345 guias próprios**, com instruções em português, busca e filtros de equipamento e músculo. Em 74 famílias, o guia permite comparar variações sem trocar o exercício em andamento. A miniatura abre o guia. A ação de adicionar permanece separada. Ao voltar à busca, é possível conferir o equipamento antes de incluir a variação. Se houver duas grafias salvas para a mesma variação, escolha qual consultar. O histórico e os recordes continuam separados por conta e nome salvo.
+
+O pacote mantém os guias, as demonstrações disponíveis e o mapa anatômico utilizáveis sem rede. O mapa giratório é opcional e há uma representação estática. O histórico pessoal é consultado sob demanda e fica fora do cache público. Veja [método e limites da comparação com o Hevy](shape-comparacao-hevy.md).
 
 As funções a seguir exigem o backend SQLite e o recurso correspondente em `GET /api/capabilities`.
 
@@ -83,6 +85,12 @@ As funções a seguir exigem o backend SQLite e o recurso correspondente em `GET
 ## Séries flexíveis no treino individual
 
 A API SQLite envia `workoutLimits` no catálogo inicial e no catálogo com nutrição. O app guarda esses limites junto com a ficha para poder reabrir o treino sem conexão. Cada sessão aceita até 30 exercícios, cada exercício aceita até 20 séries de trabalho e o envio do treino aceita até 64 KiB. O aquecimento e a série de preparação continuam separados. O Telegram e a planilha conservam os limites anteriores de 15 exercícios, duas séries de trabalho e 4 KiB.
+
+A ficha mantém uma série em edição por vez. A marca de confirmação identifica o que já foi registrado. Ao abrir uma série futura, é possível digitar valores e voltar à primeira pendência sem confirmar nada. **Repetir última** pode preencher todas as séries. Nesse caso, confira os valores mostrados antes de tocar em **Concluir exercício**. Se completar uma repetição parcial com uma nova série manual, confirme cada uma separadamente.
+
+Com a rede indisponível e uma cópia local válida e desbloqueada, a ficha abre sem esperar o pedido do catálogo. Na reconexão, o Shape atualiza os recursos disponíveis e confere mudanças no plano. Se o cursor estiver em um campo, a troca de um plano intocado espera o fim da interação. Uma sessão retirada do plano não é enviada como se fosse a nova. O rascunho com dados permanece separado no aparelho.
+
+Apenas navegar, reabrir a ficha ou atualizar a grafia de alimentos não deve substituir o rascunho mais recente de outra aba. Faça as alterações do mesmo treino ou refeição em uma só aba. O Shape não combina duas edições concorrentes.
 
 Quando o catálogo informa `workoutLimits.techniques: true`, a ficha oferece três opções durante o registro.
 
@@ -369,35 +377,33 @@ Após recarregar o Caddy (`sudo systemctl reload caddy`), valide que `GET https:
 
 ---
 
-## Beta Fechado: Convites de Auto-cadastro e Troca de Senha (Nível 1)
+## Beta fechado por convite
 
-No backend `SHAPE_BACKEND=sqlite`, o Shape suporta auto-cadastro controlado por convite (`features.signup: true`) e troca de senha autenticada em **Meu perfil → Segurança** (`features.changePassword: true`). No backend legado `sheet`, ambas as flags ficam `false` e os endpoints respondem `501`.
+No modo SQLite, `features.signup` controla o cadastro e `features.rememberSignup` habilita a opção de sete dias. A troca de senha fica em **Meu perfil → Segurança**. As três opções ficam desativadas na planilha.
 
-### 1. Gerenciar convites via CLI (`scripts/shape_admin.py`)
+### 1. Gerenciar convites pela CLI
 
-Execute sempre com a mesma `SHAPE_SESSION_PEPPER` configurada no serviço `shape-pilot`, pois os códigos de convite são armazenados apenas como `HMAC-SHA256(SHAPE_SESSION_PEPPER, normalized_code)` (nunca em texto puro):
+Use a mesma `SHAPE_SESSION_PEPPER` do serviço e confirme o caminho de `SHAPE_SQLITE_DB` antes de operar. O banco guarda o HMAC do código. O padrão é um resgate em até sete dias por convite novo. Os limites de convites já emitidos continuam valendo. Só use `--max-uses` e `--days` para exceções deliberadas. Mantenha um convite individual por participante no [piloto](shape-piloto.md).
 
 ```bash
-# Criar convite (imprime o código e o link /shape/#invite=<CODE> uma única vez)
-python3 scripts/shape_admin.py create-invite --db /var/lib/shape/shape.sqlite3 \
-  --max-uses 20 --days 30 --note "Turma Academia"
+# Emitir só depois de autorizar a entrada do participante. O link aparece uma vez.
+python3 scripts/shape_admin.py create-invite --db /var/lib/shape-pilot/shape.sqlite3
 
-# Código customizado (opcional): 10 a 32 caracteres [A-Z0-9_-]
-python3 scripts/shape_admin.py create-invite --db /var/lib/shape/shape.sqlite3 --code TURMA-ACADEMIA-2027
+# Conferir usos e validade. Acrescente --all para incluir os encerrados.
+python3 scripts/shape_admin.py list-invites --db /var/lib/shape-pilot/shape.sqlite3
 
-# Listar convites ativos (ou --all para incluir revogados/expirados/esgotados)
-python3 scripts/shape_admin.py list-invites --db /var/lib/shape/shape.sqlite3
-
-# Revogar um convite específico
-python3 scripts/shape_admin.py revoke-invite --db /var/lib/shape/shape.sqlite3 --id <INVITE_UUID>
+# Revogar um convite específico pelo identificador mostrado na listagem
+python3 scripts/shape_admin.py revoke-invite --db /var/lib/shape-pilot/shape.sqlite3 --id <INVITE_UUID>
 ```
 
-- O link usa **fragmento** (`/shape/#invite=<CODE>`): fragmentos não são enviados ao servidor, então o código não aparece em logs HTTP de proxy/Caddy.
-- O banco guarda só um prefixo visual curto para identificar o convite em `list-invites`: códigos gerados guardam no máximo 8 caracteres (`SHAPE-AB`, só 2 aleatórios); códigos customizados guardam só os 3 primeiros.
+- Compartilhe o link individual apenas pelo canal privado combinado, depois da autorização. Use o fragmento `/shape/#invite=<CODE>`. O navegador não transmite o fragmento no pedido HTTP. O formato antigo com `?invite=` continua aceito, mas pode deixar o código nos logs.
+- A listagem mostra um prefixo curto, o identificador e o uso. Para substituir um link perdido, revogue o anterior e gere outro. Evite dados pessoais em `--note` e códigos previsíveis.
 
-### 2. Fluxo de Auto-cadastro (`/shape/#invite=<CODE>` e `POST /api/signup`)
+### 2. Criar conta
 
-- Ao abrir `/shape/#invite=<CODE>` (ou o formato antigo `/shape/?invite=<CODE>`, aceito por compatibilidade), o app entra direto no modo **Criar conta**, pré-preenche o código e remove `invite=...` da URL (fragmento e query) via `history.replaceState`, preservando o path, para não expor o código no histórico do navegador.
+- A PWA remove o código da barra de endereço e o mantém em memória para o cadastro. Ao abrir um convite com uma sessão ativa, o visitante decide se sai para criar outra conta ou continua na atual. A tela de escolha vem antes da ficha e da retomada dos envios ao carregar o app.
+- A sessão dura oito horas por padrão. A opção de sete dias em aparelho pessoal envia `remember: true` em `POST /api/signup` somente se o servidor anunciar suporte. Apenas booleanos são aceitos. O servidor e o cookie aplicam o mesmo prazo. Mudar a senha inicia uma nova sessão de oito horas.
+- Na saída explícita, o Shape remove o usuário sugerido. Rascunhos e envios pendentes ficam separados por conta no armazenamento local. Oriente a usar um aparelho pessoal. Verifique a sincronização antes de apagar os dados do navegador. Para uma conta desativada, combine suporte pelo canal do piloto. A mensagem de login evita confirmar se o usuário existe.
 - A senha precisa ter 8 a 128 caracteres e **não pode começar nem terminar com espaços** (`422 password_whitespace`). No login, espaços nas pontas continuam sendo ignorados para códigos colados.
 - `POST /api/signup` exige `Origin` válido, `Content-Type: application/json`, payload máximo de **4 KiB** e rate limit dedicado por IP (10 tentativas / 15 min → `429` com `Retry-After`).
 - O resgate ocorre em transação atômica (`BEGIN IMMEDIATE`): valida o convite **antes** de verificar disponibilidade do `slug` (impedindo enumeração de usuários sem convite válido). Convite inválido, revogado, expirado ou esgotado retorna `403 invalid_invite` de forma uniforme; `slug` já existente retorna `409 slug_taken`.

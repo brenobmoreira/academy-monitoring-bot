@@ -53,8 +53,7 @@ function registerLowerGuides(teach) {
   function rail(d, x) { d.line([[x, -2], [x, 138]], 3, d.steel); }
   // Front view trunk with the shoulder girdle drawn across.
   function front(d, head, shoulder, hip) {
-    d.body(head, shoulder, hip);
-    d.line([[shoulder[0] - 12, shoulder[1]], [shoulder[0] + 12, shoulder[1]]], 14, d.ink);
+    d.body(head, shoulder, hip, true);
   }
   // Split stance: the back leg goes behind the trunk, the front leg does the work.
   function split(d, row, hip, ahead, behind, behindToe, deg) {
@@ -78,19 +77,33 @@ function registerLowerGuides(teach) {
   'Desça o quadril devagar até o chão, sem arquear a lombar.');
 
   function thrust(d, end, row) {
-    var f = rig(d), shoulder = [36, 96], hip = at(shoulder, 39, end ? 0 : 52);
+    var f = rig(d), smith = row.equipment === 'smith';
+    var shoulder = [smith ? (end ? 32 : 40) : 36, 96];
+    // Under a vertical rail the bench supports a slightly different point
+    // on the back at each end of the movement. Feet and bar axis stay fixed.
+    var hip = smith ? [71, end ? 96 : 119.7] : at(shoulder, 39, end ? 0 : 52);
     var load = [hip[0] + 1, hip[1] - 12];
-    d.bench([6, 104], [32, 104]);
-    d.body(at(shoulder, 18, end ? -160 : -130), shoulder, hip);
+    if (smith) {
+      rail(d, load[0]);
+      d.line([[62,5],[82,5]], 5, d.steel);
+      d.line([[62,136],[82,136]], 5, d.steel);
+      d.line([[72,load[1]-10],[72,load[1]+10]], 6, d.ink);
+    }
+    d.bench([6, 104], [smith ? 38 : 32, 104]);
+    d.body(at(shoulder, 18, end ? -160 : smith ? -142 : -130), shoulder, hip);
     f.leg(hip, [106, 134], [120, 136], true);
     f.arm(shoulder, load);
     if (row.equipment === 'maquina') d.line([[hip[0] - 8, hip[1] - 11], [hip[0] + 8, hip[1] - 11]], 7, d.steel);
     else d.weight(load);
   }
-  teach('elevacao-pelvica elevacao-pelvica-smith', thrust,
+  teach('elevacao-pelvica', thrust,
     'Apoie a parte alta das costas na borda do banco e a barra sobre o quadril, com os pés firmes no chão.',
     'Empurre pelos calcanhares e eleve o quadril até o tronco ficar alinhado às coxas, com o queixo recolhido.',
     'Desça o quadril com controle, sem tirar as costas do banco.');
+  teach('elevacao-pelvica-smith', thrust,
+    'Firme o banco e ajuste as travas do Smith. Apoie a parte alta das costas no banco e alinhe a barra acolchoada com a dobra do quadril.',
+    'Com os pés firmes, destrave a barra e suba o quadril pelo trilho até alinhar o tronco às coxas, sem arquear a lombar.',
+    'Desça devagar mantendo o banco no lugar. Ao terminar, encaixe a barra nos ganchos antes de sair.');
   teach('elevacao-pelvica-maquina', thrust,
     'Apoie a parte alta das costas no encosto e ajuste o apoio sobre o quadril, com os pés firmes à frente.',
     'Empurre pelos calcanhares e eleve o quadril até o tronco ficar alinhado às coxas.',

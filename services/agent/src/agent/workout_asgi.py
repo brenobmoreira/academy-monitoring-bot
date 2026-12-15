@@ -912,8 +912,9 @@ async def sign_up(request: Request) -> JSONResponse:
         response.headers["Retry-After"] = str(SIGNUP_RATE_WINDOW)
         return response
 
-    allowed_keys = {"inviteCode", "user", "displayName", "password"}
-    if set(data) != allowed_keys:
+    required_keys = {"inviteCode", "user", "displayName", "password"}
+    remember = data.get("remember", False)
+    if not isinstance(remember, bool) or set(data) - {"remember"} != required_keys:
         return _reject(422, "invalid_signup")
 
     invite_code = data.get("inviteCode")
@@ -938,6 +939,7 @@ async def sign_up(request: Request) -> JSONResponse:
             password,
             tz=config.timezone.key,
             now=now,
+            remember=remember,
         )
     except BetaInviteError as exc:
         if exc.code == "invalid_invite":
@@ -952,7 +954,7 @@ async def sign_up(request: Request) -> JSONResponse:
     response.set_cookie(
         COOKIE_NAME,
         token,
-        max_age=SESSION_SECONDS,
+        max_age=store.signup_session_seconds(remember),
         secure=True,
         httponly=True,
         samesite="strict",
@@ -1089,6 +1091,7 @@ async def capabilities(request: Request) -> JSONResponse:
                 "leagues": is_sqlite,
                 "aiConnect": is_sqlite,
                 "signup": is_sqlite,
+                "rememberSignup": is_sqlite,
                 "changePassword": is_sqlite,
                 "voice": is_sqlite and _voice_services(request).available,
                 "foodPortions": is_sqlite,

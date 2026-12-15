@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sqlite3
 import time
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
@@ -224,6 +225,39 @@ def test_beta_invite_store_and_cli_lifecycle(
     assert rev_exc.value.code == "invalid_invite"
 
 
+def test_cli_invite_defaults_only_apply_to_new_invites(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "invite_defaults.sqlite3"
+    monkeypatch.setenv("SHAPE_SESSION_PEPPER", PEPPER)
+    cli = _load_shape_admin_module()
+    create = ["create-invite", "--db", str(db_path)]
+    store = SqliteShapeStore(db_path, PEPPER)
+
+    assert cli.main([*create, "--max-uses", "10", "--days", "30"]) == 0
+    batch = json.loads(capsys.readouterr().out)
+    assert cli.main([*create, "--max-uses", "3", "--days", "0"]) == 0
+    permanent = json.loads(capsys.readouterr().out)
+    before = {i["id"]: i for i in store.list_beta_invites(include_inactive=True)}
+    assert batch["uses"] == "0/10"
+    assert batch["expires_at"] == before[batch["id"]]["createdAt"] + 30 * 86400
+    assert permanent["uses"] == "0/3"
+    assert permanent["expires_at"] is None
+
+    assert cli.main(create) == 0
+    created = json.loads(capsys.readouterr().out)
+    after = {i["id"]: i for i in store.list_beta_invites(include_inactive=True)}
+    default = after.pop(created["id"])
+    assert after == before
+    assert created["uses"] == "0/1"
+    assert default["maxUses"] == 1
+    assert created["expires_at"] == default["expiresAt"] == default["createdAt"] + 7 * 86400
+
+    _, direct = store.create_beta_invite()
+    assert direct["maxUses"] == 1
+    assert direct["expiresAt"] == direct["createdAt"] + 7 * 86400
+
+
 def test_http_signup_happy_path_errors_and_anti_enumeration(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -238,6 +272,7 @@ def test_http_signup_happy_path_errors_and_anti_enumeration(
         caps = client.get("/api/capabilities")
         assert caps.status_code == 200
         assert caps.json()["features"]["signup"] is True
+        assert caps.json()["features"]["rememberSignup"] is True
         assert caps.json()["features"]["changePassword"] is True
 
         # Anti-enumeration: invalid invite + existing slug ("luan") MUST return 403 invalid_invite, NOT 409!
@@ -324,6 +359,71 @@ def test_http_signup_happy_path_errors_and_anti_enumeration(
         )
         assert exhausted.status_code == 403
         assert exhausted.json() == {"status": "rejected", "code": "invalid_invite"}
+
+
+@pytest.mark.parametrize(
+    ("options", "ttl"),
+    [({}, 8 * 3600), ({"remember": False}, 8 * 3600), ({"remember": True}, 7 * 86400)],
+    ids=["legacy", "short", "remembered"],
+)
+def test_http_signup_session_lifetime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, options: dict[str, bool], ttl: int
+) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    code, _ = store.create_beta_invite(max_uses=1)
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        response = client.post(
+            "/api/signup",
+            json={
+                "inviteCode": code,
+                "user": "joao",
+                "displayName": "João",
+                "password": "senha-segura-123",
+                **options,
+            },
+            headers={"Origin": ORIGIN},
+        )
+        assert response.status_code == 201
+        cookie = SimpleCookie(response.headers["set-cookie"])[workout_asgi.COOKIE_NAME]
+        assert cookie["max-age"] == str(ttl)
+        assert cookie["secure"] and cookie["httponly"]
+        assert cookie["samesite"].lower() == "strict"
+        assert cookie["path"] == "/api"
+
+    with store.connect() as db:
+        (session,) = db.execute("SELECT created_at, expires_at FROM sessions").fetchall()
+    expiry = session["created_at"] + ttl
+    assert session["expires_at"] == expiry
+    active = store.active_session(cookie.value, now=expiry - 1)
+    assert active is not None and active.slug == "joao"
+    assert store.active_session(cookie.value, now=expiry) is None
+
+
+def test_http_signup_rejects_invalid_options_without_consuming_invite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, store = _make_sqlite_env(monkeypatch, tmp_path)
+    code, _ = store.create_beta_invite(max_uses=1)
+    payload = {"inviteCode": code, "user": "joao", "displayName": "João", "password": "senha-segura-123"}
+    with TestClient(workout_asgi.app, base_url=ORIGIN) as client:
+        for options in (
+            {"remember": 1},
+            {"remember": 0},
+            {"remember": None},
+            {"remember": "true"},
+            {"remember": []},
+            {"remember": {}},
+            {"remember": True, "extra": False},
+            {"extra": True},
+        ):
+            response = client.post("/api/signup", json={**payload, **options}, headers={"Origin": ORIGIN})
+            assert response.status_code == 422
+            assert response.json()["code"] == "invalid_signup"
+            assert "set-cookie" not in response.headers
+
+        assert store.list_beta_invites()[0]["usesCount"] == 0
+        assert store.get_user_by_slug("joao") is None
+        assert client.post("/api/signup", json=payload, headers={"Origin": ORIGIN}).status_code == 201
 
 
 def test_http_signup_rate_limit_by_ip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -444,6 +544,7 @@ def test_sheet_mode_returns_501_for_signup_and_change_password(
         caps = client.get("/api/capabilities")
         assert caps.status_code == 200
         assert caps.json()["features"]["signup"] is False
+        assert caps.json()["features"]["rememberSignup"] is False
         assert caps.json()["features"]["changePassword"] is False
 
         r_signup = client.post(

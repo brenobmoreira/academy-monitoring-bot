@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const { boot, storageWith, SAMPLE, C, slide } = require('./app_harness');
+const { boot, storageWith, SAMPLE, C, slide, fakeTimers, today } = require('./app_harness');
 
 const APP = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 const PHASE5 = fs.readFileSync(path.join(__dirname, '..', 'src', 'phase5-ui.js'), 'utf8');
@@ -534,9 +534,8 @@ async function bootPhase5(opts = {}) {
   const calls = [];
   const storage = opts.storage || storageWith();
   const sessionStorage = opts.sessionStorage || storageWith();
-  let now = opts.now ?? 1000;
-  let nextTimer = 1;
-  const timers = new Map();
+  const timers = fakeTimers();
+  timers.run(opts.now ?? 1000);
 
   class FakeNode {
     constructor(doc) { this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
@@ -751,14 +750,14 @@ async function bootPhase5(opts = {}) {
     navigator: { onLine: opts.online !== false },
     fetch: fetchImpl,
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
-    setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { at: now + (ms || 0), fn }); return id; },
-    clearTimeout(id) { timers.delete(id); },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
     scrollTo() {},
     getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     confirm: () => { confirmCalled = true; return true; },
     console,
     ShapeCore: C,
-    __shapeNow: () => now,
+    __shapeNow: timers.now,
     addEventListener() {},
   };
   doc.defaultView = ctx;
@@ -776,6 +775,7 @@ async function bootPhase5(opts = {}) {
   return {
     doc,
     ctx,
+    timers,
     calls,
     view: doc.getElementById('view'),
     say: () => doc.getElementById('say').textContent,
@@ -820,11 +820,45 @@ test('1. Feature gating & bootstrap: hidden in Telegram and sheet mode, visible 
   });
   assert.ok(sqlite.calls.some((c) => c.url === '/api/capabilities'), 'capabilities fetched on active session bootstrap');
   assert.ok(sqlite.doc.getElementById('btn-progress'), 'Progresso chip visible');
-  assert.ok(sqlite.doc.getElementById('btn-edit-plan'), 'Editar ficha button visible');
+  assert.ok(!sqlite.doc.getElementById('btn-edit-plan'), 'no duplicate edit action on an empty plan');
   assert.ok(sqlite.doc.getElementById('btn-build-plan'), 'Montar minha ficha CTA visible on empty plan');
+  assert.equal(sqlite.doc.getElementById('dock-primary').hidden, true, 'cannot review a session before creating one');
+  assert.equal(sqlite.doc.getElementById('dates').hidden, true);
   sqlite.doc.getElementById('tab-food').click();
   await flush();
   assert.ok(sqlite.doc.getElementById('btn-custom-foods'), 'Meus alimentos button visible on Food tab');
+});
+
+test('first plan opens the catalog once, then shows a compact editable prescription before saving', async () => {
+  let saves = 0;
+  const p = await bootPhase5({ fetch: async (url, init) => {
+    if (url === '/api/catalog') return jsonRes(200, { account: 'beta', catalog: baseCatalog({ sessions: [], plan: [], next: '' }) });
+    if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+    if (url === '/api/plan' && init.method === 'GET') return jsonRes(200, {
+      plan: { name: 'Minha Ficha', sessions: [] },
+      muscleGroups: ['Costas'], exercisesCatalog: [{ name: 'Remada curvada', muscleGroup: 'Costas' }],
+    });
+    if (init.method === 'PUT') saves++;
+    return jsonRes(404, {});
+  } });
+  p.doc.getElementById('btn-build-plan').click();
+  await flush();
+  assert.equal(p.view.querySelectorAll('.p5-session-card').length, 1);
+  assert.equal(p.view.querySelector('.p5-session-name').value, 'Treino A');
+  assert.ok(p.view.querySelector('.p5-picker-search'));
+  assert.equal(p.view.querySelector('.p5-plan-actions').hidden, true);
+  findBtn(p.view, 'Remada curvadaCostas').click();
+  const row = p.view.querySelector('.p5-ex-card');
+  assert.equal(row.open, false);
+  assert.ok(row.querySelector('.p5-ex-summary').textContent.includes('3 × 8–12'));
+  row.open = true;
+  row.dispatchEvent({ type: 'toggle' });
+  const sets = row.querySelector('.p5-num');
+  sets.value = '2';
+  sets.dispatchEvent({ type: 'input' });
+  assert.match(row.querySelector('.p5-ex-summary').textContent, /2 × 8–12/);
+  assert.equal(p.view.querySelector('.p5-plan-actions').hidden, false);
+  assert.equal(saves, 0, 'creating the first session is a local preview');
 });
 
 test('2. Plan Editor: round-trips legacy prescription, adds session/exercise, creates custom exercise, saves & reloads catalog', async () => {
@@ -1036,6 +1070,195 @@ function progressWeek(weekStart, workouts, extra = {}) {
   return { weekStart, workouts, strengthTarget: null, kcalAvg: 0, proteinAvg: 0, waterAvgL: 0,
     activeDays: workouts > 0 ? 1 : 0, ...extra };
 }
+
+async function pendingProgress({ storage, refreshCatalog } = {}) {
+  const requests = [];
+  let owner = 'alfa';
+  let workoutSaved = false;
+  const p = await bootPhase5({
+    storage,
+    fetch: async (url, init) => {
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/profile') return jsonRes(404, {});
+      if (url === '/api/workouts' && init.method === 'POST') {
+        workoutSaved = true;
+        return jsonRes(200, { status: 'saved' });
+      }
+      if (url === '/api/catalog' && workoutSaved && refreshCatalog) return refreshCatalog();
+      if (url === '/api/catalog' || url === '/api/catalog?include=nutrition') {
+        return jsonRes(200, { account: owner, catalog: baseCatalog() });
+      }
+      if (url === '/api/session') {
+        if (init.method === 'POST') owner = JSON.parse(init.body).user;
+        return jsonRes(200, { ok: true });
+      }
+      if (url === '/api/checkins') return jsonRes(200, { status: 'saved', checkin: { date: '2026-01-04', weightKg: 75 } });
+      if (url.startsWith('/api/progress?weeks=')) {
+        return new Promise(resolve => requests.push({ url, resolve }));
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  async function open() {
+    p.doc.getElementById('btn-progress').click();
+    await flush();
+  }
+  async function reenter() {
+    p.doc.getElementById('tab-workout').click();
+    assert.equal(p.view.querySelector('.p5-period-row'), null);
+    await open();
+    assert.match(p.view.textContent, /Carregando dados de progresso/);
+  }
+  async function finish(index, workouts) {
+    requests[index].resolve(jsonRes(200, {
+      today: '2026-01-04', weeklyConsistency: [progressWeek('2025-12-29', workouts)],
+    }));
+    await flush();
+  }
+  await open();
+  return { ...p, requests, open, reenter, finish };
+}
+
+test('Progress reentry shares only the pending GET and redraws the current week', async () => {
+  const p = await pendingProgress();
+  await p.reenter();
+  assert.equal(p.requests.length, 1);
+  await p.finish(0, 2);
+  assert.match(p.view.querySelector('#progress-week').textContent, /2 treinos/);
+  await p.reenter();
+  assert.equal(p.requests.length, 2);
+  p.requests[1].resolve(jsonRes(500, {}));
+  await flush();
+  findBtn(p.view, 'Tentar novamente').click();
+  await flush();
+  await p.reenter();
+  assert.equal(p.requests.length, 3);
+  await p.finish(2, 3);
+  assert.match(p.view.querySelector('#progress-week').textContent, /3 treinos/);
+});
+
+test('Progress reentry after a catalog refresh ignores the previous read', async () => {
+  const p = await pendingProgress();
+  p.doc.getElementById('tab-food').click();
+  await flush();
+  assert.ok(p.calls.some(c => c.url === '/api/catalog?include=nutrition'));
+  await p.open();
+  assert.equal(p.requests.length, 2);
+  await p.finish(1, 3);
+  await p.finish(0, 1);
+  assert.match(p.view.querySelector('#progress-week').textContent, /3 treinos/);
+});
+
+test('Progress invalidates a pending GET when a workout is saved before the catalog refresh completes', async () => {
+  const storage = storageWith();
+  C.draftStore(storage, 'standalone:alfa').saveWorkout({
+    date: today(), session: SAMPLE.next, complete: true, cards: [],
+  });
+  let refresh;
+  const p = await pendingProgress({ storage, refreshCatalog: () => new Promise(resolve => { refresh = resolve; }) });
+  findBtn(p.view, '4 semanas').click();
+  await flush();
+  p.doc.getElementById('checkin-weight').input('76,5');
+  p.doc.getElementById('tab-workout').click();
+  p.doc.getElementById('dock-primary').click();
+  p.timers.run(1000);
+  p.doc.getElementById('dock-primary').click();
+  await flush();
+  assert.ok(refresh, 'workout confirmed and catalog GET still pending');
+  assert.equal(p.requests.length, 2, 'no background reload while showing the receipt');
+  findBtn(p.view, 'Voltar à ficha').click();
+  await p.open();
+  assert.deepEqual(p.requests.map(r => r.url), [12, 4, 4].map(w => '/api/progress?weeks=' + w));
+  assert.equal(p.doc.getElementById('checkin-weight').value, '76,5');
+  await p.finish(1, 1);
+  assert.match(p.view.textContent, /Carregando dados de progresso/);
+  await p.finish(2, 3);
+  p.requests[0].resolve(jsonRes(401, {}));
+  refresh(jsonRes(200, { account: 'alfa', catalog: baseCatalog() }));
+  await flush();
+  assert.match(p.view.querySelector('#progress-week').textContent, /3 treinos/);
+});
+
+test('Progress ignores a superseded 401, keeps the active check-in refresh and allows retry', async () => {
+  const p = await pendingProgress();
+  p.doc.getElementById('checkin-weight').input('75');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.equal(p.requests.length, 2);
+  p.requests[0].resolve(jsonRes(401, {}));
+  await flush();
+  assert.match(p.view.textContent, /Check-in registrado/);
+  await p.reenter();
+  assert.equal(p.requests.length, 2);
+  p.requests[1].resolve(jsonRes(503, {}));
+  await flush();
+  findBtn(p.view, 'Tentar novamente').click();
+  await flush();
+  assert.equal(p.requests.length, 3);
+  await p.finish(2, 3);
+  assert.match(p.view.querySelector('#progress-week').textContent, /3 treinos/);
+});
+
+for (const status of [200, 401]) test('Progress protects the new draft after another login for the same account: ' + status, async () => {
+  const p = await pendingProgress();
+  const storage = p.ctx.localStorage;
+  const key = 'shape-standalone:session:v1';
+  const session = JSON.parse(storage.getItem(key));
+  assert.equal(session.account, 'alfa');
+  const next = JSON.stringify({ ...session, loginId: 'new-login' });
+  storage.setItem(key, next);
+  const store = C.draftStore(storage, 'standalone:alfa');
+  store.saveFood({ date: today(), meal: 'Almoço', items: [{ kind: 'description', description: 'Arroz' }] });
+  const draft = storage.getItem(store.foodKey);
+  assert.ok(draft);
+  p.requests[0].resolve(jsonRes(status, { today: '2026-01-04' }));
+  await flush();
+  assert.ok(p.view.querySelector('.standalone-login'));
+  assert.equal(storage.getItem(key), next);
+  assert.equal(storage.getItem(store.foodKey), draft);
+});
+
+test('Progress still handles a 401 on the current read and login', async () => {
+  const p = await pendingProgress();
+  p.requests[0].resolve(jsonRes(401, {}));
+  await flush();
+  assert.ok(p.view.querySelector('.standalone-login'));
+  assert.equal(JSON.parse(p.ctx.localStorage.getItem('shape-standalone:session:v1')).locked, true);
+});
+
+test('Progress period changes and saved check-ins supersede pending reads', async () => {
+  const p = await pendingProgress();
+  findBtn(p.view, '4 semanas').click();
+  await flush();
+  p.doc.getElementById('checkin-weight').input('75');
+  p.doc.getElementById('btn-checkin-submit').click();
+  await flush();
+  assert.deepEqual(p.requests.map(r => r.url), [12, 4, 4].map(w => '/api/progress?weeks=' + w));
+  await p.finish(1, 1);
+  await p.reenter();
+  assert.equal(p.requests.length, 3);
+  await p.finish(2, 3);
+  await p.finish(0, 2);
+  assert.match(p.view.querySelector('#progress-week').textContent, /3 treinos/);
+  assert.match(p.view.textContent, /Check-in registrado/);
+});
+
+for (const user of ['alfa', 'beta']) test('Progress isolates pending reads after login as ' + user, async () => {
+  const p = await pendingProgress();
+  findBtn(p.doc, 'Sair').click();
+  await flush();
+  p.doc.getElementById('standalone-user').input(user);
+  p.doc.getElementById('standalone-code').input('example-code');
+  p.view.querySelector('.standalone-login').submit();
+  await flush();
+  await p.open();
+  assert.equal(p.requests.length, 2);
+  await p.finish(0, 1);
+  await p.reenter();
+  assert.equal(p.requests.length, 2);
+  await p.finish(1, 3);
+  assert.match(p.view.querySelector('#progress-week').textContent, /3 treinos/);
+});
 
 async function openProgressFixture(payload, { post, sessions } = {}) {
   const p = await bootPhase5({

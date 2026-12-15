@@ -120,12 +120,37 @@ A leitura é imutável e recusa arquivos auxiliares do banco. Usa o relógio atu
 
 Registre o preço, o número de respostas válidas e quantas considerariam assinar, quantas estão indecisas e quantas ficariam no gratuito. A pesquisa mede intenção declarada. Só um teste comercial posterior, com preço, cobrança, cancelamento e suporte aprovados em separado, mede conversão paga. Para estimar o ponto de equilíbrio, divida os custos fixos mensais pela margem por assinante (preço líquido menos custo variável) e arredonde para cima. Se a margem for nula ou negativa, reveja a oferta.
 
-## 8. Distribuição proposta
+## 8. Distribuição do beta fechado
 
-- **Antes de recrutar**, ensaiar instalação e atualização da PWA, entrada e saída, registro sem rede, reabertura, envio único e revogação em iPhone e Android. Validar o leitor com embalagens e conferir o aviso de descanso em primeiro e segundo plano.
-- **No piloto autorizado**, escolher comunidades, convites individuais ou indicações de profissionais. Usar os mesmos critérios de entrada nos canais. Anotar só totais de convites autorizados e aceites por canal, separadamente dos CSVs de retenção. A origem declarada na pesquisa é opcional e pode divergir do canal do convite. Não usar os respondentes como denominador do piloto.
-- **Antes de ampliar**, analisar as duas metas de uso, as razões de desistência e os sinais de interesse em conjunto. Sem quatro semanas completas ou com problemas de isolamento, repetição de treinos ou perda de registros, manter a rodada restrita e corrigir as causas.
-- **Para distribuir os aplicativos**, conferir os roteiros de [Android](../apps/android/README.md) e [iOS](../apps/ios/README.md). Exigir validação de permissões, revisão de privacidade, acessibilidade, assinatura de distribuição, suporte e contas das lojas antes de uma distribuição autorizada. Uma compilação de depuração é destinada aos testes de engenharia. Não há listagem, campanha ou cobrança ativa nesta rodada.
+A rodada usa a PWA por convite no iPhone e no Android, sem distribuição nativa. A publicação da PWA e da API é separada da abertura das vagas. O piloto começa com a entrada consentida de cada participante.
+
+1. Antes de recrutar, confira em aparelhos reais o acesso pelo link e pelo atalho instalado. Use o aparelho pessoal, guarde o usuário e a senha e entre novamente se o atalho abrir sem a sessão. Em aparelho compartilhado, evite manter a sessão. O Shape guarda rascunhos e envios offline por conta nesse navegador.
+2. Com conta de teste autorizada, cubra um convite válido, um já usado e um revogado. Confira a escolha de conta, o perfil opcional, a montagem manual e a prévia da ficha pronta. Confirme uma série de cada um de dois exercícios, revise como parcial ou concluída e confira o histórico. Em modo avião, feche, reabra e confirme que apenas um registro aparece ao reconectar.
+3. Confira o guia, o giro do mapa, o movimento, a edição de séries, as cargas da supersérie e os drops. Valide o leitor com embalagens e o descanso com tela aberta e bloqueada. Registre se o aviso foi só interno. A entrega externa depende da configuração do servidor, do sistema e da permissão. Observe versão, aparelho e etapa da falha sem coletar dados pessoais.
+4. Só com autorização para a distribuição, emita [convites individuais](shape-standalone.md#beta-fechado-por-convite), um por pessoa, com um resgate e sete dias de validade. Confirme o consentimento antes da coleta. Comece com duas pessoas, confira isolamento e sincronização e siga até completar 12. Aplique as mesmas regras de contagem a todos. Registre apenas totais de convites e aceites separadamente dos CSVs.
+5. Interrompa a entrada de novos participantes se houver mistura de contas, perda de rascunho ou duplicação de treino. Preserve a fila do aparelho e anote os passos para reproduzir com dados fictícios. Evite repetir o envio enquanto a confirmação estiver pendente.
+6. Depois de quatro semanas individuais, avalie as duas metas de uso e os motivos de abandono antes de decidir sobre expansão.
+
+### Ensaio automatizado antes da rodada
+
+Na raiz, com o ambiente Python de desenvolvimento em `services/agent/.venv`, Playwright e o respectivo navegador já instalados, execute os motores em série. O segundo argumento é o caminho do módulo Playwright. Uma pasta existente opcional no fim recebe apenas capturas sintéticas.
+
+```powershell
+$env:SHAPE_TEST_BROWSER = 'chromium'
+node --max-old-space-size=192 apps/miniapp/dev/check-beta.cjs $env:SHAPE_PW
+$env:SHAPE_TEST_BROWSER = 'webkit'
+node --max-old-space-size=192 apps/miniapp/dev/check-beta.cjs $env:SHAPE_PW
+```
+
+O [ensaio](../apps/miniapp/dev/check-beta.cjs) serve um pacote local e encaminha as rotas da API para [ASGI com um SQLite temporário](../services/agent/scripts/shape_beta_fixture.py). Confere o convite, o cadastro, a primeira ficha, o envio único, a edição do nome e a saída. A queda de rede é simulada na API. Nenhum convite é emitido no serviço público.
+
+Para testar a atualização de quem já treina, gere dois diretórios distintos com `scripts/stage-shape.mjs`, um em cada versão que vai comparar. Informe seus caminhos absolutos em `SHAPE_ANTERIOR` e `SHAPE_NOVO`. O [teste de atualização](../apps/miniapp/dev/check-pwa-upgrade.cjs) usa porta temporária em `127.0.0.1`, API fictícia e um perfil de navegador descartável. Ele instala os dois service workers em sequência, fecha a versão antiga sem rede, confere a fila e o rascunho na nova e exige um único envio ao reconectar. O cache deve conter apenas os arquivos públicos de cada pacote.
+
+```powershell
+node --max-old-space-size=192 apps/miniapp/dev/check-pwa-upgrade.cjs $env:SHAPE_PW $env:SHAPE_ANTERIOR $env:SHAPE_NOVO chromium
+```
+
+A instalação na tela inicial, a suspensão pelo sistema, a câmera e o teclado precisam de conferência em aparelhos reais.
 
 ## 9. Fora de escopo desta etapa
 

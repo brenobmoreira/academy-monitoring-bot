@@ -256,6 +256,7 @@ async function invalidRir(page) {
   await card.locator('.work-history summary').click();
   await card.locator('.repeat').click();
   const rir = card.locator('.step-input').nth(2);
+  if (!await rir.isVisible()) await card.locator('.series-extra summary').first().click();
   await rir.fill('15');
   await card.locator('.confirm-set-btn').click();
   assert.match(await page.locator('#say').innerText(), /Confira o RIR da série 1/);
@@ -274,7 +275,10 @@ async function blockedMidnight(page) {
     await page.locator('.date-chip').last().click();
     await page.locator('.date-chip').first().click();
     if (mode === 'help') await page.locator('#shape').click();
-    if (mode === 'rest') await page.locator('.rest-chip').first().click();
+    if (mode === 'rest') {
+      await page.locator('.work-extras summary').first().click();
+      await page.locator('.rest-chip').first().click();
+    }
     if (mode === 'focus') await start.click();
     await page.clock.setFixedTime(new Date('2026-12-' + (day + 1) + 'T00:00:03-03:00'));
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -447,6 +451,7 @@ async function confirmNod(page) {
   await page.goto(origin + '/?mode=standalone');
   await page.locator('.pl-intro').waitFor({ state: 'detached' });
   // A rest started by hand, then opened in focus.
+  await page.locator('.work-extras summary').first().click();
   await page.locator('.rest-chip').first().click();
   await enter.click();
   await focus.locator('.focus-clock').waitFor();
@@ -541,11 +546,13 @@ async function editTechniques(page) {
   await page.goto(origin + '/?mode=standalone');
   const first = page.locator('.card').first();
   const pair = first.locator('.pair-picker');
+  await first.locator('.work-extras summary').click();
   await pair.selectOption({ label: 'Remada curvada' });
   await pair.selectOption({ label: 'Sem dupla' });
   assert.equal(await page.locator('.pair-tag').count(), 0);
   const rir = first.getByLabel('RIR da série 1', { exact: true });
   const kind = first.locator('.set-technique').first();
+  await first.locator('.series-extra summary').first().click();
   await rir.fill('2');
   await kind.selectOption('failure');
   assert.equal(await rir.inputValue(), '0');
@@ -555,10 +562,13 @@ async function editTechniques(page) {
   await first.getByRole('button', { name: 'Adicionar série 2', exact: true }).click();
   const second = first.locator('.set-technique').nth(1);
   await second.selectOption('dropset');
+  await first.locator('.set-pill').first().click();
   await first.getByRole('button', { name: 'Remover série 1', exact: true }).click();
   assert.equal(await second.inputValue(), 'dropset');
   assert.equal(await rir.inputValue(), '2');
+  if (!await second.isVisible()) await first.locator('.set-pill').nth(1).click();
   await second.selectOption({ label: 'Normal' });
+  await first.locator('.set-pill').first().click();
   await first.getByRole('button', { name: 'Remover série 1', exact: true }).click();
   assert.equal(await first.locator('.set-technique').count(), 1);
   await first.locator('.work-history summary').click();
@@ -584,13 +594,14 @@ async function techniques(page) {
   const confirm = focus.locator('.focus-confirm');
   const title = focus.locator('.focus-title');
   const fields = focus.locator('.focus-set input');
+  await first.locator('.work-extras summary').click();
   await first.locator('.pair-picker').selectOption({ label: 'Remada curvada' });
   await checkWidth(page, 'supersérie');
   await start.click();
   await focus.locator('.set-technique').selectOption('failure');
   await fields.first().fill('60');
   await fields.nth(1).fill('8');
-  await focus.locator('.focus-drop').click();
+  await focus.locator('.focus-drop').selectOption('1');
   await confirm.click();
   assert.equal(await focus.locator('.set-technique').inputValue(), 'dropset');
   assert.equal(await fields.first().inputValue(), '');
@@ -599,6 +610,8 @@ async function techniques(page) {
   await confirm.click();
   assert.equal(await title.innerText(), 'Remada curvada');
   assert.equal(await focus.locator('.focus-clock').count(), 0);
+  await fields.first().fill('27,5');
+  await fields.nth(1).fill('10');
   await confirm.click();
   await focus.locator('.focus-clock').waitFor();
   await page.reload();
@@ -610,6 +623,8 @@ async function techniques(page) {
   await fields.nth(1).fill('7');
   await confirm.click();
   assert.equal(await title.innerText(), 'Remada curvada');
+  await fields.first().fill('25');
+  await fields.nth(1).fill('9');
   await confirm.click();
   await focus.locator('.focus-title', { hasText: 'Desenvolvimento' }).waitFor();
   await focus.locator('.focus-exit').click();
@@ -631,6 +646,7 @@ async function techniques(page) {
   assert.deepEqual(a.work[1], { kg: 40, reps: 12, type: 'dropset' });
   assert.equal(a.work[2].kg, 55);
   assert.equal(b.work.length, 2);
+  assert.deepEqual(b.work.map(s => [s.kg, s.reps]), [[27.5, 10], [25, 9]]);
 }
 
 async function fourSets(page) {
@@ -711,7 +727,7 @@ async function run(browser, width, height, colorScheme, reducedMotion = 'no-pref
     assert.equal(errors.length, 0, 'Erros no navegador');
     console.log('OK', scenario.name, label);
   } catch (error) {
-    console.error(label, ...errors);
+    console.error(scenario.name, label, ...errors);
     throw error;
   } finally {
     await context.close();

@@ -75,8 +75,7 @@ function registerArmsExtraGuides(teach) {
   // Em pé de frente com altura ajustável dos ombros (útil nos encolhimentos).
   function standFrontShrug(d, shoulderY) {
     var hip = 71;
-    d.body([75, 14], [75, shoulderY], [75, hip]);
-    d.line([[63, shoulderY], [87, shoulderY]], 14, d.ink);
+    d.body([75, 14], [75, shoulderY], [75, hip], true);
     [-1, 1].forEach(function (s) {
       d.leg(side(s, 6, hip), side(s, 14, 103), side(s, 15, 135), side(s, 25, 136));
     });
@@ -510,8 +509,7 @@ function registerArmsExtraGuides(teach) {
     [-1, 1].forEach(function (s) {
       d.leg(side(s, 6, y + 39), side(s, 15, y + 71), side(s, 17, 135), side(s, 27, 136));
     });
-    d.body([75, y - NECK], [75, y], [75, y + TORSO]);
-    d.line([[63, y], [87, y]], 14, d.ink);
+    d.body([75, y - NECK], [75, y], [75, y + TORSO], true);
     if (end) {
       d.arm(side(-1, 13, y), [85, 44], hand);
       d.arm(side(1, 13, y), [96, 46], hand);
@@ -536,8 +534,7 @@ function registerArmsExtraGuides(teach) {
     [-1, 1].forEach(function (s) {
       d.leg(side(s, 6, y + 39), side(s, 13, y + 42), side(s, 14, 135), side(s, 24, 136));
     });
-    d.body([75 + dir * 4, y - NECK], [75 + dir * 2, y], [75, y + TORSO]);
-    d.line([[66 + dir * 2, y], [84 + dir * 2, y]], 14, d.ink);
+    d.body([75 + dir * 4, y - NECK], [75 + dir * 2, y], [75, y + TORSO], true);
     [-1, 1].forEach(function (s) {
       var sh = [75 + dir * 2 + s * 9, y];
       var elb = [75 + dir * 12 + s * 14, y + 16];

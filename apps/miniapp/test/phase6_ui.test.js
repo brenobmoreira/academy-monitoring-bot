@@ -409,6 +409,33 @@ test('1. Feature gating: Ligas and Fichas prontas hidden in Telegram and sheet m
   assert.ok(sqlite.doc.getElementById('btn-build-plan'), 'Montar minha ficha CTA preserved on empty plan');
 });
 
+test('leaving templates and choosing to build starts just the exercise picker', async () => {
+  const p = await bootPhase6({
+    fetch: async (url, init) => {
+      assert.equal(init.method, 'GET');
+      if (url === '/api/capabilities') return jsonRes(200, SQLITE_CAPS);
+      if (url === '/api/catalog') return jsonRes(200, { account: 'luan',
+        catalog: baseCatalog({ sessions: [], plan: [], next: '' }) });
+      if (url === '/api/plan') return jsonRes(200, {
+        plan: { id: null, name: 'Minha Ficha', sessions: [] }, exercisesCatalog: [], muscleGroups: [],
+      });
+      if (url === '/api/plan/templates') return jsonRes(200, { templates: SAMPLE_TEMPLATES });
+      return jsonRes(404, {});
+    },
+  });
+  p.doc.getElementById('btn-pick-template').click();
+  await flush();
+  assert.ok(p.doc.getElementById('p6-templates-panel'));
+  p.view.querySelector('.p5-back-btn').click();
+  await flush();
+  p.doc.getElementById('btn-build-plan').click();
+  await flush();
+  assert.ok(!p.doc.getElementById('p6-templates-panel'));
+  assert.equal(p.doc.getElementById('btn-plan-templates').getAttribute('aria-expanded'), 'false');
+  assert.ok(p.view.querySelector('.p5-picker-search'));
+  assert.equal(p.view.querySelectorAll('.p5-session-card').length, 1);
+});
+
 test('2. 1-Tap Plan Templates: empty-state direct apply, non-empty 2-step confirm, and PUT /api/plan save', async () => {
   let savedPlanBody = null;
   let planMode = 'empty';
